@@ -15,7 +15,8 @@
 #include <string.h>
 
 #include "esp_log.h"
-#include "push_proto.h" // 释义长度上限链：详解缓冲必须容下协议槽 / length chain: detail buffer >= protocol slot
+#include "push_proto.h"
+#include "scene_req.h" // 释义长度上限链：详解缓冲必须容下协议槽 / length chain: detail buffer >= protocol slot
 #include "ui_kit.h"
 #include "ui_nav.h"
 
@@ -39,6 +40,7 @@ _Static_assert(AI_READER_DEF_MAX >= PUSH_AI_DEF_MAX,
 
 typedef struct {
     bool active;
+    ai_reader_mode_t mode;
     char word[AI_READER_WORD_MAX];
     char def[AI_READER_DEF_MAX];
     size_t def_len;
@@ -47,9 +49,64 @@ typedef struct {
     size_t pages[AI_READER_MAX_PAGES]; // 每页首字符字节偏移 / each page's first byte
     int width_px, text_px, lines_per_page;
     ai_reader_source_t source;
+    // M3-B 引用条：整句（从 M3-A 的上下文快照里裁出来）+ 词在句子内的偏移。
+    // M3-B quote strip: the whole sentence (cut from the M3-A context snapshot)
+    // plus the word's offset INSIDE that sentence.
+    char quote[AI_READER_QUOTE_MAX];
+    size_t quote_len;
+    size_t quote_word_off;
+    size_t quote_word_len;
+    bool quote_fallback;
+    bool quote_head_cut; // 左侧省略（句子被截断）/ leading ellipsis
+    bool quote_tail_cut; // 右侧省略 / trailing ellipsis
 } ai_reader_session_t;
 
 static ai_reader_session_t s_session;
+
+/* ---------- 版心几何（M3-B）/ Body geometry (M3-B) ---------- */
+
+static ai_reader_geom_t s_geom;
+static bool s_geom_set;
+
+// M3-B：情景词的生词本状态（只影响 chip 文案）。会话关闭不清——下一次开卡由
+// 调用方按 vocab_log_contains 重新播种，这里不做跨会话记忆。
+// M3-B: the scene word's vocabulary-book state (chip label only). Not cleared on
+// close - the caller re-seeds it from vocab_log_contains at open time, so no state
+// leaks across sessions.
+static bool s_scene_saved;
+
+void ai_reader_set_scene_saved(bool saved) { s_scene_saved = saved; }
+
+void ai_reader_set_geometry(const ai_reader_geom_t* g) {
+    if (!g) {
+        s_geom_set = false;
+        return;
+    }
+    s_geom = *g;
+    s_geom_set = true;
+}
+
+// 详解缺省：上沿 236（状态栏下）、下沿 h-72（页脚上方）、版心取注入样式。
+// M3-B 的情景卡由 app_book 注入（上沿 236、下沿扣掉动作栏），详解路径不注入，
+// 因此**逐像素不变**（宿主断言钉住）。
+// Detail default: top 236 (under the status bar), bottom h-72 (above the footer),
+// measure from the injected style. The M3-B scene card is injected by app_book
+// (top 236, bottom above the action bar); the detail path injects nothing, so it
+// stays pixel-identical (asserted on the host).
+static ai_reader_geom_t current_geom(const ai_reader_style_t* st, int screen_h) {
+    if (s_geom_set && s_geom.bottom > s_geom.top && s_geom.width > 0) return s_geom;
+    return (ai_reader_geom_t){.top = 236, .bottom = screen_h - 72, .left = st->left, .width = st->width};
+}
+
+ai_reader_geom_t ai_reader_scene_geom(const ai_reader_style_t* style, int screen_h) {
+    return (ai_reader_geom_t){
+        .top = AI_READER_SCENE_TOP,
+        .bottom = screen_h - 48,
+        .left = style->left,
+        .width = style->width,
+    };
+}
+
 
 /* ---------- 排版样式（正文唯一事实源）/ Type style (the body is the only source) ---------- */
 
@@ -264,6 +321,79 @@ void ai_reader_close(void) {
 
 bool ai_reader_active(void) { return s_session.active; }
 
+ai_reader_mode_t ai_reader_mode(void) {
+    return s_session.active ? s_session.mode : AI_READER_MODE_DEF;
+}
+
+/* ---------- M3-B：引用条取句（委托给纯逻辑模块）/ quote sentence (delegates) ---------- */
+
+// 取句逻辑住在 scene_req.c：那里没有 UI 依赖，宿主可以零桩逐条断言「句界 /
+// 词居中截断 / UTF-8 不切半字」。这里保留同名入口，调用方不必知道落点。
+// The extraction logic lives in scene_req.c: no UI dependencies there, so the host
+// asserts boundaries, word-centred truncation and UTF-8 safety with zero stubs.
+// The same-named entry stays here so callers need not know where it landed.
+size_t ai_reader_quote_sentence(const char* ctx, size_t ctx_len,
+                                size_t word_off, size_t word_len,
+                                size_t max_chars, size_t* out_off, size_t* out_len,
+                                bool* fallback) {
+    return scene_req_quote_sentence(ctx, ctx_len, word_off, word_len, max_chars,
+                                    out_off, out_len, fallback);
+}
+
+bool ai_reader_open_scene(const char* word, const char* text,
+                          const char* quote, size_t quote_word_off, size_t quote_word_len,
+                          const ai_reader_source_t* source) {
+    if (!word || !*word || !text || !*text) return false;
+    memset(&s_session, 0, sizeof(s_session));
+    copy_bounded(s_session.word, sizeof(s_session.word), word);
+    copy_bounded(s_session.def, sizeof(s_session.def), text);
+    s_session.def_len = strlen(s_session.def);
+    s_session.mode = AI_READER_MODE_SCENE;
+    if (source) {
+        s_session.source = *source;
+    } else {
+        memset(&s_session.source, 0, sizeof(s_session.source));
+    }
+    // 引用条：只在有上下文时铺；取不到就是没有引用条，绝不编一句出来。
+    // Quote strip only when a context exists; when it does not, there is no
+    // strip - the view never invents a sentence.
+    if (quote && *quote) {
+        const size_t qn = strlen(quote);
+        size_t off = 0, len = 0;
+        bool fb = false;
+        (void)ai_reader_quote_sentence(quote, qn, quote_word_off, quote_word_len,
+                                       AI_READER_QUOTE_MAX / 3, &off, &len, &fb);
+        if (len > sizeof(s_session.quote) - 1) len = sizeof(s_session.quote) - 1;
+        memcpy(s_session.quote, quote + off, len);
+        s_session.quote[len] = 0;
+        s_session.quote_len = len;
+        s_session.quote_fallback = fb;
+        // 词偏移换算到「句子内」；原词偏移可能落在句子之前（截断），钳到 [0,len]。
+        // Re-base the word offset into the sentence; clamp when the cut moved it out.
+        s_session.quote_word_off = quote_word_off > off ? quote_word_off - off : 0;
+        if (s_session.quote_word_off > len) s_session.quote_word_off = len;
+        s_session.quote_word_len = quote_word_len;
+        if (s_session.quote_word_len > len - s_session.quote_word_off)
+            s_session.quote_word_len = len - s_session.quote_word_off;
+        s_session.quote_head_cut = off > 0;
+        s_session.quote_tail_cut = (off + len) < qn;
+    }
+    s_session.active = true;
+    return true;
+}
+
+EpdRect ai_reader_scene_save_rect(void) {    const EpdRect zero = {0, 0, 0, 0};
+    if (!s_session.active || s_session.mode != AI_READER_MODE_SCENE) return zero;
+    const ai_reader_style_t st = current_style();
+    const ai_reader_geom_t g = current_geom(&st, UI_LOCK_HEIGHT);
+    // 与页脚同一行：左缘版心、垂直居中于 footer 带。
+    // Same row as the footer: body left edge, centred in the footer band.
+    const int chip_w = ui_text_fixed_width_px(24, "存生词 ›") + 32;
+    const int chip_h = 40;
+    return (EpdRect){g.left - 8, g.bottom + (48 - chip_h) / 2, chip_w, chip_h};
+}
+
+
 // 参数变化才重排；页码钳到新页数内。/ Repaginate only on a metric change;
 // clamp the page into the new count.
 static void ensure_paginated(int width_px, int text_px, int lines_per_page) {
@@ -337,8 +467,181 @@ int ai_reader_page_lines(int page, ai_reader_line_t* out, int max) {
 //   PAD   页边距（左右同值，留白一致）/ page margin (equal left/right)
 //   GAP   词与右元信息列之间的标准间隙 / standard gap between word and meta column
 //   META_LINE_GAP 元信息列内两行的行距 / line pitch inside the meta column
+/* ---------- M3-B 情景卡绘制 / M3-B scene card painting ---------- */
+
+// 引用条一行里的三段（前 / 高亮词 / 后）分别绘制：固定字模是唯一带 inverted
+// 参数的接口，因此引用条走固定字模、正文仍走阅读字体——两者各司其职。
+// One quote line paints in up to three runs (before / highlighted word / after):
+// the fixed face is the only interface with an `inverted` flag, so the strip uses
+// it while the body keeps the reading face - each does its own job.
+static int quote_run(uint8_t* fb, int x, int cy, int px,
+                     const char* s, size_t off, size_t len, bool inverted) {
+    if (!len) return x;
+    char seg[256];
+    if (len > sizeof(seg) - 1) len = sizeof(seg) - 1;
+    memcpy(seg, s + off, len);
+    seg[len] = 0;
+    if (inverted) {
+        // inverted 只画白字形、不铺实底（bg 像素被 draw_text_px 跳过），浅色引用条
+        // 上会「白字落浅底」再次隐形——先自己垫一块黑底，再画白字，才是真正的
+        // 局部反色。方块高 px+8、以行中心 cy 垂直居中。
+        // inverted paints white glyphs only, never a solid backing (bg pixels are
+        // skipped by draw_text_px); on a light strip that would vanish again. Lay a
+        // black box first, then draw white on it - a true local inversion. The box
+        // is px+8 tall, centred on the line's cy.
+        const int wpx = ui_text_fixed_width_px(px, seg);
+        const int box_h = px + 8;
+        if (wpx > 0) {
+            ui_fill_rect_fast((EpdRect){x, cy - box_h / 2, wpx, box_h},
+                              UI_QUOTE_WORD_INK, fb);
+        }
+    }
+    ui_text_fixed_vc(fb, x, cy, px, seg, EPD_DRAW_ALIGN_LEFT, inverted);
+    return x + ui_text_fixed_width_px(px, seg);
+}
+
+// 引用条折行用的前进步长（只在本文件用）。取句逻辑搬走后这里保留一份最小的
+// 码位步进，避免为一个循环再拉一个模块进来。
+// Forward step for quote wrapping (local only). After the extraction logic moved
+// out, a minimal code-point step stays here instead of pulling in a module for one loop.
+static size_t quote_step_fwd(const char* s, size_t n, size_t pos) {
+    uint32_t cp = 0;
+    const int step = utf8_step(s + pos, (int)(n - pos), &cp);
+    return pos + (size_t)(step > 0 ? step : 1);
+}
+
+static void scene_draw_quote(uint8_t* fb, const ai_reader_geom_t* g) {
+    if (s_session.quote_len == 0) return;
+    const int px = 22;
+    const int x0 = g->left + 16;
+    const int avail = g->width - 32;
+    const int cy[2] = {g->top + 32, g->top + 70};
+    const size_t ws = s_session.quote_word_off;
+    const size_t we = ws + s_session.quote_word_len;
+
+    // 折两行：逐码位累加、用与绘制同一个宽度函数判宽（度量与绘制同源）。
+    // Two lines: accumulate per code point and measure with the very width
+    // function used to paint (measure == paint).
+    size_t off[2] = {0, 0}, len[2] = {0, 0};
+    int nlines = 0;
+    size_t pos = 0;
+    char probe[256];
+    while (pos < s_session.quote_len && nlines < 2) {
+        size_t best = pos, i = pos;
+        while (i < s_session.quote_len) {
+            const size_t nxt = quote_step_fwd(s_session.quote, s_session.quote_len, i);
+            const size_t n = nxt - pos;
+            if (n >= sizeof(probe)) break;
+            memcpy(probe, s_session.quote + pos, n);
+            probe[n] = 0;
+            if (ui_text_fixed_width_px(px, probe) > avail) break;
+            best = nxt;
+            i = nxt;
+        }
+        if (best == pos) best = quote_step_fwd(s_session.quote, s_session.quote_len, pos);
+        off[nlines] = pos;
+        len[nlines] = best - pos;
+        ++nlines;
+        pos = best;
+    }
+
+    for (int ln = 0; ln < nlines; ++ln) {
+        int x = x0;
+        if (ln == 0 && s_session.quote_head_cut) {
+            x = quote_run(fb, x, cy[ln], px, "\xE2\x80\xA6", 0, 3, false); // …
+        }
+        const size_t a = off[ln], b = off[ln] + len[ln];
+        const size_t hs = a > ws ? a : ws;
+        const size_t he = b < we ? b : we;
+        if (hs < he) {
+            x = quote_run(fb, x, cy[ln], px, s_session.quote, a, hs - a, false);
+            x = quote_run(fb, x, cy[ln], px, s_session.quote, hs, he - hs, true);
+            x = quote_run(fb, x, cy[ln], px, s_session.quote, he, b - he, false);
+        } else {
+            (void)quote_run(fb, x, cy[ln], px, s_session.quote, a, b - a, false);
+        }
+        if (ln == nlines - 1 && s_session.quote_tail_cut) {
+            (void)quote_run(fb, x, cy[ln], px, "\xE2\x80\xA6", 0, 3, false);
+        }
+    }
+}
+
+// 情景卡：引用条（代替标题）+ 正文 + 页脚（「存生词 ›」+ 页码）。上沿由注入几何
+// 给出（AI_READER_SCENE_TOP=96，整屏视图 ＝ 阅读页全屏正文顶；**不是**详解的 236，
+// 236 的语义是「标题区之后」），状态栏由 ui_nav_status 画；正文与详解共用同一套分页。
+// The scene card: quote strip (in place of the title) + body + footer. The top
+// comes from the injected geometry (AI_READER_SCENE_TOP=96, the reader's
+// fullscreen body top - NOT the detail view's 236, which means "after the title
+// zone"); ui_nav_status paints the status bar. Body shares the same pagination.
+static void scene_render(uint8_t* fb) {
+    const ai_reader_style_t st = current_style();
+    const ai_reader_geom_t g = current_geom(&st, UI_LOCK_HEIGHT);
+    const int pad = g.left;
+    const int body_w = g.width;
+    const int text_px = st.px;
+    const int line_h = st.line_h;
+    const int quote_h = s_session.quote_len ? 96 : 0;
+    const int body_top = g.top + quote_h + 12;
+    int lines = (g.bottom - body_top) / line_h;
+    if (lines < 1) lines = 1;
+    ai_reader_set_layout(body_w, text_px, lines);
+
+    ui_clear_page(fb);
+    ui_nav_status(fb);
+
+    if (quote_h) {
+        // 浅底 + 左侧竖条：既标出「这段来自书里」，又不与正文抢注意力。底色走
+        // UI_QUOTE_BAND_BG（量化后 nibble 14 ≈93% 白），黑字在上面清晰可读。
+        // A light wash plus a left bar: marks "this came from the book" without
+        // competing with the body. The wash is UI_QUOTE_BAND_BG (nibble 14 ~93%
+        // white after quantisation), so the black text stays legible on it.
+        ui_fill_rect_fast((EpdRect){0, g.top, UI_LOCK_WIDTH, quote_h},
+                          UI_QUOTE_BAND_BG, fb);
+        ui_fill_rect_fast((EpdRect){0, g.top, 4, quote_h}, 0x50, fb);
+        scene_draw_quote(fb, &g);
+        ui_hairline(fb, g.top + quote_h, pad, body_w, 0x40);
+    }
+
+    ai_reader_line_t lns[64];
+    char line[256];
+    const int n = ai_reader_page_lines(s_session.page, lns, 64);
+    int y = body_top;
+    for (int i = 0; i < n; ++i) {
+        const size_t ll = lns[i].len < sizeof(line) - 1 ? lns[i].len : sizeof(line) - 1;
+        memcpy(line, s_session.def + lns[i].off, ll);
+        line[ll] = 0;
+        ui_text_reader(fb, pad, y, text_px, line);
+        y += line_h;
+    }
+
+    // 页脚＝动作栏：左「存生词 ›」、右「情景 x/y」。只有一个动作，不做双槽——
+    // 情景卡的主出口是翻页键与返回键，chip 是附加动作。
+    // The footer IS the action bar: "save word" left, "scene x/y" right. One
+    // action only - the card's main exits are the turn and back keys.
+    ui_hairline(fb, g.bottom, pad, body_w, 0x70);
+    const int foot_cy = g.bottom + 26;
+    const EpdRect chip = ai_reader_scene_save_rect();
+    if (chip.width > 0) {
+        ui_hairline(fb, chip.y, chip.x, chip.width, 0x60);
+        ui_hairline(fb, chip.y + chip.height - 1, chip.x, chip.width, 0x60);
+        ui_fill_rect_fast((EpdRect){chip.x, chip.y, 1, chip.height}, 0x60, fb);
+        ui_fill_rect_fast((EpdRect){chip.x + chip.width - 1, chip.y, 1, chip.height}, 0x60, fb);
+        const char* chip_text = s_scene_saved ? "已存 ✓" : "存生词 ›";
+        ui_text_fixed_vc(fb, chip.x + chip.width / 2, foot_cy, 24, chip_text,
+                         EPD_DRAW_ALIGN_CENTER, false);
+    }
+    char page_label[32];
+    snprintf(page_label, sizeof(page_label), "情景 %d/%d", s_session.page + 1,
+             s_session.page_count > 0 ? s_session.page_count : 1);
+    ui_text_fixed_vc(fb, pad + body_w, foot_cy, 24, page_label, EPD_DRAW_ALIGN_RIGHT, false);
+}
+
 void ai_reader_render(uint8_t* fb) {
     if (!s_session.active) return;
+    if (s_session.mode == AI_READER_MODE_SCENE) {
+        scene_render(fb);
+        return;
+    }
     const ai_reader_style_t st = current_style();
     const int h = UI_LOCK_HEIGHT;
     // 版心、字号、行距**全部来自阅读正文**（app_book 每帧注入），此处不再自算：

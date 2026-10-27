@@ -93,6 +93,12 @@ public final class PushProto {
     public static final int CAP_AI_MULTI = 1 << 2;
     /** M3：APK 支持情景释义（0x1A 上下文 + 情景提示词）。未置位设备不发 0x1A。 */
     public static final int CAP_AI_SCENE = 1 << 3;
+    /** M3-B：APK 能出四节情景分析（回答 0x1A）。bit3 只是「认识 0x1A」，bit4 才是
+     * 「答得上」——设备按 bit4 决定是否显示入口与是否发送。v1.6.2 起声明。
+     * M3-B: the APK answers 0x1A with four sections. bit3 only means "understands
+     * the frame"; bit4 means "can answer", and the device gates on it. Declared
+     * from v1.6.2. */
+    public static final int CAP_AI_SCENE_VIEW = 1 << 4;
     // M3 情景请求帧：op1 + seq2 + total2 + len2 + 234B 槽，定长 241（与 0x19 同构）。
     public static final int ST_AI_SCENE = 0x1A;
     public static final int SCENE_FRAME_LEN = 241;

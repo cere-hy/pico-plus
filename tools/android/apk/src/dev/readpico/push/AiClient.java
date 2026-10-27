@@ -50,6 +50,14 @@ public final class AiClient {
      * gen26.6.4: 360 字（≈1080B）≤ 1152B 硬帽。 */
     public static final int SYSTEM_CHAR_LIMIT = 360;
 
+    /**
+     * M3-B 情景四节分析的字数上限：340 字 ≈ 1020B ≤ 1152B 帧帽，与释义共用
+     * 同一条预算链（设备槽 1200、ai_reader 1200），**不改协议**。
+     * M3-B: the four-section scene budget - 340 chars ~= 1020B, inside the same
+     * 1152B frame cap as definitions and the device's 1200B slot. No protocol change.
+     */
+    public static final int SCENE_CHAR_LIMIT = 340;
+
     /** 连接与读取超时（毫秒）：LLM 秒级返回，15s 足够且不让用户干等。 */
     public static final int DEFAULT_TIMEOUT_MS = 15000;
 
@@ -167,6 +175,60 @@ public final class AiClient {
         if (cfg.apiKey == null || cfg.apiKey.trim().length() == 0) {
             return Result.fail("未配置 API key");
         }
+        Result raw = fetch(cfg, buildRequest(cfg, word));
+        if (!raw.ok) {
+            return raw;
+        }
+        String trimmed = fitUtf8(cleanup(raw.text), DEF_MAX_BYTES);
+        if (trimmed.trim().isEmpty()) {
+            return Result.fail("模型返回空释义");
+        }
+        return Result.ok(trimmed);
+    }
+
+    /**
+     * M3-B 情景解析：拿「词 + 上下文」换四节分析（词义 / 句意 / 语境 / 用法）。
+     * 与 define() 走同一 HTTP 通道，但**提示词与清洗规则都另一套**：
+     *   - system 是 SCENE_SYSTEM（钉死四节格式与「只引用选区内文字」），
+     *     不是可被用户模板影响的释义约束；
+     *   - 清洗保留换行（四节靠换行分节，压成一行设备就分不出节）；
+     *   - 帧帽仍是 1152B，与设备槽 1200B 一致。
+     * Scene analysis for M3-B: "word + context" in, four sections out. Same HTTP
+     * path as define(), but a different prompt and a different cleanup - the
+     * system role is SCENE_SYSTEM (pins the four-section shape and "quote only what
+     * the selection contains"), and newlines survive because they ARE the section
+     * separators. The 1152B frame cap still matches the device slot.
+     */
+    public static Result scene(Config cfg, String word, String context) {
+        if (cfg == null || word == null || word.length() == 0) {
+            return Result.fail("词为空");
+        }
+        if (context == null || context.trim().length() == 0) {
+            return Result.fail("上下文为空");
+        }
+        if (cfg.apiKey == null || cfg.apiKey.trim().length() == 0) {
+            return Result.fail("未配置 API key");
+        }
+        Result raw = fetch(cfg, buildSceneRequest(cfg, word, context));
+        if (!raw.ok) {
+            return raw;
+        }
+        String text = fitUtf8(cleanupScene(raw.text), DEF_MAX_BYTES);
+        if (text.trim().isEmpty()) {
+            return Result.fail("模型返回空情景");
+        }
+        return Result.ok(text);
+    }
+
+    /**
+     * 一次 chat/completions 往返，返回**未清洗**的正文（失败时 result.ok=false）。
+     * 抽出来的理由：两条业务（释义 / 情景）的差异全在提示词与清洗，HTTP 与
+     * 错误归类完全一致；让它们各写一遍只会让错误文案慢慢漂开。
+     * One chat/completions round trip returning the RAW content (ok=false on
+     * failure). Extracted because the two callers differ only in prompt and
+     * cleanup while HTTP and error mapping are identical; two copies would drift.
+     */
+    private static Result fetch(Config cfg, String bodyJson) {
         HttpURLConnection conn = null;
         try {
             String base = (cfg.baseUrl == null || cfg.baseUrl.trim().isEmpty())
@@ -184,7 +246,7 @@ public final class AiClient {
             conn.setDoOutput(true);
             conn.setInstanceFollowRedirects(false);
 
-            byte[] body = buildRequest(cfg, word).getBytes(UTF8);
+            byte[] body = bodyJson.getBytes(UTF8);
             conn.setFixedLengthStreamingMode(body.length);
             OutputStream os = conn.getOutputStream();
             try {
@@ -204,11 +266,7 @@ public final class AiClient {
             if (content == null) {
                 return Result.fail("响应无法解析");
             }
-            String trimmed = fitUtf8(cleanup(content), DEF_MAX_BYTES);
-            if (trimmed.trim().isEmpty()) {
-                return Result.fail("模型返回空释义");
-            }
-            return Result.ok(trimmed);
+            return Result.ok(content);
         } catch (java.net.SocketTimeoutException e) {
             return Result.fail("请求超时");
         } catch (java.io.IOException e) {
@@ -291,6 +349,78 @@ public final class AiClient {
         return "你是电子墨水屏阅读器的词典助手。用户给出英文单词，你只返回该词在语境中最常用的"
                 + "中文释义：释义不超过 " + SYSTEM_CHAR_LIMIT + " 字，一句核心词义 + 一个短语示例。"
                 + "只输出纯文本：不要 Markdown、不要音标、不要解释、不要换行。";
+    }
+
+    /**
+     * M3-B：情景 system 提示。**第二条钉死的 system 指令**——用户模板碰不到它
+     * （v1 不进设置页），因为四节格式与「只引用选区内文字」是设备版面的前提：
+     * 少一节，卡面就少一块；模型引了原文以外的东西，引用条与正文就对不上。
+     * M3-B: the scene system prompt. A SECOND pinned system instruction the user
+     * template cannot reach (not exposed in settings for v1), because the
+     * four-section shape and "quote only the selection" are layout prerequisites:
+     * a missing section leaves the card blank in one block, and invented quotes
+     * would contradict the strip above the body.
+     */
+    static String sceneSystemPrompt() {
+        return "你是阅读辅助工具。只依据用户给出的句子与上下文作答，不得引入原文没有的信息，"
+                + "不得编造作者意图。输出纯文本，不用 Markdown、不用星号井号。"
+                + "严格按四节输出，每节以【】标题起行："
+                + "【词义】该词在此句中的确切含义（不是词典第一义，不列多个义项）"
+                + "【句意】整句用现代汉语说清楚"
+                + "【语境】这个词在这段里起什么作用、作者为什么用它"
+                + "【用法】一个搭配或语法点，自造一个短例（不得引用原文以外内容）"
+                + "总字数不超过 " + SCENE_CHAR_LIMIT + " 字，每节不超过 3 行。";
+    }
+
+    /** 情景请求体：system 恒为 sceneSystemPrompt()，user 由设备给的上下文拼装。 */
+    static String buildSceneRequest(Config cfg, String word, String context) {
+        String model = (cfg.model == null || cfg.model.trim().isEmpty())
+                ? DEFAULT_MODEL : cfg.model.trim();
+        String userContent = fitUtf8("【上下文】\n" + context + "\n【目标词】" + word,
+                                     SCENE_CONTEXT_MAX_BYTES);
+        return "{\"model\":" + jsonString(model)
+                + ",\"temperature\":0,\"stream\":false,\"messages\":["
+                + "{\"role\":\"system\",\"content\":" + jsonString(sceneSystemPrompt()) + "},"
+                + "{\"role\":\"user\",\"content\":" + jsonString(userContent) + "}]}";
+    }
+
+    /** 情景 user 内容上限：设备上下文 1024B + 提示标签余量。/ Scene user cap: 1024B context plus labels. */
+    static final int SCENE_CONTEXT_MAX_BYTES = 1200;
+
+    /**
+     * 情景输出清洗：与 cleanup() 的关键差别是**保留换行**——四节靠换行分节，
+     * 压成一行设备就只有一坨字。仍清 Markdown 星号/反引号，连续空行压成一行。
+     * Scene cleanup differs from cleanup() in ONE thing that matters: newlines
+     * survive, because they are the section separators. Markdown stars and
+     * backticks still go, and runs of blank lines collapse to one.
+     */
+    static String cleanupScene(String s) {
+        if (s == null) {
+            return "";
+        }
+        String t = s.replace("\r\n", "\n").replace("\r", "\n");
+        t = t.replace("**", "").replace("`", "");
+        StringBuilder sb = new StringBuilder(t.length());
+        boolean prevBlank = false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '\n') {
+                if (!prevBlank) {
+                    sb.append('\n');
+                }
+                prevBlank = true;
+            } else if (c == ' ' || c == '\t') {
+                // 行首/连续空格收敛，但不动换行。/ Collapse spaces, never newlines.
+                int n = sb.length();
+                if (n > 0 && sb.charAt(n - 1) != ' ' && sb.charAt(n - 1) != '\n') {
+                    sb.append(' ');
+                }
+            } else {
+                sb.append(c);
+                prevBlank = false;
+            }
+        }
+        return sb.toString().trim();
     }
 
     /** 模型输出清洗：去首尾空白、压掉换行与 Markdown 标记。/ Tidy up the model output. */

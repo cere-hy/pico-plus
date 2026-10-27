@@ -1830,10 +1830,12 @@ public class MainActivity extends Activity {
         // so behavior is unchanged).
         final byte[] capsEnable = PushProto.encodeAiCapsEnable(
                 PushProto.CAP_AI_QUERY | PushProto.CAP_AI_CONTEXT | PushProto.CAP_AI_MULTI
-                        | PushProto.CAP_AI_SCENE);
+                        | PushProto.CAP_AI_SCENE
+                        | PushProto.CAP_AI_SCENE_VIEW);
         uiLog("声明 APK 能力（0x09，bits=0x"
                 + Long.toHexString(PushProto.CAP_AI_QUERY | PushProto.CAP_AI_CONTEXT
-                        | PushProto.CAP_AI_MULTI | PushProto.CAP_AI_SCENE) + "）……");
+                        | PushProto.CAP_AI_MULTI | PushProto.CAP_AI_SCENE
+                        | PushProto.CAP_AI_SCENE_VIEW) + "）……");
         if (!writeChar(cCtrl, capsEnable)) {
             uiLog("能力声明未送达，按旧帧（66B）工作");
         }
@@ -1910,6 +1912,15 @@ public class MainActivity extends Activity {
                 uiLog("收到情景上下文：" + scene.word + "（" + bytes + " 字节，偏移 "
                         + scene.wordOffset + (scene.truncated() ? "，已截断" : "")
                         + (scene.sentenceFallback() ? "，句界回退" : "") + "）");
+                // M3-B：链路验完就干活——四节分析请求，结果走 0x08 回帧（word 原样
+                // 回填，设备靠它认领）。失败不回帧：设备 16s 期限自己降级，
+                // 不把「抱歉」之类的占位文本塞进卡面。
+                // M3-B: the link is verified, now do the work - request the four
+                // sections and answer over 0x08 with the word echoed back (that is
+                // how the device claims it). No frame on failure: the device's 16s
+                // deadline degrades the card by itself, and placeholder apologies
+                // never reach the body.
+                onSceneRequest(scene.word, scene.context);
             }
         }
     }
@@ -2106,6 +2117,38 @@ public class MainActivity extends Activity {
                 System.currentTimeMillis());
         mAiRetry = plan;
         runAiQueryAttempt(plan);
+    }
+
+    /**
+     * M3-B：情景分析请求。与点词释义**各走各的**：同一个 AiClient 通道、不同的
+     * system 提示与清洗，结果同样用 sendAiResult() 走 0x08 分帧（word 作关联键）。
+     * 不做重试：情景是用户当场发起的上下文查询，16s 内没等到就让他重按一次，
+     * 比在后台补一条已经过期的分析更有意义。
+     * M3-B scene analysis. Independent of the tap-to-define flow: same AiClient
+     * transport, different system prompt and cleanup, and the result goes out over
+     * 0x08 via sendAiResult() with the word as the correlation key. No retry: a
+     * scene request is a right-now question, and re-tapping beats delivering a
+     * stale analysis minutes later.
+     */
+    private void onSceneRequest(final String word, final String context) {
+        uiLog("情景请求：" + word + "（" + context.length() + " 字）");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final AiClient.Result r = AiClient.scene(aiConfig(), word, context);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!r.ok) {
+                            uiLog("情景失败：" + r.error + "（不回帧）");
+                            return;
+                        }
+                        uiLog("情景：" + word + " 共 " + r.text.length() + " 字");
+                        sendAiResult(word, r.text);
+                    }
+                });
+            }
+        }).start();
     }
 
     /** M1.3：一次查询尝试（首发与重试共用）。结果回 UI 线程统一编排。 */

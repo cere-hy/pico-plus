@@ -478,6 +478,52 @@ def main() -> int:
                         'two-finger landing leaks points[0] into key hit-testing, the menu '
                         'and legacy on_touch (M4-A v2 cross-talk)')
 
+    # ---- P11 情景请求：发出去必须有人接（M3-B 审计追加） ---------------------
+    # 三条互锁，缺一条就出现「发了 0x1A 没人认领」或「答案落错地方」：
+    # ① 0x1A 的发送点必须与 scene_req_arm 同一函数——只发不 arm，答案回来无人认领，
+    #    用户看到「情景解读中…」直到超时；
+    # ② 清零点 ≥3（新点词 / 发送失败 / 离页）——只置不清，翻页后回来的答案会拿
+    #    旧页号对上、把 A 页分析贴到 B 页；
+    # ③ app_loop 必须先问 scene 再进生词批——顺序反了，340 字四节分析会先落库
+    #    成「释义」，正是审计裁定的内容边界。
+    # Three interlocked checks: (1) the 0x1A send and scene_req_arm must live in the
+    # same function - send without arming leaves the answer unclaimed and the card
+    # spinning until timeout; (2) at least three clear points (new tap / failed send
+    # / page exit) - arm-only would let a late answer match a stale page and pin
+    # page A's analysis onto page B; (3) app_loop must ask the scene path BEFORE the
+    # vocabulary batch - reversed, the 340-char four-section text lands in the
+    # vocabulary book as a "definition", exactly the ruling's content boundary.
+    arm_points = book.count('scene_req_arm(&s_scene_req')
+    send_points = book.count('push_sink_ai_scene_send(')
+    disarm_points = book.count('scene_req_disarm(&s_scene_req)')
+    if send_points == 0:
+        failures.append('app_book.c: no push_sink_ai_scene_send() call - the scene entry '
+                        'cannot reach the phone at all')
+    elif arm_points < send_points:
+        failures.append(f'app_book.c: {send_points} 0x1A send point(s) but only '
+                        f'{arm_points} scene_req_arm() call(s) - a request sent without '
+                        'arming is never claimed and the card spins until timeout')
+    if disarm_points < 3:
+        failures.append(f'app_book.c: only {disarm_points} scene_req_disarm() call(s); '
+                        'need >= 3 (new tap / failed send / page exit) or a late answer '
+                        'can claim against a stale page')
+    try:
+        loop_book_order = re.search(r'app_book_scene_def_ready\(', loop_src)
+        if loop_book_order is None:
+            failures.append('app_loop.c: app_book_scene_def_ready() is never called - '
+                            'scene answers fall through into the plain definition card')
+        else:
+            first_scene = loop_src.index('app_book_scene_def_ready(')
+            first_vocab = loop_src.index('vocab_log_ai_set_def(')
+            if first_vocab < first_scene:
+                failures.append('app_loop.c: vocab_log_ai_set_def() runs BEFORE '
+                                'app_book_scene_def_ready() - the 340-char scene analysis '
+                                'would be logged as this word\'s definition (the ruling\'s '
+                                'content boundary)')
+    except ValueError:
+        failures.append('app_loop.c: vocab_log_ai_set_def() disappeared from the AI return '
+                        'path - the vocabulary batch wiring is broken')
+
     if failures:
         for line in failures:
             print(f'FAIL: {line}')

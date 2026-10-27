@@ -54,6 +54,14 @@ void app_book_cover_mode_changed(void);
 /// stays in the prefetch cache and the next tap on the same word shows it
 /// instantly).
 bool app_book_ai_def_ready(const char* word, const char* def);
+/// M3-B：情景答案回流认领。必须在 app_book_ai_def_ready **之前**调用——0x08 帧
+/// 没有情景标记，待命态先认领（词 + 发起页 + 期限三重匹配）；返回 true 表示这条
+/// 答案已被情景视图消费，调用方**不要**再进生词批、也不要再走释义卡双门。
+/// M3-B: claim a returning scene answer. Must run BEFORE app_book_ai_def_ready -
+/// the 0x08 frame carries no scene mark, so the pending state claims it first by
+/// word + originating page + deadline. True means the scene view consumed it: the
+/// caller must NOT feed the AI vocabulary batch nor take the card double gate.
+bool app_book_scene_def_ready(const char* word, const char* def);
 /// M2 Step9：app_book_ai_def_ready 刚开了一次详解会话（超容量长文改由
 /// ai_reader 覆盖层承载）——主循环据此把呈现档位从 PAGE 提到 FULL（双 GC16
 /// 的 open 侧）。一次性消费：读过即清零，陈旧的 FULL 请求不会滞留。

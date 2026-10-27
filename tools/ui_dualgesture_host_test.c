@@ -47,6 +47,7 @@ static bool feed(int64_t t) {
 static void land_and_track(int cx, int cy, int64_t t) {
     put(2, cx - 100, cy, cx + 100, cy);
     assert(feed(t) && ev.type == UI_DUAL_EVT_RETRACT);
+    assert(d.gap0 == 200); // M5-0：落定间距 = 200px（手势两指靠拢）
     assert(!feed(t + UI_G_DUAL_FUSE_MS));
     assert(d.state == UI_DUAL_TRACK);
 }
@@ -61,6 +62,19 @@ static bool slide(int cx, int cy, int64_t t) {
 static bool lift(int64_t t) {
     put(0, 0, 0, 0, 0);
     return feed(t);
+}
+
+/// 在 (cx,cy) 按住不动：每 100ms 喂一拍，跨 [t_from,t_to]，两指始终不抬。
+/// 保持 100ms 节拍是为了不触发「刷新期丢弃」（相邻喂入 >150ms 会直接 ABORT），
+/// 让速度门拿到真实 dt。真机上这一路径由主循环 10–50ms 的采样自然满足。
+/// Hold still at (cx,cy): one tick every 100ms across [t_from,t_to], both contacts
+/// stay down. The 100ms cadence avoids the refresh-gap abort (>150ms aborts) so the
+/// speed gate sees a truthful dt; on hardware the main loop samples every 10-50ms.
+static void feed_hold(int cx, int cy, int64_t t_from, int64_t t_to) {
+    for (int64_t t = t_from; t <= t_to; t += 100) {
+        put(2, cx - 100, cy, cx + 100, cy);
+        feed(t);
+    }
 }
 
 int main(void) {
@@ -128,10 +142,14 @@ int main(void) {
     assert(lift(7150) && ev.steps == UI_G_DUAL_SWIPE_MAX_DZ);
 
     // 不足一档（40..119px）：定了纵轴但静默不做。
+    // 用 dy=90 而非 60：60px/150ms=0.40<0.42 会先被速度门拦下、根本轮不到定轴；
+    // 本用例要验的是「定了纵轴却不足一档」，必须让它先过速度门。
     // Vertical but under one step (40..119px): judged, silently dropped.
+    // dy=90 (not 60): 60px/150ms=0.40<0.42 would be dropped by the speed gate before
+    // the axis is decided; this case must test "axis locked vertical, short of a step".
     ui_dual_reset(&d);
     land_and_track(200, 200, 8000);
-    assert(!slide(200, 260, 8100)); // dy=60
+    assert(!slide(200, 290, 8100)); // dy=90（<120，不足一档；0.60 px/ms 过门）
     assert(!lift(8150));
     assert(ev.judged && ev.type == UI_DUAL_EVT_NONE && d.axis == 2 && d.peak_steps == 0);
     assert(d.state == UI_DUAL_ABORT);
@@ -197,16 +215,36 @@ int main(void) {
     assert(!slide(300, 349, 11700)); // dx=100 dy=149 → 1.49
     assert(lift(11750) && ev.type == UI_DUAL_EVT_FONT_STEP && ev.steps == 1);
 
-    /* ---- 死区 40px 总位移 / 40px total-travel dead zone ---- */
+    /* ---- 死区 40px + 速度门：两道「够格才算滑动」的闸 ---- */
     ui_dual_reset(&d);
     land_and_track(200, 200, 12000);
-    assert(!slide(239, 200, 12100)); // dx=39（dist=39 <40）
+    assert(!slide(239, 200, 12100)); // dx=39（dist=39 <40）→ 死区
     assert(!lift(12150) && ev.judged && ev.type == UI_DUAL_EVT_NONE && d.axis == 0);
 
+    // 41px 在 150ms 内 = 0.27px/ms < 0.42 → 越过 40px 死区却被速度门拦下（axis 保持 0）。
+    // 26.9.4 的有意变更：40px 之上还要「够快」才算滑动，慢微动不再误翻屏。
     ui_dual_reset(&d);
-    land_and_track(200, 200, 12300);
-    assert(!slide(241, 200, 12400)); // dx=41（dist=41 ≥40）
-    assert(lift(12450) && ev.type == UI_DUAL_EVT_ORIENT && d.axis == 1);
+    land_and_track(200, 200, 12200);
+    assert(!slide(241, 200, 12300)); // dx=41
+    assert(!lift(12350) && ev.judged && ev.type == UI_DUAL_EVT_NONE && d.axis == 0);
+
+    // 45px 在 100ms 内 = 0.45px/ms：过死区(≥40) 且过速度门(>0.42) → 横滑。
+    // 这一例同时是 M9 的靶子：把死区放大到 48，45<48 会被拦下 → 必红。
+    // 两拍同时间戳 12500 是刻意的：融合窗最小 dt=100ms，只有 100ms 内走 45px 才能
+    // 同时高于速度门、又落在 40..48 之间，把「死区 40 vs 48」区分开。
+    ui_dual_reset(&d);
+    put(2, 100, 200, 300, 200); // 落定，中点 200
+    assert(feed(12400) && ev.type == UI_DUAL_EVT_RETRACT);
+    assert(!feed(12500));       // 融合窗到点 → TRACK（dt 起点 12400）
+    put(2, 145, 200, 345, 200); // 中点 245 → dx=45
+    assert(!feed(12500));       // 同一拍内的滑动采样
+    assert(lift(12500) && ev.type == UI_DUAL_EVT_ORIENT && d.axis == 1); // dt=100ms
+
+    // 对照：同为 150ms，300px=2.0px/ms → 过门 → 仍按横滑切屏。
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 12600);
+    assert(!slide(500, 200, 12700)); // dx=300
+    assert(lift(12750) && ev.type == UI_DUAL_EVT_ORIENT && d.axis == 1);
 
     /* ---- v2 关键收益：中途转向按最终净位移判定 ---- */
     // 先往下滑 300（若按旧实现"中途定轴"此刻已锁成纵向），再横向拖到净位移
@@ -282,6 +320,69 @@ int main(void) {
     put(2, 100, 200, 300, 200);
     assert(feed(20400));  // 冷却结束后照常
     assert(ev.type == UI_DUAL_EVT_RETRACT);
+
+    /* ---- M5-0：落定间距 gap0（框选 vs 手势的分界靠数据说话，不预设） ---- */
+    // 手势一侧已由 land_and_track 钉住（两指靠拢，200px）。这里补**框选**一侧：
+    // 两指分开按句首句尾（600px），静止抬手 → 死区 ABORT，但 gap0 必须原样保留，
+    // 调用方的 dual 日志在抬手那一拍读它——这正是 SEL_DIST 的数据来源。
+    // The gesture side is pinned by land_and_track (fingers close, 200px). Here is
+    // the **framing** side: a pair spread wide (600px), lifted without travel -> dead
+    // zone ABORT, yet gap0 must survive intact because the caller's dual log reads it
+    // on the lift tick - that is exactly the data SEL_DIST comes from.
+    ui_dual_reset(&d);
+    put(2, 100, 600, 700, 600); // 600px apart
+    assert(feed(23000) && ev.type == UI_DUAL_EVT_RETRACT);
+    assert(d.gap0 == 600);
+    assert(!feed(23000 + UI_G_DUAL_FUSE_MS));
+    assert(d.state == UI_DUAL_TRACK);
+    assert(d.gap0 == 600);            // 跟踪期不变 / unchanged while tracking
+    assert(!lift(23200));             // 无位移 → 死区，无事件 / no travel -> dead zone
+    assert(ev.judged && ev.dx == 0 && ev.dy == 0);
+    assert(d.gap0 == 600);            // 抬手后仍保留（日志要读）/ survives the lift
+
+    /* ---- 速度门（26.9.4）：按住抖动不得判成滑动 ---- */
+    // 真机日志 gen26.9.3：双指按住做框选姿势，dt 0.7–2.4s、净位移 187–425px、
+    // 速度 0.10–0.39 px/ms，旧实现全判成滑动 → 10 分钟误翻屏 15 次、误调字号 6 次。
+    // 以下三例钉死新契约（快滑 0.478–3.3 px/ms 必须不受影响）。
+    // 1) 按住：400px / 2200ms = 0.18 px/ms → ABORT（不翻屏、不改字号）
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 24000);
+    feed_hold(600, 200, 24200, 26100); // 移到 600 后按住 ~1.9s
+    assert(!lift(26200));              // dt=2200ms
+    assert(ev.judged && ev.type == UI_DUAL_EVT_NONE && d.axis == 0);
+    assert(d.state == UI_DUAL_ABORT);
+
+    // 2) 快滑：400px / 200ms = 2.0 px/ms → ORIENT（真横滑照常翻屏）
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 27000);
+    assert(!slide(600, 200, 27150));
+    assert(lift(27200) && ev.type == UI_DUAL_EVT_ORIENT && d.axis == 1);
+
+    // 3) 慢而远竖滑：830px / 1700ms ≈ 0.49 px/ms（>0.42）→ FONT_STEP，不被误杀
+    //    这正是「速度门优于时长门」的证据：慢（1.7s）但远（830px）仍是有意滑动。
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 28000);
+    feed_hold(260, 1030, 28200, 29600); // 净 dy=830，慢慢走
+    assert(lift(29700) && ev.type == UI_DUAL_EVT_FONT_STEP);
+    assert(d.axis == 2 && ev.steps == UI_G_DUAL_SWIPE_MAX_DZ); // 830/120=6 → 钳 3
+
+    /* ---- 速度门整数式 ≡ 浮点 0.42（防 off-by-one 脆性）---- */
+    // dist*50 < 21*dt ⇔ dist/dt < 0.42。逐点比对，跳过精确边界（浮点在边界无意义）。
+    for (int dt = 100; dt <= 3000; dt += 7) {
+        for (int dist = 40; dist <= 1500; dist += 3) {
+            const long lhs = (long)dist * UI_G_DUAL_MIN_SPEED_DEN;
+            const long rhs = (long)UI_G_DUAL_MIN_SPEED_NUM * dt;
+            const long gap = lhs > rhs ? lhs - rhs : rhs - lhs;
+            if (gap <= 40) continue; // 边界附近跳过浮点抖动
+            const bool int_says_slow = lhs < rhs;
+            const bool flt_says_slow = ((double)dist / (double)dt) < 0.42;
+            if (int_says_slow != flt_says_slow) {
+                printf("speed gate mismatch: dist=%d dt=%d int=%d flt=%d\n",
+                       dist, dt, (int)int_says_slow, (int)flt_says_slow);
+                assert(0 && "integer speed gate diverges from the 0.42 threshold");
+            }
+        }
+    }
 
     /* ---- 单指完全不进本层 / A single finger never enters this layer ---- */
     ui_dual_reset(&d);

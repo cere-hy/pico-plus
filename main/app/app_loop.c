@@ -678,6 +678,25 @@ void app_loop_run(const app_loop_config_t* config) {
             // of .bss. The main loop is single-threaded and non-reentrant.
             static char ai_def[PUSH_AI_DEF_MAX + 1];
             if (push_sink_take_ai_def(ai_word, sizeof(ai_word), ai_def, sizeof(ai_def))) {
+                // M3-B：情景答案**先认领**。0x08 帧没有情景标记（协议零改动），
+                // 待命态按「词 + 发起页 + 期限」三重匹配认领；认领成功就只开情景
+                // 视图，**不进生词批**——情景结果是四节分析，不是「这个词的释义」，
+                // 落了库就是一条 340 字 blob 冒充释义（审计裁定的内容边界）。
+                // M3-B: a scene answer is claimed FIRST. The 0x08 frame carries no
+                // scene mark (zero protocol change); the pending state claims it by
+                // word + originating page + deadline. A claimed answer only opens
+                // the scene view and never enters the vocabulary batch - the scene
+                // text is a four-section analysis, not "this word's definition",
+                // and logging it would plant a 340-char blob where a definition
+                // belongs (the ruling's content boundary).
+                if (app_book_scene_def_ready(ai_word, ai_def)) {
+                    was_touched = touch.touched;
+                    // 词卡→情景卡是版面跨度大的切换，一次 GC16 打底（双 GC16 家族）。
+                    // The card -> scene-card jump is a wide layout change: one GC16 base.
+                    app_present(&ctx, current, APP_REDRAW_FULL);
+                    vTaskDelay(pdMS_TO_TICKS(LOOP_TICK_MS));
+                    continue;
+                }
                 // gen26.5 M2 Step8：释义回流先进 AI 生词批，再走弹卡。两个动作解耦——
                 // 弹卡被门 A 丢弃（其他面板开着）时，落库照旧：交互已经发生，
                 // 「与 AI 交互过的词全落」不因 UI 状态而改变。批里没这个词
@@ -1035,8 +1054,14 @@ void app_loop_run(const app_loop_config_t* config) {
                 // call would leave dual_dist_px unused under -Werror on the host build.
                 const int dist = dual_dist_px(dev.dx, dev.dy);
                 (void)dist;
-                ESP_LOGI(TAG, "dual: dx=%d dy=%d dist=%d axis=%d steps=%d type=%d",
-                         dev.dx, dev.dy, dist, dual.axis, dev.steps, (int)dev.type);
+                // gap0==0 打标：两指间距不该为 0（物理上不可能同像素），出现即驱动幻点/
+                // 重复点。日志带 gap0zero=1 供离线统计把它排除出 gap0 分布，防污染 SEL_DIST。
+                // Tag gap0==0: two contacts cannot share a pixel, so 0 means a driver
+                // phantom/duplicate. The marker lets offline stats exclude it from the
+                // gap0 distribution and keep SEL_DIST clean.
+                ESP_LOGI(TAG, "dual: gap0=%d mid=(%d,%d) dx=%d dy=%d dist=%d axis=%d steps=%d type=%d%s",
+                         dual.gap0, dual.x0, dual.y0, dev.dx, dev.dy, dist, dual.axis,
+                         dev.steps, (int)dev.type, dual.gap0 == 0 ? " gap0zero=1" : "");
             }
             if (fired) {
                 app_redraw_t redraw = current->on_dual_gesture(&ctx, &dev);

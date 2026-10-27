@@ -1254,7 +1254,13 @@ static void ai_send_caps(void) {
     // M3：情景位只在「AI 开 + 情景开」时报——设备确实能发 0x1A 才敢报，报了就得能发。
     // M3: advertise SCENE only with both switches on - claim it only when the
     // device can actually emit 0x1A.
-    if (s_ai_enabled && s_scene_enabled) caps.bits |= PUSH_CAP_AI_SCENE;
+    if (s_ai_enabled && s_scene_enabled) {
+        caps.bits |= PUSH_CAP_AI_SCENE;
+        // M3-B：设备自己能渲染情景视图，如实上报（APK 据此决定要不要显示入口）。
+        // M3-B: the device can render the scene view; advertise it so the APK can
+        // decide whether to offer the entry.
+        caps.bits |= PUSH_CAP_AI_SCENE_VIEW;
+    }
     uint8_t frame[5];
     const size_t n = push_caps_encode(&caps, frame, sizeof(frame));
     if (n) notify_status(frame, n);
@@ -1383,6 +1389,15 @@ void push_sink_set_scene_enabled(bool on) {
 }
 
 bool push_sink_scene_enabled(void) { return s_scene_enabled; }
+
+// M3-B：对面的 APK 是否真能出四节情景分析（bit4）。入口显示用这个谓词，不要用
+// 本地开关——本地开着但对面是 v1.6.1 时，点进去只会等一场空。
+// M3-B: whether the peer APK can actually answer with four sections (bit4). Use
+// this for the entry's visibility, not the local switch: with v1.6.1 on the other
+// side, tapping would only wait for an answer that never comes.
+bool push_sink_ai_scene_view_enabled(void) {
+    return (s_apk_caps & PUSH_CAP_AI_SCENE_VIEW) != 0;
+}
 
 void push_sink_ai_set_context_ready(bool ready) {
     s_ai_ctx_ready = ready;
@@ -1578,7 +1593,8 @@ static void on_ctrl_write(const uint8_t *data, size_t len) {
         // v1.6.0's 0x0b both print as 0x02 after filtering; two rounds mis-read it).
         // Both raw and adopted are now printed: raw tells the APK version, adopted
         // tells what this firmware actually honours.
-        s_apk_caps = caps.bits & (PUSH_CAP_AI_CONTEXT | PUSH_CAP_AI_MULTI | PUSH_CAP_AI_SCENE);
+        s_apk_caps = caps.bits & (PUSH_CAP_AI_CONTEXT | PUSH_CAP_AI_MULTI | PUSH_CAP_AI_SCENE |
+                                  PUSH_CAP_AI_SCENE_VIEW);
         ESP_LOGI(TAG, "apk caps enable: raw=0x%08x adopted=0x%08x (ctx=%d multi=%d scene=%d)",
                  (unsigned)caps.bits, (unsigned)s_apk_caps,
                  (s_apk_caps & PUSH_CAP_AI_CONTEXT) ? 1 : 0,
@@ -2374,7 +2390,13 @@ bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
     // CAP_AI_SCENE declaration. An old APK never sends 0x09, so the bit stays
     // clear and the device emits no 0x1A - silent compatibility (same model as 0x19).
     if (!s_ai_enabled || !s_scene_enabled) return false;
+    // bit3 = APK 认识 0x1A；bit4 = APK 真能出四节分析。两个都要：只认 bit3 的
+    // v1.6.1 会「收下请求、永不回答」，用户看到的是卡片一直转到超时。
+    // bit3 = the APK understands 0x1A; bit4 = it can actually answer with four
+    // sections. Both are required: v1.6.1 declares bit3 only and would take the
+    // request without ever answering - a card spinning until timeout.
     if (!(s_apk_caps & PUSH_CAP_AI_SCENE)) return false;
+    if (!(s_apk_caps & PUSH_CAP_AI_SCENE_VIEW)) return false;
 
     lock();
     const bool live = s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_status_subscribed;

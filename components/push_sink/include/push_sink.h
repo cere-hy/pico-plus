@@ -299,6 +299,12 @@ bool push_sink_tts_send_page(const char *text, size_t len);
 /// default). Off drops CAP_AI_SCENE and 0x1A; the existing 0x17 path is untouched.
 void push_sink_set_scene_enabled(bool on);
 bool push_sink_scene_enabled(void);
+/// M3-B：对面 APK 是否声明了「能出四节情景分析」（CAP bit4）。入口显示用它，
+/// 而不是本地开关——本地开关只表示用户愿意，不表示对面答得上来。
+/// M3-B: whether the peer APK declared "answers with four sections" (CAP bit4).
+/// Use it for the entry's visibility instead of the local switch, which only says
+/// the user would like it, not that the peer can answer.
+bool push_sink_ai_scene_view_enabled(void);
 
 /// 发送一次情景请求：word（≤63B）+ ctx（≤1024B，词在 ctx 内的字节偏移 word_off）
 /// + flags（PUSH_SCENE_FLAG_*）。发送前置条件全不满足时返回 false 且一帧不发：

@@ -90,6 +90,7 @@ idf_component_register(
         "apps/app_book.c"
         "apps/dict_popup.c"
         "apps/ai_reader.c"
+        "apps/scene_req.c"
         "apps/book_toc.c"
         "apps/app_dashboard.c"
         "apps/app_files.c"

@@ -17,6 +17,36 @@ static int clamp_steps(int n) {
 
 static int abs_i(int v) { return v < 0 ? -v : v; }
 
+/// 整数平方根（无浮点、无 libm 依赖）：逐位法，O(log v)。两指间距只需整像素，
+/// 完全不值得为一个日志字段把浮点拖进这个纯整数模块。
+/// Integer square root (float- and libm-free) by the bitwise method, O(log v).
+/// The contact gap only needs whole pixels - not worth dragging floating point into
+/// this otherwise pure-integer module for one telemetry field.
+static int isqrt_i(int v) {
+    if (v <= 0) return 0;
+    int r = 0;
+    int bit = 1 << 30;
+    while (bit > v) bit >>= 2;
+    while (bit) {
+        if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+/// 两指落下时的欧氏间距；不足两点退化为 0。M5-0 打点专用，不影响判定。
+/// Euclidean gap at landing; degrades to 0 with fewer than two contacts. M5-0
+/// telemetry only - never feeds the verdict.
+static int two_point_gap(const cst836u_touch_t *t) {
+    if (t->count >= 2 && t->points[0].active && t->points[1].active) {
+        const int dx = (int)t->points[0].x - (int)t->points[1].x;
+        const int dy = (int)t->points[0].y - (int)t->points[1].y;
+        return isqrt_i(dx * dx + dy * dy);
+    }
+    return 0;
+}
+
 // 定轴阈值必须小于一档距离：否则会出现"已经定了纵向轴、却连一档都凑不满"的空窗，
 // 用户滑了却什么也没发生。/ The axis threshold must be shorter than one step, or a
 // swipe can lock the vertical axis without ever reaching a step - the user swipes
@@ -141,6 +171,7 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
             dual->axis = 0;
             dual->peak_steps = 0;
             midpoint(t, &dual->x0, &dual->y0);
+            dual->gap0 = two_point_gap(t); // M5-0：落定间距打点（不参与判定）
             dual->x_last = dual->x0;
             dual->y_last = dual->y0;
             dual->suppress = true;
@@ -187,8 +218,21 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 out->judged = true;
 
                 const long dist2 = (long)dx * dx + (long)dy * dy;
+                // 速度门用的欧氏距离与按下时长；只在抬手判定处求值一次。
+                // Euclidean travel and hold duration for the speed gate (once, at lift).
+                const int dist_px = isqrt_i((int)dist2);
+                const int64_t hold_ms = now - dual->t0_ms;
                 if (dist2 < (long)UI_G_DUAL_SWIPE_TRIGGER_PX * UI_G_DUAL_SWIPE_TRIGGER_PX) {
                     // 死区：轻触或抖动，什么都不做 / dead zone: a light touch or jitter
+                    dual->state = UI_DUAL_ABORT;
+                } else if (hold_ms > 0 &&
+                           (long)dist_px * UI_G_DUAL_MIN_SPEED_DEN < (long)UI_G_DUAL_MIN_SPEED_NUM * hold_ms) {
+                    // 速度门（26.9.4）：净位移够大但走得太慢 = 按住/沉降，不是滑动。
+                    // 真机：双指按住框选姿势 0.10–0.394 px/ms，快滑 0.478–3.3，零重叠。
+                    // 判据 dist/dt < 21/50；若放行，2 秒按住会被判成横滑而误翻屏。
+                    // Speed gate: enough travel but too slow = a hold, not a swipe. On
+                    // hardware holds run 0.10-0.394 px/ms vs swipes 0.478-3.3 (no
+                    // overlap). Without it a 2s framing pose flipped the screen.
                     dual->state = UI_DUAL_ABORT;
                 } else if ((long)ax * UI_G_DUAL_AXIS_RATIO_DEN >=
                            (long)ay * UI_G_DUAL_AXIS_RATIO_NUM) {

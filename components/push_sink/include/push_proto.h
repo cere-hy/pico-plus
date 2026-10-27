@@ -498,6 +498,7 @@ typedef struct {
 #define PUSH_CAP_AI_QUERY  (1u << 0) ///< 设备支持 AI 查词（0x06/0x07 + 0x17）/ device supports AI lookup
 #define PUSH_CAP_AI_CONTEXT (1u << 1) ///< gen26.5：0x17/0x06 带书标识+位置上下文 / gen26.5: contextual 0x17/0x06
 #define PUSH_CAP_AI_MULTI   (1u << 2) ///< gen26.5：0x08 释义分帧 / gen26.5: segmented definitions (0x08)
+#define PUSH_CAP_AI_SCENE_VIEW (1u << 4) ///< M3-B：APK 能出四节情景分析（回答 0x1A）；未置位设备不发 0x1A，入口也不显示 / M3-B: APK answers 0x1A with four sections; the device stays silent without it
 #define PUSH_CAP_AI_SCENE   (1u << 3) ///< M3：APK 支持情景释义（0x1A 上下文 + 情景提示词）；未置位设备不发 0x1A / M3: APK understands scene lookup (0x1A); device stays silent without it
 
 /// 编能力位图 STATUS 帧（op 0x18 + 4 字节小端位掩码）。/ Encode a capability bitmap STATUS frame.

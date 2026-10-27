@@ -81,6 +81,11 @@ static char push_cancel_why[64];
 // of the same shape as the gen21 cancel_why stub; see the note there.
 static bool ai_take_hit, ai_ready_ok = true;
 static int ai_presents, ai_ready_calls;
+// M3-B 情景认领桩的状态。/ M3-B scene-claim stub state.
+static int scene_claim_calls;
+int vocab_stub_set_def_calls; // M3-B：生词批调用计数 / scene-batch counter
+static bool scene_claim_ok;
+static char scene_claim_word[64];
 static int ai_full_presents;
 static char ai_seen_word[PUSH_AI_WORD_MAX + 1], ai_seen_def[PUSH_AI_DEF_MAX + 1];
 // M2 Step9 接线桩：双 GC16 档位查询与详解活跃谓词。ai_def_full_ok 的一次性
@@ -278,6 +283,7 @@ static void reset(void) {
     quick_draws=quick_gl=quick_du=wifi_starts=wifi_stops=ble_resets=click_presses=click_restores=0;
     push_armed=false;push_cancel_calls=0;push_cancel_why[0]='\0';
     ai_take_hit=false;ai_ready_ok=true;ai_presents=ai_ready_calls=ai_full_presents=0;
+    scene_claim_calls=0;scene_claim_ok=false;scene_claim_word[0]=0;vocab_stub_set_def_calls=0;
     ai_def_full_ok=false;ai_detail_active=false;
     ai_seen_word[0]=ai_seen_def[0]='\0';
     main_fast=main_water=false;shelf_exit_arms=0;idle_minutes=0;idle_locks=before_locks=lock_feedback_calls=lock_badges=wake_clean_requests=0;feedback_enabled=false;online_busy=false;
@@ -711,6 +717,27 @@ int main(void) {
     reset();first.present=ai_present;ai_take_hit=false;time_step=600000;
     add(100,400,1,0);add(0,0,0,0);run();
     assert(ai_ready_calls==0&&ai_presents==0&&touch_calls==1); // 槽空：零副作用
+    // 守门用例三·情景（M3-B）：同一条 0x08 若被情景待命态认领，**只开视图**——
+    // 不走释义卡、不进 AI 生词批（340 字四节分析落库会冒充释义，审计裁定的
+    // 内容边界）。认领是一次性的：认了就不该再有释义卡动作。
+    // Gatekeeper 3-scene (M3-B): when the scene pending state claims the 0x08, the
+    // answer ONLY opens the view - no definition card and no AI vocabulary batch
+    // (logging the 340-char analysis would impersonate a definition; the ruling's
+    // content boundary). The claim is one-shot: no card action may follow.
+    reset();first.present=ai_present;ai_take_hit=true;scene_claim_ok=true;time_step=600000;
+    add(100,400,1,0);add(0,0,0,0);run();
+    assert(scene_claim_calls==1&&!strcmp(scene_claim_word,"serf"));
+    assert(ai_ready_calls==0);            // 已认领：不走释义卡 / claimed: no card
+    assert(vocab_stub_set_def_calls==0);  // 且不进生词批 / and no batch write
+    // 进入情景卡是**整屏 GC16**（版面跨度 = 词卡→近整屏），FULL 与 PAGE 分开计数
+    // 正是为了钉住这一点：若哪天退化成局部刷，这条立刻红。
+    // Entering the scene card is a FULL GC16 (the card -> near-full-screen jump);
+    // FULL and PAGE are counted apart precisely to pin that - a regression to a
+    // partial update turns this red at once.
+    // 首帧本身还有一次 FULL（进页整刷），故闭环是 2：起始 1 + 情景卡 1。
+    // The first frame itself is a FULL (page entry), so the closed form is 2:
+    // startup 1 + scene card 1.
+    assert(ai_full_presents==2&&ai_presents==0);
     // 守门用例四（M2 Step9 接线）：双 GC16 档位 + KEY_2 豁免五断言——
     // ①开详解（ai_def_full_ok=true）：回流呈现走 FULL，首帧 FULL + 回流 FULL = 2、
     //   零 PAGE——词面→详解页的版面跨度大，局部刷新会留残影，必须整屏 GC16 打底；
@@ -785,6 +812,18 @@ bool push_sink_take_ai_def(char *word, size_t wcap, char *def, size_t dcap) {
     snprintf(word, wcap, "serf");
     snprintf(def, dcap, "a person bound to the land");
     return true;
+}
+// M3-B：情景认领桩。默认永不认领（返回 false），让既有释义回流用例照旧走
+// ai_def_ready；专门的情景用例把它打开并断言「认领后不进生词批」。
+// M3-B: the scene-claim stub. False by default so existing definition-return
+// cases still reach ai_def_ready; the scene case turns it on and asserts that a
+// claimed answer never enters the vocabulary batch.
+bool app_book_scene_def_ready(const char *word, const char *def) {
+    (void)def;
+    ++scene_claim_calls;
+    scene_claim_word[0] = 0;
+    if (word) snprintf(scene_claim_word, sizeof(scene_claim_word), "%s", word);
+    return scene_claim_ok;
 }
 bool app_book_ai_def_ready(const char *word, const char *def) {
     ++ai_ready_calls;

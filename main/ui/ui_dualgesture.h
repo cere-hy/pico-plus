@@ -46,6 +46,20 @@
 /// into the dead zone and felt "stuck". 40px is still tens of times the jitter (<10px).
 #define UI_G_DUAL_SWIPE_TRIGGER_PX 40
 
+/// 速度门（M5-0 真机数据 · 2026-10-27）：抬手净位移 / 按下时长 < **0.42 px/ms**
+/// 判为「按住/沉降」，不是滑动 → ABORT。双指按住做框选姿势时，手指微抖会产生
+/// 187–425px 净位移，仅靠 40px 死区挡不住，过去会被判成横滑而误翻横屏。
+/// 真机两群零重叠：按住 0.10–0.394、快滑 0.478–3.3，谷底 0.394→0.478，取 0.42。
+/// 整数比 21/50 避免浮点；判据 `dist*50 < 21*dt` 数学等价于 `dist/dt < 0.42`。
+/// Speed gate (M5-0 hardware data): net travel / press duration < **0.42 px/ms**
+/// means a hold/settle, not a swipe -> ABORT. A two-finger framing pose drifts
+/// 187-425px from jitter, which the 40px dead zone alone cannot stop; it used to be
+/// judged as a horizontal swipe and flipped the screen. Hardware clusters do not
+/// overlap: holds 0.10-0.394 vs swipes 0.478-3.3, valley 0.394->0.478, so 0.42.
+/// Integer ratio 21/50 avoids floating point; `dist*50 < 21*dt` == `dist/dt < 0.42`.
+#define UI_G_DUAL_MIN_SPEED_NUM 21
+#define UI_G_DUAL_MIN_SPEED_DEN 50
+
 /// 主轴迟滞（置信层）：主轴位移必须比副轴大 **1.6 倍**才认轴（偏角 32° 锥内）。
 /// 用整数比（分子 8 / 分母 5）避免浮点。
 /// Axis hysteresis (confidence tier): the dominant axis must be at least **1.6x**
@@ -132,6 +146,14 @@ typedef struct {
     int64_t last_ms;       ///< 上一次喂入的时刻，用于刷新期丢弃 / Last feed time, for refresh gaps
     int64_t fire_ms;       ///< 上次 FIRE 的时刻，用于冷却 / Last FIRE time, for the cooldown
     int x0, y0;            ///< 落下时两指的中点 / Midpoint of the two contacts on landing
+    /// 落下时两指的**欧氏间距**（px）。M5-0 打点：框选与双指手势的分界要靠它说话——
+    /// 手势两指靠拢（间距小），框选两指分开按句首句尾（间距大）。**只记录、不参与
+    /// 判定**：本轮只收分布，SEL_DIST 定值由真机数据说话，绝不预先写死。
+    /// Euclidean gap between the two contacts at landing (px). M5-0 telemetry: the
+    /// framing-vs-gesture split must be data-driven - gesture fingers sit close, a
+    /// framing pair spreads wide. **Recorded only, never part of the verdict**: this
+    /// round collects the distribution; SEL_DIST is set from hardware data, not guessed.
+    int gap0;
     /// 最后一个**有效**两指中点。抬手那一拍驱动已清空 points（cst836u_touch_t 只保留
     /// x/y 单点），若在抬手时现算中点会得到 (0,0)、净位移全错——所以滑动期间必须
     /// 自己记住最后位置，抬手指令用这份记录判定。

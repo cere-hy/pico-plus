@@ -118,6 +118,7 @@
 #include "book_cover.h"
 #include "book_cover_jobs.h"
 #include "ai_reader.h"
+#include "scene_req.h"
 #include "book_lock_collage.h"
 #include "book_epub.h"
 #include "book_policy.h"
@@ -409,6 +410,26 @@ static size_t s_scene_page;
 static size_t s_scene_start, s_scene_end;
 static bool s_scene_valid;
 static char s_scene_ctx[PUSH_SCENE_CTX_MAX + 1];
+
+/// M3-B 情景请求待命态：0x1A 发出后等 0x08 回流。**关联键 = 词 + 发起页 +
+/// 期限**——0x08 帧里没有「这是情景答案」的标记（协议零改动），设备只能靠这三
+/// 者互认；任何一项对不上就不认，宁可不做。状态机本体在 scene_req.c（纯函数，
+/// 宿主可逐条断言）。
+/// 引用条直接复用 s_scene_ctx（同一份上下文，不另开缓冲）；新点词会把
+/// s_scene_valid 清零，此处同步清 armed，旧请求自然作废。
+/// M3-B scene-request pending state: armed when 0x1A goes out, waiting for 0x08.
+/// The correlation key is word + originating page + deadline - the 0x08 frame
+/// carries no "this is a scene answer" mark (zero protocol change), so the device
+/// can only match on those three. The state machine lives in scene_req.c (pure,
+/// asserted line by line on the host). The quote strip reuses s_scene_ctx (the very
+/// same context, no second buffer); a new tap clears s_scene_valid and disarms
+/// here, so the stale request dies by itself.
+static scene_req_t s_scene_req;
+/// 等 0x08 的时限：与 APK 的请求超时（15s）同量级，略长，让 APK 先放弃。
+/// The 0x08 wait: same order as the APK's request timeout (15s) and slightly
+/// longer, so the APK gives up first.
+#define SCENE_REQ_TIMEOUT_MS 16000
+
 static size_t s_selected_toc = SIZE_MAX;
 static bool s_toc_jump_open, s_toc_jump_drag;
 static int s_toc_jump_percent;
@@ -938,6 +959,55 @@ void app_book_cover_mode_changed(void) { invalidate_covers(); }
 //   in place with the panel unchanged: a differential local refresh, no second
 //   full repaint. A different word never updates (the card moved on to another
 //   word; gate A still applies).
+// M3-B：情景答案回流。**必须在 app_book_ai_def_ready 之前**被调用——0x08 帧
+// 没有「这是情景答案」的标记（协议零改动），先由待命态认领；认领失败才回落到
+// 普通释义卡的双门路径。认领是一次性的：认了无论成败都销号，避免同一条答案
+// 既开视图又落卡。
+// M3-B: the scene answer coming back. MUST run before app_book_ai_def_ready -
+// the 0x08 frame carries no scene mark (zero protocol change), so the pending
+// state claims it first; only an unclaimed frame falls through to the ordinary
+// card's double-gate path. The claim is one-shot: claimed means disarmed whether
+// or not the view opens, so one answer can never both open a view and land a card.
+bool app_book_scene_def_ready(const char* word, const char* def) {
+    // 认领：词 + 发起页 + 期限三重匹配，成功即销号（scene_req.c 的纯状态机）。
+    // Claim: word + originating page + deadline, one-shot on success (the pure
+    // state machine in scene_req.c).
+    if (!scene_req_claim(&s_scene_req, word, s_page, esp_timer_get_time() / 1000)) return false;
+    if (!def || !*def) {
+        ESP_LOGW(TAG, "scene empty answer: word=\"%s\"", s_scene_req.word);
+        return false;
+    }
+    // 页面必须还是发起时那一页：翻过页说明用户在读别处，硬开视图等于把 A 页的
+    // 分析贴到 B 页上。宁可不做。（页不配的情况已在认领里销号。）
+    // The page must still be the one the request came from: after a turn the user
+    // is reading elsewhere, and opening the view would pin page A's analysis onto
+    // page B. Better nothing. (A page mismatch was already disarmed by the claim.)
+    if (s_view != READING || !s_text || s_page != s_scene_req.page) {
+        ESP_LOGW(TAG, "scene drop: view=%d has_text=%d page=%u req_page=%u",
+                 (int)s_view, (int)(s_text != NULL), (unsigned)s_page,
+                 (unsigned)s_scene_req.page);
+        return false;
+    }
+    ai_reader_source_t src;
+    memset(&src, 0, sizeof(src));
+    src.chapter = s_chapter;
+    src.page = reader_visual_index(s_page);      // 视觉页号（页脚展示）/ visual page for the footer
+    src.page_start_offset = s_page;              // 逻辑页索引（锚点兜底）/ logical page index
+    copy_text(src.title, sizeof(src.title), s_book_title[0] ? s_book_title : s_title);
+    if (!ai_reader_open_scene(s_scene_req.word, def, s_scene_ctx,
+                              s_scene_req.word_off, s_scene_req.word_len, &src)) {
+        return false;
+    }
+    dict_popup_reset();
+    s_reader_panel = READER_PANEL_NONE;
+    ai_reader_set_scene_saved(vocab_log_contains(s_scene_req.word));
+    invalidate_prep();
+    ESP_LOGI(TAG, "scene view opened: word=\"%s\" def=%u quote=%u off=%u",
+             s_scene_req.word, (unsigned)strlen(def), (unsigned)strlen(s_scene_ctx),
+             (unsigned)s_scene_req.word_off);
+    return true;
+}
+
 bool app_book_ai_def_ready(const char* word, const char* def) {
     if (s_view != READING || !s_text) return false;
     if (s_reader_panel == READER_PANEL_NONE) {
@@ -4256,6 +4326,25 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
             .width = detail_body.width,
         };
         ai_reader_set_style(&detail_style);
+        // M3-B：情景卡是整屏视图，版心几何交给 ai_reader_scene_geom——上沿
+        // AI_READER_SCENE_TOP=96（= 阅读页全屏非沉浸正文顶，状态栏下），下沿扣
+        // 48px 动作栏。**不再是 236**：236 是详解「标题区之后」的正文顶，情景卡
+        // 没有标题区，照抄会留下 0..236 白板（26.9.2 修复）。详解不注入（NULL），
+        // 走自己的 236 / h-72，逐像素不变。
+        // M3-B: the scene card is a full-screen view; geometry comes from
+        // ai_reader_scene_geom - top AI_READER_SCENE_TOP=96 (the reader's
+        // fullscreen non-immersive body top, under the status bar), bottom above
+        // the 48px action bar. NOT 236 anymore: 236 is the detail view's
+        // "after-the-title-zone" top, and the card has no title zone, so copying
+        // it left 0..236 white (fixed in 26.9.2). The detail path injects nothing
+        // (NULL), keeps 236 / h-72 and stays pixel-identical.
+        if (ai_reader_mode() == AI_READER_MODE_SCENE) {
+            const ai_reader_geom_t scene_geom =
+                ai_reader_scene_geom(&detail_style, UI_LOCK_HEIGHT);
+            ai_reader_set_geometry(&scene_geom);
+        } else {
+            ai_reader_set_geometry(NULL);
+        }
         ai_reader_render(fb);
         unlock_draw();
         return;
@@ -5863,6 +5952,12 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     bool hit = false, english = false;
     size_t hit_start = 0, hit_end = 0;
     s_scene_valid = false; // 每次点词重置：旧快照绝不能喂给新卡 / reset per tap
+    // M3-B：点新词即撤掉旧的情景待命——引用条与词偏移都跟着 s_scene_ctx 走，
+    // 旧请求的答案回来时会因词/页对不上被丢弃（宁可不做）。
+    // M3-B: a new tap disarms any pending scene request - the quote strip and the
+    // word offset follow s_scene_ctx, so a stale answer is dropped on the word
+    // and page check anyway (better nothing than the wrong thing).
+    scene_req_disarm(&s_scene_req);
     lock_draw();
     if (s_text && s_view == READING) {
         size_t start = 0, end = 0;
@@ -5949,18 +6044,50 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     EpdRect lookup_body = body_rect();
     dict_popup_set_anchor(x < lookup_body.x + lookup_body.width / 2 ? 0 : 1, false);
     bool found = hit && english && dict_popup_open(word);
+    // 26.9.5 入口卡：拆掉 `english` 作为「开门」的总闸。本地没有释义时（英文未收录，
+    // 或根本是中文——本地词典只收英文），给一张**静态入口卡**：词头 + 状态行 +
+    // AI/情景入口 chip。它不挂超时、不被 0x07 认领（没发过请求），点「AI 释义 ›」
+    // 才转 pending 并居中发 0x17——入口卡是 pending 的**前态**，不是终态。
+    //
+    // 只在 AI 开着时弹：入口卡的全部价值就是那两个入口 chip，AI 关时 chip 全被
+    // 开关收起，弹出来只是一张说「点 AI 释义」却没有可点之物的空卡——那是骗人。
+    // AI 关仍走原来的 notice（不静默：提示照给）。
+    //
+    // 26.9.5 entry card: `english` stops being the master gate for "does a card
+    // open". When the dictionary holds nothing (English miss, or Chinese at all -
+    // the local dictionary is English-only) show a **static entry card**: head +
+    // status line + AI/scene entry chips. It has no timeout and 0x07 never claims
+    // it (nothing was requested); tapping "AI 释义 ›" switches to pending and
+    // sends 0x17. The entry card is the PREFIX state of pending, not a terminal one.
+    //
+    // Only with AI on: the card's entire value is those two chips, and with AI off
+    // both are hidden by their switches - opening it would show a card that says
+    // "tap AI" with nothing to tap, which is a lie. AI off keeps the old notice
+    // (never silent: the user is still told why).
+    bool entry = false;
+    if (hit && !found && push_sink_ai_enabled()) {
+        // 文案两态（审计裁定③）：中文说明**原因**（本地只收英文），英文未收录说明
+        // **结果**（本地没有）——两类用户各得其所，不共用一句糊弄话。
+        // Two wordings (adjudication 3): Chinese states the REASON (local dictionary
+        // is English-only), an English miss states the OUTCOME (not in the local
+        // dictionary) - each reader gets the truth, no shared hand-wave.
+        const char* notice = english ? "本地未收录 · 点 AI 释义"
+                                     : "本地词典仅收英文 · 点 AI 释义";
+        entry = dict_popup_show_entry(word, notice);
+    }
     // gen26.4：词典命中卡按 AI 开关显示「AI」入口 chip——点击可强制发起 AI 查询
     // （绕过 found 门，复用查询卡状态机）。miss/pending 卡不显示（查询态自带状态行）。
     // gen26.4: the dict-hit card shows the "AI" entry chip per the AI switch - a tap
     // forces an AI query (bypassing the found gate, reusing the querying state
     // machine). Miss/pending cards never show it (the querying state has its own line).
-    if (found) {
+    if (found || entry) {
         dict_popup_set_ai_enabled(push_sink_ai_enabled());
         // M3：情景入口 = AI 开 + 情景开 + 本次点词确有上下文快照。三者缺一不显示，
         // 避免点了才报 ctx_fail。
         // M3: the scene entry needs AI on, scene on, and a real tap snapshot. Any
         // one missing hides it, so the user never taps into an immediate ctx_fail.
         dict_popup_set_scene_enabled(push_sink_ai_enabled() && push_sink_scene_enabled() &&
+                                     push_sink_ai_scene_view_enabled() &&
                                      s_scene_valid);
     }
     ESP_LOGI(TAG, "dict tap word=\"%s\" hit=%d english=%d hittest=%lldms card=%lldms total=%lldms",
@@ -5980,29 +6107,19 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     // updates it in place (on a prefetch-cache hit the def is already in the UI
     // slot and the next poll tick, <=500ms, completes the update). The "not
     // collected" notice only fires when AI is off.
-    bool pending = false;
-    if (hit && english && !found) {
-        // gen26.5 Step6：带上书锚点 + 命中词在章内的字节偏移（hit_start，与
-        // vocab_log_capture 同坐标系）。帧格式由协商结果决定（未使能 → 66B legacy）。
-        // gen26.5 Step6: carry the book anchor and the hit word's byte offset in the
-        // chapter (hit_start, same coordinate space as vocab_log_capture). The frame
-        // format follows the negotiation (legacy 66B until enabled).
-        push_sink_ai_tap_word_ctx(word, book_id_from_path(s_path), hit_start);
-        // gen26.5 M2 Step8：miss 词 0x17 发出即入 AI 生词批（用户裁定语义：与 AI
-        // 交互过的词全落，纯词典命中不落）。只在 AI 真使能时入批——tap_word_ctx
-        // 内部对未使能是静默丢弃，那边没交互，这边就不该有记录。攒批写由
-        // vocab_log_ai_flush() 5s 后合批落盘（app_loop tick 驱动）。
-        // gen26.5 M2 Step8: a dictionary-miss word joins the AI vocabulary batch the
-        // moment its 0x17 goes out (adjudicated: every AI-interacted word logs, a
-        // pure dictionary hit never). Queued only when AI is really enabled -
-        // tap_word_ctx silently drops the word when it is not, and with no
-        // interaction there must be no record. vocab_log_ai_flush() lands the
-        // batch 5s later (driven by the app_loop tick).
-        if (push_sink_ai_enabled()) vocab_log_ai_queue(word);
-        ESP_LOGI(TAG, "ai feed \"%s\": dict miss", word);
-        if (push_sink_ai_enabled()) pending = dict_popup_show_pending(word);
-    }
-    if (found || pending) {
+    // 26.9.5：点词不再自动发 0x17 —— 英文未收录也先给入口卡，由用户点「AI 释义 ›」
+    // 触发（入口卡是 pending 的前态）。0x17 与 AI 生词批随之从「点词即发」后移到
+    // 「用户确认要查」：TAP_AI 分支里既有 push_sink_ai_tap_word_ctx + vocab_log_ai_queue
+    // 已覆盖，中文走同一条路（裁定②：中文与英文 miss 同批，AI 交互过的词才落）。
+    // 协议零改动：word[64] 注明明写 UTF-8，中文直接可发。
+    // 26.9.5: a tap no longer fires 0x17 by itself - even an English miss shows the
+    // entry card first and the user confirms via "AI 释义 ›" (the entry card is
+    // pending's prefix). 0x17 and the AI vocabulary batch move from "on tap" to "on
+    // the user asking": the TAP_AI branch already does push_sink_ai_tap_word_ctx +
+    // vocab_log_ai_queue, and Chinese takes that same path (adjudication 2: Chinese
+    // and English misses share one batch; only AI-interacted words are logged).
+    // Protocol untouched: word[64] is documented as UTF-8, so Chinese goes as-is.
+    if (found || entry) {
         s_reader_panel = READER_PANEL_DICT;
     } else {
         dict_popup_reset();
@@ -6577,10 +6694,26 @@ static app_redraw_t reader_panel_action(app_ctx_t* ctx, uint16_t x, uint16_t y) 
             const size_t ctx_len = ctx_ok ? strlen(s_scene_ctx) : 0;
             if (ctx_len && push_sink_ai_scene_send(wbuf, s_scene_ctx, ctx_len,
                                                    word_off, flags)) {
+                // M3-B：置待命态 + 卡片转「情景解读中…」。答案到了由
+                // app_book_scene_def_ready 开情景视图；等不到由 on_tick 的超时清态，
+                // 卡片照既有 pending 超时降级为失败提示（不无限期假活）。
+                // M3-B: arm the pending state and switch the card to "reading the
+                // scene...". The answer opens the scene view via
+                // app_book_scene_def_ready; if it never comes, on_tick disarms and
+                // the existing pending timeout degrades the card - never a card
+                // that fakes life forever.
+                scene_req_arm(&s_scene_req, wbuf, word_off,
+                              (uint8_t)strnlen(wbuf, SCENE_REQ_WORD_MAX - 1),
+                              s_scene_page, ctx->now_ms + SCENE_REQ_TIMEOUT_MS);
+                if (dict_popup_show_pending_scene(wbuf)) {
+                    s_reader_panel = READER_PANEL_DICT;
+                }
                 ESP_LOGI(TAG, "scene request sent: word=\"%s\" off=%u flags=0x%02x ctx=%u",
                          wbuf, (unsigned)word_off, (unsigned)flags, (unsigned)ctx_len);
-                return APP_REDRAW_NONE; // 卡片保持；M3-B 才切情景视图
+                invalidate_prep();
+                return APP_REDRAW_PAGE;
             }
+            scene_req_disarm(&s_scene_req); // 没发出去就不该等 / nothing sent, nothing to wait for
             ESP_LOGW(TAG, "ctx_fail: word=\"%s\" page=%u tap=%u start=%u end=%u valid=%d ctx=%u",
                      wbuf, (unsigned)s_page, (unsigned)s_scene_page,
                      (unsigned)s_scene_start, (unsigned)s_scene_end,
@@ -7582,6 +7715,12 @@ static void on_enter(app_ctx_t* ctx) {
 
 }
 static void book_on_exit(app_ctx_t* ctx) {
+    // M3-B：离页即撤掉情景待命（第三个清零点，另两处是新点词与发送失败）。
+    // 留着的等待单会在别的页面收到答案，那时 s_page 已不代表用户眼前的内容。
+    // M3-B: leaving the page drops any pending scene request (the third clear point,
+    // alongside a new tap and a failed send). A request left waiting would claim an
+    // answer on some other page, where s_page no longer means what the user sees.
+    scene_req_disarm(&s_scene_req);
     book_cover_jobs_cancel(s_cover_generation);s_cover_generation=0;
     shelf_category_remember(ctx);
     s_category_menu=false;
@@ -7826,8 +7965,30 @@ static int reader_swipe_direction(ui_gesture_type_t type, bool vertical) {
     return direction;
 }
 
-static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
-    // M2 Step9 铁律①：详解态手势语义隔离——沿用阅读翻页方向映射（左右/上下
+// M3-B：情景卡「存生词 ›」。写入的**只有「词 + 本地词典释义」**——标准生词本
+// 形态；四节情景分析不进生词本（审计裁定的内容边界）。词典没收录就不写，如实
+// 留日志：宁可不做，也不写半条。
+// M3-B: the scene card's "save word". It writes ONLY the word plus its local
+// dictionary definition - the standard vocabulary shape. The four-section scene
+// analysis never enters the vocabulary book (the ruling's content boundary). A word
+// the dictionary does not hold is not written; the log says so: better nothing
+// than half an entry.
+static app_redraw_t scene_save_word(void) {
+    char w[DICT_WORD_MAX];
+    copy_text(w, sizeof(w), ai_reader_word());
+    if (!w[0]) return APP_REDRAW_NONE;
+    static char def[DICT_ENTRY_MAX]; // 1280B：同 dict_popup 的查询缓冲 / same as dict_popup's lookup buffer
+    if (!dict_lookup_word(w, def, sizeof(def)) || !def[0]) {
+        ESP_LOGW(TAG, "scene save \"%s\": not in dictionary, nothing written", w);
+        return APP_REDRAW_NONE;
+    }
+    const bool ok = vocab_log_save(w, def);
+    if (ok) ai_reader_set_scene_saved(true);
+    ESP_LOGI(TAG, "scene save \"%s\": dict def %u bytes ok=%d", w, (unsigned)strlen(def), (int)ok);
+    return ok ? APP_REDRAW_PAGE : APP_REDRAW_NONE;
+}
+
+static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {    // M2 Step9 铁律①：详解态手势语义隔离——沿用阅读翻页方向映射（左右/上下
     // 滑按设置）翻详解页，首/末页停滞不退出；点击/长按/其他手势不穿透到原书
     // （点词、工具栏、导航、设置滑杆在覆盖层下全部不可达）。
     // M2 Step9 law 1: gesture semantics are isolated in a detail session - the
@@ -7841,6 +8002,15 @@ static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) 
         if (direction) {
             ctx->user_activity = true;
             return ai_reader_turn(direction);
+        }
+        // M3-B：情景卡的「存生词 ›」是覆盖层上唯一可点的区域；其余点击/长按一律
+        // 不穿透（铁律①不变）。详解态没有 chip，矩形为零，这里自然不命中。
+        // M3-B: the scene card's "save word" chip is the ONLY tappable spot on the
+        // overlay; every other tap or long press still falls nowhere (law 1 intact).
+        // The detail view has no chip, so its rect is zero and never hits.
+        if (ev->type == UI_GESTURE_TAP && ai_reader_mode() == AI_READER_MODE_SCENE) {
+            const EpdRect chip = ai_reader_scene_save_rect();
+            if (chip.width > 0 && ui_rect_hit(chip, ev->x0, ev->y0)) return scene_save_word();
         }
         return APP_REDRAW_NONE;
     }
@@ -8264,6 +8434,15 @@ static void tts_follow_poll(void) {
 }
 
 static app_redraw_t on_tick(app_ctx_t* ctx) {
+    // M3-B：情景请求超时销号。等不到答案就撤——卡片由既有 pending 超时降级为
+    // 失败提示，这里只管 armed，杜绝「发了请求就永远在等」的僵尸态。
+    // M3-B: expire the scene request. No answer means disarm; the card degrades
+    // through the existing pending timeout, and this only owns `armed`, so a
+    // request can never sit waiting forever.
+    if (scene_req_expire(&s_scene_req, ctx->now_ms)) {
+        ESP_LOGW(TAG, "scene timeout: word=\"%s\" after %dms", s_scene_req.word,
+                 SCENE_REQ_TIMEOUT_MS);
+    }
     // gen18（18-a 自动切回）：读手机推来的虚拟书时，sink 在后台保活；手机宽限内
     // 直接再发（COOLDOWN→RECEIVING）时，自动切回传书页接客——它的泵现成，进度/状态/
     // 开书全走既有路径。用户零手动操作。

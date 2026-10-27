@@ -186,5 +186,26 @@ mutate "M14" "$TARGET" \
   '} else if ((long)ay * 1 >= (long)ax * 1) { /* MUTATION M14 */'
 run_mutation "M14 C-guard vertical degraded to C-full (mirror side)"
 
+# ---- M15：落定间距恒 0（M5-0 打点失效，框选/手势分界无数据）----
+# 靶点是 two_point_gap 的返回值：乘 0 让函数仍被调用、dx/dy 仍被使用（避免
+# -Werror 的 unused 把变异变成「编译失败」而不是「断言红」），结果恒 0。
+# The anchor is two_point_gap's return: multiply by 0 so the function is still
+# called and dx/dy still used (keeps -Werror from turning this into a build failure
+# rather than a real assertion red), yielding 0.
+mutate "M15" "$TARGET" \
+  'return isqrt_i(dx * dx + dy * dy);' \
+  'return isqrt_i(dx * dx + dy * dy) * 0; /* MUTATION M15 */'
+run_mutation "M15 gap0 never recorded"
+
+# ---- M16：速度门失效（按住抖动重新被判成滑动 → 误翻屏复现）----
+# 靶点：速度判据整体 & 0（恒假），变量仍被引用（避免 -Werror 的 unused 把变异变成
+# 「编译失败」而非「断言红」——M15 同法）。按住样本 26200 必须因此变红。
+# The anchor ANDs the whole predicate with 0 (always false) while keeping the variables
+# referenced, so this stays a real assertion red instead of a build failure (M15's trick).
+mutate "M16" "$TARGET" \
+  '                           (long)dist_px * UI_G_DUAL_MIN_SPEED_DEN < (long)UI_G_DUAL_MIN_SPEED_NUM * hold_ms) {' \
+  '                           ((long)dist_px * UI_G_DUAL_MIN_SPEED_DEN < (long)UI_G_DUAL_MIN_SPEED_NUM * hold_ms) & 0) { /* MUTATION M16 */'
+run_mutation "M16 speed gate disabled (hold jitter judged as a swipe)"
+
 echo "dualgesture mutations: $([[ $FAILED -eq 0 ]] && echo 'all killed' || echo 'SURVIVORS PRESENT')"
 exit $FAILED
