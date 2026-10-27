@@ -69,6 +69,7 @@ idf_component_register(
         "ui/ui_ime.c"
         "ui/ui_keyboard.c"
         "ui/ui_gesture.c"
+        "ui/ui_dualgesture.c"
         "ui/ui_pinpad.c"
         "ui/ui_power_dialog.c"
         "ui/ui_quick_menu.c"

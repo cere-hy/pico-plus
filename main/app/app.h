@@ -53,6 +53,7 @@ typedef enum {
 
 typedef struct app_desc_s app_desc_t;
 typedef struct ui_gesture_event_s ui_gesture_event_t;
+typedef struct ui_dual_event_s ui_dual_event_t;
 
 typedef struct {
     EpdiyHighlevelState* hl;
@@ -132,6 +133,13 @@ struct app_desc_s {
     bool (*present)(app_ctx_t* ctx, app_redraw_t redraw);
     /// 设置后独占触摸派发，替代 on_touch。/ Exclusive gesture dispatch replaces on_touch.
     app_redraw_t (*on_gesture)(app_ctx_t* ctx, const ui_gesture_event_t* event);
+    /// M4-A：可选的双指意图回调（横滑切横竖屏 / 竖滑字号 ±档 / 静默撤销）。
+    /// 与 on_gesture 同构但互不干扰——双指层只接管 count==2，单指路径一行不改。
+    /// M4-A: optional two-finger intent callback (horizontal swipe toggles
+    /// orientation, vertical swipe steps the font, retract closes overlays).
+    /// Shaped like on_gesture yet independent: the dual layer owns count==2 only
+    /// and never touches the single-finger path.
+    app_redraw_t (*on_dual_gesture)(app_ctx_t* ctx, const ui_dual_event_t* event);
     app_redraw_t (*on_touch)(app_ctx_t* ctx, const cst836u_touch_t* touch);
     /// 默认只收 UI_KEY_1；owns_keys 页面在菜单外接收三键。
     /// / Only KEY1 normally; owns_keys pages receive all three keys outside the menu.

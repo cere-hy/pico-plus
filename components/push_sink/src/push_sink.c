@@ -111,6 +111,7 @@ static const char *TAG = "push_sink";
 #define PUSH_NVS_KEY_SESS "sess"
 #define PUSH_NVS_KEY_UNREAD "unread" // gen21 未读位（独立 u8 key，不动 sess blob 布局）
 #define PUSH_NVS_KEY_AI "ai_en"      // gen26 AI 查词开关位（独立 u8 key）
+#define PUSH_NVS_KEY_SCENE "sc_en"   // M3 情景解读开关位（独立 u8 key，缺省开）
 #define PUSH_NVS_MAGIC 0x50534E31u // 'P','S','N','1'
 
 // .part 回读算 CRC 的分块大小。/ Chunk size for the partial-file CRC read-back.
@@ -249,6 +250,7 @@ static size_t s_ai_buf_len;
 static uint16_t s_ai_cap;
 static bool s_ai_ready;   // 缓冲已挂接且 init 成功 / buffer attached and inited
 static bool s_ai_enabled; // 运行期开关（NVS 持久化）/ runtime on/off (NVS-persisted)
+static bool s_scene_enabled = true; // M3 情景解读（缺省开，NVS 覆盖）/ M3 scene lookup (default on)
 // gen26.5 协商状态：APK 用 CTRL 0x09 声明它支持的能力位。**默认 0（未使能）**——
 // 设备收使能前 STATUS 0x17 一律 66B legacy，旧 APK 不发 0x09 即零感知兼容；
 // 断连清零，重连后等 APK 重发（对端进程可能被杀，能力声明不可跨连接继承）。
@@ -310,6 +312,11 @@ static void ensure_init(void) {
             // after the user turns it on at least once).
             uint8_t ai = 0;
             if (nvs_get_u8(h, PUSH_NVS_KEY_AI, &ai) == ESP_OK) s_ai_enabled = ai != 0;
+            // M3：情景开关缺省开——没写过这个 key 就保持初始 true，写过才以 NVS 为准。
+            // M3: scene lookup defaults ON - absent key keeps the initial true, and
+            // only a written value overrides it.
+            uint8_t sc = 0;
+            if (nvs_get_u8(h, PUSH_NVS_KEY_SCENE, &sc) == ESP_OK) s_scene_enabled = sc != 0;
             nvs_close(h);
         }
     }
@@ -1244,6 +1251,10 @@ static void ai_send_caps(void) {
     // MULTI：0x08 重组器已落地，收得住长释义，故如实上报（报了就得收）。
     // MULTI: the 0x08 reassembler exists, so long definitions are accepted.
     if (s_ai_enabled) caps.bits |= PUSH_CAP_AI_MULTI;
+    // M3：情景位只在「AI 开 + 情景开」时报——设备确实能发 0x1A 才敢报，报了就得能发。
+    // M3: advertise SCENE only with both switches on - claim it only when the
+    // device can actually emit 0x1A.
+    if (s_ai_enabled && s_scene_enabled) caps.bits |= PUSH_CAP_AI_SCENE;
     uint8_t frame[5];
     const size_t n = push_caps_encode(&caps, frame, sizeof(frame));
     if (n) notify_status(frame, n);
@@ -1352,6 +1363,26 @@ void push_sink_set_ai_enabled(bool on) {
         nvs_close(h);
     }
 }
+
+void push_sink_set_scene_enabled(bool on) {
+    if (s_scene_enabled == on) return;
+    s_scene_enabled = on;
+    nvs_handle_t h = 0;
+    if (nvs_open(PUSH_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, PUSH_NVS_KEY_SCENE, on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    // 能力位随开关变化，重报一次让 APK 立刻看到（与 context_ready 同一理由）。
+    // The capability bit follows the switch; re-advertise so the APK sees it now.
+    if (s_status_subscribed) {
+        lock();
+        ai_send_caps();
+        unlock();
+    }
+}
+
+bool push_sink_scene_enabled(void) { return s_scene_enabled; }
 
 void push_sink_ai_set_context_ready(bool ready) {
     s_ai_ctx_ready = ready;
@@ -1537,11 +1568,22 @@ static void on_ctrl_write(const uint8_t *data, size_t len) {
         // Only the negotiation bits this build knows: a future APK declaring new
         // bits cannot pollute old firmware - unknown bits are ignored, i.e. behave
         // exactly like "not declared".
-        s_apk_caps = caps.bits & (PUSH_CAP_AI_CONTEXT | PUSH_CAP_AI_MULTI);
-        ESP_LOGI(TAG, "apk caps enable: bits=0x%08x (ctx=%d multi=%d)",
-                 (unsigned)s_apk_caps,
+        // M4-A 自纠：新增 SCENE 位时**必须同步本掩码**——漏了就等于「APK 声明了也被
+        // 静默清掉」，而且因为这里打印的是采纳值，版本判据会被一起污染（v1.5.2 的
+        // 0x03 与 v1.6.0 的 0x0b 过滤后逐字相同，都打印成 0x02，上两轮据此误判过）。
+        // 现在 raw 与 adopted 双打印：raw 定 APK 版本，adopted 定本固件实际认可的能力。
+        // M4-A correction: adding the SCENE bit **must** update this mask - omitting it
+        // means "declared then silently cleared", and because the log printed the
+        // adopted value it poisoned the version evidence too (v1.5.2's 0x03 and
+        // v1.6.0's 0x0b both print as 0x02 after filtering; two rounds mis-read it).
+        // Both raw and adopted are now printed: raw tells the APK version, adopted
+        // tells what this firmware actually honours.
+        s_apk_caps = caps.bits & (PUSH_CAP_AI_CONTEXT | PUSH_CAP_AI_MULTI | PUSH_CAP_AI_SCENE);
+        ESP_LOGI(TAG, "apk caps enable: raw=0x%08x adopted=0x%08x (ctx=%d multi=%d scene=%d)",
+                 (unsigned)caps.bits, (unsigned)s_apk_caps,
                  (s_apk_caps & PUSH_CAP_AI_CONTEXT) ? 1 : 0,
-                 (s_apk_caps & PUSH_CAP_AI_MULTI) ? 1 : 0);
+                 (s_apk_caps & PUSH_CAP_AI_MULTI) ? 1 : 0,
+                 (s_apk_caps & PUSH_CAP_AI_SCENE) ? 1 : 0);
         return;
     }
     // 未武装：任何 CTRL 写入都回 ERR(1)，状态机看都不看。/ Unarmed: every CTRL
@@ -2318,5 +2360,54 @@ bool push_sink_tts_send_page(const char *text, size_t len) {
         }
     }
     unlock();
+    return ok;
+}
+
+bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
+                             uint16_t word_off, uint8_t flags) {
+    if (!word || !*word) return false;
+    if (!ctx || ctx_len == 0 || ctx_len > PUSH_SCENE_CTX_MAX) return false;
+    if (word_off > ctx_len) return false;
+    // 三道门，缺一不发：AI 总开关 / 情景开关 / APK 已声明 CAP_AI_SCENE。
+    // 老 APK 不发 0x09 → 位不置 → 设备零 0x1A，零感知兼容（与 0x19 同一模型）。
+    // Three gates, all required: AI switch, scene switch, and the APK's
+    // CAP_AI_SCENE declaration. An old APK never sends 0x09, so the bit stays
+    // clear and the device emits no 0x1A - silent compatibility (same model as 0x19).
+    if (!s_ai_enabled || !s_scene_enabled) return false;
+    if (!(s_apk_caps & PUSH_CAP_AI_SCENE)) return false;
+
+    lock();
+    const bool live = s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_status_subscribed;
+    if (!live) {
+        unlock();
+        return false;
+    }
+    const uint16_t total = push_scene_frame_count(word, ctx, ctx_len);
+    bool ok = true;
+    for (uint16_t i = 0; i < total && ok; ++i) {
+        const char *slice = NULL;
+        size_t slice_len = 0;
+        if (!push_scene_frame_at(word, ctx, ctx_len, i, &slice, &slice_len)) {
+            ok = false; // 计划器自相矛盾（防御性失败）
+            break;
+        }
+        uint8_t frame[PUSH_ST_SCENE_FRAME_MAX];
+        const size_t n = push_st_scene_encode(word, word_off, flags, i, total,
+                                              slice, slice_len, frame, sizeof(frame));
+        if (!n || !notify_status(frame, n)) {
+            // 与 0x19 同口径：不投缺帧请求，对端在 seq==0 重置。
+            // Same stance as 0x19: never air a gapped request; the peer resets at seq==0.
+            ESP_LOGW(TAG, "scene frame %u/%u not delivered", (unsigned)i, (unsigned)total);
+            ok = false;
+        }
+    }
+    unlock();
+    if (ok) {
+        // 真机 smoke 的装锚：帧数、词长、偏移、标志位一次可查。
+        // On-device anchor: frames, word length, offset and flags in one line.
+        ESP_LOGI(TAG, "scene send: word=%u bytes off=%u frames=%u flags=0x%02x",
+                 (unsigned)strnlen(word, PUSH_SCENE_WORD_MAX), (unsigned)word_off,
+                 (unsigned)total, (unsigned)flags);
+    }
     return ok;
 }

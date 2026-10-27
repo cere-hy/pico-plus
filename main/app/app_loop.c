@@ -72,6 +72,7 @@
 #include "ui_menu.h"
 #include "ui_nav.h"
 #include "ui_gesture.h"
+#include "ui_dualgesture.h"
 #include "ui_power_dialog.h"
 #include "ui_quick_menu.h"
 #include "ui_click_feedback.h"
@@ -243,6 +244,21 @@ static void click_present(app_ctx_t *ctx, const app_desc_t *current, EpdRect are
     enum EpdDrawError error = update_display_area_diff_with(ctx->hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, area);
     guard_draw_result(ctx->hl, error);
     if (error != EPD_DRAW_SUCCESS) app_present(ctx, current, APP_REDRAW_FULL);
+}
+
+// 整数平方根（牛顿法）：只用于双指日志里 dist 的可读性，不引浮点。
+// Integer square root (Newton): makes the `dist` field in the dual log readable
+// without pulling in floating point.
+static int dual_dist_px(int dx, int dy) {
+    const long v = (long)dx * dx + (long)dy * dy;
+    if (v <= 0) return 0;
+    long x = v;
+    for (;;) {
+        const long y = (x + v / x) / 2;
+        if (y >= x) break;
+        x = y;
+    }
+    return (int)x;
 }
 
 // 中断边界先清页面装饰再清识别器。/ Clear decoration before resetting recognition.
@@ -564,6 +580,11 @@ void app_loop_run(const app_loop_config_t* config) {
     ui_quick_menu_reset(&s_quick);
     bool menu_open = false;
     ui_gesture_t gesture = {0};
+    // M4-A：双指旁路。它只接管 count==2；单指识别器一行未改，只是在本层占用
+    // 触摸的那些拍里不被喂入（"单指零接触" + "抬起一指不恢复成单指"）。
+    // M4-A: the two-finger bypass. It owns count==2 only; the single-finger
+    // recognizer is untouched - it just is not fed while this layer holds the touch.
+    ui_dual_t dual = {0};
     ui_power_dialog_t power_dialog = {0};
     bool power_dialog_open = false;
     int menu_pressed = UI_MENU_HIT_NONE;
@@ -823,6 +844,10 @@ void app_loop_run(const app_loop_config_t* config) {
 
         if (err != ESP_OK) {
             held_key = -1;
+            // 读点失败：双指层与单指识别器一起回到静止，避免残留半截手势。
+            // A failed read: the dual layer returns to rest with the single-finger
+            // recognizer so no half-finished gesture survives.
+            ui_dual_reset(&dual);
             cancel_gesture(&ctx, current, &gesture);
             EpdRect dirty;
             ui_power_dialog_cancel_input(&power_dialog, &dirty);
@@ -861,7 +886,19 @@ void app_loop_run(const app_loop_config_t* config) {
             !quick_input_owned && !menu_open && !usb_storage_active() &&
             ui_click_feedback_press(ctx.fb, touch.x, touch.y, &click_area))
             click_present(&ctx, current, click_area);
-        if (!power_input_owned && !quick_input_owned && !nav_press_owned && pressed && err == ESP_OK) {
+        // 双指期间**不进**单指按下大分支（M4-A v2）：里面会拿 points[0] 去撞按键
+        // 热区（ui_key_hit_test）、跑菜单与旧页 on_touch——这些路径没有 count 守卫，
+        // 双指落下那一拍会透传成一次「按下」。`count==1` 与既有 8 处守卫同构；
+        // `!ui_dual_engaged` 再覆盖「双指后剩一指」的拍（硬语义 2）。
+        // 单指不因此被挂起：count==1 时照常派发，零延迟。
+        // Two fingers never enter the single-finger press branch (M4-A v2): that
+        // branch feeds points[0] into key hit-testing, the menu and legacy on_touch -
+        // none of which guard on count, so the landing tick leaked through as a press.
+        // `count==1` matches the eight existing guards; `!ui_dual_engaged` also covers
+        // the tick after one finger lifts (hard rule 2). Single-finger input is never
+        // suspended: with count==1 it dispatches as usual, with zero delay.
+        if (!power_input_owned && !quick_input_owned && !nav_press_owned && pressed &&
+            err == ESP_OK && touch.count == 1 && !ui_dual_engaged(&dual)) {
             held_key = -1;
             const int key = ui_key_hit_test(touch.x, touch.y);
             const bool handle_hit = ui_menu_handle_hit_test(touch.x, touch.y) &&
@@ -972,7 +1009,43 @@ void app_loop_run(const app_loop_config_t* config) {
                 }
             }
         }
-        if (!power_input_owned && !quick_input_owned && !menu_open && current->on_gesture && err == ESP_OK) {
+        // ---- M4-A 双指旁路：与 on_gesture 同构，但只吃 count==2 ----
+        // 双指事件先于单指结算：单指早已照常即时派发（不挂起、零延迟），这里
+        // 只是把「双指成立」这件事交给页面去撤销/执行。
+        // M4-A two-finger bypass: shaped like on_gesture but fed only count==2.
+        // It settles before the single-finger branch because the single finger has
+        // already dispatched in real time (no suspension, no delay); this merely
+        // hands the page the fact that two fingers are now established.
+        if (!power_input_owned && !quick_input_owned && !menu_open && !usb_storage_active() &&
+            current->on_dual_gesture && err == ESP_OK) {
+            ui_dual_event_t dev = {0};
+            const bool fired = ui_dual_feed(&dual, &ctx, &dev);
+            // 抬手判定这一拍**必有日志**（含「判了但丢弃」）：dx/dy/dist/axis/steps
+            // 是「偶尔串扰」的照妖镜。上一轮这里完全无打点，只能靠猜；有了它，
+            // 下一轮任何「偶尔」都能直接用数字定位，A 项复议也有据可依。
+            // Every lift verdict logs, including "judged and dropped": these numbers
+            // are the only instrument for an *occasional* cross-talk. The previous
+            // round had none and could only guess.
+            if (fired || dev.judged) {
+                // 距离先算成变量再进日志：宿主桩把 ESP_LOGI 定义成空宏、**不求值参数**，
+                // 直接写在宏里会让 dual_dist_px 在宿主构建中变成「定义未使用」而
+                // -Werror 报错。提出来 + (void) 兼顾两端。
+                // Compute the distance before the log: the host stub defines ESP_LOGI as
+                // an empty macro that does **not** evaluate its arguments, so inlining the
+                // call would leave dual_dist_px unused under -Werror on the host build.
+                const int dist = dual_dist_px(dev.dx, dev.dy);
+                (void)dist;
+                ESP_LOGI(TAG, "dual: dx=%d dy=%d dist=%d axis=%d steps=%d type=%d",
+                         dev.dx, dev.dy, dist, dual.axis, dev.steps, (int)dev.type);
+            }
+            if (fired) {
+                app_redraw_t redraw = current->on_dual_gesture(&ctx, &dev);
+                present_page(&ctx, current, &gesture, redraw);
+                if (redraw != APP_REDRAW_NONE) ctx.consumed = true;
+            }
+        }
+        if (!power_input_owned && !quick_input_owned && !menu_open && current->on_gesture && err == ESP_OK
+            && !ui_dual_engaged(&dual)) {
             ui_gesture_event_t event;
             if (ui_gesture_feed(&gesture, &ctx, &event)) {
                 app_redraw_t redraw = current->on_gesture(&ctx, &event);

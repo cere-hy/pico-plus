@@ -158,6 +158,7 @@
 #include "ui_image_dither.h"
 #include "ui_reader_background.h"
 #include "ui_gesture.h"
+#include "ui_dualgesture.h"
 #include "ui_menu.h"
 #include "ui_nav.h"
 #include "ui_click_feedback.h"
@@ -396,6 +397,18 @@ static size_t s_page_images_for = SIZE_MAX;
 static uint32_t s_page_images_generation;
 static size_t s_block_count;
 static size_t s_text_len, s_chapter, s_page;
+
+/// M3 情景释义：点词时的定位快照（页 + 词在整章字节流中的区间）。点卡上的
+/// 「情景解读 ›」时 s_text/s_page 必须仍指向同一页，否则放弃（ctx_fail）。
+/// 上下文缓冲 static：1024B 放栈会重演 gen26.6.4 的栈教训（主任务栈 12KB）。
+/// M3 scene lookup: the tap snapshot (page + word byte range in the chapter).
+/// When "情景解读 ›" is tapped, s_text/s_page must still point at the same page,
+/// else the request is abandoned (ctx_fail). The 1024B buffer is static - putting
+/// it on the stack repeats the gen26.6.4 lesson (12KB main-task stack).
+static size_t s_scene_page;
+static size_t s_scene_start, s_scene_end;
+static bool s_scene_valid;
+static char s_scene_ctx[PUSH_SCENE_CTX_MAX + 1];
 static size_t s_selected_toc = SIZE_MAX;
 static bool s_toc_jump_open, s_toc_jump_drag;
 static int s_toc_jump_percent;
@@ -517,6 +530,7 @@ static void sort_shelf(app_ctx_t* ctx);
 static void prepare_covers(app_ctx_t* ctx);
 static app_redraw_t toggle_reader_fullscreen(app_ctx_t* ctx);
 static app_redraw_t toggle_reader_landscape(app_ctx_t* ctx);
+static app_redraw_t resize_text(app_ctx_t* ctx, int dir);
 bool app_book_request_open(const char* path) {
     if (!path || !path[0] || strnlen(path, sizeof(s_requested_open)) >= sizeof(s_requested_open)) return false;
     copy_text(s_requested_open, sizeof(s_requested_open), path);
@@ -1013,6 +1027,49 @@ static app_redraw_t ai_reader_close_full(void) {
     ai_reader_close();
     s_ai_def_full = false;
     return APP_REDRAW_FULL;
+}
+
+// M4-A：静默撤销——双指成立瞬间，把单指可能刚打开的浮层收回去。
+// 只撤「词卡」与「详解会话」这两类单指点词的结果；工具栏、字体选择等用户主动
+// 打开的面板不动。不触发查词、不落生词本——撤销本身不写任何记录。
+// M4-A: silent retract - the moment two fingers are established, take back what
+// the single finger may just have opened. Only the lookup card and the detail
+// session qualify (both are results of one tap); panels the user opened on
+// purpose (toolbar, font picker) stay. No lookup runs and no vocab entry is
+// written - a retract records nothing.
+static app_redraw_t dual_retract(app_ctx_t* ctx) {
+    (void)ctx;
+    if (ai_reader_active()) return ai_reader_close_full();
+    if (s_reader_panel == READER_PANEL_DICT) {
+        dict_popup_reset();
+        s_reader_panel = READER_PANEL_NONE;
+        return APP_REDRAW_PAGE;
+    }
+    return APP_REDRAW_NONE;
+}
+
+// M4-A：双指意图出口。三个动作全部复用既有实现，不新造第二条路径：
+// 方向切换走 toggle_reader_landscape（render 按设置项同步面板方向），字号走
+// resize_text（一档 = BOOK_PX_STEP，越界时它自己返回 NONE，等于天然钳位），
+// 撤销走上面的 dual_retract。
+// M4-A: two-finger intent outlet. All three actions ride existing paths instead
+// of inventing a second one: orientation through toggle_reader_landscape (render
+// syncs the panel from the setting), font through resize_text (one step =
+// BOOK_PX_STEP; out-of-range makes it return NONE, which is the clamp), retract
+// through dual_retract above.
+static app_redraw_t dual_gesture_event(app_ctx_t* ctx, const ui_dual_event_t* ev) {
+    if (ev == NULL) return APP_REDRAW_NONE;
+    switch (ev->type) {
+        case UI_DUAL_EVT_RETRACT:
+            return dual_retract(ctx);
+        case UI_DUAL_EVT_ORIENT:
+            return s_view == READING ? toggle_reader_landscape(ctx) : APP_REDRAW_NONE;
+        case UI_DUAL_EVT_FONT_STEP:
+            return (s_view == READING && ev->steps != 0) ? resize_text(ctx, ev->steps)
+                                                         : APP_REDRAW_NONE;
+        default:
+            return APP_REDRAW_NONE;
+    }
 }
 static uint8_t* load_cover_gray(const char* source, const char* title, const char* author,
                                 bool decode, bool* pending) {
@@ -5700,6 +5757,96 @@ static bool reader_turn_chrome(app_ctx_t *ctx) {
 // 词典只有英文词头；中文、标点、空格必然查不到，单独提示比「未收录」准确。
 // The dictionary holds English heads only; Chinese, punctuation and spaces can never hit,
 // so say so instead of claiming the word is missing.
+// ==== M3 情景释义：句界判定 + 上下文窗口（只读原文，不改排版）====
+// 句末标点：ASCII .!?; 与换行 + 中文 。！？；…（各 3 字节）。V1 不处理缩写点号。
+// Sentence terminators: ASCII .!?; and newline, plus the CJK marks (3 bytes each).
+// V1 does not special-case abbreviations.
+static size_t scene_term_at(const char* text, size_t pos, size_t len) {
+    if (!text || pos >= len) return 0;
+    const unsigned char c = (unsigned char)text[pos];
+    if (c == '.' || c == '!' || c == '?' || c == ';' || c == '\n') return 1;
+    if (pos + 3u <= len) {
+        const char* p = text + pos;
+        if (!memcmp(p, "。", 3) || !memcmp(p, "！", 3) || !memcmp(p, "？", 3) ||
+            !memcmp(p, "；", 3) || !memcmp(p, "…", 3)) return 3;
+    }
+    return 0;
+}
+
+static size_t scene_prev_cp(const char* text, size_t pos, size_t floor) {
+    if (pos == 0) return 0;
+    size_t p = pos - 1;
+    while (p > floor && ((unsigned char)text[p] & 0xC0u) == 0x80u) --p;
+    return p;
+}
+
+static size_t scene_next_cp(const char* text, size_t pos, size_t len) {
+    if (pos >= len) return len;
+    const unsigned char c = (unsigned char)text[pos];
+    size_t step = 1;
+    if ((c & 0xE0u) == 0xC0u) step = 2;
+    else if ((c & 0xF0u) == 0xE0u) step = 3;
+    else if ((c & 0xF8u) == 0xF0u) step = 4;
+    if (pos + step > len) step = 1;
+    return pos + step;
+}
+
+// 把 [ws,we) 扩成「本页±1 + 句界」的纯文本上下文，居中裁剪到 cap-1，输出词偏移。
+// 失败（跨页超界 / 无字符）返回 false —— 调用方降级普通 AI 释义并记 ctx_fail。
+// Expand [ws,we) into the "page +/-1 + sentence boundary" plain text, centre-clip
+// to cap-1 and report the word offset. False (page overflow / no text) makes the
+// caller fall back to the plain AI definition and log ctx_fail.
+static bool scene_build_context(size_t page, size_t ws, size_t we,
+                                char* out, size_t cap, uint16_t* word_off, uint8_t* flags) {
+    if (!out || cap < 2 || !s_text || s_text_len == 0) return false;
+    if (ws >= we || we > s_text_len) return false;
+    const size_t pages = book_layout_page_count();
+    if (page >= pages) return false;
+    size_t lo = book_layout_page_start_offset(page > 0 ? page - 1 : 0);
+    size_t hi = (page + 2 < pages) ? book_layout_page_start_offset(page + 2) : s_text_len;
+    if (lo > ws || hi < we || hi <= lo) return false;
+
+    size_t slo = lo, shi = hi;
+    for (size_t p = ws; p > lo;) {
+        const size_t prev = scene_prev_cp(s_text, p, lo);
+        const size_t n = scene_term_at(s_text, prev, hi);
+        if (n && prev + n <= ws) { slo = prev + n; break; }
+        if (prev >= p) break;
+        p = prev;
+    }
+    for (size_t q = we; q < hi;) {
+        const size_t n = scene_term_at(s_text, q, hi);
+        if (n) { shi = q + n; break; }
+        const size_t next = scene_next_cp(s_text, q, hi);
+        if (next <= q) break;
+        q = next;
+    }
+    // 任一侧不是句界（落在页界/窗口边）→ 句界回退，真机据此判断上下文完整性。
+    // Either side not closed by punctuation (page/window edge) marks the fallback.
+    if (slo == lo || shi == hi) *flags |= PUSH_SCENE_FLAG_SENTENCE_FALLBACK;
+
+    const size_t limit = cap - 1;
+    if (shi - slo > limit) {
+        *flags |= PUSH_SCENE_FLAG_CTX_TRUNCATED;
+        const size_t wlen = we - ws;
+        const size_t half = (limit > wlen) ? (limit - wlen) / 2 : 0;
+        slo = (ws > half) ? ws - half : 0;
+        shi = we + half;
+        if (shi > s_text_len) shi = s_text_len;
+        if (shi - slo > limit) shi = slo + limit;
+        // 两端退到 UTF-8 字符边界，绝不切半个汉字。
+        while (slo < ws && slo < s_text_len && ((unsigned char)s_text[slo] & 0xC0u) == 0x80u) ++slo;
+        while (shi > we && shi < s_text_len && ((unsigned char)s_text[shi] & 0xC0u) == 0x80u) --shi;
+        if (slo > ws || shi < we || shi <= slo) return false;
+    }
+    const size_t n = shi - slo;
+    if (n == 0 || n > limit) return false;
+    memcpy(out, s_text + slo, n);
+    out[n] = 0;
+    *word_off = (uint16_t)(ws - slo);
+    return true;
+}
+
 static bool word_is_english(const char* w) {
     bool alpha = false;
     for (const unsigned char* p = (const unsigned char*)w; *p; ++p) {
@@ -5715,6 +5862,7 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     char word[DICT_WORD_MAX] = {0};
     bool hit = false, english = false;
     size_t hit_start = 0, hit_end = 0;
+    s_scene_valid = false; // 每次点词重置：旧快照绝不能喂给新卡 / reset per tap
     lock_draw();
     if (s_text && s_view == READING) {
         size_t start = 0, end = 0;
@@ -5754,6 +5902,14 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
             hit_end = end;
             hit = true;
             english = word_is_english(word);
+            // M3：留住定位快照（页 + 整章字节区间），供词卡「情景解读 ›」取上下文。
+            // 点击 chip 时若 s_page/s_text 已变，scene_build_context 会拒答（ctx_fail）。
+            // M3: keep the tap snapshot (page + chapter byte range) for the scene
+            // entry. If the page/text moved by tap time, scene_build_context refuses.
+            s_scene_page = page;
+            s_scene_start = start;
+            s_scene_end = end;
+            s_scene_valid = true;
         }
     }
     unlock_draw();
@@ -5798,7 +5954,15 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     // gen26.4: the dict-hit card shows the "AI" entry chip per the AI switch - a tap
     // forces an AI query (bypassing the found gate, reusing the querying state
     // machine). Miss/pending cards never show it (the querying state has its own line).
-    if (found) dict_popup_set_ai_enabled(push_sink_ai_enabled());
+    if (found) {
+        dict_popup_set_ai_enabled(push_sink_ai_enabled());
+        // M3：情景入口 = AI 开 + 情景开 + 本次点词确有上下文快照。三者缺一不显示，
+        // 避免点了才报 ctx_fail。
+        // M3: the scene entry needs AI on, scene on, and a real tap snapshot. Any
+        // one missing hides it, so the user never taps into an immediate ctx_fail.
+        dict_popup_set_scene_enabled(push_sink_ai_enabled() && push_sink_scene_enabled() &&
+                                     s_scene_valid);
+    }
     ESP_LOGI(TAG, "dict tap word=\"%s\" hit=%d english=%d hittest=%lldms card=%lldms total=%lldms",
              word, (int)hit, (int)english, (long long)((t_hit - t_start) / 1000),
              (long long)((esp_timer_get_time() - t_hit) / 1000),
@@ -6393,6 +6557,44 @@ static app_redraw_t reader_panel_action(app_ctx_t* ctx, uint16_t x, uint16_t y) 
         // complete). The three dots ARE the entry (its hit zone used to be glyph-wide:
         // unhittable on hardware, and a near-miss closed the card as MISSED). Geometry
         // and hit-testing live in dict_popup; this only opens the session.
+        // M3 情景解读入口：点词快照 → 句界窗口 → 0x1A（M3-A 只验链路，
+        // 情景视图留 M3-B）。取不到上下文就降级普通 AI 释义并记 ctx_fail，
+        // 用户无感（回退矩阵第 2 行）。
+        // M3 scene entry: tap snapshot -> sentence window -> 0x1A (M3-A verifies
+        // the link only; the view lands in M3-B). A failed window falls back to
+        // the plain AI definition and logs ctx_fail - invisible to the user.
+        if (tap == DICT_POPUP_TAP_SCENE) {
+            char wbuf[DICT_WORD_MAX];
+            copy_text(wbuf, sizeof(wbuf), dict_popup_word());
+            uint8_t flags = 0;
+            uint16_t word_off = 0;
+            bool ctx_ok = s_scene_valid && s_page == s_scene_page;
+            if (ctx_ok) {
+                ctx_ok = scene_build_context(s_scene_page, s_scene_start, s_scene_end,
+                                             s_scene_ctx, sizeof(s_scene_ctx),
+                                             &word_off, &flags);
+            }
+            const size_t ctx_len = ctx_ok ? strlen(s_scene_ctx) : 0;
+            if (ctx_len && push_sink_ai_scene_send(wbuf, s_scene_ctx, ctx_len,
+                                                   word_off, flags)) {
+                ESP_LOGI(TAG, "scene request sent: word=\"%s\" off=%u flags=0x%02x ctx=%u",
+                         wbuf, (unsigned)word_off, (unsigned)flags, (unsigned)ctx_len);
+                return APP_REDRAW_NONE; // 卡片保持；M3-B 才切情景视图
+            }
+            ESP_LOGW(TAG, "ctx_fail: word=\"%s\" page=%u tap=%u start=%u end=%u valid=%d ctx=%u",
+                     wbuf, (unsigned)s_page, (unsigned)s_scene_page,
+                     (unsigned)s_scene_start, (unsigned)s_scene_end,
+                     (int)s_scene_valid, (unsigned)ctx_len);
+            push_sink_ai_tap_word_ctx(wbuf, book_id_from_path(s_path), s_scene_start);
+            if (push_sink_ai_enabled() && dict_popup_show_pending(wbuf)) {
+                s_reader_panel = READER_PANEL_DICT;
+            } else {
+                dict_popup_reset();
+                s_reader_panel = READER_PANEL_NONE;
+                invalidate_prep();
+            }
+            return APP_REDRAW_PAGE;
+        }
         if (tap == DICT_POPUP_TAP_MORE) {
             const char* full = dict_popup_full_text();
             if (!full) { // 全文缓冲分配失败：不静默吞点击，照旧关卡片
@@ -8291,6 +8493,7 @@ const app_desc_t app_book = {
     .on_media_lost = book_on_media_lost, .on_media_ready = book_on_media_ready,
     .on_before_lock = before_lock,
     .on_gesture = gesture_event, .on_key = on_key, .on_key_long = on_key_long,
+    .on_dual_gesture = dual_gesture_event,
     .on_power_short = on_power_short,
     .on_tick = on_tick, .area_hint = area_hint,
 };

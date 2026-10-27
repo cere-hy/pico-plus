@@ -78,6 +78,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -204,6 +205,8 @@ public class MainActivity extends Activity {
     private Button btnTtsStop;
     /** 0x19 页文本重组器（只由 BLE 回调线程 touch：accept/reset 同线程，无锁）。 */
     private final TtsReassembler ttsReassembler = new TtsReassembler();
+    /** M3：0x1A 情景上下文重组器（同样只由 BLE 回调线程 touch）。 */
+    private final SceneReassembler sceneReassembler = new SceneReassembler();
     /** 朗读引擎封装（异步 init + 档位持久化 + 跟随/查词两个入口）。 */
     private final TtsSpeaker ttsSpeaker = new TtsSpeaker();
     /** 最近一页 0x19 收齐的时刻；0 = 本会话还没收到过页文本。 */
@@ -1817,10 +1820,20 @@ public class MainActivity extends Activity {
         // device emits 66B legacy by default and only upgrades after this
         // frame sets CAP_AI_CONTEXT; old firmware rejects 0x09 with ERR(2)
         // and both sides carry on (our legacy decode path still reads 66B).
+        // M4-A：补声明 CAP_AI_MULTI（0x08 释义分帧）。注意它与「双指手势」无关——
+        // 双指是纯设备侧闭环，不需要 APK 声明任何能力位；这里只是让 v1.6.x 的
+        // 声明与它的实际能力对齐（设备侧目前只记录该位、不消费它，行为零变化）。
+        // M4-A: also declare CAP_AI_MULTI (0x08 segmented definitions). Note it has
+        // nothing to do with two-finger gestures - those are device-side only and
+        // need no APK capability. This merely aligns v1.6.x's declaration with what
+        // it can actually do (the firmware records the bit but does not act on it,
+        // so behavior is unchanged).
         final byte[] capsEnable = PushProto.encodeAiCapsEnable(
-                PushProto.CAP_AI_QUERY | PushProto.CAP_AI_CONTEXT);
+                PushProto.CAP_AI_QUERY | PushProto.CAP_AI_CONTEXT | PushProto.CAP_AI_MULTI
+                        | PushProto.CAP_AI_SCENE);
         uiLog("声明 APK 能力（0x09，bits=0x"
-                + Long.toHexString(PushProto.CAP_AI_QUERY | PushProto.CAP_AI_CONTEXT) + "）……");
+                + Long.toHexString(PushProto.CAP_AI_QUERY | PushProto.CAP_AI_CONTEXT
+                        | PushProto.CAP_AI_MULTI | PushProto.CAP_AI_SCENE) + "）……");
         if (!writeChar(cCtrl, capsEnable)) {
             uiLog("能力声明未送达，按旧帧（66B）工作");
         }
@@ -1884,6 +1897,20 @@ public class MainActivity extends Activity {
         }
         if (op == PushProto.ST_TTS_TEXT) {
             dispatchTtsText(frame);
+        }
+        // M3：0x1A 情景请求。M3-A 只验链路——重组完整后打一条日志（上下文字节数、
+        // 词偏移、截断/回退标志），情景提示词与视图在 M3-B 接。
+        // M3: 0x1A scene request. M3-A verifies the link only - a completed request
+        // logs its context bytes, word offset and flags; the prompt and view land
+        // in M3-B.
+        if (op == PushProto.ST_AI_SCENE) {
+            SceneReassembler.Scene scene = sceneReassembler.accept(frame);
+            if (scene != null) {
+                int bytes = scene.context.getBytes(StandardCharsets.UTF_8).length;
+                uiLog("收到情景上下文：" + scene.word + "（" + bytes + " 字节，偏移 "
+                        + scene.wordOffset + (scene.truncated() ? "，已截断" : "")
+                        + (scene.sentenceFallback() ? "，句界回退" : "") + "）");
+            }
         }
     }
 

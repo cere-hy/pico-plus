@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# 中文：双指识别器（v2：抬手定轴）的变异验证：逐个植入变异，确认宿主测试/静态门禁
+# 擒得住（exit 1 = 擒住）。任何存活变异都说明断言有洞。
+# M12 的靶子在 app_loop.c，用 wiring 的 P10 静态门禁来擒。
+# English: Mutation check for the two-finger recognizer (v2: verdict on lift).
+# M12 targets app_loop.c and is caught by the wiring P10 static gate.
+#
+# 靶点漂移保护：每次替换都 assert 目标串存在；找不到直接判失败（TARGET MISSING），
+# 绝不静默跳过——否则重构后会出现「变异根本没植入、测试照过 → 假 SURVIVED」。
+# 这一条是 v2 重构时踩出来的（M1/M2/M8/M9/M10 的旧靶点在重构后全部消失）。
+# Target-drift guard: every replacement asserts its anchor exists; a miss fails the
+# sweep instead of silently skipping (which would fake a survivor after a refactor).
+# Learned the hard way in v2: five old anchors vanished in the rewrite.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+TARGET=main/ui/ui_dualgesture.c
+LOOP_TARGET=main/app/app_loop.c
+BACKUP=$(mktemp)
+LOOP_BACKUP=$(mktemp)
+cp "$TARGET" "$BACKUP"
+cp "$LOOP_TARGET" "$LOOP_BACKUP"
+trap 'cp "$BACKUP" "$TARGET"; cp "$LOOP_BACKUP" "$LOOP_TARGET"; rm -f "$BACKUP" "$LOOP_BACKUP"' EXIT
+
+FAILED=0
+
+build_run() {
+    cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+       -Itools/ui_dualgesture_stubs -Imain/ui \
+       -o build/book-tests/ui_dualgesture_mut \
+       tools/ui_dualgesture_host_test.c "$TARGET" 2>/dev/null || return 1
+    ./build/book-tests/ui_dualgesture_mut >/dev/null 2>&1
+}
+
+# 植入：找不到靶点 = 失败（不静默跳过）。
+# Plant: a missing anchor is a failure (never skip silently).
+mutate() {
+    local name="$1" file="$2" old="$3" new="$4"
+    if ! OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF'
+import os, pathlib
+p = pathlib.Path(os.environ['FILE'])
+s = p.read_text()
+old, new = os.environ['OLD'], os.environ['NEW']
+if old not in s:
+    raise SystemExit(3)
+p.write_text(s.replace(old, new, 1))
+EOF
+    then
+        echo "TARGET MISSING: $name"
+        FAILED=1
+        return
+    fi
+}
+
+run_mutation() {
+    local name="$1"
+    if build_run; then
+        echo "MUTATION SURVIVED: $name"
+        FAILED=1
+    else
+        echo "caught: $name"
+    fi
+    cp "$BACKUP" "$TARGET"
+}
+
+restore_loop() { cp "$LOOP_BACKUP" "$LOOP_TARGET"; }
+
+# ---- M1：横滑被静默改写（横滑必须仍是切屏）----
+mutate "M1" "$TARGET" \
+  'out->type = UI_DUAL_EVT_ORIENT;' \
+  'out->type = UI_DUAL_EVT_FONT_STEP; out->steps = 1; /* MUTATION M1 */'
+run_mutation "M1 horizontal swipe silently re-mapped (must stay ORIENT)"
+
+# ---- M2：竖滑对偶反转（下滑减档）----
+mutate "M2" "$TARGET" \
+  'dual->peak_steps = clamp_steps(dy / UI_G_SWIPE_STEP_PX);' \
+  'dual->peak_steps = clamp_steps(-dy / UI_G_SWIPE_STEP_PX); /* MUTATION M2 */'
+run_mutation "M2 vertical pair inverted (down must grow, not shrink)"
+
+# ---- M3：钳位失效 ----
+mutate "M3" "$TARGET" \
+  'if (n > UI_G_DUAL_SWIPE_MAX_DZ) return UI_G_DUAL_SWIPE_MAX_DZ;' \
+  'if (n > UI_G_DUAL_SWIPE_MAX_DZ * 100) return UI_G_DUAL_SWIPE_MAX_DZ; /* MUTATION M3 */'
+run_mutation "M3 step clamp disabled"
+
+# ---- M4：静默撤销缺失 ----
+mutate "M4" "$TARGET" \
+  'out->type = UI_DUAL_EVT_RETRACT;' \
+  'out->type = UI_DUAL_EVT_NONE; /* MUTATION M4 */'
+run_mutation "M4 silent retract missing"
+
+# ---- M5：单指恢复抑制缺失 ----
+mutate "M5" "$TARGET" \
+  'dual->suppress = true;' \
+  'dual->suppress = false; /* MUTATION M5 */'
+run_mutation "M5 single-finger swallow missing"
+
+# ---- M6：刷新期丢弃缺失 ----
+mutate "M6" "$TARGET" \
+  'now - dual->last_ms > (int64_t)UI_G_COOLDOWN_MS) {' \
+  'now - dual->last_ms > (int64_t)UI_G_COOLDOWN_MS * 1000) { /* MUTATION M6 */'
+run_mutation "M6 refresh-gap discard missing"
+
+# ---- M7：融合窗消歧失效（窗内抬手也进 TRACK）----
+mutate "M7" "$TARGET" \
+  '                dual->state = UI_DUAL_ABORT;
+                dual->last_ms = now;
+                return false;
+            }
+            if (now - dual->t0_ms >=' \
+  '                dual->state = UI_DUAL_TRACK; /* MUTATION M7 */
+                dual->last_ms = now;
+            }
+            if (now - dual->t0_ms >='
+run_mutation "M7 fusion-window disambiguation gone"
+
+# ---- M8：迟滞退回 ≈1.0（本次真机串扰的事故形态）----
+mutate "M8" "$TARGET" \
+  '} else if ((long)ay * UI_G_DUAL_AXIS_RATIO_DEN >=
+                           (long)ax * UI_G_DUAL_AXIS_RATIO_NUM) {' \
+  '} else if ((long)ay * 100 >= (long)ax * 101) { /* MUTATION M8 */'
+run_mutation "M8 axis hysteresis back to ~1.0 (the cross-talk accident)"
+
+# ---- M9：总位移死区被放大到 48（应 40，方向与本次修正相反）----
+mutate "M9" "$TARGET" \
+  'if (dist2 < (long)UI_G_DUAL_SWIPE_TRIGGER_PX * UI_G_DUAL_SWIPE_TRIGGER_PX) {' \
+  'if (dist2 < (long)48 * 48) { /* MUTATION M9 */'
+run_mutation "M9 total-travel dead zone widened to 48 (should be 40)"
+
+# ---- M10：互斥失效（横轴也累积字号档位）----
+mutate "M10" "$TARGET" \
+  '                    dual->axis = 1;
+                    dual->state = UI_DUAL_FIRE;' \
+  '                    dual->axis = 1;
+                    dual->peak_steps = clamp_steps(dy / UI_G_SWIPE_STEP_PX); /* MUTATION M10 */
+                    dual->state = UI_DUAL_FIRE;'
+run_mutation "M10 axis exclusion lost (horizontal also steps the font)"
+
+# ---- M11：中途定轴回归（v2 之前的形态 = 本次串扰根因）----
+mutate "M11" "$TARGET" \
+  '            // While sliding: heartbeat only - no verdict, no event.
+            dual->last_ms = now;
+            return false;' \
+  '            { /* MUTATION M11: verdict while sliding */
+                const int mdx = dual->x_last - dual->x0;
+                const int mdy = dual->y_last - dual->y0;
+                const long m2 = (long)mdx * mdx + (long)mdy * mdy;
+                if (m2 >= (long)UI_G_DUAL_SWIPE_TRIGGER_PX * UI_G_DUAL_SWIPE_TRIGGER_PX) {
+                    const int a1 = abs_i(mdx), a2 = abs_i(mdy);
+                    if ((long)a1 * UI_G_DUAL_AXIS_RATIO_DEN >= (long)a2 * UI_G_DUAL_AXIS_RATIO_NUM) {
+                        dual->axis = 1; dual->state = UI_DUAL_FIRE;
+                        out->type = UI_DUAL_EVT_ORIENT; out->dx = mdx; out->dy = mdy;
+                        out->judged = true; dual->fire_ms = now; dual->last_ms = now;
+                        return true;
+                    }
+                }
+            }
+            dual->last_ms = now;
+            return false;'
+run_mutation "M11 mid-gesture axis lock (the v2 root cause)"
+
+# ---- M12：吞事件守卫缺失（app_loop 静态门禁 P10 的靶子）----
+mutate "M12" "$LOOP_TARGET" \
+  ' && touch.count == 1 && !ui_dual_engaged(&dual)) {' \
+  ' ) { /* MUTATION M12 */'
+if python3 tools/ai_detail_wiring_host_test.py >/dev/null 2>&1; then
+    echo "MUTATION SURVIVED: M12 single-finger swallow guard missing"
+    FAILED=1
+else
+    echo "caught: M12 single-finger swallow guard missing"
+fi
+restore_loop
+
+# ---- M13：C-guard 横侧退化成 C-full（1.0–1.15 也开火 → 45° 误开横屏）----
+mutate "M13" "$TARGET" \
+  '} else if ((long)ax * UI_G_DUAL_FALLBACK_RATIO_DEN >=
+                           (long)ay * UI_G_DUAL_FALLBACK_RATIO_NUM) {' \
+  '} else if ((long)ax * 1 >= (long)ay * 1) { /* MUTATION M13 */'
+run_mutation "M13 C-guard horizontal degraded to C-full (45-degree misfires)"
+
+# ---- M14：C-guard 纵侧退化成 C-full（对称另一侧，必须独立钉，不能只钉一边）----
+mutate "M14" "$TARGET" \
+  '} else if ((long)ay * UI_G_DUAL_FALLBACK_RATIO_DEN >=
+                           (long)ax * UI_G_DUAL_FALLBACK_RATIO_NUM) {' \
+  '} else if ((long)ay * 1 >= (long)ax * 1) { /* MUTATION M14 */'
+run_mutation "M14 C-guard vertical degraded to C-full (mirror side)"
+
+echo "dualgesture mutations: $([[ $FAILED -eq 0 ]] && echo 'all killed' || echo 'SURVIVORS PRESENT')"
+exit $FAILED

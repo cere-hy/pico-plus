@@ -91,6 +91,17 @@ public final class PushProto {
     // segmented 0x08; an old APK without these keeps the byte-identical M1 path.
     public static final int CAP_AI_CONTEXT = 1 << 1;
     public static final int CAP_AI_MULTI = 1 << 2;
+    /** M3：APK 支持情景释义（0x1A 上下文 + 情景提示词）。未置位设备不发 0x1A。 */
+    public static final int CAP_AI_SCENE = 1 << 3;
+    // M3 情景请求帧：op1 + seq2 + total2 + len2 + 234B 槽，定长 241（与 0x19 同构）。
+    public static final int ST_AI_SCENE = 0x1A;
+    public static final int SCENE_FRAME_LEN = 241;
+    public static final int SCENE_SLOT = 234;
+    public static final int SCENE_CTX_MAX = 1024;
+    public static final int SCENE_WORD_MAX = 64;
+    public static final int SCENE_MAX_FRAMES = 5;
+    public static final int SCENE_FLAG_CTX_TRUNCATED = 1 << 0;
+    public static final int SCENE_FLAG_SENTENCE_FALLBACK = 1 << 1;
     // gen26.5（M2）帧长：带上下文的查询与分帧。gen26.5 (M2) frame sizes.
     public static final int AI_CTX_QUERY_MAX = 4 + 1 + AI_WORD_MAX + 4 + 4;  // 0x06 带上下文 = 77
     public static final int AI_STATUS_CTX_QUERY_LEN = 1 + 1 + AI_WORD_MAX + 4 + 4; // 0x17 带上下文体 = 74

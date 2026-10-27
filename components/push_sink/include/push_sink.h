@@ -291,6 +291,26 @@ bool push_sink_link_up(void);
 /// etc.); the splitter only guarantees UTF-8 boundaries (push_tts.c).
 bool push_sink_tts_send_page(const char *text, size_t len);
 
+/* ---- M3 情景释义（STATUS 0x1A 上下文分帧）---- */
+/* M3 scene lookup (STATUS 0x1A context segments). */
+
+/// 情景解读开关（NVS 持久化，缺省开）。关掉后不再上报 CAP_AI_SCENE、不发 0x1A；
+/// 现有 0x17 词典释义链路零变化。/ Scene-lookup switch (NVS-persisted, on by
+/// default). Off drops CAP_AI_SCENE and 0x1A; the existing 0x17 path is untouched.
+void push_sink_set_scene_enabled(bool on);
+bool push_sink_scene_enabled(void);
+
+/// 发送一次情景请求：word（≤63B）+ ctx（≤1024B，词在 ctx 内的字节偏移 word_off）
+/// + flags（PUSH_SCENE_FLAG_*）。发送前置条件全不满足时返回 false 且一帧不发：
+/// AI 关 / 情景关 / APK 未声明 CAP_AI_SCENE / 链路未订阅 / 参数非法。
+/// 任一帧未交付即整体失败（与 0x19 同口径：不投缺帧请求，对端在 seq==0 重置）。
+/// Send one scene request. Returns false and airs nothing unless every
+/// precondition holds: AI on, scene on, APK declared CAP_AI_SCENE, link
+/// subscribed, arguments valid. Any undelivered frame fails the whole request
+/// (same stance as 0x19: never air a gapped request; the peer resets at seq==0).
+bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
+                             uint16_t word_off, uint8_t flags);
+
 #ifdef __cplusplus
 }
 #endif

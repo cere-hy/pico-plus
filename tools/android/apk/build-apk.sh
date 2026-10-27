@@ -30,6 +30,7 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/AiKeepAlive.java" \
     "$HERE/src/dev/readpico/push/ListenKeepAliveService.java" \
     "$HERE/src/dev/readpico/push/TtsReassembler.java" \
+    "$HERE/src/dev/readpico/push/SceneReassembler.java" \
     "$HERE/src/dev/readpico/push/TtsKeepAliveService.java" \
     "$HERE/src/dev/readpico/push/TtsSpeaker.java" \
     "$HERE/src/dev/readpico/push/MainActivity.java"

@@ -222,6 +222,7 @@ enum {
     PUSH_ST_AI_QUERY = 0x17, ///< gen26：设备→手机，用户点词请算释义 / device to phone: define this word
     PUSH_ST_CAPS = 0x18,     ///< gen26：设备→手机，能力位图上报（连接后）/ device to phone: capability bitmap
     PUSH_ST_TTS_TEXT = 0x19, ///< gen26.5：设备→手机，当前页纯文本（TTS 听书，跟随模式）/ device to phone: page text for read-aloud
+    PUSH_ST_AI_SCENE = 0x1A, ///< M3：设备→手机，情景释义请求（词 + 上下文 + 词偏移，分片）/ device to phone: scene request (word + context + offset, segmented)
 };
 
 /// 正文类型。/ Body types.
@@ -428,6 +429,65 @@ size_t push_st_tts_text_encode(const push_tts_text_t *t, uint8_t *out, size_t ca
 /// Decode STATUS 0x19 (fixed 241B; validates seq < total, total >= 1, len < slot).
 bool push_st_tts_text_decode(const uint8_t *in, size_t len, push_tts_text_t *t);
 
+/* ---- 情景释义上下文分帧（M3，STATUS 0x1A）---- */
+/* Scene-lookup context segments (M3, STATUS 0x1A). */
+
+/// 上下文纯文本上限（UTF-8 字节，本页 ±1 页、词居中）。/ Context cap in UTF-8 bytes.
+#define PUSH_SCENE_CTX_MAX 1024u
+/// 被点词上限（与 PUSH_AI_WORD_MAX 同源）。/ Tapped word cap (same as PUSH_AI_WORD_MAX).
+#define PUSH_SCENE_WORD_MAX 64u
+/// 本帧上下文槽：241 - op1 - seq2 - total2 - len2。/ Per-frame context slot.
+#define PUSH_ST_SCENE_SLOT 234u
+/// 首帧元数据：word_len(1) + word(≤64) + word_off(2) + flags(1)。/ First-frame metadata.
+#define PUSH_ST_SCENE_META_MAX (1u + PUSH_SCENE_WORD_MAX + 2u + 1u) ///< = 68
+/// STATUS 0x1A 定长帧：= 241，落在 notify 244 帽内（与 0x19 同构）。/ Fixed 0x1A frame.
+#define PUSH_ST_SCENE_FRAME_MAX (1u + 2u + 2u + 2u + PUSH_ST_SCENE_SLOT) ///< = 241
+/// 帧数上界：首帧最坏 166B + 4×234B = 1102 ≥ 1024。/ Frame upper bound.
+#define PUSH_SCENE_MAX_FRAMES 5u
+
+/// flags 位。/ Flag bits.
+#define PUSH_SCENE_FLAG_CTX_TRUNCATED  (1u << 0) ///< 上下文因 1024B 上限被截断 / context truncated at the cap
+#define PUSH_SCENE_FLAG_SENTENCE_FALLBACK (1u << 1) ///< 句界未找到、退回页界 / sentence boundary fell back to the page edge
+
+/// 0x1A 单帧载荷（解码结果）。首帧（seq==0）带 word/word_off/flags；后续帧三者为零。
+/// Decoded 0x1A frame. The first frame (seq==0) carries word/word_off/flags;
+/// later frames leave those three zeroed.
+typedef struct {
+    uint16_t seq;                    ///< 本帧序号，从 0 起 / this frame's index, 0-based
+    uint16_t total;                  ///< 总帧数 / total frames
+    uint16_t len;                    ///< 本帧 ctx 有效字节 / valid context bytes
+    uint8_t word_len;                ///< 首帧词长，后续帧为 0 / word length (first frame only)
+    char word[PUSH_SCENE_WORD_MAX];  ///< 首帧词（无 NUL 语义，按 word_len 取）/ word (first frame)
+    uint16_t word_off;               ///< 词在完整 ctx 内的字节偏移 / word offset inside the full context
+    uint8_t flags;                   ///< PUSH_SCENE_FLAG_* / flag bits
+    char ctx[PUSH_ST_SCENE_SLOT];    ///< 本帧上下文片段 / this frame's context slice
+} push_scene_frame_t;
+
+_Static_assert(PUSH_ST_SCENE_FRAME_MAX == 241u, "0x1A frame must stay 241B");
+_Static_assert(PUSH_ST_SCENE_META_MAX <= PUSH_ST_SCENE_SLOT, "first-frame meta must fit the slot");
+_Static_assert(PUSH_SCENE_CTX_MAX <= PUSH_ST_SCENE_SLOT * PUSH_SCENE_MAX_FRAMES - PUSH_ST_SCENE_META_MAX,
+               "5 frames must carry the full 1024B context");
+
+/// 编 STATUS 0x1A（241B 零填充定长）。slice 为本帧 ctx 片段，slice_len ≤ 234-meta（首帧）。
+/// Encode a STATUS 0x1A (fixed 241B, zero-padded).
+size_t push_st_scene_encode(const char *word, uint16_t word_off, uint8_t flags,
+                            uint16_t seq, uint16_t total,
+                            const char *slice, size_t slice_len,
+                            uint8_t *out, size_t cap);
+/// 解 STATUS 0x1A（241B 定长；校验 seq < total、total ≤ PUSH_SCENE_MAX_FRAMES、len ≤ 槽）。
+/// Decode a STATUS 0x1A (fixed 241B; validates seq/total/len).
+bool push_st_scene_decode(const uint8_t *in, size_t len, push_scene_frame_t *f);
+
+/// 分片计划：给定词与完整 context，返回需要的帧数（1..PUSH_SCENE_MAX_FRAMES）。
+/// 首帧预算 = 234 - (4 + word_len)，后续帧预算 = 234；按 UTF-8 字符边界切分。
+/// Frame plan: frames needed for word+context; the first frame's budget is
+/// 234-(4+word_len), later frames get 234. Slices land on UTF-8 boundaries.
+uint16_t push_scene_frame_count(const char *word, const char *ctx, size_t ctx_len);
+/// 取第 i 帧的 ctx 切片；i 越界或参数非法返回 false。
+/// Fetch frame i's context slice; false when i is out of range.
+bool push_scene_frame_at(const char *word, const char *ctx, size_t ctx_len, uint16_t i,
+                         const char **slice, size_t *slice_len);
+
 /* ---- 能力位图（gen26 能力协商）---- */
 /* Capability bitmap (gen26 capability negotiation). */
 
@@ -438,6 +498,7 @@ typedef struct {
 #define PUSH_CAP_AI_QUERY  (1u << 0) ///< 设备支持 AI 查词（0x06/0x07 + 0x17）/ device supports AI lookup
 #define PUSH_CAP_AI_CONTEXT (1u << 1) ///< gen26.5：0x17/0x06 带书标识+位置上下文 / gen26.5: contextual 0x17/0x06
 #define PUSH_CAP_AI_MULTI   (1u << 2) ///< gen26.5：0x08 释义分帧 / gen26.5: segmented definitions (0x08)
+#define PUSH_CAP_AI_SCENE   (1u << 3) ///< M3：APK 支持情景释义（0x1A 上下文 + 情景提示词）；未置位设备不发 0x1A / M3: APK understands scene lookup (0x1A); device stays silent without it
 
 /// 编能力位图 STATUS 帧（op 0x18 + 4 字节小端位掩码）。/ Encode a capability bitmap STATUS frame.
 size_t push_caps_encode(const push_caps_t *caps, uint8_t *out, size_t cap);

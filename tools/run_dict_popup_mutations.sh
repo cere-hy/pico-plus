@@ -180,17 +180,18 @@ p.write_text(s)
 EOF
 run_mutation "M8 wrap width drops the right pad"
 
-# M9：暂存行帽回退到 14（旧值）——10~14 行的释义被画成 9 行 + 省略号却不置截断位，
-# 不开详解、尾部静默丢失。宿主「136 字必须 truncated」断言应擒住。
-# M9: the staging cap back to 14 (the old value) - a 10-14 line definition paints
-# 9 lines plus an ellipsis without setting the flag, so no detail view and a
-# silently lost tail. The host's "136 chars must be truncated" assertion catches it.
+# M9：暂存帽与显示行数脱钩（+6）——第 9 行起「暂存了却画不出、也不置截断位」，
+# 尾部静默丢失。宿主「121 字必须 truncated」断言应擒住（M3-A 操作栏让行后帽=8）。
+# M9: decouple the staging cap from the visible count (+6) - lines beyond the bar
+# shrink get staged but neither drawn nor flagged. The host's "121 chars must be
+# truncated" assertion catches it (cap = 8 after the M3-A footer).
 python3 - <<'EOF'
 import pathlib
 p = pathlib.Path('main/apps/dict_popup.c')
 s = p.read_text()
-assert '#define DICT_POPUP_LINES 9' in s, 'M9 target not found'
-s = s.replace('#define DICT_POPUP_LINES 9', '#define DICT_POPUP_LINES 14 /* MUTATION M9 */')
+old = 'if (s_line_count >= visible_lines()) {'
+assert old in s, 'M9 target not found'
+s = s.replace(old, 'if (s_line_count >= visible_lines() + 6) { /* MUTATION M9 */', 1)
 p.write_text(s)
 EOF
 run_mutation "M9 staging cap back to 14"
@@ -203,9 +204,9 @@ python3 - <<'EOF'
 import pathlib
 p = pathlib.Path('main/apps/dict_popup.c')
 s = p.read_text()
-old = '#define DICT_POPUP_MORE_MIN_W 96'
+old = 'return (EpdRect){mid, bar_top, card.x + card.width - DICT_POPUP_PAD - mid, DICT_POPUP_BAR_H};'
 assert old in s, 'M10 target not found'
-p.write_text(s.replace(old, '#define DICT_POPUP_MORE_MIN_W 24 /* MUTATION M10 */', 1))
+p.write_text(s.replace(old, 'return (EpdRect){card.x + card.width - DICT_POPUP_PAD - 21, bar_top, 21, DICT_POPUP_BAR_H}; /* MUTATION M10 */', 1))
 EOF
 run_mutation "M10 detail-entry hit zone shrinks back to the dots"
 
@@ -236,18 +237,19 @@ p.write_text(s.replace(old, '#define DICT_POPUP_MORE_LABEL_PX 20 /* MUTATION M12
 EOF
 run_mutation "M12 view-full label drops off 24px"
 
-# ---- M13：热区退回 96 见方（不含标签）——标签左半截点不到、会误关卡 ----
-# ---- M13: the hit zone shrinks back to the 96 square without the label - the
-#      label's left half is unclickable and a tap there closes the card.
+# ---- M13：热区退回标签级小方块（M3-A 操作栏重构后的等价回归）——半条热区
+#      缩成 24 见方，手指点不中、误关卡 ----
+# ---- M13: the hit zone shrinks back to a label-sized square (the M3-A bar
+#      equivalent of the old regression) - unclickable, taps close the card.
 restore
 python3 - <<'EOF'
 import pathlib
 p = pathlib.Path('main/apps/dict_popup.c')
 s = p.read_text()
-old = 'int left = right - dots_w - DICT_POPUP_MORE_LABEL_GAP - label_w;'
+old = 'return (EpdRect){mid, bar_top, card.x + card.width - DICT_POPUP_PAD - mid, DICT_POPUP_BAR_H};'
 assert old in s, 'M13 target not found'
-p.write_text(s.replace(old, 'int left = right - dots_w - DICT_POPUP_MORE_LABEL_GAP; /* MUTATION M13 */', 1))
+p.write_text(s.replace(old, 'return (EpdRect){mid + 60, bar_top, 24, 24}; /* MUTATION M13 */', 1))
 EOF
-run_mutation "M13 hit zone excludes the view-full label"
+run_mutation "M13 hit zone shrinks to a label-sized square"
 
 echo "---- mutation sweep done ----"

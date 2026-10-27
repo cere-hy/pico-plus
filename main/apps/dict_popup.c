@@ -89,10 +89,22 @@ _Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_DEF_MAX,
 // - on hardware that reads as "I tapped the label and the card closed"). The hit
 // zone therefore stops being a 96x96 square: it is the rectangle covering the whole
 // "…… 看全文 ›" strip (height still 96) - still one entry, one TAP_MORE.
-#define DICT_POPUP_MORE_LABEL "看全文 ›"
+#define DICT_POPUP_MORE_LABEL "查看全文 ›"
 #define DICT_POPUP_MORE_LABEL_PX 24
 #define DICT_POPUP_MORE_LABEL_GAP 10
 #define DICT_POPUP_MORE_DOTS_PX 21
+
+// M3-A 真机反馈（2026-10-26）：底部入口像「蚊子腿」——重构为**独立底部操作栏**：
+// 正文区下让出 48px，一条浅灰分隔线隔开正文；「情景解读 ›」占左半、「查看全文 ›」
+// 占右半，热区 = 整个半边（48px 高、半条宽），手指随便点都中。两个入口都在栏内
+// 才画（正文末行只留「……」截断标记）；单入口时各守自己的半边，互不挤。
+// M3-A on-device feedback: the bottom entries were finger-hostile. Rebuilt as a
+// dedicated footer action bar: the body gives up 48px, a light-grey rule separates
+// it from the text; "情景解读 ›" owns the left half, "查看全文 ›" the right, and
+// each hit zone is the WHOLE half-strip. Both labels live in the bar only (the
+// body keeps just the "……" mark); with one entry the other half stays empty.
+#define DICT_POPUP_BAR_H 48
+#define DICT_POPUP_BAR_RULE_W 2
 _Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_DEF_MAX,
                "gen26.6 length chain: the segment buffer must hold any protocol-sized definition");
 // gen26.3 ④ 查询态文案：一词一行的真实状态提示，不是占位假卡。/ gen26.3
@@ -105,6 +117,15 @@ _Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_DEF_MAX,
 #define DICT_POPUP_AI_H 52
 #define DICT_POPUP_AI_PX 26
 #define DICT_POPUP_AI_LABEL "AI"
+
+// M3「情景解读 ›」入口：卡底与「…… 看全文 ›」同一条带的左侧，纯文字、无底色
+// （与 more 同一视觉层级）。只在「情景开 + 有释义 + 非查询态」时显示与命中。
+// M3 "情景解读 ›" entry: left side of the same bottom strip as "…… 看全文 ›",
+// plain text with no fill (same visual tier as more). Shown and hittable only
+// when the scene switch is on, a definition is staged, and the card is not querying.
+#define DICT_POPUP_SCENE_LABEL "情景解读 ›"
+#define DICT_POPUP_SCENE_PX 24
+#define DICT_POPUP_SCENE_GAP 12
 
 static char s_word[DICT_POPUP_WORD_MAX];
 static char* s_lines[DICT_POPUP_LINES];
@@ -133,6 +154,7 @@ static char* s_full;
 // dict-hit card" mark (fall back to the dict definition on timeout).
 static bool s_ai_on;
 static bool s_ai_over_dict;
+static bool s_scene_on; ///< M3 情景入口可点性 / M3 scene entry tappability
 
 // 避让锚点：按点词 x 选弹出侧（tap 分界与 gutter 中心重合，单栏横屏同一谓词成立）。
 // Avoidance anchor: pick the popup side by the tap x (the tap boundary coincides with
@@ -181,12 +203,13 @@ static int body_text_width(void) {
     return dict_popup_rect().width - 2 * DICT_POPUP_PAD;
 }
 
-// 卡面可显示的正文行数（与 draw 的收行条件同一谓词）。
-// Body lines the card can show (same predicate as the draw loop's stop).
+// 卡面可显示的正文行数（与 draw 的收行条件同一谓词；底部让出操作栏 48px）。
+// Body lines the card can show (same predicate as the draw loop's stop; the
+// footer action bar takes 48px off the bottom).
 static int visible_lines(void) {
     const EpdRect card = dict_popup_rect();
     int n = 0;
-    for (int y = 26 + DICT_POPUP_WORD_PX + 18; y + DICT_POPUP_TEXT_PX <= card.height - 20; y += DICT_POPUP_LINE_H) {
+    for (int y = 26 + DICT_POPUP_WORD_PX + 18; y + DICT_POPUP_TEXT_PX <= card.height - 20 - DICT_POPUP_BAR_H; y += DICT_POPUP_LINE_H) {
         ++n;
     }
     return n;
@@ -198,8 +221,17 @@ static bool more_shown(void) {
     return s_truncated || s_line_count > visible_lines();
 }
 
-// 「……」的绘制基线 y（与 draw 同一算术）。/ The "……" baseline y (same arithmetic as draw).
+// 操作栏文字的 top y（栏内垂直居中；绘制与命中同一算术）。
+// Top y of the bar labels (vertically centred; paint and hit-test share it).
 static int more_text_y(void) {
+    const EpdRect card = dict_popup_rect();
+    const int bar_top = card.y + card.height - DICT_POPUP_BAR_H;
+    return bar_top + (DICT_POPUP_BAR_H - DICT_POPUP_MORE_LABEL_PX) / 2;
+}
+
+// 「……」截断标记在正文末行下方的基线（与正文末行同一算术，操作栏之外）。
+// Baseline of the "……" mark under the last body line (outside the action bar).
+static int dots_text_y(void) {
     const EpdRect card = dict_popup_rect();
     const int shown = s_line_count < visible_lines() ? s_line_count : visible_lines();
     return card.y + 26 + DICT_POPUP_WORD_PX + 18 + (shown - 1) * DICT_POPUP_LINE_H
@@ -208,26 +240,25 @@ static int more_text_y(void) {
 
 EpdRect dict_popup_more_rect(void) {
     if (!more_shown()) return (EpdRect){0, 0, 0, 0};
+    // M3-A：操作栏右半——整条 48px 高、从中线到右内缘，手指随便点都中。
+    // M3-A: the bar's right half - full 48px height from the midline to the
+    // right inner edge.
     const EpdRect card = dict_popup_rect();
-    const int right = card.x + card.width - DICT_POPUP_PAD;
-    const int dots_w = ui_text_fixed_width_px(DICT_POPUP_MORE_DOTS_PX, "……");
-    const int label_w = ui_text_fixed_width_px(DICT_POPUP_MORE_LABEL_PX, DICT_POPUP_MORE_LABEL);
-    // gen26.6.3：热区覆盖「…… 看全文 ›」整条——**一条入口、一个 TAP_MORE**。
-    // 起点从标签左缘算，终点到卡内边（PAD）；高度仍是 DICT_POPUP_MORE_W（96），
-    // 与旧版一致。这样点标签任何位置都命中，不会漏到 MISSED 关卡。
-    // gen26.6.3: the zone covers the whole "…… 看全文 ›" strip - ONE entry, ONE
-    // TAP_MORE. It starts at the label's left edge and ends at the card's inner edge
-    // (PAD); the height stays DICT_POPUP_MORE_W (96), unchanged. Tapping anywhere on
-    // the label now hits instead of falling through to a MISSED close.
-    int left = right - dots_w - DICT_POPUP_MORE_LABEL_GAP - label_w;
-    if (left < card.x) left = card.x;
-    const int w = (card.x + card.width) - left;
-    const int h = DICT_POPUP_MORE_W;
-    const int cy = more_text_y();
-    int y = cy - h / 2;
-    if (y < card.y) y = card.y;
-    if (y + h > card.y + card.height) y = card.y + card.height - h;
-    return (EpdRect){left, y, w, h};
+    const int bar_top = card.y + card.height - DICT_POPUP_BAR_H;
+    const int mid = card.x + card.width / 2;
+    return (EpdRect){mid, bar_top, card.x + card.width - DICT_POPUP_PAD - mid, DICT_POPUP_BAR_H};
+}
+
+EpdRect dict_popup_scene_rect(void) {
+    if (!s_scene_on || !s_word[0] || s_pending) return (EpdRect){0, 0, 0, 0};
+    // M3-A：操作栏左半——与 more 对称，整条 48px 高、从左内缘到中线。
+    // M3-A: the bar's left half, mirror of more - full 48px from the left inner
+    // edge to the midline.
+    const EpdRect card = dict_popup_rect();
+    const int bar_top = card.y + card.height - DICT_POPUP_BAR_H;
+    const int mid = card.x + card.width / 2;
+    return (EpdRect){card.x + DICT_POPUP_PAD, bar_top, mid - card.x - DICT_POPUP_PAD,
+                     DICT_POPUP_BAR_H};
 }
 
 const char* dict_popup_full_text(void) {
@@ -250,6 +281,7 @@ EpdRect dict_popup_ai_rect(void) {
 }
 
 void dict_popup_set_ai_enabled(bool on) { s_ai_on = on; }
+void dict_popup_set_scene_enabled(bool on) { s_scene_on = on; }
 
 const char* dict_popup_word(void) { return s_word; }
 
@@ -306,6 +338,12 @@ dict_popup_tap_t dict_popup_tap(uint16_t x, uint16_t y) {
     if (more_shown() && ui_rect_hit(dict_popup_more_rect(), x, y)) {
         return DICT_POPUP_TAP_MORE;
     }
+    // M3：卡底左侧「情景解读 ›」。与 more 条左右分列，几何互不重叠；不可用时
+    // 矩形为零，不吞点击。/ M3: the bottom-left scene entry. It sits beside the
+    // more strip without overlap; a zero rect when hidden swallows nothing.
+    if (ui_rect_hit(dict_popup_scene_rect(), x, y)) {
+        return DICT_POPUP_TAP_SCENE;
+    }
     if (!ui_rect_hit(dict_popup_save_rect(), x, y)) return DICT_POPUP_TAP_MISSED;
     // gen26.3 ④ 查询态卡的 chip 尚未就绪：释义没到，此刻存进去的摘要是状态行而
     // 不是释义——忽略 chip 点击、卡片保持打开，等 0x07 落地后再存。chip 之外的
@@ -338,7 +376,13 @@ static int utf8_step(const char* p) {
 }
 
 static bool store_line(const char* text, size_t len) {
-    if (s_line_count >= DICT_POPUP_LINES) {
+    // 暂存帽 = 显示行数（visible_lines）：操作栏让出 48px 后显示 8 行，暂存帽必须
+    // 同步收窄——否则第 9 行会「暂存了却画不出、也不置 truncated」，静默丢失
+    // （gen26.6「暂存帽与显示帽对齐」裁定的动态版：帽随卡片几何实算）。
+    // Staging cap = the visible line count: the footer takes 48px so 8 lines show;
+    // the cap must shrink with it, or a 9th line is staged but neither drawn nor
+    // flagged - silently lost (the gen26.6 alignment ruling, now dynamic).
+    if (s_line_count >= visible_lines()) {
         s_truncated = true;
         return false;
     }
@@ -683,33 +727,45 @@ void dict_popup_draw(uint8_t* fb) {
         const char* line = s_lines[i];
         ui_text_fixed(fb, inner_x, y, DICT_POPUP_TEXT_PX, line, EPD_DRAW_ALIGN_LEFT, false);
         y += DICT_POPUP_LINE_H;
-        if (y + DICT_POPUP_TEXT_PX > card.y + card.height - 20) {
+        if (y + DICT_POPUP_TEXT_PX > card.y + card.height - 20 - DICT_POPUP_BAR_H) {
             if (i + 1 < s_line_count || s_truncated) {
-                // gen26.6.3 A：24px 纯文字「看全文 ›」（非 chip、无底色）与「……」同条带并排，
-                // 触顶才画。上一版只扩大了热区、视觉零变化，真机用户「找不到入口」——热区
-                // 96 已实证可点，缺的是「看得出这里能点」。文案压在末行下方的空条带里
-                // （标记本来就在 +44 处，不与正文同行），不遮挡正文、不改卡片容量。
-                // gen26.6.3 A: a 24px plain-text "看全文 ›" (not a chip, no fill) sits on the
-                // same strip as the "……", drawn only when truncated. The previous round only
-                // widened the hit zone and left the pixels untouched, and on hardware the user
-                // "could not find the entry" - the 96px zone is proven tappable, what was
-                // missing is "it looks tappable". The label lives in the empty strip under the
-                // last line (the mark already sits at +44, not on the text row), so it neither
-                // covers the body nor changes the card's capacity.
+                // gen26.6.3 A：24px「……」截断标记留在正文末行下方（入口已移入
+                // 底部操作栏，标记只承担「下面还有文」的视觉语义，不再承担热区）。
+                // gen26.6.3 A: the "……" mark stays under the last body line (the
+                // entry moved into the footer bar; the mark now only says "more
+                // text below" and carries no hit zone).
                 const int right = card.x + card.width - DICT_POPUP_PAD;
                 const int base = y - DICT_POPUP_LINE_H + DICT_POPUP_TEXT_PX + 8;
-                // 字号/文案/间隙全部取自宏——与 dict_popup_more_rect 同源，绘制与
-                // 命中不可能错位。/ Font, text and gap all come from the macros -
-                // same source as dict_popup_more_rect, so paint and hit-test cannot
-                // drift apart.
-                const int dots_w = ui_text_fixed_width_px(DICT_POPUP_MORE_DOTS_PX, "……");
-                ui_text_fixed(fb, right, base, DICT_POPUP_MORE_DOTS_PX, "……",
-                              EPD_DRAW_ALIGN_RIGHT, false);
-                ui_text_fixed(fb, right - dots_w - DICT_POPUP_MORE_LABEL_GAP, base,
-                              DICT_POPUP_MORE_LABEL_PX, DICT_POPUP_MORE_LABEL,
+                (void)base;
+                ui_text_fixed(fb, right, dots_text_y(), DICT_POPUP_MORE_DOTS_PX, "……",
                               EPD_DRAW_ALIGN_RIGHT, false);
             }
             break;
+        }
+    }
+    // M3-A 底部操作栏：浅灰分隔线隔开正文；左「情景解读 ›」右「查看全文 ›」，
+    // 热区 = 各自半条（dict_popup_scene_rect / dict_popup_more_rect，绘制与命中同源）。
+    // 单入口时另一半留白，互不挤。
+    // M3-A footer bar: a light-grey rule separates the body; scene on the left,
+    // full text on the right, each hit zone its own half strip (same source as
+    // paint). With one entry the other half stays empty.
+    {
+        const int bar_top = card.y + card.height - DICT_POPUP_BAR_H;
+        // 分隔线用 0x30（与卡片描边同灰）：极浅、可作视觉分界但不抢正文。
+        // The rule shares the card outline's 0x30 grey - visible but never loud.
+        ui_draw_round_rect(fb, (EpdRect){card.x + DICT_POPUP_PAD, bar_top,
+                                         card.width - 2 * DICT_POPUP_PAD,
+                                         DICT_POPUP_BAR_RULE_W},
+                           0, 0x30);
+        if (s_scene_on && !s_pending) {
+            const EpdRect sr = dict_popup_scene_rect();
+            ui_text_fixed(fb, sr.x, more_text_y(), DICT_POPUP_SCENE_PX,
+                          DICT_POPUP_SCENE_LABEL, EPD_DRAW_ALIGN_LEFT, false);
+        }
+        if (more_shown()) {
+            ui_text_fixed(fb, card.x + card.width - DICT_POPUP_PAD, more_text_y(),
+                          DICT_POPUP_MORE_LABEL_PX, DICT_POPUP_MORE_LABEL,
+                          EPD_DRAW_ALIGN_RIGHT, false);
         }
     }
 }

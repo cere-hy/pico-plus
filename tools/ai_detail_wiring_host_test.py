@@ -432,6 +432,52 @@ def main() -> int:
         failures.append('ai_reader.c: the per-line bitmap fallback must ask '
                         'ui_text_reader_uses_ttf(line)')
 
+    # ---- P9 新增 CAP 位必须同步入口掩码（M4-A 审计追加） ---------------------
+    # 本次事故形态：新增 PUSH_CAP_AI_SCENE 时只加了常量与消费点判断，漏了入口
+    # 掩码 `caps.bits & (CONTEXT | MULTI)`，于是 APK 声明的位在入口就被清掉——
+    # 功能静默不发，且日志打印的是采纳值，把版本判据一起污染（v1.5.2 的 0x03 与
+    # v1.6.0 的 0x0b 过滤后逐字相同，据此误判过两轮）。属「常量新增漏消费方」族，
+    # 本检查把这一族钉进门禁：凡 s_apk_caps 消费的位，必须出现在入口掩码里。
+    # The M4-A bug: adding PUSH_CAP_AI_SCENE updated the constant and the consumer
+    # but not the ingress mask, so the APK's declared bit was cleared on arrival -
+    # the feature never fired, and because the log printed the adopted value the
+    # version evidence was poisoned too (v1.5.2's 0x03 and v1.6.0's 0x0b both print
+    # as 0x02; two rounds mis-read it). This pins the whole family: every bit read
+    # through s_apk_caps must appear in the ingress mask.
+    proto_h = (ROOT / 'components' / 'push_sink' / 'include' / 'push_proto.h').read_text(
+        encoding='utf-8')
+    sink_c = (ROOT / 'components' / 'push_sink' / 'src' / 'push_sink.c').read_text(
+        encoding='utf-8')
+    defined = set(re.findall(r'#define\s+(PUSH_CAP_\w+)\s+\(', proto_h))
+    mask_m = re.search(r's_apk_caps\s*=\s*caps\.bits\s*&\s*\(([^)]*)\)', sink_c)
+    if mask_m is None:
+        failures.append('push_sink.c: the ingress mask (s_apk_caps = caps.bits & (...)) is '
+                        'gone - every declared capability would be dropped silently')
+    else:
+        masked = set(re.findall(r'PUSH_CAP_\w+', mask_m.group(1)))
+        consumed = set(re.findall(r's_apk_caps\s*&\s*(PUSH_CAP_\w+)', sink_c))
+        for bit in sorted(consumed - masked):
+            failures.append(f'push_sink.c: {bit} is read through s_apk_caps but missing '
+                            'from the ingress mask - a declared bit is cleared on arrival '
+                            '(the M4-A SCENE bug: silent no-op plus a poisoned version log)')
+        for bit in sorted((masked | consumed) - defined):
+            failures.append(f'push_sink.c: {bit} is not defined in push_proto.h')
+
+    # ---- P10 双指期间不得进单指按下大分支（M4-A v2 咬合） ---------------------
+    # 那个大分支里会拿 points[0] 撞按键热区（ui_key_hit_test）、跑菜单和旧页
+    # on_touch——它们都没有 count 守卫，双指落下那一拍会透传成一次「按下」。
+    # `count==1` 挡住双指拍，`!ui_dual_engaged` 挡住「双指后剩一指」的拍。
+    # The press branch feeds points[0] into key hit-testing, the menu and legacy
+    # on_touch - none of them guard on count, so a two-finger landing leaked through
+    # as a press. count==1 blocks the two-finger tick, !engaged blocks the tick after
+    # one finger lifts (hard rule 2).
+    loop_src = LOOP.read_text(encoding='utf-8')
+    if 'touch.count == 1 && !ui_dual_engaged(&dual)' not in loop_src:
+        failures.append('app_loop.c: the single-finger press branch must be guarded by '
+                        '"touch.count == 1 && !ui_dual_engaged(&dual)" - without it a '
+                        'two-finger landing leaks points[0] into key hit-testing, the menu '
+                        'and legacy on_touch (M4-A v2 cross-talk)')
+
     if failures:
         for line in failures:
             print(f'FAIL: {line}')

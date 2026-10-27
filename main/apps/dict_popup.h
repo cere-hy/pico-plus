@@ -118,6 +118,17 @@ const char* dict_popup_full_text(void);
 /// and hit-testing on the dictionary card.
 void dict_popup_set_ai_enabled(bool on);
 
+/// M3：设置「情景解读 ›」入口是否可点（app_book 按 push_sink 的 AI+情景开关设置）。
+/// 控制卡底左侧入口的显示与命中；查询态卡不显示。
+/// M3: set whether the "情景解读 ›" entry is tappable (app_book sets it from the
+/// push_sink AI+scene switches). Controls the bottom-left entry's visibility and
+/// hit-testing; the querying card never shows it.
+void dict_popup_set_scene_enabled(bool on);
+
+/// M3：「情景解读 ›」热区（绘制与命中共用）。不可用时返回零矩形。
+/// M3: the "情景解读 ›" hit rect (shared by draw and hit-test); zero when hidden.
+EpdRect dict_popup_scene_rect(void);
+
 /// chip 点击的结果。调用方据此决定「关卡片」「留着」还是「删完要重开视图」。
 /// What a chip tap did; the caller decides whether to close the card, keep it, or
 /// re-open the vocabulary view after a removal.
@@ -132,6 +143,8 @@ typedef enum {
                               ///< gen26.4 the "AI" entry on a dict card: the caller forces an AI query
     DICT_POPUP_TAP_MORE,      ///< gen26.6.2 命中「……」详解入口：调用方据此开详解会话（全文）
                               ///< gen26.6.2 the "……" detail entry: the caller opens the detail session
+    DICT_POPUP_TAP_SCENE,     ///< M3 命中「情景解读 ›」：调用方据此组装上下文并发 0x1A
+                              ///< M3 the "情景解读 ›" entry: the caller builds the context and sends 0x1A
 } dict_popup_tap_t;
 
 /// 点击落在 chip 上时切换生词本保存状态。未命中由调用方关卡片。
