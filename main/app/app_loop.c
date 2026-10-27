@@ -1059,21 +1059,32 @@ void app_loop_run(const app_loop_config_t* config) {
                 // Tag gap0==0: two contacts cannot share a pixel, so 0 means a driver
                 // phantom/duplicate. The marker lets offline stats exclude it from the
                 // gap0 distribution and keep SEL_DIST clean.
-                // 26.9.5 归零修复：lift0=1 表示**这条判定来自抬手归零帧**（驱动仍报
-                // count>=2，但两点已 inactive、坐标已清零）。26.9.4 及以前这一拍会把
-                // 中点记成 (0,0)，派生出凭空的 dist=√(x0²+y0²) 伪位移与只看落点的
-                // 随机轴比——真机上表现为「有时候」翻屏/调字号。现在这一拍直接按抬手
-                // 判定、不再污染任何派生量；打标是为了让下一轮重采能逐笔看到「这些命
-                // 就是从这条缝里钻进来的」，以及证明它们现在全被计入而非被神隐。
-                // 26.9.5 zero-drift repair: lift0=1 marks a verdict that came through the
-                // zeroing lift frame (the driver still reports count>=2 while both
-                // contacts are inactive and the coordinates read 0). Up to 26.9.4 that
-                // tick stored (0,0) as the last midpoint and every derived quantity
-                // followed - a fake travel of sqrt(x0^2+y0^2) and an axis ratio set only
-                // by the landing point, which the user met as an "occasional" flip or
-                // font step. That tick is now the lift and pollutes nothing; the tag
-                // lets the next round see, line by line, which verdicts came through
-                // that seam - and that they are all accounted for now.
+                // 26.9.6 **现象位**打标：lift0=1 = 这次手势期间**见到过病灶帧**（芯片
+                // 仍报 active、坐标却全零）。语义是「这条命是从那条缝里钻进来的」，
+                // 与判定结论无关。26.9.4 及以前这种帧会把中点记成 (0,0)，派生出凭空的
+                // dist=√(x0²+y0²) 伪位移与只看落点的随机轴比——真机上表现为「有时候」
+                // 翻屏/调字号（round2 占 48%、round3 占 32.7%）。26.9.6 起这类帧被判为
+                // 无效触点、冻结 x_last，不再污染任何派生量。
+                // 判读口径（复验三连之一）：lift0 **出现且无害** = 现象还在、已被正确
+                // 忽略；lift0 **全无** 反而是可疑信号——先查启动版本串，确认刷的是不是
+                // 这一版。（26.9.5 曾把这标打在判定位，现象帧与判定帧不同拍，round-3
+                // 11 分钟里一次都没亮，观测手段失效把「采不到」伪装成「没发生」。）
+                // 26.9.6 symptom-side mark: lift0=1 means a sick frame (the chip still
+                // reporting active with all-zero coordinates) was SEEN during this
+                // gesture - "this verdict came in through that seam", independent of the
+                // verdict itself. Up to 26.9.4 such a frame stored (0,0) as the midpoint
+                // and every derived quantity followed: a fake travel of sqrt(x0^2+y0^2)
+                // and a ratio set only by the landing point, which the user met as an
+                // "occasional" flip or font step (48% of round 2, 32.7% of round 3).
+                // Since 26.9.6 these frames are invalid contacts, x_last freezes, and
+                // nothing derived is polluted.
+                // How to read it (one of the three acceptance items): lift0 PRESENT with
+                // no mis-fire means the symptom persists and is now correctly ignored;
+                // lift0 entirely ABSENT is instead suspicious - check the boot version
+                // string first and confirm this build was actually flashed. (26.9.5 marked
+                // it at the verdict site; the symptom frame and the verdict tick are
+                // different ticks, so round 3's 11-minute log never lit it once - a broken
+                // instrument dressed "cannot observe" up as "did not happen".)
                 ESP_LOGI(TAG, "dual: gap0=%d mid=(%d,%d) dx=%d dy=%d dist=%d axis=%d steps=%d type=%d%s%s",
                          dual.gap0, dual.x0, dual.y0, dev.dx, dev.dy, dist, dual.axis,
                          dev.steps, (int)dev.type, dual.gap0 == 0 ? " gap0zero=1" : "",

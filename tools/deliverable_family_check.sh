@@ -29,6 +29,11 @@
 #                          此前五件不覆盖该副本，故分叉两代无人红。
 #                          (release copy must be byte-identical to the build
 #                          output - it drifted two generations unnoticed)
+#   7. 固件自证版本串（26.9.6 立，审计裁定③每版必修）：main/app_main.c 必须打印
+#      `fw: <PROJECT_VER>`，且本代验收 README 的**判据第一条**必须钉住这行串。
+#      由来：round-3 复验因固件不自证而无法归因（详见脚本内第 7 项注释）。
+#      (the firmware must state its own version, and this generation's
+#      acceptance README must pin that string as its FIRST item)
 #
 # 单一真相源：版本串取 CMakeLists.txt 的 PROJECT_VER，哈希/尺码取实物文件。
 # Single source of truth: the version string comes from CMakeLists.txt's
@@ -95,8 +100,32 @@ else
   bad "apk/ReadPicoPush.apk missing or differs from build output $APK (release copy stale)"
 fi
 
+# --- 7. 固件自证版本串 + 验收 README 判据第一条（26.9.6 起，审计裁定③每版必修）---
+# 由来：PROJECT_VER 此前只活在 CMakeLists.txt，固件运行期无处可查，round-3 复验因此
+# 无法区分「新版在跑但修复无效」与「旧版还在跑」——两者在日志上行为完全一致，结论
+# 只能停在「未改善、不可归因」，白花一轮推理。此后每版必须自证，并与 APK 的 0x09
+# 装锚对齐：先证明基线，再谈行为。
+# Why: PROJECT_VER used to live only in CMakeLists.txt with nothing printing it, so the
+# round-3 re-verification could not tell "the new build runs but the repair does not work"
+# from "the old build is still running" - identical in the log, so the honest verdict was
+# "no improvement, not attributable" and a whole round went to reasoning. Every release
+# must now state itself, mirroring the APK's 0x09 anchor: prove the baseline first.
+grep -q '"fw: %s"' main/app_main.c \
+  || bad "main/app_main.c does not print the fw: version line (firmware must self-identify)"
+grep -q 'esp_app_get_description()' main/app_main.c \
+  || bad "main/app_main.c does not read the app version (esp_app_get_description)"
+SHORT=${VER##*pico}
+README=${ACCEPTANCE_README:-"../README-${SHORT}.md"}
+if [ -f "$README" ]; then
+  grep -q "fw: $VER" "$README" \
+    || bad "$README acceptance item 1 does not pin the boot string \"fw: $VER\""
+  note "  7/7 firmware self-id: fw: %s + $README pins \"fw: $VER\""
+else
+  bad "acceptance README not found: $README (set ACCEPTANCE_README to override)"
+fi
+
 if [ "$fail" -eq 0 ]; then
-  note "deliverable family check: PASS (6/6 in sync)"
+  note "deliverable family check: PASS (7/7 in sync)"
 else
   note "deliverable family check: FAIL (see above) - 出包/重锚前必须全绿 / must be all green before packaging or re-anchoring"
 fi

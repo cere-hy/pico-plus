@@ -151,29 +151,49 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
         }
     }
 
-    // 26.9.5 归零修复：**状态机的 two 与 two_point_gap 共用同一个判据**。
-    // `count` 是驱动透传的芯片字段——抬手那一拍坐标已报 0、active 已假，count 却仍是
-    // 2（cst836u.c 里 count = data[2] & 0x0F）。只看 count 会把抬手帧当成「两指还在」，
+    // 26.9.6 **现象位锁存**：每拍都独立地看一眼「芯片还在声称 active、坐标却全零」的
+    // 病灶点，与这一拍是不是判定拍无关。26.9.5 把它打在判定位，round-3 直接恒零——
+    // 现象帧常常比判定帧早一拍（污染帧 count=2 → 判定帧 count 已降），帧级快照采不到。
+    // 锁存到手势级后，「见没见过」与「在哪一拍判」彻底解耦。
+    // 26.9.6 symptom latch: every tick independently looks for a sick point (the chip
+    // still claiming active while the coordinates read all-zero), regardless of whether
+    // this is the verdict tick. 26.9.5 marked it at the verdict site and round 3 read
+    // zero every time - the symptom frame is often one tick ahead of the verdict (sick
+    // frame has count==2, the verdict tick has already dropped). Latching at gesture
+    // level decouples "was it seen" from "which tick judged".
+    if (ui_dual_saw_zero_frame(t)) dual->saw_zero = true;
+
+    // 26.9.5/26.9.6 归零修复：**状态机的 two 与 two_point_gap 共用同一个判据**。
+    // `count` 是驱动透传的芯片字段——抬手那一拍坐标已报 0、active 却仍为真（round-3
+    // 实测：`pt->active = event != 1`，只有芯片明确报 up 才置假，过渡帧报的仍是
+    // contact），count 也仍是 2（cst836u.c 里 count = data[2] & 0x0F）。**所以判据信
+    // 位置不信标志位**：26.9.6 的判据在 active 之外还要两点各自带坐标（见
+    // ui_dual_point_valid），只信 count 或只信 active 都会把抬手帧当成「两指还在」，
     // 于是下面的记录拿到 (0,0)、最后的 x_last 变成 0、抬手净位移 = −落点坐标。
-    // 26.9.5 zero-drift repair: the machine's `two` now shares one predicate with
+    // 26.9.5/26.9.6 zero-drift repair: the machine's `two` shares one predicate with
     // two_point_gap. `count` is a pass-through of a chip field - on the lift tick the
-    // coordinates are already 0 and active already false while count stays 2 (see
-    // count = data[2] & 0x0F in cst836u.c). Trusting count alone reads a lift frame as
-    // "still two fingers", the record below picks up (0,0), and the lift travel turns
+    // coordinates are already zero while `active` is STILL TRUE (round-3 hardware:
+    // `pt->active = event != 1`, so only an explicit chip "up" clears it and transition
+    // frames still report a contact), and count stays 2 (count = data[2] & 0x0F in
+    // cst836u.c). Hence the predicate trusts position, not flags: 26.9.6 requires each
+    // point to carry coordinates on top of being active (see ui_dual_point_valid) -
+    // trusting count alone, or active alone, reads a lift frame as "still two fingers",
+    // so the record below picks up (0,0), x_last becomes 0, and the lift travel turns
     // into minus the landing point.
     const bool two = ui_dual_two_valid(t);
-    // 只在**真有两个有效触点**时刷新「最后有效中点」：抬手那一拍 points 已被驱动清空，
-    // 此时算中点没有意义（midpoint 直接回 false），旧代码却把 (0,0) 收进来。
-    // 判定统一读这份记录。
-    // Refresh the last valid midpoint ONLY when two contacts really are valid: on the
-    // lift tick the driver has cleared points and a midpoint is meaningless (midpoint()
-    // now says so), yet the old code stored its (0,0) anyway.
-    if (two) {
-        int mx = 0, my = 0;
-        if (midpoint(t, &mx, &my)) {
-            dual->x_last = mx;
-            dual->y_last = my;
-        }
+    // 只在**真有两个有效触点**时刷新「最后有效中点」——有效点不足 2 的帧**冻结不动**
+    // （沿用「刷新期丢弃」的先例：宁可沿用旧值，也不把没有位置信息的帧写进状态）。
+    // 抬手那一拍 points 已被驱动清空，此时算中点没有意义（midpoint 直接回 false），
+    // 旧代码却把 (0,0) 收进来。判定统一读这份记录。
+    // Refresh the last valid midpoint ONLY when two contacts really are valid - frames
+    // with fewer than two valid points FREEZE the record (same stance as the refresh-gap
+    // discard: keep the old value rather than writing a frame that carries no position).
+    // On the lift tick the driver has cleared points and a midpoint is meaningless
+    // (midpoint() says so), yet the old code stored its (0,0) anyway.
+    int mx = 0, my = 0;
+    if (midpoint(t, &mx, &my)) {
+        dual->x_last = mx;
+        dual->y_last = my;
     }
 
     switch (dual->state) {
@@ -201,6 +221,10 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
             dual->last_ms = now;
             dual->axis = 0;
             dual->peak_steps = 0;
+            // 现象位锁存属于「这一次手势」：落定清零，之前的病灶帧不算到本次头上。
+            // The symptom latch belongs to THIS gesture: cleared on landing so earlier
+            // sick frames are not charged to this one.
+            dual->saw_zero = false;
             // two 已为真 → 中点必然算得出来；回 false 意味着判据被改坏了，此时绝不能
             // 落一个 x0=y0=0 的假基准。/ two is already true here, so a midpoint must
             // exist; false would mean the predicate was broken - never plant a
@@ -243,6 +267,17 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 // whichever axis won the opening instant decided the gesture, which is
                 // exactly how a diagonal "occasionally" landed on the wrong action.
                 // Judging net travel means mid-gesture turns cannot change the verdict.
+                // 「全程无有效帧 → ABORT」由**结构**保证，不写成运行时分支（不可达的
+                // if 门禁杀不死，是伪防线）：进入 DOWN2 的前置条件就是 two 为真**且**
+                // midpoint() 成功（落定那一段），所以走到这里 x_last 至少被写过一次
+                // 真中点。真要是有人放宽了进入条件，这里会退化成 dx=dy=0 并被死区
+                // ABORT——结果同样是「宁可不做」，且由 M17/M18 守着。
+                // "No valid frame at all -> ABORT" is guaranteed structurally rather than
+                // by a runtime branch (an unreachable if cannot be killed by any gate and
+                // is a fake defence): entering DOWN2 requires two==true AND a successful
+                // midpoint(), so x_last has been written at least once by the time we get
+                // here. Should somebody loosen that, this degrades to dx=dy=0 and the dead
+                // zone aborts it - the same "rather do nothing" outcome, held by M17/M18.
                 // 用滑动期间记下的最后有效中点（见上面 x_last/y_last 的注释）。
                 // Use the last valid midpoint recorded while tracking.
                 const int dx = dual->x_last - dual->x0;
@@ -251,13 +286,14 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 out->dx = dx;
                 out->dy = dy;
                 out->judged = true;
-                // 这一拍 two 为假才走到这里：若驱动仍报 count>=2，说明它是「坐标归零
-                // 但 count 没降」的抬手帧（cst836u.c 的 count = data[2] & 0x0F）。这条
-                // 不再污染 x_last（two 已收紧），留下打标供日志肉眼核对出现率。
-                // two is false here. If the driver still reports count>=2 this is the
-                // zeroing lift frame (coordinates cleared, count not yet). It no longer
-                // poisons x_last (two is strict now); the flag lets the log count them.
-                out->lift0 = t->count >= 2;
+                // 现象位打标：这次手势见过病灶帧（芯片报 active 却给全零坐标）就置位，
+                // 与「这一拍判了什么」无关。日志里的 `lift0=1` = 「这条命是从那条缝里
+                // 钻进来的」，复验时它应该**出现且无害**。
+                // Symptom mark: set if this gesture ever saw a sick frame (active with
+                // all-zero coordinates), independent of what this tick judged. A log line
+                // reading `lift0=1` means "this verdict came in through that seam" - on
+                // re-verification it should APPEAR and do no harm.
+                out->lift0 = dual->saw_zero;
 
                 const long dist2 = (long)dx * dx + (long)dy * dy;
                 // 速度门用的欧氏距离与按下时长；只在抬手判定处求值一次。

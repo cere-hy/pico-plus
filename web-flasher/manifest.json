@@ -1,6 +1,6 @@
 {
   "name": "Pico-Plus",
-  "version": "0.3.7-pico26.9.5",
+  "version": "0.3.7-pico26.9.6",
   "new_install_prompt_erase": true,
   "builds": [
     {

@@ -412,35 +412,43 @@ int main(void) {
         }
     }
 
-    /* ---- 26.9.5 归零修复：抬手那一拍不许污染任何派生量 ---- */
-    // 事故形态（round2 占判定 48%）：驱动抬手帧 count 仍是 2、坐标报 0、两点 inactive，
+    /* ---- 26.9.5/26.9.6 归零修复：归零帧不许污染任何派生量 ---- */
+    // 事故形态（round2 占判定 48%、round3 占 32.7%）：驱动抬手（过渡）帧 count 仍是 2、
+    // 坐标报 0，而 **active 仍为真**（`pt->active = event != 1`，只有芯片明确报 up 才置
+    // 假）——这正是 26.9.5 收紧到 active 后**仍然失效**的原因（round3 复验未通过）。
+    // 于是 26.9.6 的判据信**位置**不信标志位：两点各自都得带坐标才算有效触点。
     // 旧代码把它当「两指还在」→ 最后有效中点记成 (0,0) → 抬手净位移 = −落点坐标，
     // 轴比退化成 |x0|/|y0|（**只由落点决定**，所以用户感觉是「随机」翻屏/调字号）。
-    // The accident (48% of round-2 verdicts): the driver's lift frame still reports
-    // count==2 with zeroed coordinates and both contacts inactive. The old code read
-    // it as "still two fingers", stored (0,0) as the last valid midpoint, and got a net
-    // travel of minus the landing point with an axis ratio of |x0|/|y0| - decided only
-    // by where the fingers LANDED, hence the user's "random" flips and font steps.
+    // The accident (48% of round-2 verdicts, 32.7% in round 3): the driver's lift
+    // (transition) frame still reports count==2 with zeroed coordinates while **active
+    // stays true** (`pt->active = event != 1` - only an explicit chip "up" clears it).
+    // That is why 26.9.5's tightening onto active still failed (round-3 re-verification
+    // did not pass). Hence 26.9.6 trusts POSITION, not flags: each point must carry
+    // coordinates to count as valid. The old code read such a frame as "still two
+    // fingers", stored (0,0) as the last valid midpoint, and got a net travel of minus
+    // the landing point with a ratio of |x0|/|y0| - decided only by where the fingers
+    // LANDED, hence the user's "random" flips and font steps.
 
-    // ① 框选姿势原样抬手：手几乎没动 → 伪位移本来会是 √(300²+240²)≈384px 的横滑。
-    // A still framing pose lifting off: the fake travel used to be sqrt(300^2+240^2)
-    // ≈ 384px of "horizontal swipe".
+    // ① 框选姿势原样抬手（**round-3 真机形态：active 真 + 坐标全零**）：手几乎没动 →
+    // 伪位移本来会是 √(300²+240²)≈384px 的横滑。
+    // A still framing pose lifting off (**the round-3 hardware shape: active true with
+    // all-zero coordinates**): the fake travel used to be sqrt(300^2+240^2) ≈ 384px.
     ui_dual_reset(&d);
-    land_and_track(300, 240, 30000);          // 落定中点 (300,240)
-    assert(!slide(300, 240, 30100));          // 手指没动（沉降）
-    put_raw(2, false, 0, 0, false, 0, 0);     // 归零帧：count=2，无有效点
+    land_and_track(300, 240, 30000);            // 落定中点 (300,240)
+    assert(!slide(300, 240, 30100));            // 手指没动（沉降）
+    put_raw(2, true, 0, 0, true, 0, 0);         // 病灶帧：count=2、active 真、坐标全零
     assert(!feed(30200));
-    assert(ev.judged && ev.lift0);            // 这一拍就是判定，且打标
-    assert(ev.dx == 0 && ev.dy == 0);         // **零伪位移**：x_last 没被写成 (0,0)
+    assert(ev.judged && ev.lift0);              // 这一拍就是判定，且现象位打标
+    assert(ev.dx == 0 && ev.dy == 0);           // **零伪位移**：x_last 没被写成 (0,0)
     assert(ev.type == UI_DUAL_EVT_NONE && d.state == UI_DUAL_ABORT); // 死区 → 零动作
     // 判定只做一次：再来一拍真抬手不得重复判定（一次手势只准一份结论）。
     assert(!feed(30300) && !ev.judged);
 
-    // ② 真滑动之后遇归零帧：位移必须是**用户真的划出来的那一段**，不是落点的相反数。
+    // ② 真滑动之后遇病灶帧：位移必须是**用户真的划出来的那一段**，不是落点的相反数。
     ui_dual_reset(&d);
     land_and_track(200, 200, 31000);
-    assert(!slide(300, 200, 31100));          // 中点右移 100px
-    put_raw(2, false, 0, 0, false, 0, 0);
+    assert(!slide(300, 200, 31100));            // 中点右移 100px
+    put_raw(2, true, 0, 0, true, 0, 0);
     assert(feed(31200) && ev.type == UI_DUAL_EVT_ORIENT); // 100px/200ms=0.5 过门 → 横屏
     assert(ev.dx == 100 && ev.dy == 0 && ev.lift0);
     // 伪位移版本这里会是 dx=-200 dy=-200 → dist=282、轴比 1.00 → 静默丢弃，
@@ -449,25 +457,59 @@ int main(void) {
     // 1.00 -> silently dropped: exactly the fork between "I swiped and nothing
     // happened" and "I did not swipe and it flipped".
 
-    // ③ active 滞后一帧（count=2 但第二点已 inactive）：按抬手判定，不得污染。
-    // A lagging-active tick (count==2 but contact 2 already inactive): judge it as a
-    // lift and pollute nothing.
+    // ③ active 滞后一帧（count=2 但第二点已 inactive、坐标也已清零）：按抬手判定、
+    // 不得污染；但**它不是病灶帧**——芯片已经不声称 active 了，lift0 不打标。
+    // A lagging-active tick (count==2 but contact 2 is already inactive with cleared
+    // coordinates): judge it as a lift and pollute nothing; it is NOT a sick frame
+    // though - the chip no longer claims active, so lift0 stays clear.
     ui_dual_reset(&d);
     land_and_track(300, 240, 32000);
-    assert(!slide(340, 240, 32100));          // 累计真实位移 dx=40
-    put_raw(2, true, 240, 240, false, 0, 0);  // 一指已失效
+    assert(!slide(340, 240, 32100));            // 累计真实位移 dx=40
+    put_raw(2, true, 240, 240, false, 0, 0);    // 一指已失效
     assert(!feed(32200));
-    assert(ev.judged && ev.lift0);
-    assert(ev.dx == 40 && ev.dy == 0);        // 仍是真实位移（40px），不是 -300/0 垃圾值
-    assert(ev.type == UI_DUAL_EVT_NONE);      // 40px/200ms=0.2 < 0.42 → 速度门 ABORT
+    assert(ev.judged && !ev.lift0);             // 现象位：没见到「active 却全零」的点
+    assert(ev.dx == 40 && ev.dy == 0);          // 仍是真实位移（40px），不是 -300/0 垃圾值
+    assert(ev.type == UI_DUAL_EVT_NONE);        // 40px/200ms=0.2 < 0.42 → 速度门 ABORT
 
-    // ④ 真抬手（count 降到 0）不打 lift0 标：标只对「count 骗人」的那一拍负责。
-    // A real lift (count drops to 0) never sets lift0: the flag only marks the tick
-    // where count was lying.
+    // ④ 真抬手（count 降到 0）不打 lift0 标：标只对「芯片在骗人」的帧负责。
+    // A real lift (count drops to 0) never sets lift0: the flag only marks frames where
+    // the chip is lying.
     ui_dual_reset(&d);
     land_and_track(200, 200, 33000);
     assert(!slide(400, 200, 33100));
     assert(lift(33150) && ev.type == UI_DUAL_EVT_ORIENT && !ev.lift0);
+
+    // ⑤ **单点归零**（26.9.6 收紧的那一条，M19 的靶子）：p0 无位置信息、p1 好好的。
+    // 成对 OR 判据 `(p0.x|p0.y|p1.x|p1.y)!=0` 会因为 p1 带坐标而整体判有效 → 中点被
+    // 写成 p1/2 = (450,360) → 凭空生出 dx=150 dy=120（dist=192 / 200ms = 0.96 过速度门、
+    // 轴比 1.25 过 C-guard）→ **手没动却翻了屏**。逐点判据冻结 x_last → 零动作。
+    // Per-point OR would pass on p1's coordinates, write the midpoint as p1/2 =
+    // (450,360) and invent dx=150 dy=120 (dist=192 / 200ms = 0.96 clears the speed gate,
+    // ratio 1.25 clears the C-guard) -> **a screen flip with a still hand**. The per-point
+    // predicate freezes x_last, so nothing happens.
+    ui_dual_reset(&d);
+    land_and_track(300, 240, 40000);            // 落定中点 (300,240)
+    assert(!slide(300, 240, 40100));            // 手指没动
+    put_raw(2, true, 0, 0, true, 900, 720);     // p0 归零、p1 有效
+    assert(!feed(40200));
+    assert(ev.judged && ev.lift0);              // 见到了病灶点（p0），打标
+    assert(ev.dx == 0 && ev.dy == 0);           // 冻结：x_last 停在 (300,240)
+    assert(ev.type == UI_DUAL_EVT_NONE && d.state == UI_DUAL_ABORT);
+
+    // ⑥ 锁存独立于判定：病灶帧若落在融合窗内（→ 误触 ABORT、这一拍没有判定），
+    // 现象也必须被记下来，不能因为「没判」就神隐。这是 26.9.5 打在判定位的直接后果
+    // （round-3 lift0 恒零），锁存到手势级才堵得住。
+    // The latch is independent of the verdict: a sick frame inside the fusion window
+    // (-> slip ABORT, no verdict that tick) must still be recorded rather than vanishing
+    // because "nothing was judged". That is exactly what marking at the verdict site cost
+    // in 26.9.5 (round-3 lift0 permanently zero); latching at gesture level closes it.
+    ui_dual_reset(&d);
+    put(2, 200, 200, 400, 200);
+    assert(feed(41000) && ev.type == UI_DUAL_EVT_RETRACT);
+    put_raw(2, true, 0, 0, true, 0, 0);         // 融合窗内的病灶帧
+    assert(!feed(41050));                       // 窗内抬手 = 误触 → ABORT，无判定
+    assert(d.state == UI_DUAL_ABORT && !ev.judged);
+    assert(d.saw_zero);                         // 但现象已锁存 / the symptom is latched
 
     /* ---- 单指完全不进本层 / A single finger never enters this layer ---- */
     ui_dual_reset(&d);

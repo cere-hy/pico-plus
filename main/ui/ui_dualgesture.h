@@ -122,18 +122,38 @@
 /// safe side. The constant lands in 26.9.5 but does **not** feed a verdict yet.
 #define UI_G_SEL_DIST_PX 300
 
-/// 26.9.5 归零修复 · **唯一真相源**：「此刻有两个有效触点」在本模块只有这一个判据。
-/// 26.9.4 的 bug 正是它有两个版本——`two_point_gap()` 用严格版（还要看 active），
+/// **单点有效性**（26.9.6 B1）：这一条是本模块唯一允许谈论「触点有没有用」的地方。
+/// 判据信**位置**、不信标志位：`active` 只是芯片的说法（round-3 已证它在抬手过渡帧
+/// 仍为真），坐标才是物理事实——**两个坐标同时为 0 是物理上不可能的观测**（真实
+/// 手指不可能精确压在左上角像素上并保持 count>=2），所以「active 但坐标全零」=
+/// 这帧没有位置信息，不是有效触点。
+/// Single-contact validity (26.9.6 B1): the only place allowed to say whether a contact
+/// is usable. The predicate trusts POSITION, not flags: `active` is merely the chip's
+/// claim (round 3 proved it stays true on the lift transition frame), while coordinates
+/// are physical fact - both coordinates reading 0 is a physically impossible reading
+/// (a real finger cannot sit on the top-left pixel and still report count>=2), so
+/// "active but all-zero" means the frame carries no position and is not a contact.
+static inline bool ui_dual_point_valid(const cst836u_point_t *p) {
+    return p != NULL && p->active && (p->x != 0 || p->y != 0);
+}
+
+/// 26.9.5/26.9.6 归零修复 · **唯一真相源**：「此刻有两个有效触点」在本模块只有这一个
+/// 判据。26.9.4 的 bug 正是它有两个版本——`two_point_gap()` 用严格版（还要看 active），
 /// 状态机用宽松版（只看 count>=2）。同一件事两套判据 = 行为分叉：抬手帧驱动的
 /// count 字段仍是 2、坐标报 0 但 active 已假，宽松版判定「两指还在」→ 中点退化到
 /// (0,0) → 记为最后一次有效中点 → 抬手时净位移 = −落点坐标（"归零伪位移"），
 /// 轴比退化成 |x0|/|y0|，**只由落点位置决定**，于是屏幕上"随机"翻屏/调字号。
 /// 常量有两份只是算错数；判据有两份会让行为分叉——后者更危险。故做成函数：
 /// 第二个定义在**结构上不可能存在**（任何调用方只能喊它）。
-/// 为什么靠 active 而不是「中点不是 (0,0)」：前者问「有没有有效触点」（治因），
-/// 后者是在给退化结果打补丁（治症），而 (0,0) 本身是合法的左上角坐标。
-/// 26.9.5 zero-drift repair - the SINGLE source of truth for "two valid contacts are
-/// down right now". The 26.9.4 bug was precisely having two of them: `two_point_gap()`
+/// 为什么判「有没有有效触点」而不是「中点不是 (0,0)」：前者问原因（治因），后者是
+/// 在给退化结果打补丁（治症），而 (0,0) 本身是合法的左上角坐标。
+///
+/// **26.9.6 收紧为「逐点」**（审计裁定①）：26.9.5 的公式是**成对 OR**——
+/// `(p0.x|p0.y|p1.x|p1.y)!=0` 只要有一个点带坐标就整体判有效，于是 p0=(0,0)、p1 有效
+/// 的帧照样被当成「两指有效」，中点被写成半个间距的假值。按原理实现：**两点各自
+/// 都要过 `ui_dual_point_valid()`**，缺一个就不是双指态。
+/// 26.9.5/26.9.6 zero-drift repair - the SINGLE source of truth for "two valid contacts
+/// are down right now". The 26.9.4 bug was precisely having two of them: `two_point_gap()`
 /// used the strict form (active included) while the machine used the loose one
 /// (count>=2 alone). One fact, two predicates = divergent behaviour: on the lift tick
 /// the driver still reports count==2 with zeroed coordinates and active==false, so the
@@ -144,11 +164,38 @@
 /// A duplicated constant merely computes the wrong number; a duplicated predicate
 /// forks behaviour, and it is the more dangerous of the two. Hence a function: a
 /// second definition is structurally impossible (every caller has to call this one).
-/// Why `active` and not "the midpoint is not (0,0)": the former asks whether contacts
-/// are valid (the cause), the latter patches up the degraded result (the symptom) -
-/// and (0,0) is itself a legal top-left coordinate.
+/// Why "are the contacts valid" and not "the midpoint is not (0,0)": the former asks
+/// about the cause, the latter patches up the degraded result - and (0,0) is itself a
+/// legal top-left coordinate.
+/// **26.9.6 tightened to per-point** (adjudication 1): the 26.9.5 form was a PAIRWISE
+/// OR - `(p0.x|p0.y|p1.x|p1.y)!=0` passes as soon as ANY point carries a coordinate, so
+/// a frame with p0=(0,0) and a valid p1 still counted as "two contacts" and stored a
+/// midpoint half a gap away from the truth. Per the principle: **each point must pass
+/// `ui_dual_point_valid()` on its own** - one bad point and it is not a pair.
 static inline bool ui_dual_two_valid(const cst836u_touch_t *t) {
-    return t != NULL && t->count >= 2 && t->points[0].active && t->points[1].active;
+    return t != NULL && t->count >= 2 &&
+           ui_dual_point_valid(&t->points[0]) && ui_dual_point_valid(&t->points[1]);
+}
+
+/// **现象位判据**（26.9.6，与上面的有效性判据刻意分开）：这一帧有没有出现「芯片
+/// 还在声称 active、却报全零坐标」的病灶点。它**只回答观测到了什么**，不参与任何
+/// 判定——标记「看到了病灶帧」，不是「判据说了什么」。
+/// 两者必须分开：若用判据的返回值去打标，round-3 的 `lift0` 恒零就是这个下场——
+/// 现象帧与判定帧常常不在同一拍，帧级快照必然恒零，必须**锁存到手势级**。
+/// Symptom-side predicate (26.9.6, deliberately separate from the validity one): did
+/// this frame carry a sick point - the chip still claiming `active` while reporting
+/// all-zero coordinates? It answers WHAT WAS OBSERVED and never feeds a verdict: the
+/// mark means "a sick frame was seen", not "the predicate said no".
+/// Keeping them apart matters: marking from the predicate's return value is exactly how
+/// round 3's `lift0` ended up permanently zero - the symptom frame and the verdict tick
+/// are often not the same tick, so a frame-level snapshot is always zero and the flag
+/// must be LATCHED at gesture level.
+static inline bool ui_dual_saw_zero_frame(const cst836u_touch_t *t) {
+    if (t == NULL || t->count < 2) return false;
+    for (int i = 0; i < 2; i++) {
+        if (t->points[i].active && t->points[i].x == 0 && t->points[i].y == 0) return true;
+    }
+    return false;
 }
 
 /* ---- 状态 / States ---- */
@@ -189,21 +236,24 @@ typedef struct ui_dual_event_s {
     /// The cross-talk bug persisted precisely because nothing here was observable.
     int dx, dy;         ///< 抬手时的最终净位移 / final net travel at lift
     bool judged;        ///< 这一拍做了一次抬手判定 / a lift verdict happened this tick
-    /// 26.9.5 归零修复：判定的这一拍是不是「抬手帧污染的归零帧」——驱动仍报 count>=2，
-    /// 但两个触点已 inactive、坐标归零。旧代码把它当成「两指还在」，于是最后的
-    /// 有效中点被写成 (0,0)：由此派生出的伪位移 dist=√(x0²+y0²)、伪轴比 |x0|/|y0|
-    /// 会把一次抬手变成随机翻屏 / 随机调字号（round2 占判定 48%）。26.9.5 起这一拍
-    /// 直接按抬手处理（`ui_dual_two_valid` 为假），**不再污染 x_last**，并在此置位：
-    /// 真机日志里看到 `lift0=1` 就是「这条判定来自归零帧」，供离线统计它的出现率，也是复验「框选姿势零误发射」的直接证据。
-    /// 26.9.5 zero-drift repair: set when the verdict tick is a zeroing lift frame -
-    /// the driver still reports count>=2 while both contacts are inactive and the
-    /// coordinates are zero. The old code read it as "still two fingers" and stored
-    /// (0,0) as the last valid midpoint, so everything derived from it (net travel =
-    /// sqrt(x0^2+y0^2), ratio = |x0|/|y0|) turned a plain lift into a random flip or
-    /// font step (48% of round-2 verdicts). Since 26.9.5 that tick IS the lift and
-    /// never touches x_last; this flag marks it, so a log line reading `lift0=1` says
-    /// "this verdict came through the zeroed frame" - telemetry for offline stats and
-    /// the direct evidence that a framing pose now fires nothing.
+    /// 26.9.6 **现象位**打标：这次手势期间**见到过病灶帧**（芯片仍报 active、坐标却
+    /// 全零）。语义是「这条命是从那条缝里钻进来的」，与判定结论无关——它不表示
+    /// 「判据判了什么」，只表示「现象确实发生了」。
+    /// 复验三连靠它：现象还在（lift0 出现）+ 误发射为零 = 「现象被正确忽略」；
+    /// 现象消失（lift0 全无）反而是可疑信号，要先查版本串（是不是没刷进去）。
+    /// 26.9.5 把这标打在判定位，round-3 直接恒零——现象帧与判定帧不同拍，帧级快照
+    /// 采不到。26.9.6 起改为**手势级锁存**：TRACK 期间见过一次就置位。
+    /// 26.9.6 symptom-side mark: a sick frame (chip still reporting `active` with all-zero
+    /// coordinates) was SEEN during this gesture. It says "this verdict came in through
+    /// that seam" and says nothing about the verdict itself - not "the predicate said
+    /// no", only "the symptom really happened".
+    /// The round-4 acceptance triple rests on it: symptom present (lift0 fires) plus zero
+    /// mis-fires means "correctly ignored"; a total absence of lift0 is instead SUSPICIOUS
+    /// and sends you to the version string first (was the build even flashed?).
+    /// 26.9.5 marked this at the verdict site and round 3 read it as permanently zero -
+    /// the symptom frame and the verdict tick are different ticks, so a frame-level
+    /// snapshot can never catch it. Since 26.9.6 it is LATCHED at gesture level: one
+    /// sighting during tracking is enough.
     bool lift0;
 } ui_dual_event_t;
 
@@ -231,6 +281,11 @@ typedef struct {
     /// midpoint there would yield (0,0) and a nonsense net travel - hence the track
     /// keeps the last position and the lift verdict reads it.
     int x_last, y_last;
+    /// 26.9.6：本次手势是否见过病灶帧（现象位锁存，见 ui_dual_event_t.lift0）。
+    /// 落定那一拍清零，抬手判定时读出后随手势结束自然失效。
+    /// 26.9.6: whether this gesture ever saw a sick frame (the symptom latch described
+    /// at ui_dual_event_t.lift0). Cleared on landing, read at the lift verdict.
+    bool saw_zero;
     int peak_steps;        ///< 判定出的档位数（带符号）/ Steps decided at the lift verdict
     int axis;              ///< 0=未定轴 1=横向 2=纵向 / 0=undecided 1=horizontal 2=vertical
     bool suppress;         ///< 吞掉后续单指，直到两指全部抬起（硬语义 2）

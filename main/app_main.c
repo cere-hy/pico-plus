@@ -16,6 +16,7 @@
 #include <sys/time.h>
 
 #include "app_loop.h"
+#include "esp_app_desc.h" // 26.9.6：启动自证版本串（esp_app_get_description()->version）
 #include "app_content_open.h"
 #include "boot_state.h"
 #include "book_store.h"
@@ -118,6 +119,21 @@ void app_main(void) {
     // Reclaim Serial/JTAG after a reset during card sharing, then clear the served BOOT request.
     usb_storage_phy_init();
     REG_CLR_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+
+    // 26.9.6 · 固件自证版本串（审计裁定③：**每版必修**，与 APK 的 0x09 装锚对齐）。
+    // 由来：PROJECT_VER 此前只存在于 CMakeLists.txt，固件运行期没有任何一处打印它，
+    // 于是 round-3 复验无法区分「26.9.5 在跑但修复无效」与「26.9.4-r2 还在跑」——
+    // 两者在日志上行为完全一致，严谨结论只能停在「未改善、不可归因」。从此每一轮
+    // 复验的第一条判据都是这行串，先证明基线、再谈行为。
+    // 26.9.6 - the firmware states its own version (adjudication 3: mandatory for every
+    // release, mirroring the APK's 0x09 install anchor). PROJECT_VER used to exist only
+    // in CMakeLists.txt with nothing printing it at runtime, so the round-3
+    // re-verification could not tell "26.9.5 is running but the repair does not work"
+    // from "26.9.4-r2 is still running" - both look identical in the log, and the honest
+    // verdict could only be "no improvement, not attributable". From now on the first
+    // acceptance item of every round is this line: prove the baseline before reading
+    // any behaviour.
+    ESP_LOGI(TAG, "fw: %s", esp_app_get_description()->version);
 
     const esp_reset_reason_t reset = esp_reset_reason();
     ESP_LOGI(TAG, "startup reset=%d stack=%u", (int)reset, (unsigned)uxTaskGetStackHighWaterMark(NULL));

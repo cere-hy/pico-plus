@@ -16,12 +16,18 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET=main/ui/ui_dualgesture.c
+# 26.9.6：有效性判据住在头文件（唯一真相源），M19/M20 的靶子在里面。
+# 26.9.6: the validity predicate lives in the header (single source of truth), which is
+# where M19/M20 aim.
+HEADER_TARGET=main/ui/ui_dualgesture.h
 LOOP_TARGET=main/app/app_loop.c
 BACKUP=$(mktemp)
+HEADER_BACKUP=$(mktemp)
 LOOP_BACKUP=$(mktemp)
 cp "$TARGET" "$BACKUP"
+cp "$HEADER_TARGET" "$HEADER_BACKUP"
 cp "$LOOP_TARGET" "$LOOP_BACKUP"
-trap 'cp "$BACKUP" "$TARGET"; cp "$LOOP_BACKUP" "$LOOP_TARGET"; rm -f "$BACKUP" "$LOOP_BACKUP"' EXIT
+trap 'cp "$BACKUP" "$TARGET"; cp "$HEADER_BACKUP" "$HEADER_TARGET"; cp "$LOOP_BACKUP" "$LOOP_TARGET"; rm -f "$BACKUP" "$HEADER_BACKUP" "$LOOP_BACKUP"' EXIT
 
 FAILED=0
 
@@ -220,28 +226,68 @@ mutate "M17" "$TARGET" \
   '    const bool two = t->count >= 2; /* MUTATION M17 */'
 run_mutation "M17 two drops its active check (zero frame read as two fingers)"
 
-# ---- M18：x_last 无条件写回（ negligent midpoint 的返回值）----
+# ---- M18：x_last 无条件写回（无视 midpoint 的返回值）----
 # 第二层保护被拆：midpoint() 已经明说「算不出中点」，却照写 (0,0)，
 # 于是 26.9.4 的伪位移（净位移 = −落点坐标、轴比 = |x0|/|y0|）原样回来。
+# 判据层（M17/M19/M20）收紧之后，这一层是纵深——两层必须各有自己的牙。
 # The second guard is torn out: midpoint() says it could not compute one and (0,0) is
 # written anyway, bringing back the 26.9.4 fake travel (net travel = minus the landing
-# point, ratio = |x0|/|y0|).
+# point, ratio = |x0|/|y0|). With the predicate layer tightened (M17/M19/M20) this is
+# depth of defence - each layer needs its own tooth.
 mutate "M18" "$TARGET" \
-'    if (two) {
-        int mx = 0, my = 0;
-        if (midpoint(t, &mx, &my)) {
-            dual->x_last = mx;
-            dual->y_last = my;
-        }
-    }' \
-'    { /* MUTATION M18: write x_last whatever midpoint() says */
-        int mx = 0, my = 0;
-        const bool ok2 = midpoint(t, &mx, &my);
-        if (!ok2) { /* silently keep the zeroed values - exactly the old bug */ }
+'    int mx = 0, my = 0;
+    if (midpoint(t, &mx, &my)) {
         dual->x_last = mx;
         dual->y_last = my;
-    }'
+    }' \
+'    int mx = 0, my = 0; /* MUTATION M18: write x_last whatever midpoint() says */
+    midpoint(t, &mx, &my);
+    dual->x_last = mx;
+    dual->y_last = my;'
 run_mutation "M18 x_last written even with no valid midpoint"
+
+# ---- M19：有效性判据去掉坐标子句（退回只信 active = 26.9.5 的形态）----
+# round-3 实测：`pt->active = event != 1`，抬手过渡帧报的仍是 contact，坐标已清零而
+# active 仍为真 → 26.9.5 的判据照样放行 → 归零伪位移 32.7% 原样保留。去掉
+# `(x|y)!=0` 就等于把这一版退回去；宿主用例①②⑤（真机形态 + 单点归零）必红。
+# Round 3 measured `pt->active = event != 1`: the lift transition frame still reports a
+# contact, coordinates cleared but active true, so the 26.9.5 predicate lets it through
+# and the 32.7% zero drift survives. Dropping `(x|y)!=0` reverts this version; host cases
+# 1/2/5 (hardware shape + single-point zeroing) must go red.
+mutate "M19" "$HEADER_TARGET" \
+  'return p != NULL && p->active && (p->x != 0 || p->y != 0);' \
+  'return p != NULL && p->active; /* MUTATION M19 */'
+run_mutation "M19 validity predicate drops the coordinate clause (back to active-only)"
+cp "$HEADER_BACKUP" "$HEADER_TARGET"
+
+# ---- M20：逐点判据退化成成对 OR（26.9.5 的公式形态，审计裁定①点名的漏网）----
+# `(p0.x|p0.y|p1.x|p1.y)!=0` 只要有一点带坐标就整体判有效：p0=(0,0)、p1 有效照样
+# 算「两指有效」，中点被写成 p1/2、凭空生出半个间距的假位移。宿主用例⑤专钉这一条
+# （手没动却算出 dx=150 dy=120、轴比 1.25 → 误翻屏）。
+# The pairwise-OR form passes as soon as ANY point carries a coordinate: p0=(0,0) with a
+# valid p1 still counts as "two contacts", the midpoint becomes p1/2 and half a gap of
+# fake travel appears. Host case 5 pins exactly that (a still hand computing dx=150
+# dy=120, ratio 1.25 -> a spurious flip).
+mutate "M20" "$HEADER_TARGET" \
+  '           ui_dual_point_valid(&t->points[0]) && ui_dual_point_valid(&t->points[1]);' \
+  '           (t->points[0].x | t->points[0].y | t->points[1].x | t->points[1].y) != 0; /* MUTATION M20 */'
+run_mutation "M20 per-point validity degraded to the pairwise OR (half-gap fake midpoint)"
+cp "$HEADER_BACKUP" "$HEADER_TARGET"
+
+# ---- M21：lift0 打回判定位（26.9.5 的形态，round-3 lift0 恒零的直接成因）----
+# 判定位版本问的是「驱动这一拍还报 count>=2 吗」，而现象帧与判定帧常常不同拍——
+# 现象帧 count=2 → 判定帧 count 已降为 0/1，于是帧级快照永远采不到，round-3 的
+# 11 分钟日志里 lift0 一次都没亮。宿主用例③（active 滞后帧，count 仍是 2 但不是
+# 病灶帧）当场变红。
+# The verdict-site version asks "does the driver still report count>=2 this tick", but the
+# symptom frame and the verdict tick are often different ticks - symptom has count==2,
+# the verdict tick has already dropped to 0/1 - so a frame-level snapshot can never catch
+# it and round 3's 11-minute log never lit lift0 once. Host case 3 (a lagging-active frame
+# with count still 2 that is NOT a sick frame) goes red immediately.
+mutate "M21" "$TARGET" \
+  'out->lift0 = dual->saw_zero;' \
+  'out->lift0 = t->count >= 2; /* MUTATION M21 */'
+run_mutation "M21 lift0 marked at the verdict site again (round-3 permanently zero)"
 
 # ---- S1：判据唯一性（结构牙，不是变异）----
 # 「两指有效」的全部成分必须封装在 ui_dual_two_valid() 里：本文件一旦重新出现裸的
@@ -262,6 +308,29 @@ then
     echo "ok: the two-contact predicate lives only in ui_dual_two_valid()"
 else
     echo "SURVIVOR: a raw .active test sits in ui_dualgesture.c (the predicate is split)"
+    FAILED=1
+fi
+
+# ---- S2：判据必须**逐点**（审计裁定①的补强做成结构）----
+# ui_dual_two_valid() 的体内必须对每个点各喊一次 ui_dual_point_valid()：只有两次调用
+# 才是「两点各自有效」，一次（或零次）说明有人把判据写回了成对 OR / 只看 count。
+# 原理做成结构，第二处定义才不可能存在——与 S1 同构，只是从「不许手写」升级到
+# 「必须逐点」。
+# The body of ui_dual_two_valid() must call ui_dual_point_valid() once per point: two
+# calls mean "each point valid on its own"; one call (or none) means somebody rewrote it
+# as a pairwise OR or a bare count test. Making the principle structural is what keeps a
+# second definition impossible - same shape as S1, upgraded from "no hand-written copy"
+# to "must be per-point".
+if python3 - <<'EOF'
+import re, pathlib, sys
+s = pathlib.Path('main/ui/ui_dualgesture.h').read_text()
+m = re.search(r'static inline bool ui_dual_two_valid\b.*?\n\}', s, re.S)
+sys.exit(0 if m and m.group(0).count('ui_dual_point_valid(') == 2 else 1)
+EOF
+then
+    echo "ok: ui_dual_two_valid() validates each point on its own (per-point, not pairwise)"
+else
+    echo "SURVIVOR: ui_dual_two_valid() is no longer per-point (pairwise OR / bare count)"
     FAILED=1
 fi
 
