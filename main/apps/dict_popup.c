@@ -159,19 +159,6 @@ static char* s_full;
 static bool s_ai_on;
 static bool s_ai_over_dict;
 static bool s_scene_on; ///< M3 情景入口可点性 / M3 scene entry tappability
-// 26.9.5 入口卡：本地无释义时的静态入口（词头 + 状态行 + AI/情景 chip）。
-// 与 s_pending **互斥**：入口卡没发过请求，所以不挂超时、不被 0x07 认领；
-// 点「AI 释义 ›」后由 force_ai/show_pending 的入口 reset 清掉本标记、转入 s_pending。
-// 语义要点（审计裁定）：入口卡是 pending 的**前态**，不是终态——不搞「同卡动态长
-// chip」的中间形态，点 AI 后按 show_def 整卡替换。
-// 26.9.5 entry card: the static entry when the local dictionary has no
-// definition (head + status line + AI/scene chips). Mutually exclusive with
-// s_pending: the entry card sent no request, so it has no timeout and is never
-// claimed by 0x07; tapping "AI 释义 ›" clears this flag in force_ai/show_pending's
-// entry reset and switches to s_pending. Semantics (adjudicated): the entry card
-// is the PREFIX state of pending, not a terminal one - no "grow chips on the same
-// card" middle form; tapping AI replaces the whole card via show_def.
-static bool s_entry;
 
 // 避让锚点：按点词 x 选弹出侧（tap 分界与 gutter 中心重合，单栏横屏同一谓词成立）。
 // Avoidance anchor: pick the popup side by the tap x (the tap boundary coincides with
@@ -318,7 +305,6 @@ void dict_popup_reset(void) {
     s_pending_since_us = 0;
     s_ai_over_dict = false;
     s_ai_on = false;
-    s_entry = false; // 26.9.5：入口态随卡一起清——生命周期唯一出口
     s_word[0] = 0;
 }
 
@@ -362,12 +348,6 @@ dict_popup_tap_t dict_popup_tap(uint16_t x, uint16_t y) {
     if (ui_rect_hit(dict_popup_scene_rect(), x, y)) {
         return DICT_POPUP_TAP_SCENE;
     }
-    // 26.9.5 入口卡没有释义：保存 chip 既不显示也不响应——「有释义才可存」，
-    // 入口态点到底部一律按 MISSED 关卡片（与其它空白区同口径，不吞点击）。
-    // 26.9.5 entry cards hold no definition: the save chip is neither drawn nor
-    // hit-tested - "only a definition may be saved" - so a tap on that strip is a
-    // MISSED that closes the card, the same as any other blank area.
-    if (s_entry) return DICT_POPUP_TAP_MISSED;
     if (!ui_rect_hit(dict_popup_save_rect(), x, y)) return DICT_POPUP_TAP_MISSED;
     // gen26.3 ④ 查询态卡的 chip 尚未就绪：释义没到，此刻存进去的摘要是状态行而
     // 不是释义——忽略 chip 点击、卡片保持打开，等 0x07 落地后再存。chip 之外的
@@ -397,33 +377,6 @@ static int utf8_step(const char* p) {
     if (c >= 0xe0 && c <= 0xef) return 3;
     if (c >= 0xf0 && c <= 0xf4) return 4;
     return 1; // 非法字节按单字节跳过 / skip invalid bytes one by one
-}
-
-// 词头拷贝：**按 UTF-8 边界**安全截断到 cap-1 字节，绝不切半个字。
-// 旧写法是 snprintf("%.*s", cap-1, ...)——精度按**字节**截，英文无损（1 字节/字），
-// 中文必然切在字中间：卡面出现半个字（ttf 画出替代符），且 s_word 与 0x07 回流词
-// 的前缀匹配也会因半字而失配。中文点词是 26.9.5 才放开的主路径，必须先扎住这条。
-// 落位：utf8_step 之后（open / show_pending_with / show_entry 三条写入路径共用）。
-// Copy the word head truncated on a **UTF-8 boundary** to cap-1 bytes, never
-// splitting a character. The old form snprintf("%.*s", cap-1, ...) truncates by
-// BYTES: harmless for English (1 byte per char) but a Chinese head always gets cut
-// mid-character - half a glyph on the card (ttf draws a replacement box), and the
-// prefix match against the 0x07 word breaks for the same reason. Chinese taps only
-// became a mainstream path in 26.9.5, so this has to be pinned first.
-static void copy_word_head(char* dst, size_t cap, const char* src) {
-    if (!dst || cap == 0) return;
-    size_t o = 0;
-    if (src) {
-        while (*src && o + 1 < cap) {
-            const int step = utf8_step(src);
-            if (step <= 0) break;
-            if (o + (size_t)step > cap - 1) break; // 放不下整字就停，不切 / stop, never split
-            memcpy(dst + o, src, (size_t)step);
-            o += (size_t)step;
-            src += step;
-        }
-    }
-    dst[o] = 0;
 }
 
 static bool store_line(const char* text, size_t len) {
@@ -500,7 +453,7 @@ bool dict_popup_open(const char* word) {
     // clear along with the card. Copy to a local buffer before the reset.
     char own[DICT_POPUP_WORD_MAX];
     if (!word || !*word) { dict_popup_reset(); return false; }
-    copy_word_head(own, sizeof(own), word);
+    snprintf(own, sizeof(own), "%.*s", DICT_POPUP_WORD_MAX - 1, word);
     dict_popup_reset();
     word = own;
     // 释义缓冲放 PSRAM：主任务栈只有 8KB，不能在这里开大数组。
@@ -521,7 +474,7 @@ bool dict_popup_open(const char* word) {
         look_us = esp_timer_get_time() - a;
         if (found) {
             const int64_t b = esp_timer_get_time();
-            copy_word_head(s_word, sizeof(s_word), word);
+            snprintf(s_word, sizeof(s_word), "%.*s", DICT_POPUP_WORD_MAX - 1, word);
             int text_w = body_text_width();
             char* p = out;
             while (*p) {
@@ -580,9 +533,9 @@ static bool show_pending_with(const char* word, const char* text) {
     // it = every definition lost. Copy to a local buffer before the reset.
     char own[DICT_POPUP_WORD_MAX];
     if (!word || !*word) { dict_popup_reset(); return false; }
-    copy_word_head(own, sizeof(own), word);
+    snprintf(own, sizeof(own), "%.*s", DICT_POPUP_WORD_MAX - 1, word);
     dict_popup_reset();
-    copy_word_head(s_word, sizeof(s_word), own);
+    snprintf(s_word, sizeof(s_word), "%.*s", DICT_POPUP_WORD_MAX - 1, own);
     if (!store_line(text, strlen(text))) {
         dict_popup_reset(); // 不留半张卡 / leave no half card
         return false;
@@ -611,43 +564,6 @@ bool dict_popup_show_pending(const char* word) {
 bool dict_popup_show_pending_scene(const char* word) {
     return show_pending_with(word, DICT_POPUP_PENDING_SCENE_TEXT);
 }
-
-// 26.9.5 入口卡：本地词典没有释义时的静态入口。与 show_pending 共用「词头 + 状态行」
-// 骨架，但**不置 s_pending**——没发请求就不该有超时，也不该被 0x07 认领（否则手机上
-// 一个无关的回包会把入口卡当成查询卡覆盖）。状态行由调用方给（中文 / 英文未收录两态
-// 文案不同，见 app_book 的裁定③），本函数只管排版与状态位。
-// 顺序钉死（§6.2 末句，与 gen26.4 别名 bug 同族）：先拷参 → reset → 写词头 → 存行 →
-// 置位。反序会让上一张卡的 s_pending / s_ai_over_dict 残留成残影。
-// 26.9.5 entry card: the static entry when the local dictionary has no
-// definition. Shares show_pending's "head + status line" skeleton but does **not**
-// set s_pending** - no request was sent, so there is no timeout and 0x07 must not
-// claim it (an unrelated phone reply would otherwise overwrite the entry card as
-// if it were a querying card). The status line comes from the caller (Chinese vs
-// English-miss wording differ, per adjudication 3); this function only lays it
-// out and sets the state flags.
-// The order is pinned (section 6.2, same family as the gen26.4 aliasing bug):
-// copy the argument, reset, write the head, store the line, then set the flags.
-// Reversing it leaves the previous card's s_pending / s_ai_over_dict behind.
-bool dict_popup_show_entry(const char* word, const char* notice) {
-    char own[DICT_POPUP_WORD_MAX];
-    if (!word || !*word) { dict_popup_reset(); return false; }
-    copy_word_head(own, sizeof(own), word);
-    dict_popup_reset();
-    copy_word_head(s_word, sizeof(s_word), own);
-    if (!notice || !*notice || !store_line(notice, strlen(notice))) {
-        dict_popup_reset(); // 不留半张卡 / leave no half card
-        return false;
-    }
-    s_entry = true;
-    s_pending = false;      // reset 已置 false，这里显式再钉一次（防顺序被改坏）
-    s_pending_since_us = 0;
-    // 入口卡没有释义：不反映生词本状态，也不该出现「已存」态。/ No definition on
-    // an entry card: it reflects no vocabulary state and must never read "saved".
-    s_saved = false;
-    ESP_LOGI(TAG, "dict entry \"%s\"", s_word);
-    return true;
-}
-
 
 // gen26.4：词典命中卡上的「AI」入口——强制发起 AI 查询。复用 show_pending 的查询态
 // 状态机（词头 + 状态行 + 保存 chip 初值），唯一区别是置位 s_ai_over_dict：查询失败
@@ -739,7 +655,7 @@ bool dict_popup_show_def(const char* word, const char* def) {
     const int64_t t0 = esp_timer_get_time();
     dict_popup_reset();
     if (!word || !*word || !*def) return false;
-    copy_word_head(s_word, sizeof(s_word), word);
+    snprintf(s_word, sizeof(s_word), "%.*s", DICT_POPUP_WORD_MAX - 1, word);
     const int text_w = body_text_width();
     // 段缓冲放 PSRAM：gen26.6 D3 起可容 768B 整段，不能压 8KB 主栈。
     // The segment buffer lives in PSRAM: since gen26.6 D3 it holds a full 768-byte
@@ -793,17 +709,10 @@ void dict_popup_draw(uint8_t* fb) {
     // gen26.4：「AI」入口 chip 只在词典释义卡上显示（AI 开着且非查询态）。
     // gen26.4: the "AI" entry chip shows only on a dictionary card (AI on, not querying).
     const bool ai_chip = s_ai_on && !s_pending;
-    // 26.9.5 入口卡没有释义 → 不画保存 chip（「有释义才可存」）；词头右侧的让位也
-    // 随之收回，否则中文长词会为一块不存在的 chip 白白折短。
-    // 26.9.5 an entry card holds no definition -> no save chip ("only a definition
-    // may be saved"); the head's right-hand reservation is released with it, or a
-    // long Chinese head would be shortened for a chip that does not exist.
-    const bool save_chip = !s_entry;
-    const int reserved = (save_chip ? DICT_POPUP_SAVE_W + 12 : 0) +
-                         (ai_chip ? DICT_POPUP_AI_W + 12 : 0);
     // 词头可能超出卡片宽，按宽度从左截短；可用宽度要扣掉右侧的保存 chip（以及 AI 入口 chip）。
     // Trim overlong heads from the left; the usable width excludes the save chip (and the AI chip).
-    const int head_w = inner_w - reserved;
+    const int head_w = ai_chip ? (inner_w - DICT_POPUP_SAVE_W - DICT_POPUP_AI_W - 24)
+                               : (inner_w - DICT_POPUP_SAVE_W - 12);
     char head[DICT_POPUP_WORD_MAX];
     snprintf(head, sizeof(head), "%s", s_word);
     while (head[0] && ui_text_fixed_width_px(DICT_POPUP_WORD_PX, head) > head_w) {
@@ -823,17 +732,15 @@ void dict_popup_draw(uint8_t* fb) {
         ui_text_fixed(fb, ai.x + (ai.width - ai_w) / 2, ai.y + 12, DICT_POPUP_AI_PX,
                       DICT_POPUP_AI_LABEL, EPD_DRAW_ALIGN_LEFT, true);
     }
-    // 保存 chip：未保存是描边，已保存是选中态。入口卡不画（无释义可存）。
-    // Save chip: outlined when unsaved, selected when saved. Entry cards skip it.
-    if (save_chip) {
-        EpdRect chip = dict_popup_save_rect();
-        const char* label = s_saved ? "已存" : "保存";
-        if (s_saved) ui_draw_choice_round_rect(fb, chip, 12, true);
-        else ui_draw_round_rect(fb, chip, 12, UI_GRAY_BLACK);
-        int label_w = ui_text_fixed_width_px(DICT_POPUP_SAVE_PX, label);
-        ui_text_fixed(fb, chip.x + (chip.width - label_w) / 2, chip.y + 12, DICT_POPUP_SAVE_PX,
-                      label, EPD_DRAW_ALIGN_LEFT, false);
-    }
+    // 保存 chip：未保存是描边，已保存是选中态。
+    // Save chip: outlined when unsaved, selected when saved.
+    EpdRect chip = dict_popup_save_rect();
+    const char* label = s_saved ? "已存" : "保存";
+    if (s_saved) ui_draw_choice_round_rect(fb, chip, 12, true);
+    else ui_draw_round_rect(fb, chip, 12, UI_GRAY_BLACK);
+    int label_w = ui_text_fixed_width_px(DICT_POPUP_SAVE_PX, label);
+    ui_text_fixed(fb, chip.x + (chip.width - label_w) / 2, chip.y + 12, DICT_POPUP_SAVE_PX,
+                  label, EPD_DRAW_ALIGN_LEFT, false);
     int y = card.y + 26 + DICT_POPUP_WORD_PX + 18;
     for (int i = 0; i < s_line_count; ++i) {
         const char* line = s_lines[i];

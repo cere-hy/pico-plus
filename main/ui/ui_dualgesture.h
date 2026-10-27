@@ -29,6 +29,9 @@
  */
 #pragma once
 #include "app.h"
+#include <stddef.h> // NULL：ui_dual_two_valid() 的空指针防御要用，头文件必须自包含
+                    // NULL: ui_dual_two_valid() NULL-guards against it; keep this
+                    // header self-contained.
 
 /* ---- 常量：全部集中于此，禁止散落魔数 / All constants live here; no stray magic numbers ---- */
 
@@ -98,6 +101,56 @@
 /// Post-FIRE cooldown against repeat firing; also the refresh-gap threshold.
 #define UI_G_COOLDOWN_MS 150u
 
+/// 框选 / 手势的**落定间距门槛**（M5-0 二轮重采定稿，2026-10-27 审计裁定③）：
+/// `gap0 >= 300px` = 框选姿势（两指分开按句首句尾），`< 300px` = 靠拢的手势。
+/// 数据形态：双峰清晰——小簇 119–289（n=17，手势）、大簇 312–1104（n=21，框选），
+/// 空档 289→312。300 是唯一「零误伤 + 全命中」的取值：再高会漏掉 gap0=312 那笔
+/// 慢而远的真手势（spd=0.468 / dt=919ms）。
+/// 方向耦合（为什么统一阈值、不分档不归一化）：竖屏空档 224–486、横屏 203–556，
+/// 300 同时落在两个空档里；机制上小簇受**手掌宽度**约束（与方向无关），大簇受
+/// **句子物理长度**约束（横屏更长）——耦合只把阈值往安全侧推。
+/// 26.9.5 起**常量先落地、暂不参与判定**：M5-A「反馈先于判定」接线时再挂上。
+/// Framing-vs-gesture gap threshold (M5-0 second sampling; adjudication 3): gap0
+/// >= 300px is a framing pose, < 300px is a gesture with fingers held close. Two
+/// clean clusters - small 119-289 (n=17, gestures) and large 312-1104 (n=21,
+/// framing) - with a 289->312 gap; 300 is the only zero-false-positive full-recall
+/// point (higher misses the slow but far gesture at gap0=312, spd=0.468 / dt=919ms).
+/// Orientation coupling (why one threshold, no tiers, no normalisation): the portrait
+/// gap is 224-486 and the landscape one 203-556, so 300 sits inside both; the small
+/// cluster is bounded by hand width (orientation-independent) and the large one by a
+/// sentence's physical length (longer in landscape) - coupling only pushes it to the
+/// safe side. The constant lands in 26.9.5 but does **not** feed a verdict yet.
+#define UI_G_SEL_DIST_PX 300
+
+/// 26.9.5 归零修复 · **唯一真相源**：「此刻有两个有效触点」在本模块只有这一个判据。
+/// 26.9.4 的 bug 正是它有两个版本——`two_point_gap()` 用严格版（还要看 active），
+/// 状态机用宽松版（只看 count>=2）。同一件事两套判据 = 行为分叉：抬手帧驱动的
+/// count 字段仍是 2、坐标报 0 但 active 已假，宽松版判定「两指还在」→ 中点退化到
+/// (0,0) → 记为最后一次有效中点 → 抬手时净位移 = −落点坐标（"归零伪位移"），
+/// 轴比退化成 |x0|/|y0|，**只由落点位置决定**，于是屏幕上"随机"翻屏/调字号。
+/// 常量有两份只是算错数；判据有两份会让行为分叉——后者更危险。故做成函数：
+/// 第二个定义在**结构上不可能存在**（任何调用方只能喊它）。
+/// 为什么靠 active 而不是「中点不是 (0,0)」：前者问「有没有有效触点」（治因），
+/// 后者是在给退化结果打补丁（治症），而 (0,0) 本身是合法的左上角坐标。
+/// 26.9.5 zero-drift repair - the SINGLE source of truth for "two valid contacts are
+/// down right now". The 26.9.4 bug was precisely having two of them: `two_point_gap()`
+/// used the strict form (active included) while the machine used the loose one
+/// (count>=2 alone). One fact, two predicates = divergent behaviour: on the lift tick
+/// the driver still reports count==2 with zeroed coordinates and active==false, so the
+/// loose form says "both fingers are down" -> the midpoint degrades to (0,0) -> that
+/// garbage becomes the last valid midpoint -> at lift the net travel equals minus the
+/// landing point (the "zero drift"), and the axis ratio degrades to |x0|/|y0|, decided
+/// purely by WHERE the fingers landed - which is why the screen flipped "at random".
+/// A duplicated constant merely computes the wrong number; a duplicated predicate
+/// forks behaviour, and it is the more dangerous of the two. Hence a function: a
+/// second definition is structurally impossible (every caller has to call this one).
+/// Why `active` and not "the midpoint is not (0,0)": the former asks whether contacts
+/// are valid (the cause), the latter patches up the degraded result (the symptom) -
+/// and (0,0) is itself a legal top-left coordinate.
+static inline bool ui_dual_two_valid(const cst836u_touch_t *t) {
+    return t != NULL && t->count >= 2 && t->points[0].active && t->points[1].active;
+}
+
 /* ---- 状态 / States ---- */
 
 typedef enum {
@@ -136,6 +189,22 @@ typedef struct ui_dual_event_s {
     /// The cross-talk bug persisted precisely because nothing here was observable.
     int dx, dy;         ///< 抬手时的最终净位移 / final net travel at lift
     bool judged;        ///< 这一拍做了一次抬手判定 / a lift verdict happened this tick
+    /// 26.9.5 归零修复：判定的这一拍是不是「抬手帧污染的归零帧」——驱动仍报 count>=2，
+    /// 但两个触点已 inactive、坐标归零。旧代码把它当成「两指还在」，于是最后的
+    /// 有效中点被写成 (0,0)：由此派生出的伪位移 dist=√(x0²+y0²)、伪轴比 |x0|/|y0|
+    /// 会把一次抬手变成随机翻屏 / 随机调字号（round2 占判定 48%）。26.9.5 起这一拍
+    /// 直接按抬手处理（`ui_dual_two_valid` 为假），**不再污染 x_last**，并在此置位：
+    /// 真机日志里看到 `lift0=1` 就是「这条判定来自归零帧」，供离线统计它的出现率，也是复验「框选姿势零误发射」的直接证据。
+    /// 26.9.5 zero-drift repair: set when the verdict tick is a zeroing lift frame -
+    /// the driver still reports count>=2 while both contacts are inactive and the
+    /// coordinates are zero. The old code read it as "still two fingers" and stored
+    /// (0,0) as the last valid midpoint, so everything derived from it (net travel =
+    /// sqrt(x0^2+y0^2), ratio = |x0|/|y0|) turned a plain lift into a random flip or
+    /// font step (48% of round-2 verdicts). Since 26.9.5 that tick IS the lift and
+    /// never touches x_last; this flag marks it, so a log line reading `lift0=1` says
+    /// "this verdict came through the zeroed frame" - telemetry for offline stats and
+    /// the direct evidence that a framing pose now fires nothing.
+    bool lift0;
 } ui_dual_event_t;
 
 /* ---- 识别器状态 / Recognizer state ---- */

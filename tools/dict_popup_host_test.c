@@ -614,110 +614,6 @@ static void test_ai_entry(void) {
     dict_popup_set_ai_enabled(false); // 复位开关，避免影响后续用例 / reset the switch for later cases
 }
 
-// 26.9.5 入口卡：本地无释义时的静态入口（中文与英文未收录共用一张）。
-// 钉四件事：① 形态（词头 + 状态行，**无保存 chip**）；② 状态语义（不挂超时、
-// 不被 0x07 认领——这条是「入口卡没发过请求」的全部意义）；③ 前态转终态
-// （点 AI → pending → show_def 整卡替换，chip 齐全）；④ 生命周期（reset 清、
-// 空参不留半卡、上一张 pending 的 s_pending/over_dict 不得残留成残影）。
-// 另加：中文超长词按 UTF-8 边界截断，卡面绝不出现半个字。
-// 26.9.5 entry card: the static entry when the local dictionary has nothing
-// (Chinese and English misses share one). Pins four things: (1) the shape (head +
-// status line, **no save chip**); (2) the state semantics (no timeout, never
-// claimed by 0x07 - the entire point of "the entry card sent no request");
-// (3) prefix -> terminal (tap AI -> pending -> show_def replaces the whole card,
-// chips complete); (4) lifecycle (reset clears, empty input leaves no half card,
-// the previous pending card's s_pending/over_dict must not survive as a ghost).
-// Plus: an overlong Chinese word truncates on a UTF-8 boundary - never half a glyph.
-static void test_entry_card(void) {
-    /* ---- ① 形态 ---- */
-    CHECK(dict_popup_show_entry("privileged", "本地未收录 · 点 AI 释义"));
-    // 开关是**外部配置**：reset 会清（开卡先 reset），产品在开卡之后才设——
-    // app_book 的 `if (found || entry) { set_ai_enabled(...) }` 就是这个顺序。
-    // The switches are EXTERNAL config and reset clears them (opening resets first),
-    // so the product sets them after opening - exactly app_book's
-    // `if (found || entry) { set_ai_enabled(...) }` order.
-    dict_popup_set_ai_enabled(true);
-    dict_popup_set_scene_enabled(true);
-    CHECK(strcmp(dict_popup_word(), "privileged") == 0);
-    draw_card();
-    CHECK(drew_text("privileged"));
-    CHECK(drew_text("本地未收录 · 点 AI 释义"));
-    CHECK(body_lines_drawn() == 1);
-    CHECK(!drew_text("保存"));        // 有释义才可存 / only a definition may be saved
-    CHECK(!drew_text("已存"));
-    CHECK(!drew_text("AI 查询中…"));  // 不是查询态 / not the querying state
-    CHECK(drew_text("AI"));           // AI 入口在 / the AI entry is present
-    CHECK(drew_text("情景解读 ›"));    // 情景入口在 / the scene entry is present
-
-    /* ---- ② 不挂超时、不被 0x07 认领 ---- */
-    CHECK(!dict_popup_is_pending(NULL));
-    CHECK(!dict_popup_is_pending("privileged"));
-    CHECK(!dict_popup_ai_over_dict());
-    dict_test_now_us += 60LL * 1000 * 1000; // 推 60 s，远超声明的 15 s 超时
-    CHECK(!dict_popup_pending_expired(15LL * 1000 * 1000));
-    draw_card(); // 时钟推过也不许降级成失败提示
-    CHECK(drew_text("本地未收录 · 点 AI 释义"));
-
-    /* ---- chip 命中：AI / 情景可点；保存区是 MISSED 且不落库 ---- */
-    EpdRect ai = dict_popup_ai_rect();
-    CHECK(ai.width > 0);
-    CHECK(dict_popup_tap((uint16_t)(ai.x + ai.width / 2),
-                         (uint16_t)(ai.y + ai.height / 2)) == DICT_POPUP_TAP_AI);
-    EpdRect sc = dict_popup_scene_rect();
-    CHECK(sc.width > 0);
-    CHECK(dict_popup_tap((uint16_t)(sc.x + sc.width / 2),
-                         (uint16_t)(sc.y + sc.height / 2)) == DICT_POPUP_TAP_SCENE);
-    EpdRect save = dict_popup_save_rect();
-    CHECK(dict_popup_tap((uint16_t)(save.x + save.width / 2),
-                         (uint16_t)(save.y + save.height / 2)) == DICT_POPUP_TAP_MISSED);
-    CHECK(g_save_calls == 0); // 空壳不得进生词本 / no empty shell in the vocabulary book
-
-    /* ---- ③ 前态 → 终态 ---- */
-    CHECK(dict_popup_force_ai("privileged"));
-    CHECK(dict_popup_is_pending("privileged"));
-    draw_card();
-    CHECK(drew_text("AI 查询中…"));
-    CHECK(!drew_text("AI")); // 查询态不显示 AI chip（既有语义）/ no AI chip while querying
-    CHECK(dict_popup_show_def("privileged", "享有特权的"));
-    draw_card();
-    CHECK(drew_text("享有特权的"));
-    CHECK(drew_text("保存")); // 有释义 → chip 齐全 / chips complete once a def exists
-    CHECK(!dict_popup_is_pending(NULL));
-
-    /* ---- ④ 生命周期 ---- */
-    // 上一张 pending 卡 → 直接开入口卡：s_pending / over_dict 必须被清（残影）。
-    CHECK(dict_popup_show_pending("ghost"));
-    CHECK(dict_popup_is_pending(NULL));
-    CHECK(dict_popup_show_entry("ghost", "本地未收录 · 点 AI 释义"));
-    CHECK(!dict_popup_is_pending(NULL));
-    CHECK(!dict_popup_ai_over_dict());
-    // 空词 / 空状态行：失败且不留半张卡。
-    dict_popup_reset();
-    CHECK(!dict_popup_show_entry("", "x"));
-    CHECK(!dict_popup_show_entry("w", ""));
-    CHECK(!dict_popup_show_entry(NULL, "x"));
-    CHECK(dict_popup_word()[0] == 0);
-    draw_card();
-    CHECK(body_lines_drawn() == 0);
-
-    /* ---- 中文超长词：UTF-8 边界截断 ---- */
-    char longw[80];
-    memset(longw, 0, sizeof(longw));
-    for (int i = 0; i < 24; ++i) memcpy(longw + i * 3, "中", 3); // 72 B，超词头帽
-    CHECK(dict_popup_show_entry(longw, "本地词典仅收英文 · 点 AI 释义"));
-    const size_t wl = strlen(dict_popup_word());
-    CHECK(wl > 0 && wl < strlen(longw));      // 确实截断了 / really truncated
-    CHECK(wl % 3 == 0);                        // 不切半字 / no split character
-    CHECK(strncmp(dict_popup_word(), longw, wl) == 0); // 是干净前缀 / a clean prefix
-    CHECK(wl < PUSH_AI_WORD_MAX);              // 也在协议槽内 / fits the protocol slot
-    draw_card();
-    CHECK(drew_text("本地词典仅收英文 · 点 AI 释义")); // 中文状态行正常绘制
-
-    dict_popup_reset();
-    dict_popup_set_ai_enabled(false);
-    dict_popup_set_scene_enabled(false);
-}
-
 int main(void) {
     test_open_miss_contract();
     test_pending_card();
@@ -729,11 +625,10 @@ int main(void) {
     test_pending_timeout();
     test_reset_clears_pending();
     test_ai_entry();
-    test_entry_card();
     if (g_failures) {
         printf("dict_popup: %d FAILURE(S)\n", g_failures);
         return 1;
     }
-    puts("dict_popup: PASS (querying card + double-gate predicate + capacity 135/270 + right-edge bound + wrap bounds + more-entry hot zone + timeout + AI entry + 26.9.5 entry card)");
+    puts("dict_popup: PASS (querying card + double-gate predicate + capacity 135/270 + right-edge bound + wrap bounds + more-entry hot zone + timeout + AI entry)");
     return 0;
 }

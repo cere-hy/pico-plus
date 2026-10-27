@@ -17,6 +17,16 @@
 #include <assert.h>
 #include <stdio.h>
 
+// SEL_DIST 数据牙（M5-0 二轮重采）：阈值必须落在 round2 双峰之间的空档 289→312 内。
+// 抬到 320 会漏掉 gap0=312 那笔慢而远的手势（spd=0.468 / dt=919ms），压到 280 会把
+// gap0=289 的框选姿势当成手势放进来。定值可以改，空档不能忘——忘了这里就红。
+// SEL_DIST data tooth (M5-0 round 2): the threshold must sit inside the 289->312
+// valley between the two clusters. 320 would lose the slow, far gesture at gap0=312
+// (spd=0.468 / dt=919ms); 280 would let the gap0=289 framing pose through as a
+// gesture. The value may change; the valley may not be forgotten.
+_Static_assert(UI_G_SEL_DIST_PX > 289 && UI_G_SEL_DIST_PX < 312,
+               "SEL_DIST must sit inside the round-2 valley (289 -> 312)");
+
 static ui_dual_t d;
 static ui_dual_event_t ev;
 static cst836u_touch_t touch;
@@ -34,6 +44,24 @@ static void put(int n, int x0, int y0, int x1, int y1) {
     }
     if (n >= 2) {
         touch.points[1] = (cst836u_point_t){ .active = true, .x = (uint16_t)x1, .y = (uint16_t)y1 };
+    }
+}
+
+/// 任意形态的一拍（26.9.5 归零帧 / active 滞后的畸形帧都靠它造）：active 与 count
+/// 解耦，用来喂驱动真实会见到的畸形。
+/// Any-shaped tick (how the zero-drift and lagging-active frames are built): `active`
+/// is decoupled from `count` so we can feed the malformed ticks real hardware sends.
+static void put_raw(int n, bool a0, int x0, int y0, bool a1, int x1, int y1) {
+    touch = (cst836u_touch_t){0};
+    touch.touched = n > 0;
+    touch.count = (uint8_t)n;
+    if (n >= 1) {
+        touch.points[0] = (cst836u_point_t){ .active = a0, .x = (uint16_t)x0, .y = (uint16_t)y0 };
+        touch.x = (uint16_t)x0;
+        touch.y = (uint16_t)y0;
+    }
+    if (n >= 2) {
+        touch.points[1] = (cst836u_point_t){ .active = a1, .x = (uint16_t)x1, .y = (uint16_t)y1 };
     }
 }
 
@@ -383,6 +411,63 @@ int main(void) {
             }
         }
     }
+
+    /* ---- 26.9.5 归零修复：抬手那一拍不许污染任何派生量 ---- */
+    // 事故形态（round2 占判定 48%）：驱动抬手帧 count 仍是 2、坐标报 0、两点 inactive，
+    // 旧代码把它当「两指还在」→ 最后有效中点记成 (0,0) → 抬手净位移 = −落点坐标，
+    // 轴比退化成 |x0|/|y0|（**只由落点决定**，所以用户感觉是「随机」翻屏/调字号）。
+    // The accident (48% of round-2 verdicts): the driver's lift frame still reports
+    // count==2 with zeroed coordinates and both contacts inactive. The old code read
+    // it as "still two fingers", stored (0,0) as the last valid midpoint, and got a net
+    // travel of minus the landing point with an axis ratio of |x0|/|y0| - decided only
+    // by where the fingers LANDED, hence the user's "random" flips and font steps.
+
+    // ① 框选姿势原样抬手：手几乎没动 → 伪位移本来会是 √(300²+240²)≈384px 的横滑。
+    // A still framing pose lifting off: the fake travel used to be sqrt(300^2+240^2)
+    // ≈ 384px of "horizontal swipe".
+    ui_dual_reset(&d);
+    land_and_track(300, 240, 30000);          // 落定中点 (300,240)
+    assert(!slide(300, 240, 30100));          // 手指没动（沉降）
+    put_raw(2, false, 0, 0, false, 0, 0);     // 归零帧：count=2，无有效点
+    assert(!feed(30200));
+    assert(ev.judged && ev.lift0);            // 这一拍就是判定，且打标
+    assert(ev.dx == 0 && ev.dy == 0);         // **零伪位移**：x_last 没被写成 (0,0)
+    assert(ev.type == UI_DUAL_EVT_NONE && d.state == UI_DUAL_ABORT); // 死区 → 零动作
+    // 判定只做一次：再来一拍真抬手不得重复判定（一次手势只准一份结论）。
+    assert(!feed(30300) && !ev.judged);
+
+    // ② 真滑动之后遇归零帧：位移必须是**用户真的划出来的那一段**，不是落点的相反数。
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 31000);
+    assert(!slide(300, 200, 31100));          // 中点右移 100px
+    put_raw(2, false, 0, 0, false, 0, 0);
+    assert(feed(31200) && ev.type == UI_DUAL_EVT_ORIENT); // 100px/200ms=0.5 过门 → 横屏
+    assert(ev.dx == 100 && ev.dy == 0 && ev.lift0);
+    // 伪位移版本这里会是 dx=-200 dy=-200 → dist=282、轴比 1.00 → 静默丢弃，
+    // 也就是真机上「我明明划了却没反应 / 我明明没划却翻屏」的分岔点。
+    // With the fake travel this tick would read dx=-200 dy=-200 -> dist=282, ratio
+    // 1.00 -> silently dropped: exactly the fork between "I swiped and nothing
+    // happened" and "I did not swipe and it flipped".
+
+    // ③ active 滞后一帧（count=2 但第二点已 inactive）：按抬手判定，不得污染。
+    // A lagging-active tick (count==2 but contact 2 already inactive): judge it as a
+    // lift and pollute nothing.
+    ui_dual_reset(&d);
+    land_and_track(300, 240, 32000);
+    assert(!slide(340, 240, 32100));          // 累计真实位移 dx=40
+    put_raw(2, true, 240, 240, false, 0, 0);  // 一指已失效
+    assert(!feed(32200));
+    assert(ev.judged && ev.lift0);
+    assert(ev.dx == 40 && ev.dy == 0);        // 仍是真实位移（40px），不是 -300/0 垃圾值
+    assert(ev.type == UI_DUAL_EVT_NONE);      // 40px/200ms=0.2 < 0.42 → 速度门 ABORT
+
+    // ④ 真抬手（count 降到 0）不打 lift0 标：标只对「count 骗人」的那一拍负责。
+    // A real lift (count drops to 0) never sets lift0: the flag only marks the tick
+    // where count was lying.
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 33000);
+    assert(!slide(400, 200, 33100));
+    assert(lift(33150) && ev.type == UI_DUAL_EVT_ORIENT && !ev.lift0);
 
     /* ---- 单指完全不进本层 / A single finger never enters this layer ---- */
     ui_dual_reset(&d);

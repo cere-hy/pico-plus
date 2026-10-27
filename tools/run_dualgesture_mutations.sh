@@ -207,5 +207,63 @@ mutate "M16" "$TARGET" \
   '                           ((long)dist_px * UI_G_DUAL_MIN_SPEED_DEN < (long)UI_G_DUAL_MIN_SPEED_NUM * hold_ms) & 0) { /* MUTATION M16 */'
 run_mutation "M16 speed gate disabled (hold jitter judged as a swipe)"
 
+# ---- M17：two 退回只看 count（26.9.4 归零事故的形态）----
+# 「判据双定义」复活：count 是芯片上报字段，抬手那一拍坐标已清零、两点已 inactive，
+# 只有 count 仍是 2。退回只看 count 后这一拍不再算抬手 → 判定被推迟到（也许永远
+# 不会到来的）count==0 帧。归零那两条用例会当场变红。
+# Rolling `two` back to count alone revives the duplicate predicate: count is a
+# chip-reported field, so on the lift tick the coordinates are already zeroed and both
+# contacts inactive while count stays 2. This tick stops counting as a lift and the
+# verdict is deferred to a count==0 frame that may never arrive.
+mutate "M17" "$TARGET" \
+  '    const bool two = ui_dual_two_valid(t);' \
+  '    const bool two = t->count >= 2; /* MUTATION M17 */'
+run_mutation "M17 two drops its active check (zero frame read as two fingers)"
+
+# ---- M18：x_last 无条件写回（ negligent midpoint 的返回值）----
+# 第二层保护被拆：midpoint() 已经明说「算不出中点」，却照写 (0,0)，
+# 于是 26.9.4 的伪位移（净位移 = −落点坐标、轴比 = |x0|/|y0|）原样回来。
+# The second guard is torn out: midpoint() says it could not compute one and (0,0) is
+# written anyway, bringing back the 26.9.4 fake travel (net travel = minus the landing
+# point, ratio = |x0|/|y0|).
+mutate "M18" "$TARGET" \
+'    if (two) {
+        int mx = 0, my = 0;
+        if (midpoint(t, &mx, &my)) {
+            dual->x_last = mx;
+            dual->y_last = my;
+        }
+    }' \
+'    { /* MUTATION M18: write x_last whatever midpoint() says */
+        int mx = 0, my = 0;
+        const bool ok2 = midpoint(t, &mx, &my);
+        if (!ok2) { /* silently keep the zeroed values - exactly the old bug */ }
+        dual->x_last = mx;
+        dual->y_last = my;
+    }'
+run_mutation "M18 x_last written even with no valid midpoint"
+
+# ---- S1：判据唯一性（结构牙，不是变异）----
+# 「两指有效」的全部成分必须封装在 ui_dual_two_valid() 里：本文件一旦重新出现裸的
+# .active 测试，说明有人在喊函数之外又手写了一份判据，双定义就回来了。道理很硬：
+# 常量有两份只是算错数，判据有两份是行为分叉。（先剥注释再查，免得被解说文字误伤。）
+# Every ingredient of "two valid contacts" must live inside ui_dual_two_valid(): a raw
+# .active test reappearing here means somebody hand-wrote the predicate again, and the
+# fork is back. Duplicate constants merely miscompute; duplicate predicates fork
+# behaviour. Comments are stripped first so the prose cannot trip it.
+if python3 - <<'EOF'
+import re, pathlib, sys
+s = pathlib.Path('main/ui/ui_dualgesture.c').read_text()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
+sys.exit(1 if re.search(r'\.active', code) else 0)
+EOF
+then
+    echo "ok: the two-contact predicate lives only in ui_dual_two_valid()"
+else
+    echo "SURVIVOR: a raw .active test sits in ui_dualgesture.c (the predicate is split)"
+    FAILED=1
+fi
+
 echo "dualgesture mutations: $([[ $FAILED -eq 0 ]] && echo 'all killed' || echo 'SURVIVORS PRESENT')"
 exit $FAILED

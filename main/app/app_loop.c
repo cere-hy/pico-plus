@@ -1059,9 +1059,25 @@ void app_loop_run(const app_loop_config_t* config) {
                 // Tag gap0==0: two contacts cannot share a pixel, so 0 means a driver
                 // phantom/duplicate. The marker lets offline stats exclude it from the
                 // gap0 distribution and keep SEL_DIST clean.
-                ESP_LOGI(TAG, "dual: gap0=%d mid=(%d,%d) dx=%d dy=%d dist=%d axis=%d steps=%d type=%d%s",
+                // 26.9.5 归零修复：lift0=1 表示**这条判定来自抬手归零帧**（驱动仍报
+                // count>=2，但两点已 inactive、坐标已清零）。26.9.4 及以前这一拍会把
+                // 中点记成 (0,0)，派生出凭空的 dist=√(x0²+y0²) 伪位移与只看落点的
+                // 随机轴比——真机上表现为「有时候」翻屏/调字号。现在这一拍直接按抬手
+                // 判定、不再污染任何派生量；打标是为了让下一轮重采能逐笔看到「这些命
+                // 就是从这条缝里钻进来的」，以及证明它们现在全被计入而非被神隐。
+                // 26.9.5 zero-drift repair: lift0=1 marks a verdict that came through the
+                // zeroing lift frame (the driver still reports count>=2 while both
+                // contacts are inactive and the coordinates read 0). Up to 26.9.4 that
+                // tick stored (0,0) as the last midpoint and every derived quantity
+                // followed - a fake travel of sqrt(x0^2+y0^2) and an axis ratio set only
+                // by the landing point, which the user met as an "occasional" flip or
+                // font step. That tick is now the lift and pollutes nothing; the tag
+                // lets the next round see, line by line, which verdicts came through
+                // that seam - and that they are all accounted for now.
+                ESP_LOGI(TAG, "dual: gap0=%d mid=(%d,%d) dx=%d dy=%d dist=%d axis=%d steps=%d type=%d%s%s",
                          dual.gap0, dual.x0, dual.y0, dev.dx, dev.dy, dist, dual.axis,
-                         dev.steps, (int)dev.type, dual.gap0 == 0 ? " gap0zero=1" : "");
+                         dev.steps, (int)dev.type, dual.gap0 == 0 ? " gap0zero=1" : "",
+                         dev.lift0 ? " lift0=1" : "");
             }
             if (fired) {
                 app_redraw_t redraw = current->on_dual_gesture(&ctx, &dev);

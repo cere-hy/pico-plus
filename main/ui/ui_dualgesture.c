@@ -38,8 +38,18 @@ static int isqrt_i(int v) {
 /// 两指落下时的欧氏间距；不足两点退化为 0。M5-0 打点专用，不影响判定。
 /// Euclidean gap at landing; degrades to 0 with fewer than two contacts. M5-0
 /// telemetry only - never feeds the verdict.
+///
+/// 26.9.5：判据改为喊 ui_dual_two_valid()。此前这里自己抄一份「严格版」（count>=2
+/// 且两个 active），状态机却用「宽松版」（只看 count>=2）——同一件事两套判据，
+/// 同一份 fill 文件里两个真相源。这类双定义的代价已经在 round2 结账：48% 的判定走了
+/// 归零帧。现在两处都喊同一个函数，改判据只有一处可改。
+/// 26.9.5: the predicate now calls ui_dual_two_valid(). This spot used to carry its
+/// own copy of the strict form (count>=2 AND both active) while the machine used the
+/// loose one (count>=2 only) - one fact, two predicates, two sources of truth in one
+/// file. Round 2 priced that mistake at 48% of all verdicts going through a zeroed
+/// frame. Both call sites now share one function, so there is one place to change.
 static int two_point_gap(const cst836u_touch_t *t) {
-    if (t->count >= 2 && t->points[0].active && t->points[1].active) {
+    if (ui_dual_two_valid(t)) {
         const int dx = (int)t->points[0].x - (int)t->points[1].x;
         const int dy = (int)t->points[0].y - (int)t->points[1].y;
         return isqrt_i(dx * dx + dy * dy);
@@ -68,19 +78,27 @@ _Static_assert(UI_G_DUAL_AXIS_RATIO_NUM * UI_G_DUAL_FALLBACK_RATIO_DEN >
                    UI_G_DUAL_FALLBACK_RATIO_NUM * UI_G_DUAL_AXIS_RATIO_DEN,
                "fallback floor must sit below the confidence hysteresis");
 
-/// 两指中点的整数坐标；点数不足时退化为首点（调用方已保证 count>=1）。
-/// Integer midpoint of the two contacts; degrades to the first point when fewer
-/// than two are present (callers guarantee count>=1).
-static void midpoint(const cst836u_touch_t *t, int *mx, int *my) {
-    if (t->count >= 2 && t->points[0].active && t->points[1].active) {
-        *mx = ((int)t->points[0].x + (int)t->points[1].x) / 2;
-        *my = ((int)t->points[0].y + (int)t->points[1].y) / 2;
-    } else if (t->count >= 1) {
-        *mx = (int)t->points[0].x;
-        *my = (int)t->points[0].y;
-    } else {
-        *mx = *my = 0;
-    }
+/// 两指中点的整数坐标；**返回是否真的算出了中点**（26.9.5 起带返回值）。
+/// Integer midpoint of the two contacts; now also reports whether it really computed
+/// one (since 26.9.5).
+///
+/// 旧行为是「点数不足就退化成首点」——这条退化路径正是归零事故的传送带：抬手帧
+/// count 仍是 2 但两个触点都已 inactive，它把中点算成 (0,0)，调用方照单全收写进
+/// x_last。现在没有有效两点就**返回 false、一个字节都不写**，退化行为从「静默产出
+/// 一个看起来合法的值」变成「显式报错」—— call site 必须决定怎么办，而不是假装
+/// (0,0) 是一次正常观测。（(0,0) 是合法的左上角坐标，靠它做哨兵值本来就站不住。）
+/// The old form degraded to the first contact when fewer than two were valid - and
+/// that fallback was the conveyor belt of the zero-drift accident: on the lift tick
+/// count is still 2 while both contacts are inactive, so it computed (0,0) and the
+/// caller stored it as the last valid midpoint. Now a missing pair returns false and
+/// writes nothing: the degenerate case becomes an explicit "cannot answer" instead of
+/// silently producing a plausible value, forcing the caller to decide. ((0,0) is a
+/// legal top-left coordinate, so using it as a sentinel was never sound.)
+static bool midpoint(const cst836u_touch_t *t, int *mx, int *my) {
+    if (!ui_dual_two_valid(t)) return false;
+    *mx = ((int)t->points[0].x + (int)t->points[1].x) / 2;
+    *my = ((int)t->points[0].y + (int)t->points[1].y) / 2;
+    return true;
 }
 
 void ui_dual_reset(ui_dual_t *dual) {
@@ -133,16 +151,29 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
         }
     }
 
-    const bool two = t->count >= 2;
-    // 两指都在时刷新「最后有效中点」：抬手那一拍 points 已被驱动清空，此时现算
-    // 中点只会得到 (0,0)。判定统一读这份记录。
-    // While both contacts exist, remember the last valid midpoint: on the lift tick
-    // the driver has cleared points and a live computation would yield (0,0).
+    // 26.9.5 归零修复：**状态机的 two 与 two_point_gap 共用同一个判据**。
+    // `count` 是驱动透传的芯片字段——抬手那一拍坐标已报 0、active 已假，count 却仍是
+    // 2（cst836u.c 里 count = data[2] & 0x0F）。只看 count 会把抬手帧当成「两指还在」，
+    // 于是下面的记录拿到 (0,0)、最后的 x_last 变成 0、抬手净位移 = −落点坐标。
+    // 26.9.5 zero-drift repair: the machine's `two` now shares one predicate with
+    // two_point_gap. `count` is a pass-through of a chip field - on the lift tick the
+    // coordinates are already 0 and active already false while count stays 2 (see
+    // count = data[2] & 0x0F in cst836u.c). Trusting count alone reads a lift frame as
+    // "still two fingers", the record below picks up (0,0), and the lift travel turns
+    // into minus the landing point.
+    const bool two = ui_dual_two_valid(t);
+    // 只在**真有两个有效触点**时刷新「最后有效中点」：抬手那一拍 points 已被驱动清空，
+    // 此时算中点没有意义（midpoint 直接回 false），旧代码却把 (0,0) 收进来。
+    // 判定统一读这份记录。
+    // Refresh the last valid midpoint ONLY when two contacts really are valid: on the
+    // lift tick the driver has cleared points and a midpoint is meaningless (midpoint()
+    // now says so), yet the old code stored its (0,0) anyway.
     if (two) {
         int mx = 0, my = 0;
-        midpoint(t, &mx, &my);
-        dual->x_last = mx;
-        dual->y_last = my;
+        if (midpoint(t, &mx, &my)) {
+            dual->x_last = mx;
+            dual->y_last = my;
+        }
     }
 
     switch (dual->state) {
@@ -170,7 +201,11 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
             dual->last_ms = now;
             dual->axis = 0;
             dual->peak_steps = 0;
-            midpoint(t, &dual->x0, &dual->y0);
+            // two 已为真 → 中点必然算得出来；回 false 意味着判据被改坏了，此时绝不能
+            // 落一个 x0=y0=0 的假基准。/ two is already true here, so a midpoint must
+            // exist; false would mean the predicate was broken - never plant a
+            // zeroed fake origin instead.
+            if (!midpoint(t, &dual->x0, &dual->y0)) { dual->last_ms = now; return false; }
             dual->gap0 = two_point_gap(t); // M5-0：落定间距打点（不参与判定）
             dual->x_last = dual->x0;
             dual->y_last = dual->y0;
@@ -216,6 +251,13 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 out->dx = dx;
                 out->dy = dy;
                 out->judged = true;
+                // 这一拍 two 为假才走到这里：若驱动仍报 count>=2，说明它是「坐标归零
+                // 但 count 没降」的抬手帧（cst836u.c 的 count = data[2] & 0x0F）。这条
+                // 不再污染 x_last（two 已收紧），留下打标供日志肉眼核对出现率。
+                // two is false here. If the driver still reports count>=2 this is the
+                // zeroing lift frame (coordinates cleared, count not yet). It no longer
+                // poisons x_last (two is strict now); the flag lets the log count them.
+                out->lift0 = t->count >= 2;
 
                 const long dist2 = (long)dx * dx + (long)dy * dy;
                 // 速度门用的欧氏距离与按下时长；只在抬手判定处求值一次。
