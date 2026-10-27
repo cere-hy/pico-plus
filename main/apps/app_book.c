@@ -6044,12 +6044,43 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     EpdRect lookup_body = body_rect();
     dict_popup_set_anchor(x < lookup_body.x + lookup_body.width / 2 ? 0 : 1, false);
     bool found = hit && english && dict_popup_open(word);
+    // 26.9.5 入口卡：拆掉 `english` 作为「开门」的总闸。本地没有释义时（英文未收录，
+    // 或根本是中文——本地词典只收英文），给一张**静态入口卡**：词头 + 状态行 +
+    // AI/情景入口 chip。它不挂超时、不被 0x07 认领（没发过请求），点「AI 释义 ›」
+    // 才转 pending 并居中发 0x17——入口卡是 pending 的**前态**，不是终态。
+    //
+    // 只在 AI 开着时弹：入口卡的全部价值就是那两个入口 chip，AI 关时 chip 全被
+    // 开关收起，弹出来只是一张说「点 AI 释义」却没有可点之物的空卡——那是骗人。
+    // AI 关仍走原来的 notice（不静默：提示照给）。
+    //
+    // 26.9.5 entry card: `english` stops being the master gate for "does a card
+    // open". When the dictionary holds nothing (English miss, or Chinese at all -
+    // the local dictionary is English-only) show a **static entry card**: head +
+    // status line + AI/scene entry chips. It has no timeout and 0x07 never claims
+    // it (nothing was requested); tapping "AI 释义 ›" switches to pending and
+    // sends 0x17. The entry card is the PREFIX state of pending, not a terminal one.
+    //
+    // Only with AI on: the card's entire value is those two chips, and with AI off
+    // both are hidden by their switches - opening it would show a card that says
+    // "tap AI" with nothing to tap, which is a lie. AI off keeps the old notice
+    // (never silent: the user is still told why).
+    bool entry = false;
+    if (hit && !found && push_sink_ai_enabled()) {
+        // 文案两态（审计裁定③）：中文说明**原因**（本地只收英文），英文未收录说明
+        // **结果**（本地没有）——两类用户各得其所，不共用一句糊弄话。
+        // Two wordings (adjudication 3): Chinese states the REASON (local dictionary
+        // is English-only), an English miss states the OUTCOME (not in the local
+        // dictionary) - each reader gets the truth, no shared hand-wave.
+        const char* notice = english ? "本地未收录 · 点 AI 释义"
+                                     : "本地词典仅收英文 · 点 AI 释义";
+        entry = dict_popup_show_entry(word, notice);
+    }
     // gen26.4：词典命中卡按 AI 开关显示「AI」入口 chip——点击可强制发起 AI 查询
     // （绕过 found 门，复用查询卡状态机）。miss/pending 卡不显示（查询态自带状态行）。
     // gen26.4: the dict-hit card shows the "AI" entry chip per the AI switch - a tap
     // forces an AI query (bypassing the found gate, reusing the querying state
     // machine). Miss/pending cards never show it (the querying state has its own line).
-    if (found) {
+    if (found || entry) {
         dict_popup_set_ai_enabled(push_sink_ai_enabled());
         // M3：情景入口 = AI 开 + 情景开 + 本次点词确有上下文快照。三者缺一不显示，
         // 避免点了才报 ctx_fail。
@@ -6076,29 +6107,19 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     // updates it in place (on a prefetch-cache hit the def is already in the UI
     // slot and the next poll tick, <=500ms, completes the update). The "not
     // collected" notice only fires when AI is off.
-    bool pending = false;
-    if (hit && english && !found) {
-        // gen26.5 Step6：带上书锚点 + 命中词在章内的字节偏移（hit_start，与
-        // vocab_log_capture 同坐标系）。帧格式由协商结果决定（未使能 → 66B legacy）。
-        // gen26.5 Step6: carry the book anchor and the hit word's byte offset in the
-        // chapter (hit_start, same coordinate space as vocab_log_capture). The frame
-        // format follows the negotiation (legacy 66B until enabled).
-        push_sink_ai_tap_word_ctx(word, book_id_from_path(s_path), hit_start);
-        // gen26.5 M2 Step8：miss 词 0x17 发出即入 AI 生词批（用户裁定语义：与 AI
-        // 交互过的词全落，纯词典命中不落）。只在 AI 真使能时入批——tap_word_ctx
-        // 内部对未使能是静默丢弃，那边没交互，这边就不该有记录。攒批写由
-        // vocab_log_ai_flush() 5s 后合批落盘（app_loop tick 驱动）。
-        // gen26.5 M2 Step8: a dictionary-miss word joins the AI vocabulary batch the
-        // moment its 0x17 goes out (adjudicated: every AI-interacted word logs, a
-        // pure dictionary hit never). Queued only when AI is really enabled -
-        // tap_word_ctx silently drops the word when it is not, and with no
-        // interaction there must be no record. vocab_log_ai_flush() lands the
-        // batch 5s later (driven by the app_loop tick).
-        if (push_sink_ai_enabled()) vocab_log_ai_queue(word);
-        ESP_LOGI(TAG, "ai feed \"%s\": dict miss", word);
-        if (push_sink_ai_enabled()) pending = dict_popup_show_pending(word);
-    }
-    if (found || pending) {
+    // 26.9.5：点词不再自动发 0x17 —— 英文未收录也先给入口卡，由用户点「AI 释义 ›」
+    // 触发（入口卡是 pending 的前态）。0x17 与 AI 生词批随之从「点词即发」后移到
+    // 「用户确认要查」：TAP_AI 分支里既有 push_sink_ai_tap_word_ctx + vocab_log_ai_queue
+    // 已覆盖，中文走同一条路（裁定②：中文与英文 miss 同批，AI 交互过的词才落）。
+    // 协议零改动：word[64] 注明明写 UTF-8，中文直接可发。
+    // 26.9.5: a tap no longer fires 0x17 by itself - even an English miss shows the
+    // entry card first and the user confirms via "AI 释义 ›" (the entry card is
+    // pending's prefix). 0x17 and the AI vocabulary batch move from "on tap" to "on
+    // the user asking": the TAP_AI branch already does push_sink_ai_tap_word_ctx +
+    // vocab_log_ai_queue, and Chinese takes that same path (adjudication 2: Chinese
+    // and English misses share one batch; only AI-interacted words are logged).
+    // Protocol untouched: word[64] is documented as UTF-8, so Chinese goes as-is.
+    if (found || entry) {
         s_reader_panel = READER_PANEL_DICT;
     } else {
         dict_popup_reset();

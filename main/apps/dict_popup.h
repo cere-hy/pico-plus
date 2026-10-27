@@ -55,6 +55,20 @@ bool dict_popup_show_pending(const char* word);
 /// Called right after "情景解读 ›" is tapped; the 0x1A answer goes to the scene
 /// view via app_book and never updates this card in place.
 bool dict_popup_show_pending_scene(const char* word);
+/// 26.9.5 入口卡：本地词典没有释义时（英文未收录 / 中文不查本地）给的**静态入口**
+/// ——词头 + 状态行 + AI / 情景入口 chip，与 show_pending 共用排版骨架，但
+/// **s_pending = false**：不挂超时、不被 0x07 认领（入口卡没发过请求）。
+/// 点「AI 释义 ›」由调用方转 pending 并居中发 0x17，回流按 show_def 整卡替换；
+/// 入口态**不显示「存生词」chip**（有释义才可存，见 §6.3 统一规则）。
+/// 26.9.5 entry card: the static entry shown when the local dictionary has no
+/// definition (English miss, or Chinese that is never looked up locally) - head +
+/// status line + AI/scene entry chips, sharing show_pending's layout skeleton but
+/// with **s_pending = false**: no timeout, never claimed by 0x07 (the entry card
+/// sent no request). Tapping "AI 释义 ›" makes the caller switch to pending and
+/// send 0x17; the answer replaces the whole card via show_def. The entry state
+/// shows **no save chip** (only a definition may be saved, see §6.3).
+/// False on an empty word or a staging failure, leaving no half card.
+bool dict_popup_show_entry(const char* word, const char* notice);
 /// 谓词：当前是否为查询态卡，且查的就是 word 这个词——app_book 双门判定的核心
 /// （门 B：本词的查询卡原地更新为释义；门 A：用户手开的词典卡照旧丢弃进缓存）。
 /// word 传 NULL 只问「是不是查询态」。词长超过词头缓冲时按截断后的词头匹配：
