@@ -1208,6 +1208,46 @@ bool book_layout_hit_test(size_t page, int x, int y, size_t* word_start, size_t*
     return true;
 }
 
+// ---- 框选反色（M5-A）：只在 draw_page 的那一次游走里生效，没有第二份行几何。----
+// Box-selection inversion (M5-A): applied inside draw_page's single walk, so there is no
+// second copy of the line geometry to drift.
+static size_t s_inv_a, s_inv_b;
+static bool s_inv_on;
+static bool s_inv_dirty_any;
+static EpdRect s_inv_dirty;
+
+void book_layout_set_invert_range(size_t off_a, size_t off_b) {
+    s_inv_a = off_a;
+    s_inv_b = off_b;
+    s_inv_on = off_b > off_a;
+    s_inv_dirty_any = false;
+    s_inv_dirty = (EpdRect){0, 0, 0, 0};
+}
+
+bool book_layout_take_invert_dirty(EpdRect* out) {
+    if (!out || !s_inv_dirty_any) return false;
+    *out = s_inv_dirty;
+    s_inv_dirty_any = false;
+    s_inv_dirty = (EpdRect){0, 0, 0, 0};
+    return true;
+}
+
+static void inv_dirty_add(EpdRect r) {
+    if (r.width <= 0 || r.height <= 0) return;
+    if (!s_inv_dirty_any) {
+        s_inv_dirty = r;
+        s_inv_dirty_any = true;
+        return;
+    }
+    int x0 = r.x < s_inv_dirty.x ? r.x : s_inv_dirty.x;
+    int y0 = r.y < s_inv_dirty.y ? r.y : s_inv_dirty.y;
+    int x1 = r.x + r.width > s_inv_dirty.x + s_inv_dirty.width
+                 ? r.x + r.width : s_inv_dirty.x + s_inv_dirty.width;
+    int y1 = r.y + r.height > s_inv_dirty.y + s_inv_dirty.height
+                 ? r.y + r.height : s_inv_dirty.y + s_inv_dirty.height;
+    s_inv_dirty = (EpdRect){x0, y0, x1 - x0, y1 - y0};
+}
+
 void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
     if (!fb || page >= s_count || px != s_px || rect.width != s_rect.width ||
         rect.height != s_rect.height || rect.x < 0 || rect.y < 0 ||
@@ -1274,6 +1314,23 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // starts in and keep the line from floating.
             slot_select_for(off);
             int x = line_origin_x(rect.x, indent, available, line_width, align);
+            // 反色判定与 hit_test 用同一个 base（hit_line_source_offset），因此「点了哪一行」
+            // 与「反色了哪一行」不可能分歧。行框用 line_width，不是整栏宽度：行尾留白不涂黑。
+            // The inversion test shares hit_test's base (hit_line_source_offset), so the line
+            // that was tapped and the line that inverts cannot disagree. The box uses
+            // line_width rather than the column width: trailing slack stays uninked.
+            bool inv = false;
+            if (s_inv_on) {
+                size_t base = hit_line_source_offset(off, s_line);
+                inv = base < s_inv_b && base + strlen(s_line) > s_inv_a;
+            }
+            if (inv) {
+                EpdRect line_rect = {x, rect.y + (int)used, line_width, line_height};
+                epd_fill_rect(line_rect, 0, fb);
+                inv_dirty_add(line_rect);
+            }
+            const uint8_t fg = inv ? 15 : 0;
+            const uint8_t bg = inv ? 0 : 15;
             int baseline = rect.y + (int)used + ttf_ascender_px(line_px);
             const blk_t *line_block = block_at(off);
             bool final_line = line_is_final(paragraph_end, next, line_block);
@@ -1289,11 +1346,11 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
                 // rect equals s_rect today and only diverges once two columns land.
                 int target = justify_target_px(line_width, available, s_rect.x, line_px);
                 ttf_draw_text_px_fitted(fb, x, baseline, line_px, s_line, s_tracking_px,
-                                        target, 0, 15);
+                                        target, fg, bg);
             } else if (s_tracking_px && !heading)
-                ttf_draw_text_px_spaced(fb, x, baseline, line_px, s_line, s_tracking_px, 0, 15);
+                ttf_draw_text_px_spaced(fb, x, baseline, line_px, s_line, s_tracking_px, fg, bg);
             else
-                ttf_draw_text_px(fb, x, baseline, line_px, s_line, EPD_DRAW_ALIGN_LEFT, 0, 15);
+                ttf_draw_text_px(fb, x, baseline, line_px, s_line, EPD_DRAW_ALIGN_LEFT, fg, bg);
             // 画完把游标还回去：页面其它文字、界面和状态栏都按系统字体走。
             // Hand the cursor back: every other page, the UI and the status bar use the system
             // face.

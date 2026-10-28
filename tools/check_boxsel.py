@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 mindreset
+# SPDX-License-Identifier: Apache-2.0
+"""
+M5-A 框选「结构牙」：钉死三条不变量，防止后续改动悄悄破坏。
+
+1. book_select 是纯逻辑：不得包含 UI/字体/EPD/排版头文件，也不得画像素。
+2. 反色只在 draw_page 的同一次游走里发生：禁止整屏取反（epd_get_pixel 全屏遍历、
+   fb[i] ^= 0xFF 之类），也禁止第二份行几何（book_select 里不得出现行矩形计算）。
+3. 反色区间只能由 book_layout_set_invert_range() 设置，脏矩形只能由 draw_page 产生。
+
+用法：python3 tools/check_boxsel.py   （0 = 通过）
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SEL_C = ROOT / "main/book/book_select.c"
+SEL_H = ROOT / "main/book/book_select.h"
+LAYOUT_C = ROOT / "main/book/book_layout.c"
+
+ALLOWED_INCLUDES = {"book_select.h", "string.h", "stdbool.h", "stddef.h", "stdint.h"}
+FORBIDDEN_SYMBOLS = (
+    "epd_fill_rect", "ttf_draw", "ui_text", "ui_fill", "fb[",
+    "book_layout_", "text_width", "justify_",
+)
+
+fails = []
+
+
+def bad(msg):
+    fails.append(msg)
+    print("FAIL: " + msg)
+
+
+def read(p):
+    if not p.exists():
+        bad("missing file %s" % p.relative_to(ROOT))
+        return ""
+    return p.read_text(encoding="utf-8", errors="ignore")
+
+
+def strip_comments(src):
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src = re.sub(r"//[^\n]*", "", src)
+    return src
+
+
+def check_pure_logic():
+    src = strip_comments(read(SEL_C))
+    for m in re.finditer(r'#include\s+"([^"]+)"', src):
+        if m.group(1) not in ALLOWED_INCLUDES:
+            bad("book_select.c includes %r; it must stay free of UI/font/layout headers"
+                % m.group(1))
+    for sym in FORBIDDEN_SYMBOLS:
+        if sym in src:
+            bad("book_select.c references %r — drawing/layout must live elsewhere" % sym)
+
+
+def check_no_full_screen_invert():
+    for path in (LAYOUT_C, SEL_C):
+        src = strip_comments(read(path))
+        if re.search(r"epd_get_pixel\s*\(", src):
+            bad("%s reads pixels back (epd_get_pixel) — full-screen inversion is forbidden"
+                % path.name)
+        if re.search(r"\^\s*=\s*0x[fF]{2}|0x[fF]{2}\s*\^", src):
+            bad("%s XORs against 0xFF — per-pixel inversion is forbidden" % path.name)
+        if re.search(r"for\s*\([^)]*\)\s*for\s*\([^)]*\)[^;{]*\bfb\s*\[", src):
+            bad("%s walks the whole framebuffer with a nested loop" % path.name)
+
+
+def check_invert_owner():
+    src = strip_comments(read(LAYOUT_C))
+    # 脏矩形只允许在 draw_page 里登记：inv_dirty_add 的调用点必须位于 draw_page 函数体内。
+    start = src.find("void book_layout_draw_page(")
+    if start < 0:
+        bad("book_layout_draw_page() not found")
+        return
+    end = src.find("\nint book_layout_draw_slice", start)
+    body = src[start:end if end > 0 else len(src)]
+    calls = len([m for m in re.findall(r"([^\n]*inv_dirty_add\s*\()", src)
+                 if "static void" not in m])
+    inside = len(re.findall(r"inv_dirty_add\s*\(", body))
+    if calls != inside:
+        bad("inv_dirty_add is called outside draw_page (%d total, %d inside)" % (calls, inside))
+    # 反色开关只允许由 setter 写。
+    if len(re.findall(r"s_inv_on\s*=", src)) != 1:
+        bad("s_inv_on must be written exactly once (in book_layout_set_invert_range)")
+    # 反色判定必须用 hit_test 的同一个 base helper，而不是自己重算偏移。
+    if "hit_line_source_offset(off, s_line)" not in body:
+        bad("draw_page must derive the invert base from hit_line_source_offset(off, s_line)")
+
+
+def check_public_api():
+    hdr = strip_comments(read(SEL_H))
+    for sym in ("box_select_begin", "box_select_tap", "box_select_expired",
+                "box_select_cancel", "box_select_copy_text", "box_select_active",
+                "box_select_ready"):
+        if sym + "(" not in hdr:
+            bad("book_select.h lost %s()" % sym)
+    if "BOX_SELECT_TIMEOUT_MS" not in hdr:
+        bad("book_select.h lost the timeout constant")
+
+
+def check_single_exit():
+    """退出只能经 box_select_cancel：不得有第二处把 state 置 OFF 的赋值。"""
+    src = strip_comments(read(SEL_C))
+    off_writes = re.findall(r"->state\s*=\s*BOX_STATE_OFF", src)
+    if len(off_writes) != 1:
+        bad("state is forced to OFF in %d places; only box_select_cancel may do it"
+            % len(off_writes))
+    if "memset(sel, 0, sizeof(*sel));\n    sel->state = BOX_STATE_OFF;" not in src:
+        bad("box_select_cancel must memset the whole struct before setting OFF")
+
+
+def main():
+    check_pure_logic()
+    check_no_full_screen_invert()
+    check_invert_owner()
+    check_public_api()
+    check_single_exit()
+    if fails:
+        print("check_boxsel: FAIL (%d)" % len(fails))
+        return 1
+    print("check_boxsel: PASS (pure logic / no full-screen invert / single invert owner / single exit)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
