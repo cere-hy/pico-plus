@@ -147,6 +147,14 @@ idf_component_register(
 # the final link; a global property set after project() is too late for the linker to see it.
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 
+# 固定构建时刻（顶层 CMakeLists 由 SOURCE_DATE_EPOCH 折出）：可复现构建下 esp_app_desc 的
+# date/time 是空串，界面与时间编辑器改用这两个宏，同一个 epoch 必得同一串。
+# Fixed build instant (derived from SOURCE_DATE_EPOCH at the top level): with a reproducible
+# build esp_app_desc carries an empty date/time, so the UI and the time editor use these macros.
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    "PICO_BUILD_DATE=\"${PICO_BUILD_DATE}\""
+    "PICO_BUILD_TIME=\"${PICO_BUILD_TIME}\"")
+
 # 本地 USB 测时入口，普通构建不包含。/ Local USB timing probe, omitted from ordinary product builds.
 if("$ENV{KIIKO_LOCAL_LATENCY}" STREQUAL "1")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE KIIKO_LOCAL_LATENCY=1)

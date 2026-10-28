@@ -450,7 +450,11 @@ static void time_open(void) {
     }
     if (now < 1704067200) {
         char month[4] = "Jan"; int day = 1, year = 2024;
-        if (sscanf(__DATE__, "%3s %d %d", month, &day, &year) != 3) {
+        // 用固定的构建戳而不是 __DATE__：后者会把编译当天写进镜像，同源重编就换 SHA。
+        // PICO_BUILD_DATE 由 CMakeLists 从 SOURCE_DATE_EPOCH 折出，格式与 __DATE__ 一致。
+        // Use the fixed build stamp instead of __DATE__, which leaks the compile day into the
+        // image and breaks reproducibility. PICO_BUILD_DATE mirrors __DATE__'s layout.
+        if (sscanf(PICO_BUILD_DATE, "%3s %d %d", month, &day, &year) != 3) {
             strcpy(month, "Jan"); day = 1; year = 2024;
         }
         static const char *const months[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};

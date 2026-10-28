@@ -152,3 +152,15 @@ CONFIG_RTC_CLK_CAL_CYCLES=8190
 CONFIG_LIBC_TIME_SYSCALL_USE_RTC_HRT=y
 CONFIG_LWIP_SNTP_MAX_SERVERS=3
 CONFIG_LWIP_SNTP_STARTUP_DELAY=n
+
+# ── 可复现构建（26.9.11 审计裁定）───────────────────────────────────────────
+# 同一份源码 + 同一个 SOURCE_DATE_EPOCH，必须得到逐字节相同的 bin。
+# 这一项会 select COMPILER_HIDE_PATHS_MACROS（把 __FILE__ 里的绝对路径折叠成 "."），
+# 并让 APP_COMPILE_TIME_DATE / BOOTLOADER_COMPILE_TIME_DATE 因 depends 失效而自动关闭，
+# esp_app_desc 的 date/time 变为空串。构建时刻改由 CMakeLists.txt 里的
+# SOURCE_DATE_EPOCH → PICO_BUILD_DATE/PICO_BUILD_TIME 固定注入，仍能在界面显示。
+# Reproducible build: same source + same SOURCE_DATE_EPOCH must yield a byte-identical
+# image. This selects COMPILER_HIDE_PATHS_MACROS (folds absolute paths in __FILE__ to ".")
+# and turns off the *_COMPILE_TIME_DATE options via their depends, leaving esp_app_desc
+# date/time empty. The build instant is injected as a fixed PICO_BUILD_DATE/TIME instead.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
