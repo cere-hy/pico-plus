@@ -172,12 +172,35 @@ then
 else
     fail=1
 fi
+# 26.9.9 诊断取证 schema：0x07 解码后的 word/def、点词缓存命中与否必须可读——这两行是
+# 「错配在 APK 还是设备解码」的唯一现场；改掉任一字段名就等于把证据删了。同样先剥注释。
+# 26.9.9 diagnostics schema: the decoded word/def of 0x07 and the tap cache verdict are
+# the only scene separating "the APK sent it wrong" from "the device decoded it wrong".
+if python3 - <<'EOF'
+import re, pathlib, sys
+s = pathlib.Path('components/push_sink/src/push_sink.c').read_text()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
+toks = ['ai rx: op=07 len=', 'decode=FAIL head=', 'wlen=', 'dlen=', 'def_head=',
+        'ai tap: cache=HIT', 'ai tap: cache=MISS', 'klen=']
+miss = [t for t in toks if t not in code]
+if miss:
+    print('FAIL: components/push_sink/src/push_sink.c lost diagnostic token(s) '
+          + ', '.join(repr(m) for m in miss) + ' (0x07 attribution evidence gone)')
+    sys.exit(1)
+sys.exit(0)
+EOF
+then
+    note "  ai diag schema: rx(len/decode/wlen/word/dlen/def_head) + tap(cache/klen/key) present (comments stripped)"
+else
+    fail=1
+fi
 if [ -f "$README" ]; then
   grep -q "fw: $VER" "$README" \
     || bad "$README acceptance item 1 does not pin the boot string \"fw: $VER\""
   grep -qF "$CODE dual:" "$README" \
     || bad "$README does not pin the per-line short code \"$CODE dual:\""
-  note "  7/7 firmware self-id: fw: %s + $CODE prefix, $README pins both"
+  note "  7/7 firmware self-id: fw: $VER + $CODE prefix, $README pins both"
 else
   bad "acceptance README not found: $README (set ACCEPTANCE_README to override)"
 fi

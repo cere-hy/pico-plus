@@ -1210,6 +1210,26 @@ static void ai_str_put(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
+// 26.9.9 诊断：把 UTF-8 文本截到至多 max_bytes 字节并退到字符边界，末尾补 NUL。
+// 只给 0x07 取证日志的 def_head 用，不参与任何产品路径：多字节字符被切一半时日志里
+// 会出现半个汉字，审计拿到的就是乱码而不是证据。
+// 26.9.9 diagnostics: truncate UTF-8 text to at most max_bytes, backing off to a
+// character boundary, then NUL-terminate. Used only by the 0x07 evidence log's
+// def_head and by nothing on the product path: a multi-byte rune cut in half turns
+// the auditor's evidence into mojibake.
+static void ai_log_utf8_head(char *dst, size_t cap, const char *src, size_t max_bytes) {
+    if (dst == NULL || cap == 0) return;
+    if (src == NULL) { dst[0] = 0; return; }
+    size_t n = strnlen(src, cap - 1);
+    if (n > max_bytes) n = max_bytes;
+    // src[n] 落在续字节上 = 切进了字符内部，回退到该字符首字节之后。
+    // A continuation byte at src[n] means we cut inside a rune: back off to just
+    // past that rune's lead byte.
+    while (n > 0 && ((unsigned char)src[n] & 0xC0u) == 0x80u) --n;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
 // 进预取缓存（块 3）：环形覆盖，最近回流的释义优先命中。
 // Into the prefetch cache (block 3): ring overwrite, newest definitions win.
 static void ai_cache_put(const char *word, const char *def) {
@@ -1430,7 +1450,19 @@ void push_sink_ai_tap_word_ctx(const char *word, uint32_t book_id, uint32_t pos)
     // regression (pinned by the wiring guard and a mutation).
     {
         const char *cached = ai_cache_find(word);
-        if (cached) { ai_surface(word, cached); return; } // 命中预取缓存：秒出卡
+        if (cached) {
+            // 26.9.9 取证：命中即出卡、**不发 0x17**——这一行是「为何反复点都一样」的
+            // 直接证据：第 2、3 次点击日志里没有 notify 时，只有它能说明卡从哪来。
+            // 26.9.9 evidence: a hit renders WITHOUT sending 0x17 - this line is the
+            // direct proof for "why every tap shows the same thing": with no notify on
+            // the 2nd/3rd tap, only this explains where the card came from.
+            ESP_LOGI(TAG, "ai tap: cache=HIT klen=%u key=\"%s\" dlen=%u",
+                     (unsigned)strlen(word), word, (unsigned)strlen(cached));
+            ai_surface(word, cached);
+            return; // 命中预取缓存：秒出卡
+        }
+        ESP_LOGI(TAG, "ai tap: cache=MISS klen=%u key=\"%s\"",
+                 (unsigned)strlen(word), word);
     }
     lock();
     const bool live = s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_status_subscribed;
@@ -1526,9 +1558,33 @@ static void on_ctrl_write(const uint8_t *data, size_t len) {
         // GATT write callback runs serially on the NimBLE host task (no re-entry).
         static push_ai_result_t r;
         if (!push_ai_result_decode(data, len, &r)) {
-            ESP_LOGW(TAG, "ai result decode rejected: len=%u", (unsigned)len);
+            // 26.9.9：失败路径也留现场——帧长 + 头四字节足以区分「短帧」「魔数歪」
+            // 「版本不符」，而这三类在 26.9.8 的真机排障里全靠猜。
+            // 26.9.9: the failure path keeps its scene too - frame length plus the
+            // first four bytes separates short-frame / bad-magic / bad-version,
+            // which on 26.9.8 hardware were pure guesswork.
+            ESP_LOGW(TAG, "ai rx: op=07 len=%u decode=FAIL head=%02x %02x %02x %02x",
+                     (unsigned)len, len > 0 ? data[0] : 0, len > 1 ? data[1] : 0,
+                     len > 2 ? data[2] : 0, len > 3 ? data[3] : 0);
             reply_err(PUSH_ERR_BAD_FRAME);
             return;
+        }
+        // 26.9.9 取证：**解码之后**的 word/def 实测值。26.9.8 只能拿「设备显示了什么」
+        // 反推「APK 发了什么」，而解码截断或字段错位时这两者并不等价——本条把设备真正
+        // 收到的词与释义首段钉进现场，与 APK 日志对时即可定责。长度一律字节数：中文一
+        // 个字 3 字节，字符数会把截断抹平。
+        // 26.9.9 evidence: the DECODED word/def as actually received. On 26.9.8 the only
+        // way to infer "what the APK sent" was "what the device showed", and the two
+        // diverge under truncation or field misalignment. This line pins what the device
+        // really got, so a timestamp join with the APK log assigns blame. Lengths are
+        // bytes throughout (one CJK rune = 3 bytes; char counts hide truncation).
+        {
+            char def_head[40];
+            ai_log_utf8_head(def_head, sizeof(def_head), r.def, 32u);
+            ESP_LOGI(TAG,
+                     "ai rx: op=07 len=%u decode=OK wlen=%u word=\"%s\" dlen=%u def_head=\"%s\"",
+                     (unsigned)len, (unsigned)strlen(r.word), r.word,
+                     (unsigned)strlen(r.def), def_head);
         }
         ai_on_result(r.word, r.def);
         return;
