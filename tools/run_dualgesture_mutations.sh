@@ -72,6 +72,24 @@ run_mutation() {
 
 restore_loop() { cp "$LOOP_BACKUP" "$LOOP_TARGET"; }
 
+# ---- 基线必绿（26.9.7 立，本轮踩出来的假绿）----
+# 变异全「被擒」也可能是因为**基线本来就红**——那是最坏的假绿：门禁全线报绿，实际
+# 一条断言都没在测。本轮实例：⑦-6 用稀疏喂入测速度门，先撞上「刷新期丢弃」（gap），
+# 于是 24/24 全灭，而基线自己就是红的。任何变异套件都必须先证明基线。
+# All-killed can also mean the baseline itself is red - the worst kind of fake green:
+# every gate reports success while nothing is actually being tested. This round's
+# instance: case 7-6 fed sparsely and hit the refresh-gap abort instead of the speed
+# gate, so 24/24 "died" over a red baseline. Every mutation sweep must prove its baseline.
+if ! build_run; then
+    echo "BASELINE RED: the unmutated ui_dualgesture host test fails; every 'caught' below would be fake"
+    exit 1
+fi
+if ! sh tools/run_app_loop_host_tests.sh >/dev/null 2>&1; then
+    echo "BASELINE RED: the unmutated app_loop suite fails; M22 would be fake"
+    exit 1
+fi
+echo "ok: baseline green (ui_dualgesture host + app_loop suite)"
+
 # ---- M1：横滑被静默改写（横滑必须仍是切屏）----
 mutate "M1" "$TARGET" \
   'out->type = UI_DUAL_EVT_ORIENT;' \
@@ -294,11 +312,21 @@ run_mutation "M21 lift0 marked at the verdict site again (round-3 permanently ze
 # false, coordinates zero, count still 2) is lift0's blind spot and also the normal shape of
 # a working repair. Deciding `end` from ui_dual_saw_zero_frame() reports such a frame as
 # `one` ("a finger came up first") and hides the seam again - host case 7-1 goes red.
+# 靶点必须带上后面的空行 + dist2 那一行：`out->end = end_kind(t);` 在文件里有三处
+# （刷新期中止 / 融合窗中止 / 判定），只写这一行会打中第一处（融合窗中止），判定那处
+# 原样活着——本轮实测就是这么活下来的（M23 SURVIVED）。锚点必须唯一。
+# Anchor must include the blank line + dist2: `out->end = end_kind(t);` appears three
+# times (refresh gap / fusion slip / verdict). Anchoring on the bare line hits the first
+# one and leaves the verdict untouched - which is exactly how M23 survived this round.
 mutate "M23" "$TARGET" \
-'                out->end = end_kind(t);' \
+'                out->end = end_kind(t);
+
+                const long dist2' \
 '                out->end = (t->count == 0) ? UI_DUAL_END_LIFT      /* MUTATION M23 */
                            : ui_dual_saw_zero_frame(t) ? UI_DUAL_END_ZERO
-                                                       : UI_DUAL_END_ONE;'
+                                                       : UI_DUAL_END_ONE;
+
+                const long dist2'
 run_mutation "M23 end decided from the active-based symptom mark (honest frame reads as one)"
 
 # ---- M24：freeze_n 不计数（佐证计数变成装饰）----

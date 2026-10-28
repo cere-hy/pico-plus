@@ -582,8 +582,14 @@ int main(void) {
     // 「用户没做手势」与「手势被某道门拦下」。
     ui_dual_reset(&d);
     land_and_track(300, 400, 53000);
-    assert(!slide(420, 400, 53400)); // 120px / 400ms = 0.30 px/ms < 0.42
-    assert(!lift(54000));
+    assert(!slide(420, 400, 53200));
+    // 按 100ms 节拍喂住：相邻喂入 >150ms 会先撞「刷新期丢弃」（gap），把速度门挡在后面。
+    // 这一条本轮踩过——用稀疏喂入测速度门，测到的是 gap，不是 slow。
+    // Keep feeding on a 100ms cadence: >150ms between ticks trips the refresh-gap abort
+    // first and hides the speed gate. Hit this while writing the case - a sparse feed
+    // measures gap, not slow.
+    feed_hold(420, 400, 53300, 54000); // 120px / 1100ms = 0.11 px/ms < 0.42
+    assert(!lift(54100));
     assert(ev.abort == UI_DUAL_ABORT_SLOW && ev.judged);
 
     /* ---- 单指完全不进本层 / A single finger never enters this layer ---- */
