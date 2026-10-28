@@ -341,8 +341,13 @@
 
 - 离线查词：阅读中取词查义，无需联网；
 - 生词本：查过的词自动记录，随时复习；
-- ⚠️ **固件不含词典数据**：需自行下载 `dict.bin` 放到 TF 卡根目录的 `dict/`
-  文件夹（设备内路径 `/sdcard/dict/dict.bin`），否则无法查词；
+- ⚠️ **固件不含词典数据**：词典由 `tools/build_dict.py`（ECDICT 数据，MIT）生成 **RPD1** 二进制，
+  放 TF 卡 `/sdcard/dict/` 目录（**任意 `*.bin` 均可、可多个**，固件启动时扫描该目录加载），否则无法查词；
+- **数据格式 RPD1 v1**（magic `RPD1`、version=1），自 pico26.9.7 起**未变更**；pico26.9.8 未改
+  `build_dict.py` / `dict_lookup.c`，**旧 TF 卡词典可直接使用，无需重新生成**；
+- 加载/校验：固件校验 magic=`RPD1` 且 version=1，不符则打印 `not an RPD1 dictionary` 日志并
+  回退「无词典」态（弹窗查不到词，**不影响其他功能**）；真机「词典专项」验收**必须插含 RPD1 v1 词典的
+  TF 卡**，否则弹窗无词可查——属数据缺失，非固件缺陷；
 - 词典源：[ECDICT](https://github.com/skywind3000/ECDICT)（MIT），
   也可用 `tools/build_dict.py` 自行构建。
 
