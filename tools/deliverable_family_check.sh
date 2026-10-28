@@ -116,10 +116,23 @@ grep -q 'esp_app_get_description()' main/app_main.c \
   || bad "main/app_main.c does not read the app version (esp_app_get_description)"
 SHORT=${VER##*pico}
 README=${ACCEPTANCE_README:-"../README-${SHORT}.md"}
+# 26.9.7：一次性广播有窗口期（本轮那句正好落在启动突发里丢了），所以每行日志自带
+# 短码前缀；门禁同检查「代码里还在打」与「README 里钉住了这个短码」。
+# 26.9.7: a one-shot broadcast has a window (this round's line drowned in the boot
+# burst), so every line now carries the short code; the gate checks both that the code
+# still emits it and that this generation's README pins that code.
+TAGBODY=${SHORT#26.}
+CODE="[${TAGBODY//./}]"
+grep -q '"%s dual:' main/app/app_loop.c \
+  || bad "main/app/app_loop.c no longer prefixes the dual line with the fw short code"
+grep -q 'fw_tag()' main/app/app_loop.c \
+  || bad "main/app/app_loop.c lost fw_tag() (the per-line firmware identity)"
 if [ -f "$README" ]; then
   grep -q "fw: $VER" "$README" \
     || bad "$README acceptance item 1 does not pin the boot string \"fw: $VER\""
-  note "  7/7 firmware self-id: fw: %s + $README pins \"fw: $VER\""
+  grep -qF "$CODE dual:" "$README" \
+    || bad "$README does not pin the per-line short code \"$CODE dual:\""
+  note "  7/7 firmware self-id: fw: %s + $CODE prefix, $README pins both"
 else
   bad "acceptance README not found: $README (set ACCEPTANCE_README to override)"
 fi

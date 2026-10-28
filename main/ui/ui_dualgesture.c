@@ -110,10 +110,22 @@ bool ui_dual_engaged(const ui_dual_t *dual) {
     return dual != NULL && (dual->state != UI_DUAL_IDLE || dual->suppress);
 }
 
+/// 收尾方式的**唯一**判定处（见 ui_dual_end_t）。只读 count 与坐标，**不查 active**。
+/// 单一真相源：判定拍、融合窗中止、刷新期中止三处都喊它，免得同一件事写三份。
+/// The one and only place that decides how a gesture ended (see ui_dual_end_t). It
+/// reads `count` and coordinates and never `active`, and all three exits (verdict,
+/// fusion-window slip, refresh gap) call it - one fact, one expression.
+static ui_dual_end_t end_kind(const cst836u_touch_t *t) {
+    if (t->count == 0) return UI_DUAL_END_LIFT;
+    return t->count >= 2 ? UI_DUAL_END_ZERO : UI_DUAL_END_ONE;
+}
+
 bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
     if (dual == NULL || ctx == NULL || ctx->touch == NULL || out == NULL) return false;
     out->type = UI_DUAL_EVT_NONE;
     out->steps = 0;
+    out->end = UI_DUAL_END_NONE;
+    out->abort = UI_DUAL_ABORT_NONE;
 
     const cst836u_touch_t *t = ctx->touch;
     const int64_t now = ctx->now_ms;
@@ -134,6 +146,9 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
         dual->last_ms = now;
         dual->axis = 0;
         dual->peak_steps = 0;
+        // 26.9.7：这条出口以前一句话都不说。/ 26.9.7: this exit used to say nothing.
+        out->abort = UI_DUAL_ABORT_GAP;
+        out->end = end_kind(t);
         // 抑制属于「这一次触摸」，不因刷新期丢弃而解除——否则抬手后单指会复活。
         // The swallow belongs to this contact, so a refresh abort keeps it; lifting
         // it would let a single finger resurrect after the refresh.
@@ -194,6 +209,20 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
     if (midpoint(t, &mx, &my)) {
         dual->x_last = mx;
         dual->y_last = my;
+    } else if (dual->state == UI_DUAL_DOWN2 || dual->state == UI_DUAL_TRACK) {
+        // 26.9.7 佐证计数：这一次冻结发生了。**不查 active**——判据只看坐标，所以芯片
+        // 发的是「诚实型」（active 已假）还是「撒谎型」（active 仍真）归零帧，这里都
+        // 照样记一笔。lift0 只能看见撒谎型，这正是它补不上的那一格：freeze_n > 0 =
+        // 「冻结保护这条路真的被走过」，而不是「一次都没触发」。
+        // 真抬手那一帧同样计入（那里也没有位置可写，冻结是正确行为），所以任何一次
+        // 手势的 freeze_n 至少是 1——它证明机制在跑，不证明遇到了病灶。
+        // 26.9.7 corroborating counter: a freeze just happened. It never looks at
+        // `active` - the predicate only reads coordinates - so honest (active already
+        // false) and lying (active still true) zeroing frames both count. lift0 can only
+        // see the lying kind, and this is exactly the cell it cannot cover: freeze_n > 0
+        // proves the freeze path was walked, not that it never triggered. The real lift
+        // tick counts too, so any gesture scores at least 1.
+        dual->freeze_n++;
     }
 
     switch (dual->state) {
@@ -225,6 +254,9 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
             // The symptom latch belongs to THIS gesture: cleared on landing so earlier
             // sick frames are not charged to this one.
             dual->saw_zero = false;
+            // 佐证计数同样属于「这一次手势」：落定清零，之前的冻结帧不算到本次头上。
+            // The corroborating counter also belongs to THIS gesture: cleared on landing.
+            dual->freeze_n = 0;
             // two 已为真 → 中点必然算得出来；回 false 意味着判据被改坏了，此时绝不能
             // 落一个 x0=y0=0 的假基准。/ two is already true here, so a midpoint must
             // exist; false would mean the predicate was broken - never plant a
@@ -249,6 +281,11 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 // swallow holds until both contacts are gone.
                 dual->state = UI_DUAL_ABORT;
                 dual->last_ms = now;
+                // 26.9.7：双指快速点一下就落在这条出口上——畸形输入的高发面，必须有名字。
+                // 26.9.7: a quick two-finger tap lands exactly here - the hot spot for
+                // malformed input, so it must name itself.
+                out->abort = UI_DUAL_ABORT_SLIP;
+                out->end = end_kind(t);
                 return false;
             }
             if (now - dual->t0_ms >= (int64_t)UI_G_DUAL_FUSE_MS) dual->state = UI_DUAL_TRACK;
@@ -287,13 +324,33 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 out->dy = dy;
                 out->judged = true;
                 // 现象位打标：这次手势见过病灶帧（芯片报 active 却给全零坐标）就置位，
-                // 与「这一拍判了什么」无关。日志里的 `lift0=1` = 「这条命是从那条缝里
-                // 钻进来的」，复验时它应该**出现且无害**。
+                // 与「这一拍判了什么」无关。
+                // **它不是「修复成立」的必需项**（26.9.7 按审计裁定修正原口径）：判据信
+                // 位置不信 active，芯片若发的是诚实型归零帧（active 已假），这标天然全无，
+                // 而那正是修复成立该有的样子。日志里的 `lift0=1` 只说明「这条命是从那条
+                // 缝里钻进来的」；`lift0` 全无 + 零误发射同样是好消息。
                 // Symptom mark: set if this gesture ever saw a sick frame (active with
-                // all-zero coordinates), independent of what this tick judged. A log line
-                // reading `lift0=1` means "this verdict came in through that seam" - on
-                // re-verification it should APPEAR and do no harm.
+                // all-zero coordinates), independent of what this tick judged.
+                // **It is NOT a prerequisite for "the repair holds"** (corrected in 26.9.7 by
+                // adjudication): the predicate trusts position, so an honest chip (active
+                // already false) never lights it - which is exactly how a working repair
+                // looks. `lift0=1` only means "this verdict came through that seam"; zero
+                // lift0 with zero mis-fires is equally good news.
                 out->lift0 = dual->saw_zero;
+                // 佐证计数随判定送出：>0 = 「有效点不足 → 冻结 x_last」这条保护真的跑过。
+                // 它不依赖 active 语义，正好补 lift0 的盲区（见头文件）。
+                // Corroborating counter rides out with the verdict: >0 means the "fewer than
+                // two valid points -> freeze x_last" guard really ran. It never consults
+                // `active`, covering exactly lift0's blind spot (see the header).
+                out->freeze_n = dual->freeze_n;
+                // 收尾方式（26.9.7）：只看 count 与「有没有可用位置」，**不查 active**。
+                // 所以 `end=zero`（count 仍 >=2 却没有两个可用触点）就是那条缝的**active 无关**
+                // 指纹——诚实型病灶帧也会被它抓住，正好补 lift0 的盲区。
+                // How the gesture ended (26.9.7): `count` plus "any usable position", never
+                // `active`. `end=zero` (count>=2 yet no usable position) is therefore the
+                // active-independent fingerprint of the seam - it catches honest sick frames
+                // too, which is exactly lift0's blind spot.
+                out->end = end_kind(t);
 
                 const long dist2 = (long)dx * dx + (long)dy * dy;
                 // 速度门用的欧氏距离与按下时长；只在抬手判定处求值一次。
@@ -303,6 +360,7 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                 if (dist2 < (long)UI_G_DUAL_SWIPE_TRIGGER_PX * UI_G_DUAL_SWIPE_TRIGGER_PX) {
                     // 死区：轻触或抖动，什么都不做 / dead zone: a light touch or jitter
                     dual->state = UI_DUAL_ABORT;
+                    out->abort = UI_DUAL_ABORT_DEADZONE;
                 } else if (hold_ms > 0 &&
                            (long)dist_px * UI_G_DUAL_MIN_SPEED_DEN < (long)UI_G_DUAL_MIN_SPEED_NUM * hold_ms) {
                     // 速度门（26.9.4）：净位移够大但走得太慢 = 按住/沉降，不是滑动。
@@ -312,6 +370,7 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                     // hardware holds run 0.10-0.394 px/ms vs swipes 0.478-3.3 (no
                     // overlap). Without it a 2s framing pose flipped the screen.
                     dual->state = UI_DUAL_ABORT;
+                    out->abort = UI_DUAL_ABORT_SLOW;
                 } else if ((long)ax * UI_G_DUAL_AXIS_RATIO_DEN >=
                            (long)ay * UI_G_DUAL_AXIS_RATIO_NUM) {
                     // 横轴（|dx| ≥ 1.6|dy|，置信层）→ 切横竖屏 / horizontal (1.6) → orientation.
@@ -335,6 +394,7 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                         // 定了纵轴却不足一档（40..119px）：静默不做。
                         // Vertical, but under one step (40..119px): silently nothing.
                         dual->state = UI_DUAL_ABORT;
+                        out->abort = UI_DUAL_ABORT_SUBSTEP;
                     }
                 } else if ((long)ax * UI_G_DUAL_FALLBACK_RATIO_DEN >=
                            (long)ay * UI_G_DUAL_FALLBACK_RATIO_NUM) {
@@ -357,11 +417,13 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
                         out->steps = dual->peak_steps;
                     } else {
                         dual->state = UI_DUAL_ABORT;
+                        out->abort = UI_DUAL_ABORT_SUBSTEP;
                     }
                 } else {
                     // 真模糊带（1.0 ≤ ratio < 1.15，含 45°）→ 静默丢弃（铁律：宁可不做）。
                     // Truly ambiguous (1.0-1.15, incl. 45 degrees) - silently dropped.
                     dual->state = UI_DUAL_ABORT;
+                    out->abort = UI_DUAL_ABORT_AMBIG;
                 }
                 dual->fire_ms = now;
                 dual->last_ms = now;

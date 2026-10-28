@@ -109,16 +109,13 @@ mutate "M6" "$TARGET" \
 run_mutation "M6 refresh-gap discard missing"
 
 # ---- M7：融合窗消歧失效（窗内抬手也进 TRACK）----
+# 靶点用「融合窗那一行」本身：26.9.7 在 ABORT 分支里加了中止命名，跨分支的长锚点
+# 一碰就断；锚点越贴靶子越不容易被无关改动带塌。
+# Anchor on the fusion-window line itself: 26.9.7 added abort naming inside the ABORT
+# branch, and a long cross-branch anchor breaks on any change next door.
 mutate "M7" "$TARGET" \
-  '                dual->state = UI_DUAL_ABORT;
-                dual->last_ms = now;
-                return false;
-            }
-            if (now - dual->t0_ms >=' \
-  '                dual->state = UI_DUAL_TRACK; /* MUTATION M7 */
-                dual->last_ms = now;
-            }
-            if (now - dual->t0_ms >='
+  '            if (now - dual->t0_ms >= (int64_t)UI_G_DUAL_FUSE_MS) dual->state = UI_DUAL_TRACK;' \
+  '            dual->state = UI_DUAL_TRACK; /* MUTATION M7: no fusion window */'
 run_mutation "M7 fusion-window disambiguation gone"
 
 # ---- M8：迟滞退回 ≈1.0（本次真机串扰的事故形态）----
@@ -289,6 +286,53 @@ mutate "M21" "$TARGET" \
   'out->lift0 = t->count >= 2; /* MUTATION M21 */'
 run_mutation "M21 lift0 marked at the verdict site again (round-3 permanently zero)"
 
+# ---- M23：end 退回「看 active」（26.9.7 佐证件的靶子）----
+# end 存在的全部理由就是**不查 active**：诚实型病灶帧（active 已假、坐标全零、count 仍 2）
+# 是 lift0 的盲区，而它正是修复成立时的正常形态。若把 end 写成靠 ui_dual_saw_zero_frame()
+# 判定，诚实型就被记成 `one`（像是「先抬了一指」），那条缝又隐形了——宿主 ⑦-1 立刻变红。
+# The whole point of `end` is that it never consults `active`: an honest sick frame (active
+# false, coordinates zero, count still 2) is lift0's blind spot and also the normal shape of
+# a working repair. Deciding `end` from ui_dual_saw_zero_frame() reports such a frame as
+# `one` ("a finger came up first") and hides the seam again - host case 7-1 goes red.
+mutate "M23" "$TARGET" \
+'                out->end = end_kind(t);' \
+'                out->end = (t->count == 0) ? UI_DUAL_END_LIFT      /* MUTATION M23 */
+                           : ui_dual_saw_zero_frame(t) ? UI_DUAL_END_ZERO
+                                                       : UI_DUAL_END_ONE;'
+run_mutation "M23 end decided from the active-based symptom mark (honest frame reads as one)"
+
+# ---- M24：freeze_n 不计数（佐证计数变成装饰）----
+# 计数若不再累加，日志里恒为 0——「冻结保护跑过没有」就永远答不上来，与 26.9.5 的
+# lift0 恒零是同一类失效：观测件坏了，把「采不到」伪装成「没发生」。宿主 ⑦-1 变红。
+# If the counter never increments the log reads 0 forever, so "did the freeze guard ever
+# run" becomes unanswerable - the same class of failure as 26.9.5's permanently zero lift0:
+# a broken instrument dressing "cannot observe" up as "did not happen". Host 7-1 goes red.
+mutate "M24" "$TARGET" \
+'        dual->freeze_n++;' \
+'        dual->freeze_n += 0; /* MUTATION M24: the counter never actually counts */'
+run_mutation "M24 freeze_n never incremented (the corroborating counter goes decorative)"
+
+# ---- M22：幽灵 TAP 回来（RETRACT 不再撤销单指识别器）----
+# 26.9.7 修的就是这一行：双指落定发 RETRACT 的那一刻同步 cancel_gesture，陈旧 PRESS
+# 才不会在两指抬起后被按 TAP 收尾。靶子在 app_loop.c，用 app_loop 宿主套件擒——
+# 那条用例按真机形态摆了「过渡帧 count 仍 2 → 下一拍才是释放边沿」，拿掉撤销后
+# TAP 立刻复现（实测 tap=1）。
+# The line 26.9.7 added: RETRACT revokes the single-finger recognizer at the landing
+# tick, so the stale PRESS cannot be closed as a TAP after both fingers leave. The
+# target lives in app_loop.c and is caught by the app_loop host suite, whose case
+# reproduces the hardware shape (transition tick with count==2, then the release edge);
+# removing the revocation brings tap=1 straight back.
+mutate "M22" "$LOOP_TARGET" \
+'                if (dev.type == UI_DUAL_EVT_RETRACT) cancel_gesture(&ctx, current, &gesture);' \
+'                /* MUTATION M22: no revocation on RETRACT (ghost TAP returns) */'
+if sh tools/run_app_loop_host_tests.sh >/dev/null 2>&1; then
+    echo "MUTATION SURVIVED: M22 RETRACT no longer revokes the stale single-finger PRESS"
+    FAILED=1
+else
+    echo "caught: M22 RETRACT no longer revokes the stale single-finger PRESS (ghost TAP)"
+fi
+cp "$LOOP_BACKUP" "$LOOP_TARGET"
+
 # ---- S1：判据唯一性（结构牙，不是变异）----
 # 「两指有效」的全部成分必须封装在 ui_dual_two_valid() 里：本文件一旦重新出现裸的
 # .active 测试，说明有人在喊函数之外又手写了一份判据，双定义就回来了。道理很硬：
@@ -331,6 +375,66 @@ then
     echo "ok: ui_dual_two_valid() validates each point on its own (per-point, not pairwise)"
 else
     echo "SURVIVOR: ui_dual_two_valid() is no longer per-point (pairwise OR / bare count)"
+    FAILED=1
+fi
+
+# ---- S3：喂食守卫 ↔ 撤销 必须成对（审计裁定①：牙钉不变式，不钉单点）----
+# 幽灵 TAP 的本质不是「少了一行」，而是「喂食被守卫挡住 → 撤销没跟上」：只要
+# `!ui_dual_engaged` 守卫存在，而双指接管的那一刻没有对应的 cancel_gesture，陈旧
+# PRESS 就会在守卫撤走的下一拍被按 TAP 收尾。所以牙钉**不变式**：
+#   ① ui_dual_feed 之后的那段必须同时出现 RETRACT 判定与 cancel_gesture 调用；
+#   ② 守卫点数量必须等于枚举值 2——新增守卫必须回来看一眼「撤销跟上了没有」，
+#      这与「退出条件枚举 + 单一 reset」同型：忘掉就红，不靠自觉。
+# 只钉 RETRACT 一处的话，将来第三种守卫加进来照样能长出同一个 bug。
+# The ghost TAP's essence is not a missing line but "feeding blocked by a guard while the
+# revocation never followed": wherever a `!ui_dual_engaged` guard exists without a
+# matching cancel_gesture at takeover, the stale PRESS will be closed as a TAP on the
+# tick the guard lifts. So the tooth pins the INVARIANT: (1) the block right after
+# ui_dual_feed must contain both the RETRACT test and the cancel_gesture call; (2) the
+# number of guard sites must equal the enumerated 2 - adding a guard forces a look at
+# "did the revocation follow", same shape as "enumerate the exits, one reset". Pinning
+# only the RETRACT site would let a third guard grow the same bug later.
+if python3 - <<'EOF'
+import re, pathlib, sys
+s = pathlib.Path('main/app/app_loop.c').read_text()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
+guards = len(re.findall(r'!ui_dual_engaged\(&dual\)', code))
+m = re.search(r'ui_dual_feed\(&dual.*?ui_gesture_feed\(', code, re.S)
+window = m.group(0) if m else ''
+paired = ('UI_DUAL_EVT_RETRACT' in window and 'cancel_gesture(&ctx, current, &gesture)' in window)
+sys.exit(0 if (paired and guards == 2) else 1)
+EOF
+then
+    echo "ok: every feeding guard has a paired revocation at takeover (2 guard sites, RETRACT cancels)"
+else
+    echo "SURVIVOR: a feeding guard lost its revocation (ghost TAP is back) or a guard appeared unenumerated"
+    FAILED=1
+fi
+
+# ---- S4：DOWN2 的唯一进入点必须带 two 判据 + 有效中点（审计裁定的「注释没有牙」）----
+# 「走到 TRACK 时 x_last 至少被写过一次真中点」这条不变式过去只写在注释里——注释是
+# 真相源但没有牙。这里把它变成结构检查：`state = UI_DUAL_DOWN2` 全文件只能有一处，且
+# 前后文必须同时出现 two 判据与 midpoint 调用。将来谁新增第二个入口（或把 midpoint
+# 挪走），这颗牙立刻红。
+# The invariant "by the time we reach TRACK, x_last was written with a real midpoint" used
+# to live in a comment - a source of truth with no teeth. This makes it structural: exactly
+# one `state = UI_DUAL_DOWN2` in the file, and its neighbourhood must contain both the two
+# predicate and the midpoint call. A second entrance (or a moved midpoint) turns it red.
+if python3 - <<'EOF'
+import re, pathlib, sys
+s = pathlib.Path('main/ui/ui_dualgesture.c').read_text()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
+hits = re.findall(r'state\s*=\s*UI_DUAL_DOWN2', code)
+m = re.search(r'case UI_DUAL_IDLE:(.*?)case UI_DUAL_DOWN2:', code, re.S)
+seg = m.group(1) if m else ''
+sys.exit(0 if (len(hits) == 1 and '!two' in seg and 'midpoint(' in seg) else 1)
+EOF
+then
+    echo "ok: DOWN2 has a single entrance guarded by the two-predicate and a real midpoint"
+else
+    echo "SURVIVOR: DOWN2 gained an entrance (or lost its guard) - the invariant is unbounded"
     FAILED=1
 fi
 

@@ -4,6 +4,7 @@
  */
 #include "app_loop.h"
 #include "ui_gesture.h"
+#include "ui_dualgesture.h"
 #include "ui_menu.h"
 #include "ui_power_dialog.h"
 #include "ui_quick_menu.h"
@@ -52,7 +53,12 @@ void ui_power_dialog_draw_controls(uint8_t* fb,const ui_power_dialog_t *dialog) 
 void ui_power_final_draw(uint8_t* fb,bool restarting) {(void)fb;(void)restarting;++power_final_draws;}
 
 static jmp_buf done;
-typedef struct { int x, y, count, error; } sample_t;
+// 26.9.7：两条触点各自带坐标（x1,y1 缺省 0,0 = 单指形态）。幽灵 TAP 的复现要用
+// 真双指（判据要求两点各自有效），只给 count 不够。
+// 26.9.7: both contacts carry coordinates (x1,y1 default 0,0 = single-finger shape).
+// Reproducing the ghost TAP needs a real two-finger pose - the predicate wants each
+// point valid, so count alone is not enough.
+typedef struct { int x, y, count, error; int x1, y1; } sample_t;
 static sample_t samples[32];
 static int sample_count, step, ticks, enters, exits, touch_calls, keys[3], events[16];
 static int menus, highlights, restores, fulls, mode, tick_consumed[32];
@@ -175,6 +181,8 @@ int cst836u_read(void* h, cst836u_touch_t* t) {
     sample_t s = samples[step];
     *t = (cst836u_touch_t){ .touched=s.count>0, .count=s.count, .x=s.x, .y=s.y };
     t->points[0].active=s.count>0;
+    t->points[0].x=(uint16_t)s.x; t->points[0].y=(uint16_t)s.y;
+    if (s.count>=2) { t->points[1].active=true; t->points[1].x=(uint16_t)s.x1; t->points[1].y=(uint16_t)s.y1; }
     return s.error;
 }
 int cst836u_get_info(void* h,cst836u_info_t* i) {(void)h;(void)i;return 0;}
@@ -257,6 +265,16 @@ static app_redraw_t gesture(app_ctx_t*c,const ui_gesture_event_t*e) {
     if(e->type==UI_GESTURE_PRESS&&home_on_touch)c->request_return=true;
     return response;
 }
+// 双指事件计数：幽灵 TAP 用例要确认 RETRACT 真的到了页面（撤销来自它，不是巧合）。
+// Two-finger event counter: the ghost TAP case must confirm RETRACT really reached the
+// page - the revocation comes from it, not from luck.
+static int dual_events[8], dual_aborts;
+static app_redraw_t dual_ev(app_ctx_t*c,const ui_dual_event_t*e) {
+    (void)c;
+    if(e->type>=0&&e->type<8) dual_events[e->type]++;
+    if(e->abort!=UI_DUAL_ABORT_NONE) dual_aborts++;
+    return APP_REDRAW_NONE;
+}
 static app_redraw_t key(app_ctx_t*c,int k) {keys[k]++;key_steps[k]=step;if(home_on_key)c->request_return=true;return APP_REDRAW_NONE;}
 // 记录 TAP 的逻辑坐标，供横屏旋转公式做端到端断言。
 // Record TAP logical coords for end-to-end landscape rotation assertions.
@@ -296,13 +314,16 @@ static void reset(void) {
     home_on_touch=home_on_tick=home_on_key=start_second=false;
     home_enters=home_renders=0;rendered_leaf=-1;last_menu_leaf=-1;menu_background=NULL;
     full_tick=lock_due=font_due=shake_activity=false;time_offset=0;time_step=10000;du_areas=gl_areas=0;
+    memset(dual_events,0,sizeof(dual_events));dual_aborts=0;
     memset(samples,0,sizeof(samples));memset(keys,0,sizeof(keys));memset(key_steps,0,sizeof(key_steps));memset(events,0,sizeof(events));memset(tick_consumed,0,sizeof(tick_consumed));
     sample_count=step=ticks=enters=exits=touch_calls=menus=highlights=restores=fulls=mode=0;
     request_on_touch=request_on_tick=menu_on_tick=menu_on_touch=cancel_clobber=false;response=APP_REDRAW_NONE;
     first=(app_desc_t){.title="first",.render=render,.on_enter=enter,.on_exit=leave,.on_touch=touch,.on_tick=tick,.on_key=key};
     second=(app_desc_t){.title="second",.render=render,.on_enter=enter};
 }
-static void add(int x,int y,int count,int error) {samples[sample_count++]=(sample_t){x,y,count,error};}
+static void add(int x,int y,int count,int error) {samples[sample_count++]=(sample_t){x,y,count,error,0,0};}
+// 双指样本：第一点 (x0,y0)、第二点 (x1,y1)。/ Two-finger sample at both points.
+static void add2(int x0,int y0,int x1,int y1) {samples[sample_count++]=(sample_t){x0,y0,2,0,x1,y1};}
 static void run(void) {app_loop_config_t cfg={.first_app=start_second?&second:&first};if(!setjmp(done))app_loop_run(&cfg);}
 static app_redraw_t consumed_return_tick(app_ctx_t*c) { if(step==0){c->leaf=7;c->request_app=&second;}else c->request_return=true;return APP_REDRAW_NONE; }
 static app_redraw_t return_tick(app_ctx_t*c) { c->request_return=true; return APP_REDRAW_NONE; }
@@ -780,6 +801,63 @@ int main(void) {
     reset();first.owns_keys=true;first.defer_middle_short=true;first.on_key_long=long_key;ai_detail_active=true;time_step=1000000;
     add(240,1500,1,0);add(0,0,0,0);run();
     assert(keys[1]==1&&key_steps[1]==0&&!long_keys); // 长按也只关一次
+    // 26.9.7 幽灵 TAP（审计裁定①）：单指按下 → 双指落定（RETRACT）→ 两指抬起 →
+    // 不得补一个 TAP。根因是「饥饿不是撤销」：双指期间 `!ui_dual_engaged` 守卫把拍子
+    // 全挡住，单指识别器不再被喂，却从没收到撤销，那条陈旧 PRESS 一直挂着；两指抬起后
+    // engaged 归假，识别器被喂到 count==0 的拍子，就把它按 TAP 收尾 → action_at()。
+    // 真机 round-4：29 笔紧贴判定后 7-61ms（中位 24ms），人手做不到。
+    // 这条用例同时是 M22 的靶子：把 RETRACT 那行的 cancel_gesture 拿掉，TAP 立刻回来。
+    // 26.9.7 ghost TAP (adjudication 1): a single press -> two fingers land (RETRACT) ->
+    // both lift -> no TAP may follow. Root cause "starvation is not revocation": while two
+    // fingers own the touch the `!ui_dual_engaged` guard skips every tick, so the single-
+    // finger recognizer stops being fed but is never told to forget; the stale PRESS sits
+    // there and, once both lift, a count==0 tick closes it as a TAP -> action_at().
+    // Round 4 measured 29 of these 7-61ms after the verdict (median 24ms). This case is
+    // also M22's target: remove the cancel_gesture call and the TAP comes straight back.
+    reset();
+    first.on_gesture=gesture;
+    first.on_dual_gesture=dual_ev;
+    // 真机形态的关键在**第 3 拍**：抬起过渡帧 count 仍是 2、坐标已清零（两个有效点
+    // 凑不齐）→ 双指层在这一拍就收尾了，而 `touch.touched` 仍是真，**抬手边沿还没来**。
+    // 下一拍才是 count==0 的释放边沿——那一刻双指层已经回 IDLE、engaged 归假，单指层
+    // 重新被喂，陈旧 PRESS 撞上 released 就按 TAP 收尾。这条 1 拍延迟正是真机日志里
+    // 7-61ms（中位 24ms）的来源；只给「直接 count==0」的序列复现不出来。
+    // The hardware shape hinges on tick 3: the lift transition still reports count==2 with
+    // cleared coordinates (no valid pair), so the dual layer finishes there while
+    // `touch.touched` is still true - the release edge has not arrived yet. The NEXT tick
+    // is the count==0 edge, and by then the dual layer is back to IDLE, engaged is false,
+    // the single-finger layer is fed again, and the stale PRESS closes on `released` as a
+    // TAP. That one-tick lag is exactly the 7-61ms (median 24ms) seen on hardware; a
+    // sequence that jumps straight to count==0 cannot reproduce it.
+    add(200,400,1,0);            // step0 单指落下 → PRESS
+    add2(200,400,300,400);       // step1 第二指落定 → RETRACT（双指成立）
+    add2(200,400,300,400);       // step2 双指按住（无位移）
+    add(200,400,2,0);            // step3 过渡帧：count 仍 2、只有一点有坐标 → 双指收尾
+    add(0,0,0,0);                // step4 真正的释放边沿：陈旧 PRESS 若还在，这一拍收 TAP
+    add(0,0,0,0);                // step5 余量（TAP 可能需要下一拍才结算）
+    run();
+    assert(events[UI_GESTURE_CANCEL]==1);   // 撤销真的发生了（不是「恰好什么都没发生」）
+    assert(events[UI_GESTURE_TAP]==0);      // 幽灵 TAP 归零
+    assert(dual_events[UI_DUAL_EVT_RETRACT]==1);
+    // 双指快点一下（畸形输入，本轮新增验收项）：融合窗内抬手 → 有名字的 slip 中止。
+    reset();
+    first.on_gesture=gesture;
+    first.on_dual_gesture=dual_ev;
+    add(200,400,1,0);
+    add2(200,400,300,400);
+    add(0,0,0,0);
+    add(0,0,0,0);
+    add(0,0,0,0);
+    run();
+    assert(events[UI_GESTURE_TAP]==0&&events[UI_GESTURE_CANCEL]==1);
+    assert(dual_events[UI_DUAL_EVT_RETRACT]==1);
+    // 中止**不上页面**：on_dual_gesture 只收 fired 事件，中止只写日志——这条断言把
+    // 「静默」钉成结构（它没有别的去处），也让「加日志」不会被误读成「多了一条通路」。
+    // An abort never reaches the page: on_dual_gesture only receives fired events, so
+    // an abort exists only as a log line. Pinning that keeps "silent" structural.
+    assert(dual_aborts==0);
+    puts("PASS: 26.9.7 ghost TAP: two fingers landing now revoke the stale single-finger PRESS, so no TAP is replayed on lift; a quick two-finger tap aborts by name");
+
     puts("PASS: M2 Step9 wiring: detail-opening return flow takes the FULL gear, ordinary flows keep PAGE; the KEY_2 exemption fires on press without arming held_key, while deferred-menu semantics stay intact outside a detail session");
     puts("PASS: gen26 AI definition poll: filled+accepted presents the card and drops the tick's press, refused keeps normal dispatch, empty slot has zero side effects");
     puts("PASS: real loop and power recognizer: DU-only contact, release commits off/staged sleep/restart once, cancel restores full navigation, touch/multitouch errors and entry-held suppression");

@@ -224,6 +224,50 @@ typedef enum {
     UI_DUAL_EVT_FONT_STEP,
 } ui_dual_evt_t;
 
+/// **收尾方式**（26.9.7）：判定这一拍「两指为什么不再有效」——三个互斥答案。
+/// 它存在的唯一理由：`lift0` 只能看见**撒谎型**病灶帧（芯片仍报 active、坐标全零），
+/// 看不见**诚实型**（active 已置假、坐标全零）——而后者恰恰是修复成立时的正常形态。
+/// `end` 只读 `count` 与坐标，**完全不查 active**，所以两种病灶都逃不掉：
+///  - `UI_DUAL_END_LIFT`：count==0，两指真的都不在了（正常抬手）；
+///  - `UI_DUAL_END_ONE`：count==1，先抬起了一指（不对称抬手，正常）；
+///  - `UI_DUAL_END_ZERO`：**count 仍 >=2 却没有两个可用触点**——这就是那条缝的收尾形态，
+///    active 真不真都一样。复验里 `end=zero` 出现 = 现象还在（且被冻结住、零误发射
+///    = 被正确忽略）；`lift0=1` 只是它的一个子集（撒谎型）。
+/// How the gesture ended (26.9.7): why the two contacts stopped being usable - three
+/// mutually exclusive answers. Its only reason to exist: `lift0` can see the LYING kind
+/// of sick frame (active still true, coordinates zero) and is blind to the HONEST kind
+/// (active already false, coordinates zero) - which is precisely what a working repair
+/// looks like. `end` reads `count` and coordinates only, never `active`, so both kinds
+/// are caught: LIFT = count==0 (both fingers really gone), ONE = count==1 (one finger
+/// lifted first), ZERO = count>=2 with no usable pair - the seam's terminal shape,
+/// active or not. In re-verification `end=zero` present means the symptom is still there
+/// (and zero mis-fires means it is correctly ignored), while `lift0=1` is just its subset.
+typedef enum {
+    UI_DUAL_END_NONE = 0, ///< 没有判定拍（或非 TRACK 收尾）/ No verdict tick
+    UI_DUAL_END_LIFT,     ///< count==0：两指真的都抬起 / Both fingers really gone
+    UI_DUAL_END_ONE,      ///< count==1：先抬起一指 / One finger lifted first
+    UI_DUAL_END_ZERO,     ///< count>=2 却无可用位置：病灶收尾 / count>=2, no usable position
+} ui_dual_end_t;
+
+/// **中止原因**（26.9.7，审计裁定⑤「静默是日志的敌人」）：ABORT 这条路径过去一句话
+/// 都不说，日志里只看到「什么都没发生」。round-4 那 1 笔「66 落定 / 65 判定」的缺口
+/// 就是一次静默中止，没有日志就只能靠猜——而「采不到」不能伪装成「没发生」。
+/// 这里给每个 ABORT 出口一个名字，日志里 `reason=` 直接读出是哪一道门关掉的。
+/// **Abort reason** (26.9.7, adjudication 5: silence is the log's enemy). The ABORT
+/// path used to say nothing at all, so the log only ever showed "nothing happened".
+/// Round 4's 1-in-66 gap ("66 landed, 65 verdicts") was one such silent abort; with no
+/// line to read, the only honest step was a guess - and "cannot observe" must never be
+/// dressed up as "did not happen". Every ABORT exit now names itself.
+typedef enum {
+    UI_DUAL_ABORT_NONE = 0, ///< 没有中止 / No abort
+    UI_DUAL_ABORT_SLIP,     ///< 融合窗内抬手（双指快点一下的形态）/ Lifted inside the fusion window
+    UI_DUAL_ABORT_GAP,      ///< 刷新期丢弃（present 阻塞导致时间跳变）/ Refresh-gap discard
+    UI_DUAL_ABORT_DEADZONE, ///< 净位移不足触发距离 / Net travel under the trigger distance
+    UI_DUAL_ABORT_SLOW,     ///< 速度门：走得太慢 = 按住 / Speed gate: too slow, a hold
+    UI_DUAL_ABORT_SUBSTEP,  ///< 定了轴却不足一档 / Axis decided but under one step
+    UI_DUAL_ABORT_AMBIG,    ///< 轴比 1.0–1.15 静默 / Ratio too close to call, stays silent
+} ui_dual_abort_t;
+
 typedef struct ui_dual_event_s {
     ui_dual_evt_t type; ///< 事件类型 / Event type
     int steps;          ///< UI_DUAL_EVT_FONT_STEP 的档位数（带符号，其余为 0）
@@ -239,22 +283,65 @@ typedef struct ui_dual_event_s {
     /// 26.9.6 **现象位**打标：这次手势期间**见到过病灶帧**（芯片仍报 active、坐标却
     /// 全零）。语义是「这条命是从那条缝里钻进来的」，与判定结论无关——它不表示
     /// 「判据判了什么」，只表示「现象确实发生了」。
-    /// 复验三连靠它：现象还在（lift0 出现）+ 误发射为零 = 「现象被正确忽略」；
-    /// 现象消失（lift0 全无）反而是可疑信号，要先查版本串（是不是没刷进去）。
+    /// **判读口径（26.9.7 修正，审计裁定）：它不是「修复成立」的必需项。**
+    /// 判据信位置、不信 active，所以只要芯片的归零帧是「诚实型」（active 已置假），
+    /// 病灶帧就不会被这条打标认出来——但那正是**修复完全成立**的形态。把「lift0 全无」
+    /// 读成可疑，会把成功判成失败，还会诱导人去找一个不该存在的靶帧。正确的读法是
+    /// 四行矩阵（见 README）：启动串 → 零误发射 → lift0 有/无，其中「零误发射 + lift0
+    /// 全无」= 修复成立（未遇靶帧，或芯片诚实型）。要证明「保护机制真的在跑」，靠
+    /// `freeze_n`（不依赖 active 语义），不靠 lift0。
     /// 26.9.5 把这标打在判定位，round-3 直接恒零——现象帧与判定帧不同拍，帧级快照
     /// 采不到。26.9.6 起改为**手势级锁存**：TRACK 期间见过一次就置位。
     /// 26.9.6 symptom-side mark: a sick frame (chip still reporting `active` with all-zero
     /// coordinates) was SEEN during this gesture. It says "this verdict came in through
     /// that seam" and says nothing about the verdict itself - not "the predicate said
     /// no", only "the symptom really happened".
-    /// The round-4 acceptance triple rests on it: symptom present (lift0 fires) plus zero
-    /// mis-fires means "correctly ignored"; a total absence of lift0 is instead SUSPICIOUS
-    /// and sends you to the version string first (was the build even flashed?).
+    /// **How to read it (corrected in 26.9.7 by adjudication): it is NOT a prerequisite for
+    /// "the repair holds".** The predicate trusts position, not `active`, so if the chip's
+    /// zeroing frames are the HONEST kind (active already false) this mark can never fire -
+    /// and that is the shape of a fully working repair. Reading "lift0 absent" as suspicious
+    /// would fail a success and send somebody hunting for a target frame that must not
+    /// exist. The correct reading is the four-row matrix in the README: boot string ->
+    /// zero mis-fires -> lift0 present/absent, where "zero mis-fires + lift0 absent" means
+    /// the repair holds (no target frame met, or an honest chip). To prove the protection
+    /// actually runs, use `freeze_n` (which never consults `active`), not this flag.
     /// 26.9.5 marked this at the verdict site and round 3 read it as permanently zero -
     /// the symptom frame and the verdict tick are different ticks, so a frame-level
     /// snapshot can never catch it. Since 26.9.6 it is LATCHED at gesture level: one
     /// sighting during tracking is enough.
     bool lift0;
+    /// 26.9.7 **佐证计数**（审计裁定：补 lift0 的盲区）：这次双指手势期间，因「有效点
+    /// 不足 2」而**冻结** `x_last` 的帧数。它不查 `active`——只要坐标全零就冻结——所以
+    /// 芯片发的是诚实型还是撒谎型归零帧，它都照样计数：>0 就证明「冻结保护」这条路
+    /// 真的被走过，而不是「一次都没触发」。
+    /// 注意语义边界：真实抬手那一帧也计一次（那里同样没有位置可写，冻结是正确行为），
+    /// 所以任何一次手势的 freeze_n 至少是 1；它证明的是**机制在跑**，不是「遇到了病灶」。
+    /// 26.9.7 corroborating counter (adjudication: covers lift0's blind spot): how many
+    /// frames of this gesture FROZE `x_last` because fewer than two points were valid. It
+    /// never consults `active` - all-zero coordinates freeze the record either way - so it
+    /// counts the same whether the chip lies or is honest: >0 proves the freeze path was
+    /// actually walked rather than never triggered.
+    /// Boundary: the real lift tick counts too (nothing valid to write there, freezing is
+    /// correct), so any gesture scores at least 1. It proves "the mechanism runs", not
+    /// "a sick frame was met" - that is what lift0 is for.
+    /// **落地后的结构复核（26.9.7）**：状态机里 `!two` 的那一拍**立刻**结束手势（DOWN2 →
+    /// ABORT / TRACK → 判定），所以每次手势只有这一拍会冻结——判定行上的 freeze_n
+    /// **恒为 1**，它只是「冻结路径走过一次」的存在性证明，区分不了「诚实型病灶」与
+    /// 「真抬手」。真正补 lift0 盲区的是同一包里的 `end`（只读 count 与坐标）。
+    /// **Structural review after landing (26.9.7)**: the `!two` tick ENDS the gesture at
+    /// once (DOWN2 -> ABORT / TRACK -> verdict), so exactly one frame can ever freeze -
+    /// freeze_n reads 1 on every verdict line. It is an existence proof ("the freeze path
+    /// ran") and cannot tell an honest sick frame from a real lift; `end` is what actually
+    /// covers lift0's blind spot.
+    int freeze_n;
+    /// 26.9.7 收尾方式（见 ui_dual_end_t）：`end=zero` 是病灶收尾的**active 无关**证据。
+    /// 26.9.7 how the verdict tick ended (see ui_dual_end_t): `end=zero` is the
+    /// active-independent evidence of a sick terminal frame.
+    ui_dual_end_t end;
+    /// 26.9.7 中止原因（见 ui_dual_abort_t）：非 NONE 表示这一拍静默收尾，值为名字。
+    /// 26.9.7 why it gave up (see ui_dual_abort_t): non-NONE means this tick ended
+    /// silently, and the value is the name of the gate that closed.
+    ui_dual_abort_t abort;
 } ui_dual_event_t;
 
 /* ---- 识别器状态 / Recognizer state ---- */
@@ -286,6 +373,14 @@ typedef struct {
     /// 26.9.6: whether this gesture ever saw a sick frame (the symptom latch described
     /// at ui_dual_event_t.lift0). Cleared on landing, read at the lift verdict.
     bool saw_zero;
+    /// 26.9.7：本次手势因「有效点 <2」冻结 `x_last` 的帧数（见 ui_dual_event_t.freeze_n）。
+    /// 落定那一拍清零；判定时读出。**不查 active**，所以它同时覆盖「诚实型」归零帧——
+    /// 那正是 lift0 的盲区，也是这条计数存在的全部理由。
+    /// 26.9.7: frames of this gesture that froze `x_last` because fewer than two points
+    /// were valid (see ui_dual_event_t.freeze_n). Cleared on landing, read at the verdict.
+    /// It never consults `active`, so it also covers the HONEST kind of zeroing frame -
+    /// precisely lift0's blind spot, which is the only reason this counter exists.
+    int freeze_n;
     int peak_steps;        ///< 判定出的档位数（带符号）/ Steps decided at the lift verdict
     int axis;              ///< 0=未定轴 1=横向 2=纵向 / 0=undecided 1=horizontal 2=vertical
     bool suppress;         ///< 吞掉后续单指，直到两指全部抬起（硬语义 2）

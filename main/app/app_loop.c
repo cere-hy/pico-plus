@@ -40,6 +40,7 @@
 #include "crash_note.h"
 
 #include <string.h>
+#include <stdio.h>
 
 #include "app_registry.h"
 #include "app_content_open.h"
@@ -51,6 +52,7 @@
 #include "dict/vocab_log.h"
 #include "display.h"
 #include "e0470_epaper_waveform.h"
+#include "esp_app_desc.h" // 26.9.7：每行日志的版本短码（esp_app_get_description）
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -246,6 +248,37 @@ static void click_present(app_ctx_t *ctx, const app_desc_t *current, EpdRect are
     if (error != EPD_DRAW_SUCCESS) app_present(ctx, current, APP_REDRAW_FULL);
 }
 
+// 固件身份短码前缀（26.9.7，审计裁定⑤）。26.9.6 的做法是启动时播一次完整版本串，
+// 但本轮那句正好落在最脏的启动突发里，丢了——「一次性广播」天生有窗口期，丢了就是
+// 丢了，事后无从补救。改成**每一行关键日志自带身份**：`[97] dual: ...`，任意一行都
+// 能独立回答「这是哪一版在跑」，永不丢失。
+// 短码由 `esp_app_get_description()->version`（即 CMakeLists 的 PROJECT_VER）在运行期
+// 解析出来，不另设宏——两处各写一份必然漂移，而漂移的版本号比没有版本号更坏。
+// 解析失败打 `[??]`：身份不明就要**看起来不明**，不许静默降级成某个默认值。
+// Firmware identity as a per-line prefix (26.9.7, adjudication 5). 26.9.6 broadcast the
+// full version once at boot, and that one line landed inside the dirtiest burst of this
+// round and was lost - a one-shot broadcast has a window, and a missed window cannot be
+// reconstructed afterwards. Now every key line carries its own identity (`[97] dual: ...`),
+// so any single line answers "which build is running", and it can never be lost.
+// The code is parsed at runtime from esp_app_get_description()->version (the same
+// PROJECT_VER as CMakeLists) rather than duplicated in a macro: two copies drift, and a
+// drifted version string is worse than none. A parse failure prints `[??]` - an unknown
+// identity must LOOK unknown instead of silently degrading to some default.
+static const char *fw_tag(void) {
+    static char tag[12];
+    static bool ready;
+    if (!ready) {
+        ready = true;
+        const char *v = esp_app_get_description()->version;
+        int major = 0, minor = 0, patch = 0;
+        if (v != NULL && sscanf(v, "%*[^-]-pico%d.%d.%d", &major, &minor, &patch) == 3)
+            snprintf(tag, sizeof(tag), "[%d%d]", minor, patch);
+        else
+            snprintf(tag, sizeof(tag), "[??]");
+    }
+    return tag;
+}
+
 // 整数平方根（牛顿法）：只用于双指日志里 dist 的可读性，不引浮点。
 // Integer square root (Newton): makes the `dist` field in the dual log readable
 // without pulling in floating point.
@@ -259,6 +292,38 @@ static int dual_dist_px(int dx, int dy) {
         x = y;
     }
     return (int)x;
+}
+
+// 收尾方式的短名（26.9.7）：日志里一个词就能看出「两指是怎么没的」。
+// `zero` = count 仍 >=2 却没有两个可用触点（病灶收尾，与 active 无关，补 lift0 的盲区）；
+// `lift` = 两指真的都抬起；`one` = 先抬起一指（不对称抬手，正常形态）。
+// Short name for how the gesture ended (26.9.7): one word tells how the two contacts
+// went away. `zero` = count>=2 with no usable pair (the seam's terminal shape,
+// independent of `active`, covering lift0's blind spot); `lift` = both really gone;
+// `one` = one finger lifted first (the ordinary asymmetric case).
+static const char *dual_end_name(ui_dual_end_t e) {
+    switch (e) {
+        case UI_DUAL_END_LIFT: return "lift";
+        case UI_DUAL_END_ONE: return "one";
+        case UI_DUAL_END_ZERO: return "zero";
+        default: return "-";
+    }
+}
+
+// 中止原因的短名（26.9.7）：ABORT 过去一句话都不说，round-4 那 1 笔「66 落定 / 65
+// 判定」的缺口因此只能猜。这里让每一道门自己报名。
+// Short name for the abort reason (26.9.7): ABORT used to say nothing at all, which is
+// why round 4's 1-in-66 gap could only be guessed at. Now every gate names itself.
+static const char *dual_abort_name(ui_dual_abort_t a) {
+    switch (a) {
+        case UI_DUAL_ABORT_SLIP: return "slip";
+        case UI_DUAL_ABORT_GAP: return "gap";
+        case UI_DUAL_ABORT_DEADZONE: return "deadzone";
+        case UI_DUAL_ABORT_SLOW: return "slow";
+        case UI_DUAL_ABORT_SUBSTEP: return "substep";
+        case UI_DUAL_ABORT_AMBIG: return "ambig";
+        default: return "-";
+    }
 }
 
 // 中断边界先清页面装饰再清识别器。/ Clear decoration before resetting recognition.
@@ -1054,6 +1119,12 @@ void app_loop_run(const app_loop_config_t* config) {
                 // call would leave dual_dist_px unused under -Werror on the host build.
                 const int dist = dual_dist_px(dev.dx, dev.dy);
                 (void)dist;
+                const char *end_name = dual_end_name(dev.end);
+                (void)end_name;
+                // 每行自带身份（26.9.7）：分析正则从 `dual:` 改成 `\] dual:`／`dual` 仍可。
+                // Self-identifying line (26.9.7); the offline regexp keys on `dual:` as before.
+                const char *fw = fw_tag();
+                (void)fw;
                 // gap0==0 打标：两指间距不该为 0（物理上不可能同像素），出现即驱动幻点/
                 // 重复点。日志带 gap0zero=1 供离线统计把它排除出 gap0 分布，防污染 SEL_DIST。
                 // Tag gap0==0: two contacts cannot share a pixel, so 0 means a driver
@@ -1065,32 +1136,84 @@ void app_loop_run(const app_loop_config_t* config) {
                 // dist=√(x0²+y0²) 伪位移与只看落点的随机轴比——真机上表现为「有时候」
                 // 翻屏/调字号（round2 占 48%、round3 占 32.7%）。26.9.6 起这类帧被判为
                 // 无效触点、冻结 x_last，不再污染任何派生量。
-                // 判读口径（复验三连之一）：lift0 **出现且无害** = 现象还在、已被正确
-                // 忽略；lift0 **全无** 反而是可疑信号——先查启动版本串，确认刷的是不是
-                // 这一版。（26.9.5 曾把这标打在判定位，现象帧与判定帧不同拍，round-3
-                // 11 分钟里一次都没亮，观测手段失效把「采不到」伪装成「没发生」。）
-                // 26.9.6 symptom-side mark: lift0=1 means a sick frame (the chip still
-                // reporting active with all-zero coordinates) was SEEN during this
-                // gesture - "this verdict came in through that seam", independent of the
-                // verdict itself. Up to 26.9.4 such a frame stored (0,0) as the midpoint
-                // and every derived quantity followed: a fake travel of sqrt(x0^2+y0^2)
-                // and a ratio set only by the landing point, which the user met as an
-                // "occasional" flip or font step (48% of round 2, 32.7% of round 3).
-                // Since 26.9.6 these frames are invalid contacts, x_last freezes, and
-                // nothing derived is polluted.
-                // How to read it (one of the three acceptance items): lift0 PRESENT with
-                // no mis-fire means the symptom persists and is now correctly ignored;
-                // lift0 entirely ABSENT is instead suspicious - check the boot version
-                // string first and confirm this build was actually flashed. (26.9.5 marked
-                // it at the verdict site; the symptom frame and the verdict tick are
-                // different ticks, so round 3's 11-minute log never lit it once - a broken
-                // instrument dressed "cannot observe" up as "did not happen".)
-                ESP_LOGI(TAG, "dual: gap0=%d mid=(%d,%d) dx=%d dy=%d dist=%d axis=%d steps=%d type=%d%s%s",
-                         dual.gap0, dual.x0, dual.y0, dev.dx, dev.dy, dist, dual.axis,
-                         dev.steps, (int)dev.type, dual.gap0 == 0 ? " gap0zero=1" : "",
+                // 判读口径（26.9.7 按审计裁定修正）：lift0 **不是「修复成立」的必需项**。
+                // 判据信位置不信 active，芯片若发的是诚实型归零帧（active 已假），标天然
+                // 全无——那正是修复成立的样子。四行矩阵见验收 README：
+                //   启动串 → 零误发射 → lift0 有/无；
+                // 「零误发射 + lift0 全无」= 修复成立（未遇靶帧或芯片诚实），不是可疑。
+                // 要证明「保护机制在跑」，看 freeze_n（不依赖 active 语义），不看 lift0。
+                // 要看「病灶帧到底来没来」又不被 active 骗，看 `end`（26.9.7 新增）：
+                // `end=zero` = count 仍 >=2 却没有两个可用触点，那条缝的收尾指纹，两种芯片都算；
+                // `end=lift` = 两指真的都抬起（正常）；`end=one` = 先抬起一指（正常）。
+                // To prove the guard runs, read freeze_n. To see whether a sick frame
+                // actually arrived without being fooled by `active`, read `end` (26.9.7):
+                // `zero` = count>=2 with no usable pair (the seam's fingerprint, either
+                // chip kind), `lift` = both really gone, `one` = one finger lifted first.
+                // How to read it (corrected in 26.9.7 by adjudication): lift0 is NOT a
+                // prerequisite for "the repair holds". The predicate trusts position and
+                // never consults `active`, so an honest chip (active already false) leaves
+                // this flag dark - the shape of a working repair. The four-row matrix lives
+                // in the acceptance README: boot string -> zero mis-fires -> lift0 on/off,
+                // where "zero mis-fires + lift0 absent" means the repair holds, not that
+                // something is suspicious. To prove the guard actually runs, read freeze_n.
+                // freeze_n：本次手势因「有效点 <2」冻结 x_last 的帧数（26.9.7 佐证计数）。
+                // 它不查 active，撒谎型/诚实型归零帧都计，故能补 lift0 的盲区；真抬手那
+                // 一帧也计，因此任何手势至少为 1——它证明机制在跑，不证明遇到了病灶。
+                // freeze_n: frames of this gesture that froze x_last for having fewer than two
+                // valid points (26.9.7). It never consults `active`, so it counts honest and
+                // lying zeroing frames alike and covers lift0's blind spot. The real lift
+                // tick counts too, so every gesture scores at least 1: it proves the guard
+                // runs, not that a sick frame was met.
+                ESP_LOGI(TAG, "%s dual: gap0=%d mid=(%d,%d) dx=%d dy=%d dist=%d axis=%d steps=%d type=%d end=%s freeze_n=%d%s%s",
+                         fw, dual.gap0, dual.x0, dual.y0, dev.dx, dev.dy, dist, dual.axis,
+                         dev.steps, (int)dev.type, end_name, dev.freeze_n,
+                         dual.gap0 == 0 ? " gap0zero=1" : "",
                          dev.lift0 ? " lift0=1" : "");
             }
+            // 26.9.7 静默中止打日志（审计裁定⑤）：以前 ABORT 什么都不说，日志里只剩
+            // 「什么都没发生」——round-4 的「66 落定 / 65 判定」缺的那 1 笔就是一次静默
+            // 中止，没有日志就只能猜。现在每道门报名，`reason=` 直接指出是哪一道关的。
+            // 26.9.7 silent aborts get a line (adjudication 5): ABORT used to say nothing,
+            // leaving only "nothing happened" in the log - round 4's missing 1-in-66 was
+            // one of these, and with no line to read the only honest move was a guess.
+            // Every gate now names itself, so `reason=` says which one closed.
+            if (!fired && dev.abort != UI_DUAL_ABORT_NONE) {
+                const char *fw = fw_tag();
+                (void)fw;
+                const char *end_name = dual_end_name(dev.end);
+                (void)end_name;
+                const char *why = dual_abort_name(dev.abort);
+                (void)why;
+                ESP_LOGI(TAG, "%s dual abort: reason=%s end=%s saw_zero=%d gap0=%d dt=%d",
+                         fw, why, end_name, (int)dual.saw_zero, dual.gap0,
+                         (int)(ctx.now_ms - dual.t0_ms));
+            }
             if (fired) {
+                // 26.9.7 幽灵 TAP 修复（审计裁定①）：RETRACT 那一刻**同步撤销单指识别器**。
+                // 根因是「饥饿不是撤销」：第一指落下就起了 PRESS，第二指落下后 `!ui_dual_engaged`
+                // 守卫把拍子全挡住——识别器不再被喂，却**没有收到任何撤销**，那个 PRESS 一直
+                // 挂着（从未收到 MOVE，moved=false）。两指抬起后 engaged 归假，识别器重新被
+                // 喂到 count==0 的拍子，就把这条陈旧 PRESS 按 TAP 收尾 → action_at()，落在
+                // 书架上是开书、落在工具条上是点按钮。round-4 的 29 笔紧贴判定后 7–61ms
+                // （中位 24ms = 1–2 个节拍）在人手上不可能出现。
+                // 语义上这不是补丁而是本来的含义：RETRACT 是双指落定那一拍发出的，所以
+                // 「双指成立即撤销」与「这次按压从未发生」是同一句话——cancel_gesture 正是
+                // 中断边界用的那个函数，页面据此收回按下装饰，识别器归零。
+                // Round-4 ghost TAP repair (adjudication 1): cancel the single-finger
+                // recognizer the moment RETRACT goes out. The root cause is "starvation is
+                // not revocation": the first finger started a PRESS, the second finger's
+                // arrival made `!ui_dual_engaged` skip every tick - the recognizer stopped
+                // being fed but was never told to forget, so the stale PRESS (never moved,
+                // moved==false) sat there. Once both fingers left, engaged went false, the
+                // recognizer was fed a count==0 tick and closed that PRESS as a TAP ->
+                // action_at(): opening a book from the shelf, pressing a toolbar button.
+                // Round 4 logged 29 of these 7-61ms (median 24ms, 1-2 ticks) after the
+                // verdict - a human hand cannot do that. Semantically this is not a patch
+                // but the original meaning: RETRACT is emitted on the landing tick, so
+                // "two fingers established means revoke" and "this press never happened"
+                // are the same sentence, and cancel_gesture is exactly the interrupt-
+                // boundary routine the rest of the loop uses.
+                if (dev.type == UI_DUAL_EVT_RETRACT) cancel_gesture(&ctx, current, &gesture);
                 app_redraw_t redraw = current->on_dual_gesture(&ctx, &dev);
                 present_page(&ctx, current, &gesture, redraw);
                 if (redraw != APP_REDRAW_NONE) ctx.consumed = true;

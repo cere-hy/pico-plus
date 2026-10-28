@@ -511,6 +511,81 @@ int main(void) {
     assert(d.state == UI_DUAL_ABORT && !ev.judged);
     assert(d.saw_zero);                         // 但现象已锁存 / the symptom is latched
 
+    /* ---- 26.9.7：lift0 的盲区由 end / freeze_n 补上（审计裁定）---- */
+    // lift0 只在「芯片仍报 active 却给全零坐标」时亮——**撒谎型**病灶帧。芯片若发的是
+    // **诚实型**（active 已置假、坐标全零、count 仍 2），lift0 天然全无，而那正是修复
+    // 成立该有的样子：把「lift0 全无」当可疑，会把成功判成失败。`end=zero` 只读 count
+    // 与坐标、**不查 active**，两种病灶都抓得住——这才是「现象还在」的 active 无关证据。
+    // lift0 only lights for the LYING kind of sick frame (active still true, coordinates
+    // zero). An HONEST chip (active already false, coordinates zero, count still 2) leaves
+    // it dark forever - which is exactly what a working repair looks like, so reading
+    // "lift0 absent" as suspicious would fail a success. `end=zero` reads count and
+    // coordinates only, never `active`, so it catches both kinds: the active-independent
+    // evidence that the symptom is still there.
+
+    // ⑦-1 诚实型病灶帧：lift0 **不亮**（盲区），但 end=zero 抓住了它，零动作。
+    ui_dual_reset(&d);
+    land_and_track(300, 240, 42000);
+    assert(!slide(300, 240, 42100));
+    put_raw(2, false, 0, 0, false, 0, 0);       // active 假 + 坐标全零 + count 仍 2
+    assert(!feed(42200));
+    assert(ev.judged && !ev.lift0);             // 盲区：这条打标看不见诚实型病灶
+    assert(ev.end == UI_DUAL_END_ZERO);         // 但收尾方式看得见（count>=2 无可用两点）
+    assert(ev.dx == 0 && ev.dy == 0);           // 冻结住 → 零伪位移
+    assert(ev.type == UI_DUAL_EVT_NONE);
+    // freeze_n 的结构上界是 1：`!two` 那一拍立刻结束手势，只有它能冻结。这条断言把
+    // 事实钉住——将来若允许连续冻结帧，它会红，逼人回来把口径（和 README 的矩阵）改对。
+    // freeze_n's structural bound is 1: the `!two` tick ends the gesture at once, so only
+    // it freezes. Pinning that here means a future change allowing repeated freeze frames
+    // turns this red and forces the wording (and the README matrix) to be fixed.
+    assert(ev.freeze_n == 1);
+
+    // ⑦-2 真抬手（count==0）：end=lift，不是病灶；lift0 也不亮。
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 43000);
+    assert(!slide(400, 200, 43100));
+    assert(lift(43150));
+    assert(ev.end == UI_DUAL_END_LIFT && !ev.lift0 && ev.freeze_n == 1);
+
+    // ⑦-3 先抬起一指（count==1）：end=one——不对称抬手的正常收尾。
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 44000);
+    assert(!slide(300, 200, 44100));
+    put_raw(1, true, 300, 200, false, 0, 0);
+    assert(feed(44200) && ev.type == UI_DUAL_EVT_ORIENT); // 100px/200ms=0.5 过门
+    assert(ev.end == UI_DUAL_END_ONE && !ev.lift0);
+
+    /* ---- 26.9.7 中止原因：每道门都要报名（审计裁定⑤「静默是日志的敌人」）---- */
+    // ⑦-4 融合窗内抬手 = 「双指快速点一下」：畸形输入的高发形态（本轮新增验收项），
+    // 也是 M5-A「模式内双指挂起」要挡的那一种。以前它完全静默，日志里只剩「什么都
+    // 没发生」——round-4 的「66 落定 / 65 判定」缺的那 1 笔就是这一类。
+    // 7-4 lift inside the fusion window = a quick two-finger tap: the malformed input
+    // this round adds to the protocol, and the one M5-A's "suspend two fingers inside
+    // the mode" must block. It used to be completely silent; round 4's missing 1-in-66
+    // was one of these.
+    ui_dual_reset(&d);
+    put(2, 400, 400, 600, 400);
+    assert(feed(50000) && ev.type == UI_DUAL_EVT_RETRACT);
+    assert(lift(50050) == false);
+    assert(ev.abort == UI_DUAL_ABORT_SLIP); // 有名字了 / it has a name now
+    assert(ev.end == UI_DUAL_END_LIFT);
+    assert(!ev.judged && d.state == UI_DUAL_ABORT);
+
+    // ⑦-5 死区：过了融合窗但净位移不足 → deadzone（不是「静默」，也不是 slip）。
+    ui_dual_reset(&d);
+    land_and_track(300, 300, 51000);
+    assert(!lift(51200));
+    assert(ev.abort == UI_DUAL_ABORT_DEADZONE && ev.judged);
+    assert(ev.end == UI_DUAL_END_LIFT);
+
+    // ⑦-6 速度门：走够了距离但太慢 → slow。三道门各报各的名字，才可能事后分辨
+    // 「用户没做手势」与「手势被某道门拦下」。
+    ui_dual_reset(&d);
+    land_and_track(300, 400, 53000);
+    assert(!slide(420, 400, 53400)); // 120px / 400ms = 0.30 px/ms < 0.42
+    assert(!lift(54000));
+    assert(ev.abort == UI_DUAL_ABORT_SLOW && ev.judged);
+
     /* ---- 单指完全不进本层 / A single finger never enters this layer ---- */
     ui_dual_reset(&d);
     put(1, 200, 200, 0, 0);
