@@ -42,18 +42,37 @@ build_run() {
 # 植入：找不到靶点 = 失败（不静默跳过）。
 # Plant: a missing anchor is a failure (never skip silently).
 mutate() {
-    local name="$1" file="$2" old="$3" new="$4"
-    if ! OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF'
+    local name="$1" file="$2" old="$3" new="$4" rc=0
+    OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF' || rc=$?
 import os, pathlib
 p = pathlib.Path(os.environ['FILE'])
 s = p.read_text()
 old, new = os.environ['OLD'], os.environ['NEW']
-if old not in s:
-    raise SystemExit(3)
+n = s.count(old)
+if n == 0:
+    raise SystemExit(3)   # 锚点不存在 / anchor absent
+if n > 1:
+    raise SystemExit(4)   # 锚点不唯一 / anchor ambiguous
 p.write_text(s.replace(old, new, 1))
 EOF
-    then
+    # 26.9.7：锚点必须**唯一**。以前只判「在不在」，`replace(...,1)` 会静默改第一处——
+    # M23 就是这样活下来的：`out->end = end_kind(t);` 全文三处，裸锚点打中融合窗中止，
+    # 判定那处原样活着，变异「被擒」却是假的。现在 count!=1 直接红，全量靶点一次性受检。
+    # 26.9.7: the anchor must be UNIQUE. Previously we only asked "present", and
+    # `replace(...,1)` silently hit the first site - which is exactly how M23 survived:
+    # `out->end = end_kind(t);` appears three times, the bare anchor hit the fusion-slip
+    # site, and the verdict site stayed intact, so a fake "caught". Now count!=1 is red,
+    # and every anchor in the sweep is checked at once.
+    if [ "$rc" -eq 3 ]; then
         echo "TARGET MISSING: $name"
+        FAILED=1
+        return
+    elif [ "$rc" -eq 4 ]; then
+        echo "AMBIGUOUS ANCHOR: $name (matches >1 site; a bare anchor would mutate the wrong one)"
+        FAILED=1
+        return
+    elif [ "$rc" -ne 0 ]; then
+        echo "MUTATE ERROR($rc): $name"
         FAILED=1
         return
     fi
@@ -91,15 +110,33 @@ fi
 echo "ok: baseline green (ui_dualgesture host + app_loop suite)"
 
 # ---- M1：横滑被静默改写（横滑必须仍是切屏）----
+# 26.9.7 锚点唯一化：`out->type = UI_DUAL_EVT_ORIENT;` 全文两处（强轴横支 380 /
+# fallback 横支 407）。裸锚点会静默改第一处（强轴）——碰巧是测试用的那支，但依赖代码
+# 顺序。带其后独有的 `} else if ay * AXIS_RATIO`（只有强轴横支后面是它）唯一化。
+# 26.9.7 unique anchor: the ORIENT line appears twice (strong-h 380 / fallback-h 407); the
+# bare anchor silently hit the first (strong), which happens to be the tested branch but
+# depends on order. The trailing `} else if ay * AXIS_RATIO` (only after strong-h) pins it.
 mutate "M1" "$TARGET" \
-  'out->type = UI_DUAL_EVT_ORIENT;' \
-  'out->type = UI_DUAL_EVT_FONT_STEP; out->steps = 1; /* MUTATION M1 */'
+  '                    out->type = UI_DUAL_EVT_ORIENT;
+                } else if ((long)ay * UI_G_DUAL_AXIS_RATIO_DEN >=' \
+  '                    out->type = UI_DUAL_EVT_FONT_STEP; out->steps = 1; /* MUTATION M1 */
+                } else if ((long)ay * UI_G_DUAL_AXIS_RATIO_DEN >='
 run_mutation "M1 horizontal swipe silently re-mapped (must stay ORIENT)"
 
 # ---- M2：竖滑对偶反转（下滑减档）----
+# 26.9.7 锚点唯一化：`dual->peak_steps = clamp_steps(dy / STEP);` 全文两处（强轴纵支
+# 388 / fallback 纵支 413），从 axis=2 到 FONT 那几行两支逐字相同。用强轴纵支前独有的
+# 注释行（"quantifies travel, it is not a font value."）作前缀区分。
+# 26.9.7 unique anchor: the peak_steps line appears twice (strong-v 388 / fallback-v 413),
+# and both vertical branches are byte-identical from axis=2 through FONT. The comment line
+# unique to strong-v ("quantifies travel, it is not a font value.") pins it.
 mutate "M2" "$TARGET" \
-  'dual->peak_steps = clamp_steps(dy / UI_G_SWIPE_STEP_PX);' \
-  'dual->peak_steps = clamp_steps(-dy / UI_G_SWIPE_STEP_PX); /* MUTATION M2 */'
+  '                    // quantifies travel, it is not a font value.
+                    dual->axis = 2;
+                    dual->peak_steps = clamp_steps(dy / UI_G_SWIPE_STEP_PX);' \
+  '                    // quantifies travel, it is not a font value.
+                    dual->axis = 2;
+                    dual->peak_steps = clamp_steps(-dy / UI_G_SWIPE_STEP_PX); /* MUTATION M2 */'
 run_mutation "M2 vertical pair inverted (down must grow, not shrink)"
 
 # ---- M3：钳位失效 ----
@@ -150,12 +187,21 @@ mutate "M9" "$TARGET" \
 run_mutation "M9 total-travel dead zone widened to 48 (should be 40)"
 
 # ---- M10：互斥失效（横轴也累积字号档位）----
+# 26.9.7 锚点唯一化：`dual->axis = 1; dual->state = UI_DUAL_FIRE;` 全文两处（强轴横支
+# 378 / fallback 横支 405）。带其后独有的 `out->type = ORIENT + } else if ay AXIS_RATIO`
+# （只有强轴横支后面是它）唯一化。
+# 26.9.7 unique anchor: `axis = 1; state = FIRE;` appears twice (strong-h 378 / fallback-h
+# 405); the trailing ORIENT + `} else if ay AXIS_RATIO` (only after strong-h) pins it.
 mutate "M10" "$TARGET" \
   '                    dual->axis = 1;
-                    dual->state = UI_DUAL_FIRE;' \
+                    dual->state = UI_DUAL_FIRE;
+                    out->type = UI_DUAL_EVT_ORIENT;
+                } else if ((long)ay * UI_G_DUAL_AXIS_RATIO_DEN >=' \
   '                    dual->axis = 1;
                     dual->peak_steps = clamp_steps(dy / UI_G_SWIPE_STEP_PX); /* MUTATION M10 */
-                    dual->state = UI_DUAL_FIRE;'
+                    dual->state = UI_DUAL_FIRE;
+                    out->type = UI_DUAL_EVT_ORIENT;
+                } else if ((long)ay * UI_G_DUAL_AXIS_RATIO_DEN >='
 run_mutation "M10 axis exclusion lost (horizontal also steps the font)"
 
 # ---- M11：中途定轴回归（v2 之前的形态 = 本次串扰根因）----
@@ -406,37 +452,127 @@ else
     FAILED=1
 fi
 
-# ---- S3：喂食守卫 ↔ 撤销 必须成对（审计裁定①：牙钉不变式，不钉单点）----
-# 幽灵 TAP 的本质不是「少了一行」，而是「喂食被守卫挡住 → 撤销没跟上」：只要
-# `!ui_dual_engaged` 守卫存在，而双指接管的那一刻没有对应的 cancel_gesture，陈旧
-# PRESS 就会在守卫撤走的下一拍被按 TAP 收尾。所以牙钉**不变式**：
-#   ① ui_dual_feed 之后的那段必须同时出现 RETRACT 判定与 cancel_gesture 调用；
-#   ② 守卫点数量必须等于枚举值 2——新增守卫必须回来看一眼「撤销跟上了没有」，
-#      这与「退出条件枚举 + 单一 reset」同型：忘掉就红，不靠自觉。
-# 只钉 RETRACT 一处的话，将来第三种守卫加进来照样能长出同一个 bug。
+# ---- S3：守卫点**分类型**逐点配对（审计裁定①第 3 项：枚举=2 与「成对」必须名实相符）----
+# 幽灵 TAP 的本质不是「少了一行」，而是「喂食被守卫挡住 → 撤销没跟上」。但 `!ui_dual_engaged`
+# 守卫有两类，**只有一类需要配对撤销**：
+#   · 喂食守卫（包住 ui_gesture_feed）：挡的是"喂"，会饿死识别器 → **必须**有配对撤销，
+#     且撤销必须在守卫**之外、之前**（写在守卫里面等于永远执行不到，因为饥饿时守卫为假）。
+#   · 按下守卫（包住 ui_key_hit_test 的按键/菜单把手命中）：挡的是"把这一拍当成新的按下"，
+#     不喂识别器、不产生悬挂状态 → **豁免**，但豁免的前提必须可检查：块体内不得出现
+#     ui_gesture_feed。哪天有人把它改成也喂手势，豁免失效、立刻变红。
+# 所以牙不是"守卫数=2 就算成对"，而是：**分类正确 + 每类各自的不变式成立 + 总数等于枚举值**。
+# 新增第三个守卫会在分类时落进 exotic 分支 → 红，逼人回来看它属于哪一类。
+# 行号只用于打印定位；判定全部锚在符号与上下文上（行号随 rebase 漂移，不能当锚）。
 # The ghost TAP's essence is not a missing line but "feeding blocked by a guard while the
-# revocation never followed": wherever a `!ui_dual_engaged` guard exists without a
-# matching cancel_gesture at takeover, the stale PRESS will be closed as a TAP on the
-# tick the guard lifts. So the tooth pins the INVARIANT: (1) the block right after
-# ui_dual_feed must contain both the RETRACT test and the cancel_gesture call; (2) the
-# number of guard sites must equal the enumerated 2 - adding a guard forces a look at
-# "did the revocation follow", same shape as "enumerate the exits, one reset". Pinning
-# only the RETRACT site would let a third guard grow the same bug later.
+# revocation never followed". But `!ui_dual_engaged` guards come in two kinds and only one
+# needs a paired revocation:
+#   - feeding guard (wraps ui_gesture_feed): blocks the feed, starves the recognizer ->
+#     MUST have a paired revocation, and that revocation must sit OUTSIDE and BEFORE the
+#     guard (inside it would never run: the guard is false exactly when starving).
+#   - press guard (wraps the ui_key_hit_test key/menu-handle hit): blocks "this tick is a
+#     new press", never feeds the recognizer, leaves no dangling state -> EXEMPT, but the
+#     exemption's premise is checkable: the body must not contain ui_gesture_feed. If
+#     someone makes it feed gestures, the exemption lapses and this goes red.
+# So the tooth is not "guard count == 2 means paired" but "classes correct + each class'
+# own invariant holds + total equals the enumerated value". A third guard lands in the
+# exotic bucket -> red, forcing a look at which class it belongs to. Line numbers are only
+# printed for navigation; every check is anchored on symbols and context (line numbers
+# drift across rebases and cannot serve as anchors).
 if python3 - <<'EOF'
 import re, pathlib, sys
-s = pathlib.Path('main/app/app_loop.c').read_text()
-code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
-code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
-guards = len(re.findall(r'!ui_dual_engaged\(&dual\)', code))
-m = re.search(r'ui_dual_feed\(&dual.*?ui_gesture_feed\(', code, re.S)
-window = m.group(0) if m else ''
-paired = ('UI_DUAL_EVT_RETRACT' in window and 'cancel_gesture(&ctx, current, &gesture)' in window)
-sys.exit(0 if (paired and guards == 2) else 1)
+
+src = pathlib.Path('main/app/app_loop.c').read_text()
+
+def strip_comments(s):
+    # 块注释替换为等量换行，保住行号；行注释直接剥掉。
+    s = re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), s, flags=re.S)
+    return '\n'.join(re.sub(r'//.*$', '', l) for l in s.split('\n'))
+
+code = strip_comments(src)
+GUARD = '!ui_dual_engaged(&dual)'
+CANCEL = 'cancel_gesture(&ctx, current, &gesture)'
+pos = [m.start() for m in re.finditer(re.escape(GUARD), code)]
+line_of = lambda i: code.count('\n', 0, i) + 1
+
+def block_after(i):
+    j = code.find('{', i)
+    if j < 0:
+        return ''
+    depth = 0
+    for k in range(j, len(code)):
+        if code[k] == '{':
+            depth += 1
+        elif code[k] == '}':
+            depth -= 1
+            if depth == 0:
+                return code[j:k + 1]
+    return ''
+
+feeding, pressing, exotic = [], [], []
+for i in pos:
+    body = block_after(i)
+    if 'ui_gesture_feed(' in body:
+        feeding.append((i, body))
+    elif 'ui_key_hit_test(' in body:
+        pressing.append((i, body))
+    else:
+        exotic.append(i)
+
+problems = []
+if len(pos) != 2:
+    problems.append('guard sites = %d, enumerated value is 2' % len(pos))
+if len(feeding) != 1:
+    problems.append('feeding guards = %d, expected exactly 1' % len(feeding))
+if len(pressing) != 1:
+    problems.append('press (exempt) guards = %d, expected exactly 1' % len(pressing))
+for i in exotic:
+    problems.append('unclassified guard at line %d: neither feeds ui_gesture_feed nor '
+                    'ui_key_hit_test - classify it and state its rule' % line_of(i))
+
+# 豁免前提：按下守卫不得喂手势识别器（喂了就不再是豁免点，必须配对撤销）。
+for i, body in pressing:
+    if 'ui_gesture_feed(' in body:
+        problems.append('exempt press guard at line %d feeds ui_gesture_feed - the exemption '
+                        'no longer holds, it needs a paired revocation' % line_of(i))
+
+# 喂食守卫：撤销必须在守卫**之外**（块体内出现 cancel 等于永不执行）。
+for i, body in feeding:
+    if CANCEL in body:
+        problems.append('feeding guard at line %d contains cancel_gesture inside its body - '
+                        'that revocation can never run (guard is false exactly when starving)'
+                        % line_of(i))
+
+# 配对撤销：ui_dual_feed 之后、首个 ui_gesture_feed 之前，必须有 RETRACT 判定 + cancel，
+# 且位置必须早于喂食守卫（时序：撤销先于饥饿，不能等饿了再撤）。
+dual_feed = code.find('ui_dual_feed(&dual')
+first_feed = code.find('ui_gesture_feed(')
+window = code[dual_feed:first_feed] if (dual_feed >= 0 and first_feed > dual_feed) else ''
+if 'UI_DUAL_EVT_RETRACT' not in window:
+    problems.append('no UI_DUAL_EVT_RETRACT test between ui_dual_feed and the feeding guard')
+rel = window.find(CANCEL)
+if rel < 0:
+    problems.append('no paired cancel_gesture between ui_dual_feed and the feeding guard')
+elif feeding and (dual_feed + rel) > feeding[0][0]:
+    problems.append('the revocation sits AFTER the feeding guard - starving ticks would run first')
+
+if problems:
+    for p in problems:
+        print('  S3: ' + p)
+    sys.exit(1)
+
+print('  S3 pairing table:')
+for i, _ in pressing:
+    print('    line %-5d press-guard  (exempt: body hits ui_key_hit_test, never feeds the recognizer)'
+          % line_of(i))
+for i, _ in feeding:
+    print('    line %-5d feeding-guard -> paired revocation at line %d (before the guard, outside it)'
+          % (line_of(i), line_of(code.find(CANCEL, dual_feed))))
+sys.exit(0)
 EOF
 then
-    echo "ok: every feeding guard has a paired revocation at takeover (2 guard sites, RETRACT cancels)"
+    echo "ok: guard sites classified 1 feeding + 1 exempt, revocation precedes the feed and sits outside it"
 else
-    echo "SURVIVOR: a feeding guard lost its revocation (ghost TAP is back) or a guard appeared unenumerated"
+    echo "SURVIVOR: guard classification broken, exemption premise lost, or the paired revocation is gone/misplaced"
     FAILED=1
 fi
 

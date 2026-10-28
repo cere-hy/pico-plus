@@ -123,10 +123,55 @@ README=${ACCEPTANCE_README:-"../README-${SHORT}.md"}
 # still emits it and that this generation's README pins that code.
 TAGBODY=${SHORT#26.}
 CODE="[${TAGBODY//./}]"
+# 26.9.7 补洞（审计裁定②-2）：fw_tag() 解析 PROJECT_VER 失败会打印 `[??]`，每行日志
+# 失去身份——那是假绿入口。门禁必须证明 PROJECT_VER 能被 fw_tag() 同款 sscanf
+# (`%*[^-]-pico%d.%d.%d`) 解析出 minor.patch，且解析出的短码正好等于 CODE。解析不出
+# 直接判红：不允许「不明就看起来不明」的构建出货。
+# 26.9.7 hole-closer (adjudication 2-2): if fw_tag() cannot parse PROJECT_VER it prints
+# `[??]` and every line loses its identity - a fake-green entry. The gate must prove
+# PROJECT_VER parses to minor.patch under fw_tag()'s own sscanf, and that the parsed
+# code equals CODE; a parse failure fails outright - no "looks-unknown-on-purpose" build
+# may ship.
+PV=$(sed -n 's/.*set(PROJECT_VER "\([^"]*\)").*/\1/p' CMakeLists.txt | tail -1)
+[ -n "$PV" ] || bad "CMakeLists.txt has no literal PROJECT_VER (fw_tag would emit [??] on every line)"
+# 复刻 fw_tag 的解析：取 -pico 之后的 三段数字，拼成 CODE 内部的数字串（去点）。
+# Reproduce fw_tag's parse: take the three numbers after -pico, drop the dots, compare.
+PARSED=$(printf '%s' "$PV" | sed -n 's/.*-pico[0-9]*\.\([0-9]*\)\.\([0-9]*\).*/\1\2/p')
+[ -n "$PARSED" ] || bad "PROJECT_VER '$PV' does not parse under fw_tag()'s sscanf (would ship [??])"
+CODE_INNER=${CODE#[}; CODE_INNER=${CODE_INNER%]}   # [97] -> 97
+[ "$PARSED" = "$CODE_INNER" ] || bad "PROJECT_VER '$PV' parses to [$PARSED], not $CODE (fw_tag mismatch -> [??] would ship)"
+note "  fw_tag parses PROJECT_VER '$PV' -> $CODE (no [??] can ship)"
 grep -q '"%s dual:' main/app/app_loop.c \
   || bad "main/app/app_loop.c no longer prefixes the dual line with the fw short code"
 grep -q 'fw_tag()' main/app/app_loop.c \
   || bad "main/app/app_loop.c lost fw_tag() (the per-line firmware identity)"
+# 26.9.7 观测件 schema 锚定（审计裁定②）：验收要靠这些字段读判，任一被悄悄改名/删除，
+# 真机日志就读不出结论。门禁钉住格式串里的关键 token——去掉即红，不靠自觉。
+# **先剥注释再查**：这些 token 在解释性注释里也会出现（`lift0=1` 就踩过——裸 grep 命中
+# 注释、删了代码仍报绿，是「锚点不唯一」的同类假绿）。剥注释后只查真正的代码。
+# 26.9.7 observation schema anchor (adjudication 2): acceptance reads these fields, so
+# a silent rename/removal would make the device log unreadable. The gate pins the key
+# tokens in the format strings - remove one and it goes red.
+# **Strip comments first**: these tokens also appear in explanatory comments (`lift0=1`
+# bit us - a bare grep matched the comment and stayed green after the code was deleted,
+# the same fake-green as a non-unique anchor). Check only real code.
+if python3 - <<'EOF'
+import re, pathlib, sys
+s = pathlib.Path('main/app/app_loop.c').read_text()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
+toks = ['dual abort: reason=', 'saw_zero=', 'freeze_n=', '" lift0=1"', 'end=%s']
+miss = [t for t in toks if t not in code]
+if miss:
+    print('FAIL: main/app/app_loop.c lost observation token(s) ' + ', '.join(repr(m) for m in miss) + ' (acceptance cannot read the log)')
+    sys.exit(1)
+sys.exit(0)
+EOF
+then
+    note "  observation schema: dual / dual abort + reason/end/saw_zero/freeze_n/lift0 all present (comments stripped)"
+else
+    fail=1
+fi
 if [ -f "$README" ]; then
   grep -q "fw: $VER" "$README" \
     || bad "$README acceptance item 1 does not pin the boot string \"fw: $VER\""
