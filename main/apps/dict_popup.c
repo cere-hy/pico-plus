@@ -773,9 +773,12 @@ bool dict_popup_show_def(const char* word, const char* def) {
         s_full = heap_caps_malloc(strlen(def) + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_full) memcpy(s_full, def, strlen(def) + 1);
     }
-    // 保存 chip 反映生词本真实落盘状态，与本地词典卡同一谓词。/ The save chip
-    // reflects the real vocabulary-book state, same predicate as the dict card.
-    if (ok) s_saved = vocab_log_contains(s_word);
+    // 26.9.10 B-3：AI 落地不视为「已存」。此前用 vocab_log_contains，AI 自动入库
+    // （F1）后立刻显示「已存」，是假象；改由手工 chip 保存（386–389）唯一置真。
+    // 26.9.10 B-3: an AI landing never counts as "saved". The old predicate showed
+    // "已存" right after an AI auto-save (F1) - a false state. Only the manual chip
+    // save (386-389) may set it true.
+    if (ok) s_saved = false;
     ESP_LOGI(TAG, "ai def \"%s\" lines=%d truncated=%d wrap=%lldms",
              s_word, s_line_count, (int)s_truncated,
              (long long)((esp_timer_get_time() - t0) / 1000));

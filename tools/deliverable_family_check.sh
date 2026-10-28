@@ -122,7 +122,11 @@ README=${ACCEPTANCE_README:-"../README-${SHORT}.md"}
 # burst), so every line now carries the short code; the gate checks both that the code
 # still emits it and that this generation's README pins that code.
 TAGBODY=${SHORT#26.}
-CODE="[${TAGBODY//./}]"
+# 26.9.10：短码 = minor*10+patch（与 fw_tag 同款定点编码；26.9.10→100，26.9.9→99）。
+# 旧的 "${TAGBODY//./}" 字符串拼接在 patch 两位时会得 910，与 fw_tag 的数值编码不符。
+# 26.9.10: code = minor*10+patch (same fixed-point encoding as fw_tag; 26.9.10->100).
+# The old "${TAGBODY//./}" concat yielded 910 for a two-digit patch, diverging from fw_tag.
+CODE="[$(( ${TAGBODY%%.*} * 10 + ${TAGBODY##*.} ))]"
 # 26.9.7 补洞（审计裁定②-2）：fw_tag() 解析 PROJECT_VER 失败会打印 `[??]`，每行日志
 # 失去身份——那是假绿入口。门禁必须证明 PROJECT_VER 能被 fw_tag() 同款 sscanf
 # (`%*[^-]-pico%d.%d.%d`) 解析出 minor.patch，且解析出的短码正好等于 CODE。解析不出
@@ -134,10 +138,13 @@ CODE="[${TAGBODY//./}]"
 # may ship.
 PV=$(sed -n 's/.*set(PROJECT_VER "\([^"]*\)").*/\1/p' CMakeLists.txt | tail -1)
 [ -n "$PV" ] || bad "CMakeLists.txt has no literal PROJECT_VER (fw_tag would emit [??] on every line)"
-# 复刻 fw_tag 的解析：取 -pico 之后的 三段数字，拼成 CODE 内部的数字串（去点）。
-# Reproduce fw_tag's parse: take the three numbers after -pico, drop the dots, compare.
-PARSED=$(printf '%s' "$PV" | sed -n 's/.*-pico[0-9]*\.\([0-9]*\)\.\([0-9]*\).*/\1\2/p')
-[ -n "$PARSED" ] || bad "PROJECT_VER '$PV' does not parse under fw_tag()'s sscanf (would ship [??])"
+# 复刻 fw_tag 的解析：取 -pico 之后的 minor.patch，按**数值** minor*10+patch 得短码数字。
+# Reproduce fw_tag's parse: take minor.patch after -pico and encode it numerically as
+# minor*10+patch (the same fixed-point form fw_tag prints).
+PM=$(printf '%s' "$PV" | sed -n 's/.*-pico[0-9]*\.\([0-9]*\)\.\([0-9]*\).*/\1/p')
+PP=$(printf '%s' "$PV" | sed -n 's/.*-pico[0-9]*\.\([0-9]*\)\.\([0-9]*\).*/\2/p')
+[ -n "$PM" ] && [ -n "$PP" ] || bad "PROJECT_VER '$PV' does not parse under fw_tag()'s sscanf (would ship [??])"
+PARSED=$((PM * 10 + PP))
 CODE_INNER=${CODE#[}; CODE_INNER=${CODE_INNER%]}   # [97] -> 97
 [ "$PARSED" = "$CODE_INNER" ] || bad "PROJECT_VER '$PV' parses to [$PARSED], not $CODE (fw_tag mismatch -> [??] would ship)"
 note "  fw_tag parses PROJECT_VER '$PV' -> $CODE (no [??] can ship)"

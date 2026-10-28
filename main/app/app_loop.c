@@ -272,7 +272,11 @@ static const char *fw_tag(void) {
         const char *v = esp_app_get_description()->version;
         int major = 0, minor = 0, patch = 0;
         if (v != NULL && sscanf(v, "%*[^-]-pico%d.%d.%d", &major, &minor, &patch) == 3)
-            snprintf(tag, sizeof(tag), "[%d%d]", minor, patch);
+            // minor.patch 的定点编码：minor*10+patch（26.9.9→99，26.9.10→100）。
+            // 不能再用 "%d%d" 字符串拼接——patch>=10 时会拼成 910。
+            // Fixed-point minor.patch: minor*10+patch (26.9.9->99, 26.9.10->100).
+            // The old "%d%d" concat produced 910 once patch reached two digits.
+            snprintf(tag, sizeof(tag), "[%d]", minor * 10 + patch);
         else
             snprintf(tag, sizeof(tag), "[??]");
     }

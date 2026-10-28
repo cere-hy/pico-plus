@@ -6043,7 +6043,12 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     // card width at open time.
     EpdRect lookup_body = body_rect();
     dict_popup_set_anchor(x < lookup_body.x + lookup_body.width / 2 ? 0 : 1, false);
-    bool found = hit && english && dict_popup_open(word);
+    // 26.9.10 B-2：去掉入口的 `english` 总闸，语言中立——中文命中本地词典同样开卡。
+    // 摘抄本（M5-A 后）要支持中文长句，入口若仍以 english 拦截，中文连卡都弹不出。
+    // 26.9.10 B-2: drop the entry-level `english` gate; stay language-neutral - a
+    // Chinese word that hits the local dictionary opens the card too. The excerpt
+    // book (after M5-A) needs Chinese, and an english gate here would block it.
+    bool found = hit && dict_popup_open(word);
     // 26.9.5 入口卡：拆掉 `english` 作为「开门」的总闸。本地没有释义时（英文未收录，
     // 或根本是中文——本地词典只收英文），给一张**静态入口卡**：词头 + 状态行 +
     // AI/情景入口 chip。它不挂超时、不被 0x07 认领（没发过请求），点「AI 释义 ›」
