@@ -114,6 +114,7 @@
 #include "app_registry.h"
 #include "ble_page_turner.h"
 #include "book_layout.h"
+#include "book_select.h"
 #include "book_id.h"
 #include "book_cover.h"
 #include "book_cover_jobs.h"
@@ -128,6 +129,16 @@
 #include "book_excerpt.h"
 #include "book_toc.h"
 #include "app_font_context.h"
+
+// M5-A 框选：实现块在文件后半段，这些前置声明让早于它的消费者（双指、按键、
+// 绘制、任务边界）能引用；全部 static，不扩大任何外部接口。
+// M5-A selection: the implementation sits later in this file, so these forward
+// declarations let earlier consumers (two-finger, keys, drawing, task boundaries)
+// reach it. All static; no external surface grows.
+static bool boxsel_active(void);
+static void boxsel_reset(void);
+static void boxsel_draw(uint8_t* fb);
+static void boxsel_boundary_reset(void);
 #include "book_source.h"
 #include "book_store.h"
 #include "book_shelf_categories.h"
@@ -1128,6 +1139,10 @@ static app_redraw_t dual_retract(app_ctx_t* ctx) {
 // BOOK_PX_STEP; out-of-range makes it return NONE, which is the clamp), retract
 // through dual_retract above.
 static app_redraw_t dual_gesture_event(app_ctx_t* ctx, const ui_dual_event_t* ev) {
+    // 双指在框选态一律只当「退出」：不翻页、不换横竖、不调字号（E6/R2）。
+    // In the selection mode a two-finger gesture means exit only: no page turn, no
+    // orientation flip and no font step (E6/R2).
+    if (boxsel_active()) { boxsel_reset(); return APP_REDRAW_PAGE; }
     if (ev == NULL) return APP_REDRAW_NONE;
     switch (ev->type) {
         case UI_DUAL_EVT_RETRACT:
@@ -4020,6 +4035,7 @@ static void draw_reader(uint8_t *fb,size_t page) {
             book_layout_draw_page(fb, right, reader_column_rect(area, cols, 1), s_px);
     }
     draw_reader_outer(fb, page);
+    boxsel_draw(fb);
 }
 // 预渲染目标解析：给定当前逻辑页，求「下一视觉页」的左右逻辑页。
 // Resolve the prefetch target: from the current logical page, the next visual page's
@@ -7720,6 +7736,7 @@ static void on_enter(app_ctx_t* ctx) {
 
 }
 static void book_on_exit(app_ctx_t* ctx) {
+    boxsel_boundary_reset();
     // M3-B：离页即撤掉情景待命（第三个清零点，另两处是新点词与发送失败）。
     // 留着的等待单会在别的页面收到答案，那时 s_page 已不代表用户眼前的内容。
     // M3-B: leaving the page drops any pending scene request (the third clear point,
@@ -7806,6 +7823,7 @@ static void book_on_exit(app_ctx_t* ctx) {
 // 先停止使用旧卡句柄与字体预渲染，主循环随后切换内置字体。
 // Stop old-card handles and font preparation before the loop switches to the builtin font.
 static void book_on_media_lost(app_ctx_t* ctx) {
+    boxsel_boundary_reset();
     shelf_category_remember(ctx);
     s_category_menu=false;
     s_reader_tap.pending = false;
@@ -7993,7 +8011,124 @@ static app_redraw_t scene_save_word(void) {
     return ok ? APP_REDRAW_PAGE : APP_REDRAW_NONE;
 }
 
-static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {    // M2 Step9 铁律①：详解态手势语义隔离——沿用阅读翻页方向映射（左右/上下
+
+// ============================ M5-A 框选（单页 · 两次点按） ============================
+// 不变量：单页内选定；反色只在 book_layout 的 draw_page 那一次游走里发生；所有退出都走
+// boxsel_reset()。本文件不自己算行矩形，点按命中一律交给 book_layout_hit_test()。
+// Invariants: the range lives on one page, inversion happens inside book_layout's single
+// draw_page walk, and every exit funnels through boxsel_reset(). This file never computes
+// line geometry of its own; taps are resolved by book_layout_hit_test().
+static box_selection_t s_boxsel;
+
+static bool boxsel_active(void) {
+    return s_boxsel.state != BOX_STATE_OFF && s_view == READING && s_text;
+}
+
+static void boxsel_reset(void) {
+    box_select_cancel(&s_boxsel);
+    book_layout_set_invert_range(0, 0);
+}
+
+// 底部条：提示与动作栏共用同一条基线（R4：提示绝不放顶部，那里是控制中心下拉区）。
+// Bottom strip: the hint and the action bar share one baseline (R4: never at the top,
+// which belongs to the quick-layer pull gesture).
+static EpdRect boxsel_bar_rect(void) {
+    const int h = 64;
+    return (EpdRect){0, ui_h() - h, ui_w(), h};
+}
+
+static EpdRect boxsel_button_rect(int i) {
+    const EpdRect bar = boxsel_bar_rect();
+    const int pad = 14, gap = 10;
+    const int w = (bar.width - pad * 2 - gap * 2) / 3;
+    return (EpdRect){bar.x + pad + i * (w + gap), bar.y + 10, w, bar.height - 20};
+}
+
+// 进入框选：只有阅读正文、单栏横排、无面板/无详解/无清屏确认时才允许。
+// Enter: only the reading body, horizontal single column, with no panel, detail session or
+// clear-screen confirmation on top.
+static app_redraw_t boxsel_enter(app_ctx_t* ctx) {
+    if (s_view != READING || !s_text || s_reader_panel != READER_PANEL_NONE || s_toolbar ||
+        s_clear_confirm || book_layout_vertical() || ai_reader_active())
+        return APP_REDRAW_NONE;
+    box_select_begin(&s_boxsel, s_page, ctx ? ctx->now_ms : 0);
+    book_layout_set_invert_range(0, 0);
+    ESP_LOGI(TAG, "boxsel: enter page=%u", (unsigned)s_page);
+    return APP_REDRAW_PAGE;
+}
+
+static app_redraw_t boxsel_enter_cb(app_ctx_t* ctx) { return boxsel_enter(ctx); }
+
+static app_redraw_t boxsel_action(int which) {
+    char text[256];
+    const size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(text));
+    if (which == 0)
+        ESP_LOGI(TAG, "boxsel: excerpt page=%u [%u,%u) len=%u \"%s\"",
+                 (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start,
+                 (unsigned)s_boxsel.off_end, (unsigned)n, n ? text : "");
+    else if (which == 1)
+        ESP_LOGI(TAG, "boxsel: ai not wired page=%u [%u,%u) len=%u \"%s\"",
+                 (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start,
+                 (unsigned)s_boxsel.off_end, (unsigned)n, n ? text : "");
+    boxsel_reset();
+    return APP_REDRAW_PAGE;
+}
+
+// 框选态独占单指：滑动、长按、双击一律吞掉，只有 TAP 有语义。
+// The mode owns the single finger: swipes, long presses and double taps are swallowed and
+// only a TAP carries meaning.
+static app_redraw_t boxsel_touch(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
+    if (!boxsel_active() || ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
+    ctx->user_activity = true;
+    if (box_select_ready(&s_boxsel)) {
+        for (int i = 0; i < 3; ++i)
+            if (ui_rect_hit(boxsel_button_rect(i), ev->x0, ev->y0)) return boxsel_action(i);
+        // READY 后点选区外 = 取消（E3）。ARM/TAIL 下点空则是「没点中」，不改状态（E-R5）。
+        // A tap outside the bar while READY cancels (E3); a miss while ARM/TAIL is simply
+        // "not a hit" and changes nothing (E-R5).
+        boxsel_reset();
+        return APP_REDRAW_PAGE;
+    }
+    size_t ws = 0, we = 0;
+    if (!book_layout_hit_test(s_page, ev->x0, ev->y0, &ws, &we)) return APP_REDRAW_NONE;
+    if (!box_select_tap(&s_boxsel, ws, we, ctx->now_ms)) return APP_REDRAW_NONE;
+    book_layout_set_invert_range(s_boxsel.off_start, s_boxsel.off_end);
+    return APP_REDRAW_PAGE;
+}
+
+static void boxsel_draw(uint8_t* fb) {
+    if (!boxsel_active()) return;
+    const EpdRect bar = boxsel_bar_rect();
+    ui_fill_rect_fast(bar, UI_GRAY_WHITE, fb);
+    ui_draw_separator(fb, bar.y, bar.x, bar.width, 0x38);
+    if (!box_select_ready(&s_boxsel)) {
+        const char* hint = s_boxsel.state == BOX_STATE_ARM ? "框选：点首字" : "再点尾字";
+        ui_text_vc(fb, bar.x + bar.width / 2, bar.y + bar.height / 2, 22, hint,
+                   EPD_DRAW_ALIGN_CENTER, false);
+        return;
+    }
+    static const char* labels[3] = {"存摘抄", "AI解析", "取消"};
+    for (int i = 0; i < 3; ++i) {
+        const EpdRect r = boxsel_button_rect(i);
+        ui_draw_round_rect(fb, r, 10, 0x38);
+        ui_text_vc(fb, r.x + r.width / 2, r.y + r.height / 2, 20, labels[i],
+                   EPD_DRAW_ALIGN_CENTER, false);
+    }
+}
+
+// 退出统一收口：任务边界（离页、丢卡、锁屏）+ 视图/页码漂移都回到这里。
+// One exit sink: task boundaries (leaving the page, media loss, lock) and any view or page
+// drift all land here.
+static void boxsel_boundary_reset(void) {
+    if (s_boxsel.state != BOX_STATE_OFF) boxsel_reset();
+}
+
+static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
+    // 框选态独占输入（不变量 1）：单指只走框选，翻页/换页/点词一律到不了下面。
+    // The mode owns input (invariant 1): the single finger goes to the selection and
+    // never reaches page turns, panel switches or word lookup below.
+    if (boxsel_active()) return boxsel_touch(ctx, ev);
+    // M2 Step9 铁律①：详解态手势语义隔离——沿用阅读翻页方向映射（左右/上下
     // 滑按设置）翻详解页，首/末页停滞不退出；点击/长按/其他手势不穿透到原书
     // （点词、工具栏、导航、设置滑杆在覆盖层下全部不可达）。
     // M2 Step9 law 1: gesture semantics are isolated in a detail session - the
@@ -8204,7 +8339,20 @@ static app_redraw_t reader_key_action(app_ctx_t *ctx, app_reader_key_action_t ac
         default: return APP_REDRAW_NONE;
     }
 }
+static app_redraw_t on_key_impl(app_ctx_t* ctx, int key);
+// 框选态按键：先退出，再照常执行原键义（E5）；键本身不改页面时补一次重绘，
+// 免得反色留在屏上。
+// A key in the selection mode exits first and then does its usual job (E5); when the
+// key changes nothing we repaint once so no inverse band is left on screen.
 static app_redraw_t on_key(app_ctx_t* ctx, int key) {
+    if (boxsel_active()) {
+        boxsel_reset();
+        const app_redraw_t r = on_key_impl(ctx, key);
+        return r == APP_REDRAW_NONE ? APP_REDRAW_PAGE : r;
+    }
+    return on_key_impl(ctx, key);
+}
+static app_redraw_t on_key_impl(app_ctx_t* ctx, int key) {
     s_reader_tap.pending = false;
     s_pressed_control = -1;
     // M2 Step9 铁律①：详解会话期按键语义全隔离——KEY1/3 翻详解页（首/末页
@@ -8286,7 +8434,20 @@ static app_redraw_t on_power_short(app_ctx_t* ctx) {
     app_redraw_t result = turn_page(ctx, 1);
     return result == APP_REDRAW_NONE ? APP_REDRAW_DONE : result;
 }
+static app_redraw_t on_key_long_impl(app_ctx_t* ctx, int key);
+// 框选态按键：先退出，再照常执行原键义（E5）；键本身不改页面时补一次重绘，
+// 免得反色留在屏上。
+// A key in the selection mode exits first and then does its usual job (E5); when the
+// key changes nothing we repaint once so no inverse band is left on screen.
 static app_redraw_t on_key_long(app_ctx_t* ctx, int key) {
+    if (boxsel_active()) {
+        boxsel_reset();
+        const app_redraw_t r = on_key_long_impl(ctx, key);
+        return r == APP_REDRAW_NONE ? APP_REDRAW_PAGE : r;
+    }
+    return on_key_long_impl(ctx, key);
+}
+static app_redraw_t on_key_long_impl(app_ctx_t* ctx, int key) {
     s_reader_tap.pending = false;
     // M2 Step9 铁律①：详解态长按 KEY2 = 关闭详解回原书（不开工具栏、不返回
     // 主页——覆盖层只有一个出口）。其余长按忽略。/ M2 Step9 law 1: in a
@@ -8439,6 +8600,14 @@ static void tts_follow_poll(void) {
 }
 
 static app_redraw_t on_tick(app_ctx_t* ctx) {
+    // 框选超时 / 换页 / 换视图：三条路都收口到同一次复位（E4/E7）。
+    // Timeout, page drift and view drift all land in the same reset (E4/E7).
+    if (s_boxsel.state != BOX_STATE_OFF &&
+        (box_select_expired(&s_boxsel, ctx->now_ms) || s_view != READING ||
+         s_boxsel.page != s_page || !s_text)) {
+        boxsel_reset();
+        return APP_REDRAW_PAGE;
+    }
     // M3-B：情景请求超时销号。等不到答案就撤——卡片由既有 pending 超时降级为
     // 失败提示，这里只管 armed，杜绝「发了请求就永远在等」的僵尸态。
     // M3-B: expire the scene request. No answer means disarm; the card degrades
@@ -8648,6 +8817,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     return clock;
 }
 static void before_lock(app_ctx_t* ctx) {
+    boxsel_boundary_reset();
     shelf_category_remember(ctx);
     s_category_menu=false;
     s_reader_tap.pending = false;
@@ -8678,6 +8848,6 @@ const app_desc_t app_book = {
     .on_before_lock = before_lock,
     .on_gesture = gesture_event, .on_key = on_key, .on_key_long = on_key_long,
     .on_dual_gesture = dual_gesture_event,
-    .on_power_short = on_power_short,
+    .on_power_short = on_power_short, .on_quick_box = boxsel_enter_cb,
     .on_tick = on_tick, .area_hint = area_hint,
 };

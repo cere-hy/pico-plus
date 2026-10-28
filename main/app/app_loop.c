@@ -876,6 +876,19 @@ void app_loop_run(const app_loop_config_t* config) {
                     quick_present(&ctx, current, false);
                 } else if (action == UI_QUICK_FULL) quick_present(&ctx, current, true);
                 else if (action == UI_QUICK_LOCK) quick_lock_requested = true;
+                else if (action == UI_QUICK_BOX) {
+                    // 按钮只表达意图：能不能进由页面裁决（非阅读态/竖排返回 NONE），
+                    // 菜单无论如何先收起，避免「按钮亮着但页面没动」的悬空态。
+                    // The button states intent only; the page decides whether the mode
+                    // applies (NONE outside the reader or in the vertical setting), and the
+                    // menu always closes so the button never looks stuck on.
+                    ui_quick_menu_reset(&s_quick);
+                    if (current->on_quick_box) {
+                        app_redraw_t box_redraw = current->on_quick_box(&ctx);
+                        if (box_redraw != APP_REDRAW_NONE)
+                            present_page(&ctx, current, &gesture, box_redraw);
+                    }
+                }
             }
         }
 

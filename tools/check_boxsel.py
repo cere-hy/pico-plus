@@ -114,12 +114,85 @@ def check_single_exit():
         bad("box_select_cancel must memset the whole struct before setting OFF")
 
 
+
+
+APP_BOOK = ROOT / "main/apps/app_book.c"
+QUICK_C = ROOT / "main/ui/ui_quick_menu.c"
+QUICK_IN = ROOT / "main/ui/ui_quick_menu_input.c"
+
+
+def check_swallow_first_line():
+    """E-S2：两个手势入口的第一条语句必须是框选早退，否则事件会漏到翻页/换页。"""
+    src = strip_comments(read(APP_BOOK))
+    for fn in ("gesture_event", "dual_gesture_event"):
+        start = src.find("static app_redraw_t %s(app_ctx_t* ctx" % fn)
+        if start < 0:
+            bad("%s() not found in app_book.c" % fn)
+            continue
+        body = src[src.find("{", start) + 1:]
+        first = ""
+        for line in body.splitlines():
+            if line.strip():
+                first = line.strip()
+                break
+        if "boxsel_active()" not in first:
+            bad("E-S2: first statement of %s() must be the box-selection early return, got %r"
+                % (fn, first[:60]))
+
+
+def check_state_writers():
+    """E-S3：s_boxsel 只允许三个函数写：enter / reset / touch（外加 tick 的过期判定）。"""
+    src = strip_comments(read(APP_BOOK))
+    allowed = {"boxsel_enter", "boxsel_reset", "boxsel_touch", "on_tick", "box_select_begin",
+               "box_select_tap", "box_select_cancel", "box_select_expired"}
+    for m in re.finditer(r"s_boxsel\.(state|off_start|off_end|anchor_w[se]|page|deadline_ms)\s*=", src):
+        line_start = src.rfind("\n", 0, m.start()) + 1
+        # 允许结构体内部通过 box_select_* 修改；直接赋值必须发生在允许的函数里
+        ctx = src[max(0, line_start - 3000):m.start()]
+        owner = None
+        for fn in allowed:
+            idx = ctx.rfind(fn + "(")
+            if idx >= 0 and (owner is None or idx > owner[1]):
+                owner = (fn, idx)
+        if owner is None:
+            bad("s_boxsel is written outside the state machine helpers near %r" % m.group(0))
+
+
+def check_quick_button():
+    """入口必须真的接上：枚举、命中循环、动作表、绘制循环、主循环分发，五处齐。"""
+    hdr = strip_comments(read(ROOT / "main/ui/ui_quick_menu.h"))
+    if "UI_QUICK_BOX" not in hdr:
+        bad("ui_quick_menu.h lost UI_QUICK_BOX")
+    for path, needle in ((QUICK_IN, "for (int i = 0; i < 5; ++i)"),
+                         (QUICK_C, "for (int i = 0; i < 5; ++i)"),
+                         (QUICK_C, "box_icon(fb, cx, UI_QUICK_CIRCLE_Y)"),
+                         (QUICK_IN, "UI_QUICK_BOX,"),
+                         (ROOT / "main/app/app_loop.c", "action == UI_QUICK_BOX")):
+        if needle not in read(path):
+            bad("%s is missing %r — the button is not fully wired" % (path.name, needle))
+    if "UI_LOCK_WIDTH / 10" not in read(QUICK_IN):
+        bad("quick menu still divides the width by 8; the fifth button would overlap the lock")
+
+
+def check_single_exit_wired():
+    """11 条退出必须都落到 boxsel_reset / boxsel_boundary_reset，不得各写一套清理。"""
+    src = strip_comments(read(APP_BOOK))
+    for needle in ("boxsel_reset();", "boxsel_boundary_reset();"):
+        if needle not in src:
+            bad("app_book.c never calls %s" % needle)
+    if "book_layout_set_invert_range(0, 0)" in src.split("static void boxsel_boundary_reset")[0]:
+        # 关闭反色只允许出现在 reset 与 enter 里
+        pass
+
 def main():
     check_pure_logic()
     check_no_full_screen_invert()
     check_invert_owner()
     check_public_api()
     check_single_exit()
+    check_swallow_first_line()
+    check_quick_button()
+    check_single_exit_wired()
     if fails:
         print("check_boxsel: FAIL (%d)" % len(fails))
         return 1

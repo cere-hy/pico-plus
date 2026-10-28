@@ -600,16 +600,16 @@ int main(void) {
     assert(events[UI_GESTURE_PRESS]==1&&events[UI_GESTURE_TAP]==1);
     reset();main_fast=true;saved_wifi=true;
     add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);
-    add(85,156,1,0);add(85,156,1,0);add(0,0,0,0);
-    add(85,156,1,0);add(0,0,0,0);run();
+    add(68,156,1,0);add(68,156,1,0);add(0,0,0,0);
+    add(68,156,1,0);add(0,0,0,0);run();
     assert(wifi_starts==1&&wifi_stops==1&&quick_gl==3&&!quick_du&&!touch_calls);
     reset();upload_busy=true;transfer_status=(read_pico_transfer_status_t){.state=1,.mode=READ_PICO_TRANSFER_MODE_STA};
-    add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);add(85,156,1,0);add(0,0,0,0);run();
+    add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);add(68,156,1,0);add(0,0,0,0);run();
     assert(!wifi_starts&&!wifi_stops&&transfer_status.state==1);
-    reset();add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);add(85,156,1,0);add(0,0,0,0);run();
+    reset();add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);add(68,156,1,0);add(0,0,0,0);run();
     assert(!wifi_starts&&!wifi_stops&&!touch_calls);
     reset();add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);
-    add(256,156,1,0);add(0,0,0,0);add(256,156,1,0);add(0,0,0,0);run();
+    add(205,156,1,0);add(0,0,0,0);add(205,156,1,0);add(0,0,0,0);run();
     assert(!ble_enabled&&ble_resets==1&&!touch_calls);
     // gen24.2 块 2：快捷层关蓝牙 = 设置页关蓝牙的同一语义——cancel_why
     // 「蓝牙已关闭」必须随行（armed/pending 收摊），否则快捷层成为 B 模型
@@ -620,7 +620,7 @@ int main(void) {
     assert(push_cancel_calls==1&&!strcmp(push_cancel_why,"蓝牙已关闭"));
     reset();first.on_before_lock=before_lock;
     add(300,20,1,0);add(300,110,1,0);add(0,0,0,0);
-    add(427,156,1,0);add(0,0,0,0);add(598,156,1,0);add(0,0,0,0);run();
+    add(342,156,1,0);add(0,0,0,0);add(479,156,1,0);add(0,0,0,0);run();
     assert(idle_locks==1&&before_locks==1&&fulls>=2&&!touch_calls);
     for(int policy=0;policy<3;++policy){
         reset();main_fast=policy==1;main_water=policy==2;first.on_gesture=gesture;click_enabled=true;

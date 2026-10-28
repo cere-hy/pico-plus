@@ -125,6 +125,12 @@ struct app_desc_s {
     /// 可选：消费电源键短按；返回 NONE 时沿用锁屏，DONE 表示已消费但无需刷新。
     /// Optional: consume a short power press; NONE keeps locking, DONE consumes without redraw.
     app_redraw_t (*on_power_short)(app_ctx_t* ctx);
+    /// 可选：控制中心点了【框选】。返回非 NONE 时主循环立刻按该模式重绘；
+    /// 页面自行决定能不能进（非阅读态、竖排时返回 NONE，气泡菜单照常收起）。
+    /// Optional: the quick layer's box-select button was tapped. A non-NONE result repaints
+    /// right away; the page decides whether the mode applies (it returns NONE outside the
+    /// reader or in the vertical setting) while the menu still closes.
+    app_redraw_t (*on_quick_box)(app_ctx_t* ctx);
     /// 纯绘制，不做 I2C 写、蜂鸣这类副作用，整屏强刷才能安全复用它。
     /// / Paint only. No I2C writes or buzzer. KEY2 full redraw reuses this.
     void (*render)(app_ctx_t* ctx, uint8_t* fb);
