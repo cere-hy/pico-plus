@@ -1120,6 +1120,16 @@ void app_loop_run(const app_loop_config_t* config) {
         if (!power_input_owned && !quick_input_owned && !menu_open && !usb_storage_active() &&
             current->on_dual_gesture && err == ESP_OK) {
             ui_dual_event_t dev = {0};
+            // 26.9.12：抑制开关按当前页面每拍重设——框选态会关掉它，让单指复活
+            // （否则幻点帧的 `end=zero` 收尾会把抑制拖到 30 s 超时，点按全被吞）。
+            // 没实现该回调的页面一律维持「允许抑制」，行为与本改动前逐字等价。
+            // 26.9.12: re-apply the swallow switch from the current page every tick - the
+            // box-selection mode turns it off so the single finger comes back (otherwise a
+            // sick frame's `end=zero` terminal drags the swallow to the 30 s timeout and
+            // every tap is eaten). Pages without the callback keep "swallow allowed", which
+            // is byte-for-byte the behaviour before this change.
+            dual.allow_suppress =
+                current->dual_allow_suppress == NULL || current->dual_allow_suppress(&ctx);
             const bool fired = ui_dual_feed(&dual, &ctx, &dev);
             // 抬手判定这一拍**必有日志**（含「判了但丢弃」）：dx/dy/dist/axis/steps
             // 是「偶尔串扰」的照妖镜。上一轮这里完全无打点，只能靠猜；有了它，

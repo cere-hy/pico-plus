@@ -104,10 +104,21 @@ static bool midpoint(const cst836u_touch_t *t, int *mx, int *my) {
 void ui_dual_reset(ui_dual_t *dual) {
     if (dual == NULL) return;
     *dual = (ui_dual_t){0};
+    // 抑制默认开着：这是硬语义 2 的原意，只有框选态会临时关掉（见 ui_dual_t）。
+    // Swallowing is on by default - the original hard rule 2; only the box-selection mode
+    // turns it off for the duration (see ui_dual_t).
+    dual->allow_suppress = true;
 }
 
 bool ui_dual_engaged(const ui_dual_t *dual) {
-    return dual != NULL && (dual->state != UI_DUAL_IDLE || dual->suppress);
+    if (dual == NULL) return false;
+    if (dual->state != UI_DUAL_IDLE) return true;
+    // 抑制只对「单指要不要派发」生效，且允许调用方关掉它（框选态）。`suppress` 本身
+    // 仍照常置位——它不再是重入判据，重入由 need_lift 管（见 ui_dual_t 的说明）。
+    // The swallow only governs single-finger dispatch, and the caller may switch it off
+    // (box mode). `suppress` is still set as usual - it no longer gates re-entry, which
+    // need_lift owns (see ui_dual_t).
+    return dual->suppress && dual->allow_suppress;
 }
 
 /// 收尾方式的**唯一**判定处（见 ui_dual_end_t）。只读 count 与坐标，**不查 active**。
@@ -129,6 +140,11 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
 
     const cst836u_touch_t *t = ctx->touch;
     const int64_t now = ctx->now_ms;
+    // 「此刻有两个有效触点」——本拍只判一次，下面所有分支共用这一个值（判据只有一份，
+    // 见 ui_dual_two_valid 的说明）。/ "Two valid contacts right now" - judged once per
+    // tick and shared by every branch below (the predicate has exactly one definition;
+    // see ui_dual_two_valid).
+    const bool two = ui_dual_two_valid(t);
 
     // FIRE / ABORT 是终止态，只存在一拍——下一次喂入先收敛回 IDLE。
     // FIRE and ABORT are terminal and last one tick - the next feed settles to IDLE.
@@ -156,11 +172,41 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
         return false;
     }
 
-    // 两指全部抬起：解除单指抑制（硬语义 2 到此结束）。
-    // Both lifted: release the single-finger swallow (the end of hard rule 2).
-    if (t->count == 0) {
+    // 解除单指抑制（硬语义 2 到此结束）。26.9.12 起有**两个**出口，少一个就会把抑制
+    // 无限拖长：
+    //  a) `count == 0`：两指真的都抬起了；
+    //  b) `count >= 2` 却没有一对有效触点：**病灶收尾**——芯片仍报两点、坐标已归零。
+    // 真机日志里抬手帧的形状正是 `end=zero`（见 ui_dual_end_t），count 停在 2 不掉，
+    // 只认 a) 就永远解除不了：单指识别器整段收不到拍子，框选表现成「点了没反应」，
+    // 要等 30 s 超时才退出。`count == 1`（不对称抬手）**仍然保持抑制**，那是硬语义 2
+    // 的本意：剩下一指不得被解释成一次点击。
+    // Release the single-finger swallow (the end of hard rule 2). Since 26.9.12 there are
+    // TWO exits, and dropping either one drags the swallow out indefinitely:
+    //  a) `count == 0` - both contacts really lifted;
+    //  b) `count >= 2` with no valid pair - the SICK terminal frame (the chip still reports
+    //     two contacts while the coordinates are already zero). That is exactly the lift
+    //     frame the hardware logs (`end=zero`, see ui_dual_end_t): count stays at 2, so a)
+    //     alone never fires, the single-finger recognizer is never fed, and the selection
+    //     reads as "taps do nothing" until the 30 s timeout. `count == 1` (asymmetric lift)
+    //     still HOLDS the swallow - that is the point of hard rule 2: the leftover finger
+    //     must not read as a tap.
+    // 重入守卫只管一件事：**两指全部抬离之前，不承认新手势**。它与抑制解除严格独立——
+    // 抑制可以在病灶帧就解除（让单指立刻复活），但手势不能因此重开，否则同一段按住会被
+    // 重新识别、再发一次 RETRACT。清零必须写在下面那个提前 return **之前**：`count==0`
+    // 且已回 IDLE 时会直接返回，写在后面那一行永远执行不到（实测：need_lift 卡在 1，
+    // 下一次真实手势被永久拒绝——比原缺陷更糟）。
+    // The re-entry guard does exactly one thing: no new gesture until both contacts have
+    // really left. It is strictly independent of the release above - the swallow may be
+    // released on a sick frame (so the single finger revives at once), but the gesture must
+    // not restart, or the same hold would be recognized again and fire a second RETRACT.
+    // Clearing it must come BEFORE the early return below: with count==0 and the state
+    // already back at IDLE that path returns immediately, so a clear placed after it never
+    // runs (measured: need_lift stuck at 1 and the next real gesture refused forever -
+    // worse than the defect being fixed).
+    if (t->count == 0) dual->need_lift = false;
+    if (t->count == 0 || (t->count >= 2 && !two)) {
         dual->suppress = false;
-        if (dual->state == UI_DUAL_IDLE) {
+        if (t->count == 0 && dual->state == UI_DUAL_IDLE) {
             dual->last_ms = now;
             return false;
         }
@@ -195,7 +241,8 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
     // trusting count alone, or active alone, reads a lift frame as "still two fingers",
     // so the record below picks up (0,0), x_last becomes 0, and the lift travel turns
     // into minus the landing point.
-    const bool two = ui_dual_two_valid(t);
+    // `two` 在本函数开头就已判定（本拍唯一一份），这里不再重复调用。
+    // `two` was judged once at the top of this function (one value per tick); not re-evaluated.
     // 只在**真有两个有效触点**时刷新「最后有效中点」——有效点不足 2 的帧**冻结不动**
     // （沿用「刷新期丢弃」的先例：宁可沿用旧值，也不把没有位置信息的帧写进状态）。
     // 抬手那一拍 points 已被驱动清空，此时算中点没有意义（midpoint 直接回 false），
@@ -227,14 +274,22 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
 
     switch (dual->state) {
         case UI_DUAL_IDLE: {
-            // 抑制期（上一次手势还没完全抬手、或刚被刷新期丢弃）不接受新手势——
-            // 手一直按着时不重开，否则一次长按会在每次刷新后被重新识别一遍，
-            // 用户手没动却可能连发撤销甚至误切方向。
-            // No new gesture while suppressed (the previous one has not fully
-            // lifted, or a refresh gap just dropped it): a held contact must not
-            // restart, or one long hold would be re-recognized after every refresh
-            // and could fire retracts - or an orientation flip - with a still hand.
-            if (!two || dual->suppress) {
+            // 重入守卫（need_lift）：上一次手势还没完全抬手、或刚被刷新期丢弃时，
+            // 不接受新手势——手一直按着时不重开，否则一次长按会在每次刷新后被重新
+            // 识别一遍，用户手没动却可能连发撤销甚至误切方向。
+            // 26.9.12：判据从 `suppress` 换成 `need_lift`。两者曾是同一个字段，而框选态
+            // 必须关掉抑制（不饿死单指），一关就顺带打开了重入——病灶帧收尾后坐标恢复
+            // 有效，同一段按住会被重新识别。拆开之后：抑制管派发、need_lift 管重开。
+            // Re-entry guard (need_lift): no new gesture while the previous one has not
+            // fully lifted, or a refresh gap just dropped it - a held contact must not
+            // restart, or one long hold would be re-recognized after every refresh and
+            // could fire retracts or an orientation flip with a still hand.
+            // 26.9.12: the predicate moved from `suppress` to `need_lift`. They used to be
+            // one field, and the box mode has to clear the swallow (so the single finger is
+            // not starved) - which silently opened re-entry: once a sick frame's
+            // coordinates came back valid, the same hold was recognized again. Split apart:
+            // the swallow governs dispatch, need_lift governs restarting.
+            if (!two || dual->need_lift) {
                 dual->last_ms = now;
                 return false;
             }
@@ -266,6 +321,7 @@ bool ui_dual_feed(ui_dual_t *dual, const app_ctx_t *ctx, ui_dual_event_t *out) {
             dual->x_last = dual->x0;
             dual->y_last = dual->y0;
             dual->suppress = true;
+            dual->need_lift = true;
             // 硬语义 1 · 不挂起 + 撤销：单指早已照常派发（可能已弹出词卡），
             // 这里只在双指成立瞬间请求静默撤销，绝不为了等第二指而延迟单指。
             // Hard rule 1 - no suspension, just retract: the single finger already

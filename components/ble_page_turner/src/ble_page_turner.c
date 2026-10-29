@@ -1504,6 +1504,39 @@ static void host_task(void *param) {
     vTaskDelete(NULL);
 }
 
+// 26.9.12 P0 取证（S1）：闸门拒绝时把**内部堆的块分布**打进串口，而不是只报两个数。
+// 现场只有 `free 60675 / largest 19456` 时，唯一能做的判断是「差 1 KB」，却无法回答
+// 「这 1 KB 卡在谁身上」——也就无法在三条处置路（迁走小分配 / 下调
+// SPIRAM_MALLOC_ALWAYSINTERNAL / prep 栈改 PSRAM）之间做选择。heap_caps_print_heap_info
+// 会把每个内部堆的每一块（地址 + 大小 + 是否已分配）逐行打出，这才是能定责的证据。
+// 只在失败时触发，且只打前两次：退避重试每 30 s 一次，不节流会把串口刷满而把真正的
+// 上下文冲掉。
+// 26.9.12 P0 evidence run (S1): when the gate refuses, dump the **internal heap block
+// layout** instead of two numbers. With only `free 60675 / largest 19456` on the wire the
+// only conclusion available is "1 KB short" - it cannot answer *who* is holding that 1 KB,
+// which is exactly what choosing among the three remedies needs (move small allocations
+// out, lower SPIRAM_MALLOC_ALWAYSINTERNAL, move the prep stack to PSRAM).
+// heap_caps_print_heap_info prints every block of every internal heap (address, size,
+// allocated or free); that is the evidence that assigns blame. Failure-only, and only the
+// first two times: the retry backs off 30 s at a time, and without throttling the dump
+// would bury the surrounding context.
+static void dump_internal_heap(const char *why) {
+    static unsigned s_dumps;
+    if (s_dumps >= 2) return;
+    ++s_dumps;
+    multi_heap_info_t info;
+    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
+    ESP_LOGW(TAG,
+             "heap[%u/%s] internal: free=%u largest=%u min_free=%u blocks=%u (free %u / alloc %u)",
+             s_dumps, why, (unsigned)info.total_free_bytes, (unsigned)info.largest_free_block,
+             (unsigned)info.minimum_free_bytes, (unsigned)info.total_blocks,
+             (unsigned)info.free_blocks, (unsigned)info.allocated_blocks);
+    // 逐块清单由 IDF 直接 printf 到控制台，不受日志级别过滤——取证包必须看得到它。
+    // The per-block listing is printf'd straight to the console by IDF and is not filtered
+    // by the log level - the evidence build has to be able to see it.
+    heap_caps_print_heap_info(MALLOC_CAP_INTERNAL);
+}
+
 static esp_err_t start_locked(void) {
     if (atomic_load(&s_network_users)) return ESP_ERR_INVALID_STATE;
     if (s_running) return ESP_OK;
@@ -1524,8 +1557,20 @@ static esp_err_t start_locked(void) {
     if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram)) {
         ESP_LOGW(TAG, "not enough memory: internal %u B free / %u B largest, psram %u B free",
                  (unsigned)free_internal, (unsigned)largest_internal, (unsigned)free_psram);
-        snprintf(s_failure, sizeof(s_failure), "内存不足（内部 %uK，最大块 %uK）",
-                 (unsigned)(free_internal / 1024), (unsigned)(largest_internal / 1024));
+        // 26.9.12 S1：把块分布打出来，供 P0 定责（见 dump_internal_heap 的说明）。
+        // 26.9.12 S1: dump the block layout so P0 can be charged to a real allocation.
+        dump_internal_heap("ble-start");
+        // 26.9.12 S3：把「内存不足」换成能指导动作的话。原提示只说了缺多少，用户唯一
+        // 能做的却是「重启」——而真机上的实际解法是**先开蓝牙再开书**（开机态最大块
+        // 21,504 刚好过闸，进过阅读就掉到 19,456）。提示要直接说这件事。
+        // 26.9.12 S3: replace "out of memory" with something actionable. The old text only
+        // said how much was missing while the only move it implied was a reboot - but on
+        // hardware the actual workaround is **start BLE before opening a book** (the boot
+        // largest block is 21,504 and clears the gate; after reading it drops to 19,456).
+        // Say that instead.
+        snprintf(s_failure, sizeof(s_failure),
+                 "蓝牙需 20K 连续内存，当前 %uK，请退出阅读后再开",
+                 (unsigned)(largest_internal / 1024));
         return ESP_ERR_NO_MEM;
     }
 

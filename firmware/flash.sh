@@ -2192,7 +2192,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 #   (same as v1.4.1's all-green showing).
 # 烧前自检：Read_Pico.bin 的 sha256 必须与锚定值逐字一致，杜绝烧错 bin。
 # Pre-flash self-check: Read_Pico.bin's sha256 must match the anchor exactly.
-EXPECTED="07ca725c9a33a0c90431b94c662cefdf2b0794fccc19bed0d64ab0366c8134c7"
+EXPECTED="ea717687cfcc752b00ebf57f58b6814046156691d3772b77707eb1e5fd8be510"
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL=$(sha256sum "$DIR/Read_Pico.bin" | cut -d' ' -f1)
 elif command -v shasum >/dev/null 2>&1; then

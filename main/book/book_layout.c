@@ -469,6 +469,23 @@ static inline int justify_target_px(int line_width, int available, int rect_x, i
     if (hang > rect_x - 4) hang = rect_x - 4;
     return line_width > available ? available + hang : available;
 }
+// 一行的「实际着墨宽度」（相对行起点 x）。**绘制与反色底必须共用本函数**，否则两者
+// 必然错位：两端对齐会把文字拉伸到 available，反色底若仍按自然行宽 line_width 铺，
+// 就短掉一个拉伸量——一行二十来个字累积十几到几十像素，视觉上正是「右侧只盖住半个
+// 汉字」。反证同样干净：段末行不参与对齐，两个宽度恰好相等，所以它严丝合缝。
+// The line's real ink width (relative to the line origin). **Drawing and the inversion
+// box must share this function** or they drift apart by construction: justification
+// stretches the glyphs to `available`, so a fill sized to the natural line_width comes up
+// short by exactly the stretch - a dozen-plus pixels over a twenty-glyph line, which is
+// the user-visible "the right edge only covers half a character". The counter-proof is
+// just as clean: a paragraph's final line is not justified, both widths coincide, and it
+// is the one place the fill lined up.
+static inline int line_ink_width(bool heading, uint8_t align, bool final_line,
+                                 int line_width, int available, int rect_x, int line_px) {
+    return line_is_justified(heading, align, final_line, line_width, available)
+               ? justify_target_px(line_width, available, rect_x, line_px)
+               : line_width;
+}
 static inline int64_t advance_after_line(int64_t used, int line_height, bool paragraph_end,
                                          bool heading, int margin_after) {
     used += line_height;
@@ -1314,39 +1331,48 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // starts in and keep the line from floating.
             slot_select_for(off);
             int x = line_origin_x(rect.x, indent, available, line_width, align);
+            const blk_t *line_block = block_at(off);
+            bool final_line = line_is_final(paragraph_end, next, line_block);
+            // 着墨宽度：两端对齐后的真实右边界，绘制与反色底共用这一个值（line_ink_width）。
+            // 历史注释说「行框用 line_width，行尾留白不涂黑」——那句话在正文行上从来不成立，
+            // 因为正文行会被 justify 撑满 available，所谓留白并不存在；只有段末行真的留白，
+            // 而段末行不参与对齐、两个宽度本来就相等。26.9.12 起统一按着墨宽度铺底。
+            // The ink width: the true right edge after justification, shared by the glyph run
+            // and the inversion fill (line_ink_width). The old note claimed the box used
+            // line_width so "trailing slack stays uninked" - that was never true for a body
+            // line, which justification stretches to `available`; only a paragraph's final
+            // line really has slack, and it is not justified, so the two widths already
+            // coincide there. Since 26.9.12 both sides use the ink width.
+            const int ink = line_ink_width(heading, align, final_line, line_width, available,
+                                           s_rect.x, line_px);
             // 反色判定与 hit_test 用同一个 base（hit_line_source_offset），因此「点了哪一行」
-            // 与「反色了哪一行」不可能分歧。行框用 line_width，不是整栏宽度：行尾留白不涂黑。
+            // 与「反色了哪一行」不可能分歧。
             // The inversion test shares hit_test's base (hit_line_source_offset), so the line
-            // that was tapped and the line that inverts cannot disagree. The box uses
-            // line_width rather than the column width: trailing slack stays uninked.
+            // that was tapped and the line that inverts cannot disagree.
             bool inv = false;
             if (s_inv_on) {
                 size_t base = hit_line_source_offset(off, s_line);
                 inv = base < s_inv_b && base + strlen(s_line) > s_inv_a;
             }
             if (inv) {
-                EpdRect line_rect = {x, rect.y + (int)used, line_width, line_height};
+                EpdRect line_rect = {x, rect.y + (int)used, ink, line_height};
                 epd_fill_rect(line_rect, 0, fb);
                 inv_dirty_add(line_rect);
             }
             const uint8_t fg = inv ? 15 : 0;
             const uint8_t bg = inv ? 0 : 15;
             int baseline = rect.y + (int)used + ttf_ascender_px(line_px);
-            const blk_t *line_block = block_at(off);
-            bool final_line = line_is_final(paragraph_end, next, line_block);
             // 绘制按 run 换字体：行宽、字距、两端对齐的算法一个字没动，只有取字形的槽跟着走。
             // Drawing follows the runs: width, tracking and justification math are untouched,
             // only the slot each glyph comes from changes.
             ttf_draw_set_runs(s_line_run_count ? s_line_runs : NULL, s_line_run_count);
             if (line_is_justified(heading, align, final_line, line_width, available)) {
-                // 悬挂余量取建版矩形 s_rect：度量(take_line)与绘制必须读同一个源——r90 原貌、
-                // r91 内联版都这么写。绘制矩形 rect 目前与 s_rect 恒等，双栏落地后才会分岔。
-                // The hang reads the build rect s_rect: measurement (take_line) and drawing must
-                // read the same source — both the r90 original and r91's inline copy do. The draw
-                // rect equals s_rect today and only diverges once two columns land.
-                int target = justify_target_px(line_width, available, s_rect.x, line_px);
+                // 目标宽度取自 line_ink_width，与上面的反色矩形同源——两处各算一遍正是
+                // 26.9.11 那次「右边少盖半个字」的成因。
+                // The target comes from line_ink_width, the same value the inversion rect used:
+                // computing it twice is exactly what produced 26.9.11's half-glyph gap.
                 ttf_draw_text_px_fitted(fb, x, baseline, line_px, s_line, s_tracking_px,
-                                        target, fg, bg);
+                                        ink, fg, bg);
             } else if (s_tracking_px && !heading)
                 ttf_draw_text_px_spaced(fb, x, baseline, line_px, s_line, s_tracking_px, fg, bg);
             else

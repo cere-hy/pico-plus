@@ -152,10 +152,45 @@ mutate "M4" "$TARGET" \
 run_mutation "M4 silent retract missing"
 
 # ---- M5：单指恢复抑制缺失 ----
+# 26.9.12：落定那行改成 `suppress = allow_suppress`（框选态可关），锚点随之更新。
+# 26.9.12: the landing line became `suppress = allow_suppress` (the box mode may turn it
+# off), so the anchor moved with it.
 mutate "M5" "$TARGET" \
   'dual->suppress = true;' \
   'dual->suppress = false; /* MUTATION M5 */'
 run_mutation "M5 single-finger swallow missing"
+
+# ---- M25：解除条件退回「只认 count==0」（26.9.11 的关键缺陷，P1-1 的根因）----
+# 真机抬手帧是 `end=zero`：count 停在 2、坐标全零。只认 count==0 就永远解除不了，
+# 抑制一直挂着，单指识别器整段收不到拍子，框选「点了没反应」直到 30 s 超时。
+# The hardware lift frame is `end=zero`: count stays 2 with zeroed coordinates. Releasing
+# only on count==0 never fires, the swallow stays set, the single finger is never fed, and
+# the selection reads as "taps do nothing" until the 30 s timeout.
+mutate "M25" "$TARGET" \
+  'if (t->count == 0 || (t->count >= 2 && !two)) {' \
+  'if (t->count == 0) { /* MUTATION M25: the sick terminal frame keeps the swallow */'
+run_mutation "M25 release reverted to count==0 only (sick frame starves the single finger)"
+
+# ---- M26：allow_suppress 被忽略（框选态重新被饿死）----
+# 26.9.12 定型后的靶子在 ui_dual_engaged()：抑制是否生效由它决定，落定处一律置位
+# （suppress 已不再兼任重入判据）。
+# The settled anchor is ui_dual_engaged(): it decides whether the swallow applies, and the
+# landing site always sets it (suppress no longer doubles as the re-entry latch).
+mutate "M26" "$TARGET" \
+  '    return dual->suppress && dual->allow_suppress;' \
+  '    return dual->suppress; /* MUTATION M26: allow_suppress ignored */'
+run_mutation "M26 allow_suppress ignored (box mode starves the single finger again)"
+
+# ---- M27：重入守卫被拆（手没抬就重开手势 → 同一段按住反复发 RETRACT）----
+# `need_lift` 与 `suppress` 拆开正是为了防止这一类：抑制在病灶帧解除后，若没有独立
+# 的重入守卫，坐标一恢复有效就会再识别一次手势、再发一次 RETRACT。
+# Splitting need_lift from suppress exists to prevent exactly this: once the swallow is
+# released on a sick frame, without an independent re-entry guard the returning valid
+# coordinates restart the gesture and fire a second RETRACT.
+mutate "M27" "$TARGET" \
+  'if (!two || dual->need_lift) {' \
+  'if (!two) { /* MUTATION M27: re-entry guard removed */'
+run_mutation "M27 re-entry guard removed (a held pair restarts the gesture)"
 
 # ---- M6：刷新期丢弃缺失 ----
 mutate "M6" "$TARGET" \
@@ -599,6 +634,27 @@ then
     echo "ok: DOWN2 has a single entrance guarded by the two-predicate and a real midpoint"
 else
     echo "SURVIVOR: DOWN2 gained an entrance (or lost its guard) - the invariant is unbounded"
+    FAILED=1
+fi
+
+# ---- S5：allow_suppress 的接线必须存在且早于喂入 ----
+# 光有字段没有接线等于没修：主循环必须每拍按当前页面重设，而且必须在 ui_dual_feed
+# **之前**——写在后面用的是上一拍的决定，正好错一拍（框选进入的第一拍仍被饿死）。
+# A field without wiring fixes nothing: the loop must re-apply it every tick from the
+# current page, and it must sit BEFORE ui_dual_feed - after it the recognizer acts on the
+# previous tick's decision, which is off by exactly one tick (the first box-mode tick is
+# still starved).
+if python3 - <<'PY_S5'
+import pathlib, sys
+src = pathlib.Path('main/app/app_loop.c').read_text()
+set_at = src.find('dual.allow_suppress')
+feed_at = src.find('ui_dual_feed(&dual')
+sys.exit(0 if (set_at >= 0 and feed_at > set_at) else 1)
+PY_S5
+then
+    echo "ok: allow_suppress is re-applied every tick, before the recognizer is fed"
+else
+    echo "SURVIVOR: allow_suppress is not wired (or wired after the feed) - the box mode starves again"
     FAILED=1
 fi
 

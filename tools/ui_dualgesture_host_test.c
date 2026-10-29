@@ -611,6 +611,80 @@ int main(void) {
     ui_dual_reset(&d);
     assert(d.state == UI_DUAL_IDLE && !ui_dual_engaged(&d));
 
+    /* ================= 26.9.12 P1-1：抑制不得饿死单指 ================= */
+    // 真机形态（gen26.9.11 日志）：抬手帧是 `end=zero` —— count 仍为 2、两个坐标都是 0、
+    // 驱动也没把 active 置假。26.9.11 的解除条件只认 count==0，于是抑制一直挂着，
+    // 单指识别器整段收不到拍子，框选表现成「点了没反应」，要等 30 s 超时才退出。
+    // Hardware shape (gen26.9.11 log): the lift frame is `end=zero` - count is still 2,
+    // both coordinates are 0, and the driver has not cleared active either. 26.9.11 only
+    // released the swallow on count==0, so it stayed set, the single-finger recognizer was
+    // never fed, and the selection read as "taps do nothing" until the 30 s timeout.
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 60000);
+    assert(d.suppress);                                   // 落定即抑制（硬语义 2）
+    put_raw(2, false, 0, 0, false, 0, 0);                 // 病灶收尾：count 2 / 坐标全零
+    assert(!feed(60100));
+    assert(!d.suppress);                                  // 26.9.12：这一拍必须解除抑制
+    // ABORT 是只存在一拍的终止态，这一拍仍算「占用触摸」；下一拍收敛回 IDLE 后再判，
+    // 才是「单指通道真的回来了」。若抑制没解除，这一拍之后 engaged 依旧为真——正是
+    // 26.9.11 那条「一直点不出来」的形态。
+    // ABORT is a one-tick terminal state and still counts as owning the touch; judge after
+    // the next tick settles to IDLE, which is when "the single path is really back" holds.
+    // With the swallow still set, engaged stays true here - exactly 26.9.11's "taps do
+    // nothing" shape.
+    put(0, 0, 0, 0, 0);
+    assert(!feed(60150));
+    assert(d.state == UI_DUAL_IDLE && !ui_dual_engaged(&d));
+    // 对照：`count == 1`（不对称抬手）**仍然**保持抑制——剩下一指不得被当成点击。
+    // Control: count==1 (asymmetric lift) still HOLDS the swallow - the leftover finger
+    // must not read as a tap.
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 60200);
+    put(1, 200, 320, 0, 0);
+    assert(!feed(60300));
+    assert(d.suppress);
+
+    // 框选态：allow_suppress = false → 双指照常判定与撤销，但不再占住单指。
+    // 观察点必须选在「state 已回 IDLE、suppress 仍为真」的那一拍：那正是 26.9.11 里
+    // 单指被饿死的位置。默认模式下同一拍 engaged 为真（单指继续被挡），框选态为假。
+    // Box mode: allow_suppress = false - the dual layer judges and retracts as usual but
+    // no longer owns the single finger. The observation point must be the tick where the
+    // state has settled back to IDLE while suppress is still set: that is exactly where
+    // 26.9.11 starved the single finger. In the default mode engaged is true there; in
+    // box mode it must be false.
+    ui_dual_reset(&d);
+    land_and_track(200, 200, 61000);
+    assert(!slide(200, 320, 61100));
+    put(1, 200, 320, 0, 0);                        // 抬一指 → 判定提交
+    assert(feed(61150) && ev.type == UI_DUAL_EVT_FONT_STEP);
+    assert(!feed(61160));                          // 收敛 FIRE → IDLE，抑制保持
+    assert(d.state == UI_DUAL_IDLE && d.suppress && ui_dual_engaged(&d));
+
+    ui_dual_reset(&d);
+    d.allow_suppress = false;
+    land_and_track(200, 200, 62000);
+    assert(!slide(200, 320, 62100));
+    put(1, 200, 320, 0, 0);
+    assert(feed(62150) && ev.type == UI_DUAL_EVT_FONT_STEP); // 判定与撤销照旧
+    assert(!feed(62160));
+    assert(d.state == UI_DUAL_IDLE && d.suppress);            // 重入守卫仍在
+    assert(!ui_dual_engaged(&d));                             // 但单指通道已经放开
+    // 重入守卫：坐标又变回有效也不得重开手势（否则同一段按住会再发一次 RETRACT）。
+    // Re-entry guard: valid coordinates returning must NOT restart the gesture (otherwise
+    // the same hold fires a second RETRACT).
+    put(2, 100, 320, 300, 320);
+    assert(!feed(62200) && ev.type == UI_DUAL_EVT_NONE);
+    assert(d.state == UI_DUAL_IDLE);
+    // 两指真正抬离后才允许下一次手势（硬语义的门槛没被这条修复拆掉）。
+    // Only after both contacts really leave may the next gesture start - the fix does not
+    // tear down that threshold.
+    put(0, 0, 0, 0, 0);
+    assert(!feed(62250));
+    put(2, 100, 200, 300, 200);
+    assert(feed(62300) && ev.type == UI_DUAL_EVT_RETRACT);
+    ui_dual_reset(&d);
+    assert(d.allow_suppress && !d.need_lift);                 // reset 恢复默认
+
     puts("dual gesture host tests passed");
     return 0;
 }

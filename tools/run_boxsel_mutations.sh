@@ -9,10 +9,12 @@ cd "$(dirname "$0")/.."
 
 SEL_C=main/book/book_select.c
 APP_C=main/apps/app_book.c
+LAY_C=main/book/book_layout.c
 TMP=$(mktemp -d)
-trap 'cp "$TMP/book_select.c" '"$SEL_C"' 2>/dev/null; cp "$TMP/app_book.c" '"$APP_C"' 2>/dev/null; rm -rf "$TMP"' EXIT
+trap 'cp "$TMP/book_select.c" '"$SEL_C"' 2>/dev/null; cp "$TMP/app_book.c" '"$APP_C"' 2>/dev/null; cp "$TMP/book_layout.c" '"$LAY_C"' 2>/dev/null; rm -rf "$TMP"' EXIT
 cp "$SEL_C" "$TMP/book_select.c"
 cp "$APP_C" "$TMP/app_book.c"
+cp "$LAY_C" "$TMP/book_layout.c"
 
 fail=0
 caught=0
@@ -35,6 +37,7 @@ run_case() {
     fi
     cp "$TMP/book_select.c" "$SEL_C"
     cp "$TMP/app_book.c" "$APP_C"
+    cp "$TMP/book_layout.c" "$LAY_C"
 }
 
 echo "== M5-A mutation sweep =="
@@ -81,6 +84,58 @@ s = s.replace("    if (n + 1 > cap) return 0;                        // 装不�
 p.write_text(s)
 PY
 run_case "M4 去掉容量检查（允许截断拷贝）"
+
+# ---- M5：句首不跳过行首缩进（全角空格被吞进选区）----
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('main/book/book_select.c'); s = p.read_text()
+s = s.replace("            if (!is_indent_cp(cp)) break;",
+              "            if (!is_indent_cp(cp) || 1) break; /* MUTATION M5 */", 1)
+p.write_text(s)
+PY
+run_case "M5 句首不跳缩进（全角空格被选进句子）"
+
+# ---- M6：尾点不含句末标点（选区在标点前断掉）----
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('main/book/book_select.c'); s = p.read_text()
+s = s.replace("""                if (text[i] == '\\n') { e = i; break; }
+                e = nx;""",
+              """                if (text[i] == '\\n') { e = i; break; }
+                e = i; /* MUTATION M6 */""", 1)
+p.write_text(s)
+PY
+run_case "M6 尾点不含标点（句子在标点前被截断）"
+
+# ---- M7：跨页不截断（句子跑出本页）----
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('main/book/book_select.c'); s = p.read_text()
+s = s.replace("        if (!hit) e = page_end;", "        (void)hit; /* MUTATION M7 */", 1)
+p.write_text(s)
+PY
+run_case "M7 跨页不截断（选区越过页尾）"
+
+# ---- M8：英文句号不判后跟空白（3.14 与 Mr. 被切成两句）----
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('main/book/book_select.c'); s = p.read_text()
+s = s.replace("""            if (c == ' ' || c == '\\t' || c == '\\r' || c == '\\n') { *next = j; return true; }
+            return false;""",
+              """            (void)c; *next = j; return true; /* MUTATION M8 */""", 1)
+p.write_text(s)
+PY
+run_case "M8 英文句号不判后跟空白（小数点/缩写被误切）"
+
+# ---- M9：反色底退回裸 line_width（右侧少盖半个字，26.9.11 的原样）----
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('main/book/book_layout.c'); s = p.read_text()
+s = s.replace("EpdRect line_rect = {x, rect.y + (int)used, ink, line_height};",
+              "EpdRect line_rect = {x, rect.y + (int)used, line_width, line_height}; /* MUTATION M9 */", 1)
+p.write_text(s)
+PY
+run_case "M9 反色底按自然行宽铺（两端对齐后右侧短一截）"
 
 echo "-- caught: $caught / $((caught + fail)) --"
 [ "$fail" -eq 0 ] || { echo "FAIL: $fail mutation(s) survived"; exit 1; }

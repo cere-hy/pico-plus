@@ -146,6 +146,17 @@ struct app_desc_s {
     /// Shaped like on_gesture yet independent: the dual layer owns count==2 only
     /// and never touches the single-finger path.
     app_redraw_t (*on_dual_gesture)(app_ctx_t* ctx, const ui_dual_event_t* event);
+    /// M5-A：可选。本页此刻是否允许双指层「抑制单指」（不返 false 时默认允许）。
+    /// 抑制是硬语义 2 的本意——双指判定后，剩下一指不得被解释成点击；但框选态要求两次
+    /// 精确点按，抑制一旦拖长就是「点了没反应」，所以那里返回 false：双指照常判定、
+    /// 照常撤销，只是不再饿死单指通道（26.9.12 真机缺陷 P1-1）。
+    /// M5-A: optional. Whether this page lets the dual layer swallow the single finger
+    /// (allowed unless this returns false). The swallow is hard rule 2's intent - after a
+    /// dual verdict the leftover finger must not read as a tap - but the box-selection mode
+    /// lives on two precise taps, where a dragged-out swallow is "the tap does nothing", so
+    /// it returns false there: the dual layer still judges and still retracts, it just stops
+    /// starving the single path (26.9.12 hardware defect P1-1).
+    bool (*dual_allow_suppress)(app_ctx_t* ctx);
     app_redraw_t (*on_touch)(app_ctx_t* ctx, const cst836u_touch_t* touch);
     /// 默认只收 UI_KEY_1；owns_keys 页面在菜单外接收三键。
     /// / Only KEY1 normally; owns_keys pages receive all three keys outside the menu.

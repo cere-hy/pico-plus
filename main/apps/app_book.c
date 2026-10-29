@@ -139,6 +139,7 @@ static bool boxsel_active(void);
 static void boxsel_reset(void);
 static void boxsel_draw(uint8_t* fb);
 static void boxsel_boundary_reset(void);
+static bool boxsel_dual_allow_suppress(app_ctx_t* ctx);
 #include "book_source.h"
 #include "book_store.h"
 #include "book_shelf_categories.h"
@@ -8059,17 +8060,41 @@ static app_redraw_t boxsel_enter(app_ctx_t* ctx) {
 
 static app_redraw_t boxsel_enter_cb(app_ctx_t* ctx) { return boxsel_enter(ctx); }
 
+// 动作栏一期只打日志（不落库、不发 0x07）。缓冲区放大到 768 并放到静态区：
+// 26.9.12 起选区是**整句**，一句四五行中文就是两三百字节，256 的栈缓冲会装不下——
+// 而 box_select_copy_text 的契约是「装不下就一个字不写」，于是一条真实的整句会退化成
+// `len=0 ""` 的空日志。那等于把「太长」伪装成「没内容」，与 26.9.9 那类「采不到装作
+// 没发生」是同一个毛病。这里的处理是：装不下就**明说截断**（truncated=1 + 真实长度），
+// 绝不悄悄少打一半。
+// The action bar only logs in phase one (no persistence, no 0x07). The buffer is 768 bytes
+// and lives in static storage: since 26.9.12 the range is a whole SENTENCE, and four or
+// five lines of Chinese run to two or three hundred bytes - a 256-byte stack buffer would
+// overflow, and box_select_copy_text's contract is "write nothing rather than a half copy",
+// so a real sentence would degrade into `len=0 ""`. That dresses "too long" up as "empty",
+// the same disease as 26.9.9's "cannot observe pretending nothing happened". The rule here:
+// when it does not fit, say so (truncated=1 plus the true length) - never silently log half.
+#define BOXSEL_ACTION_TEXT_CAP 768
+
 static app_redraw_t boxsel_action(int which) {
-    char text[256];
-    const size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(text));
+    static char text[BOXSEL_ACTION_TEXT_CAP];
+    const size_t len = box_select_length(&s_boxsel);
+    size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(text));
+    bool truncated = false;
+    if (!n && len && s_text && s_boxsel.off_end <= s_text_len) {
+        const size_t head = len < sizeof(text) - 1 ? len : sizeof(text) - 1;
+        memcpy(text, s_text + s_boxsel.off_start, head);
+        text[head] = '\0';
+        n = head;
+        truncated = true;
+    }
     if (which == 0)
-        ESP_LOGI(TAG, "boxsel: excerpt page=%u [%u,%u) len=%u \"%s\"",
+        ESP_LOGI(TAG, "boxsel: excerpt page=%u [%u,%u) len=%u truncated=%d \"%s\"",
                  (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start,
-                 (unsigned)s_boxsel.off_end, (unsigned)n, n ? text : "");
+                 (unsigned)s_boxsel.off_end, (unsigned)len, (int)truncated, n ? text : "");
     else if (which == 1)
-        ESP_LOGI(TAG, "boxsel: ai not wired page=%u [%u,%u) len=%u \"%s\"",
+        ESP_LOGI(TAG, "boxsel: ai not wired page=%u [%u,%u) len=%u truncated=%d \"%s\"",
                  (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start,
-                 (unsigned)s_boxsel.off_end, (unsigned)n, n ? text : "");
+                 (unsigned)s_boxsel.off_end, (unsigned)len, (int)truncated, n ? text : "");
     boxsel_reset();
     return APP_REDRAW_PAGE;
 }
@@ -8091,6 +8116,29 @@ static app_redraw_t boxsel_touch(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
     }
     size_t ws = 0, we = 0;
     if (!book_layout_hit_test(s_page, ev->x0, ev->y0, &ws, &we)) return APP_REDRAW_NONE;
+    // 按句吸附（26.9.12 P1-2）：首点向前找句首，尾点向后找句末。方向由**相对锚点的
+    // 位置**决定，不由点击次序决定——先点尾再点头时，第二点落在锚前、成为新的起点，
+    // 该向前拓；按次序定方向会把这种情况扩反。首次点按（ARM）没有锚点，默认向前。
+    // 吸附只改字节区间，反色仍按整行涂抹（R-S4/R-S5）：选区与视觉解耦，不必引入
+    // 逐字 x 区间，也就不会在墨水屏上制造局部刷新残影。
+    // Sentence snapping (26.9.12 P1-2): the head tap walks back to the sentence start, the
+    // tail tap forward to its end. The direction follows the tap's POSITION relative to the
+    // anchor, not the order of taps - tapping the tail first makes the second (earlier) tap
+    // the new start, which must extend backwards; going by order would extend it the wrong
+    // way. The first tap (ARM) has no anchor and defaults to backwards.
+    // Snapping changes the byte range only; inversion still paints whole lines (R-S4/R-S5),
+    // so the range and the visuals stay decoupled - no per-glyph x intervals, and none of
+    // the partial-refresh ghosting they would bring on this panel.
+    const size_t page_start = book_layout_page_start_offset(s_page);
+    size_t page_end = s_text_len;
+    if (s_page + 1 < book_layout_page_count()) page_end = book_layout_page_start_offset(s_page + 1);
+    const int dir = (s_boxsel.state == BOX_STATE_ARM || ws < s_boxsel.anchor_ws) ? -1 : 1;
+    size_t snap_s = ws, snap_e = we;
+    if (box_select_snap_sentence(s_text, s_text_len, page_start, page_end, ws, we, dir,
+                                 &snap_s, &snap_e)) {
+        ws = snap_s;
+        we = snap_e;
+    }
     if (!box_select_tap(&s_boxsel, ws, we, ctx->now_ms)) return APP_REDRAW_NONE;
     book_layout_set_invert_range(s_boxsel.off_start, s_boxsel.off_end);
     return APP_REDRAW_PAGE;
@@ -8121,6 +8169,21 @@ static void boxsel_draw(uint8_t* fb) {
 // drift all land here.
 static void boxsel_boundary_reset(void) {
     if (s_boxsel.state != BOX_STATE_OFF) boxsel_reset();
+}
+
+// 框选态关掉双指对单指的抑制（26.9.12 P1-1 的 B 方案）：这里两次精确点按是唯一输入，
+// 抑制一旦被病灶帧拖长就等于「点了没反应」，要等 30 s 超时才恢复；代价是双指落定那一
+// 瞬可能误选一个字，而双指会立刻退出框选，再点一次就纠正得回来。这个取舍已由审计裁定
+// 接受：**点不出来（卡死 30 s）的伤害远大于点错一个字**。
+// The box-selection mode turns off the dual layer's single-finger swallow (26.9.12 P1-1
+// plan B): two precise taps are the only input here, and a swallow dragged out by a sick
+// frame reads as "taps do nothing" until the 30 s timeout. The cost is one stray glyph
+// picked up the instant a pair lands - and a landed pair exits the mode at once, so one
+// more tap corrects it. Adjudicated and accepted: **failing to respond for 30 s hurts far
+// more than picking the wrong glyph once**.
+static bool boxsel_dual_allow_suppress(app_ctx_t* ctx) {
+    (void)ctx;
+    return !boxsel_active();
 }
 
 static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
@@ -8848,6 +8911,7 @@ const app_desc_t app_book = {
     .on_before_lock = before_lock,
     .on_gesture = gesture_event, .on_key = on_key, .on_key_long = on_key_long,
     .on_dual_gesture = dual_gesture_event,
+    .dual_allow_suppress = boxsel_dual_allow_suppress,
     .on_power_short = on_power_short, .on_quick_box = boxsel_enter_cb,
     .on_tick = on_tick, .area_hint = area_hint,
 };

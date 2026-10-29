@@ -128,6 +128,121 @@ static void test_zero_span(void) {
     CHECK(sel.state == BOX_STATE_ARM, "a miss keeps waiting for the head tap");
 }
 
+/* ================= 26.9.12 · 按句吸附 / sentence snapping ================= */
+// 所有偏移都是**手算的字节偏移**，不是 strlen 猜的：中文字符 3 字节，全角空格 3 字节。
+// Every offset below is hand-computed in bytes (a CJK glyph is 3 bytes, the ideographic
+// space is 3 bytes) - never guessed with strlen.
+static void test_snap_sentence(void) {
+    size_t s = 0, e = 0;
+
+    /* ---- 中文：首点向前到句号之后，尾点向后到句号（含）----
+     * 第一句。第二句！第三句   →  第0 一3 句6 。9 第12 二15 句18 ！21 第24 三27 句30 ｜33 */
+    static const char t1[] = "第一句。第二句！第三句";
+    const size_t n1 = sizeof(t1) - 1; /* 33 */
+    CHECK(box_select_snap_sentence(t1, n1, 0, n1, 15, 18, -1, &s, &e) && s == 12 && e == 18,
+          "S1: CJK head snaps to just after 。 → [12,18), got [%u,%u)", (unsigned)s, (unsigned)e);
+    CHECK(box_select_snap_sentence(t1, n1, 0, n1, 15, 18, +1, &s, &e) && s == 15 && e == 24,
+          "S2: CJK tail snaps past ！ → [15,24), got [%u,%u)", (unsigned)s, (unsigned)e);
+    // 首点正落在句首：不再往前跑，停在原地（幂等）。
+    CHECK(box_select_snap_sentence(t1, n1, 0, n1, 12, 15, -1, &s, &e) && s == 12,
+          "S3: a head already at the sentence start stays put, got %u", (unsigned)s);
+    // 尾点正落在句末标点上：标点计入，不多吃下一句。
+    CHECK(box_select_snap_sentence(t1, n1, 0, n1, 21, 24, +1, &s, &e) && e == 24,
+          "S4: a tail already at the terminator does not eat the next sentence, got %u",
+          (unsigned)e);
+
+    /* ---- 连续标点必须并成一个句末 ---- 
+     * 真的吗？！好 → 真0 的3 吗6 ？9 ！12 好15 ｜18 */
+    static const char t2[] = "真的吗？！好";
+    const size_t n2 = sizeof(t2) - 1;
+    CHECK(box_select_snap_sentence(t2, n2, 0, n2, 6, 9, +1, &s, &e) && e == 15,
+          "S5: ？！ merges into one sentence end, got end=%u", (unsigned)e);
+
+    /* ---- 换行与全角缩进 ----
+     * 甲0 。3 \n6 　　7..13 乙13 丙16 丁19 \n22 戊23 ｜26 */
+    static const char t3[] = "甲。\n　　乙丙丁\n戊";
+    const size_t n3 = sizeof(t3) - 1;
+    CHECK(box_select_snap_sentence(t3, n3, 0, n3, 16, 19, -1, &s, &e) && s == 13,
+          "S6: a newline ends the previous sentence and the full-width indent is skipped, got %u",
+          (unsigned)s);
+    CHECK(box_select_snap_sentence(t3, n3, 0, n3, 16, 19, +1, &s, &e) && e == 22,
+          "S7: a newline closes the sentence but is not itself selected, got %u", (unsigned)e);
+    // 页起点落在句中间：向前只能到页首（R-S4：句子跨页就按页截断）。
+    CHECK(box_select_snap_sentence(t3, n3, 13, n3, 16, 19, -1, &s, &e) && s == 13,
+          "S8: a sentence starting on the previous page clips to the page start, got %u",
+          (unsigned)s);
+
+    /* ---- 向后跨页：本页扫不到句末 → 停在页尾 ---- 
+     * 甲乙。丙丁戊 → 甲0 乙3 。6 丙9 丁12 戊15 ｜18，本页只到 15 */
+    static const char t4[] = "甲乙。丙丁戊";
+    const size_t n4 = sizeof(t4) - 1;
+    CHECK(box_select_snap_sentence(t4, n4, 0, 15, 9, 12, +1, &s, &e) && e == 15,
+          "S9: no terminator on this page → stop at the page end, got %u", (unsigned)e);
+
+    /* ---- 英文：句号后必须有空白，否则是小数点/缩写 ---- */
+    static const char t5[] = "Hello world. Next one."; /* '.'11 ' '12 N13 */
+    const size_t n5 = sizeof(t5) - 1;
+    CHECK(box_select_snap_sentence(t5, n5, 0, n5, 13, 16, -1, &s, &e) && s == 13,
+          "S10: ASCII '. ' ends a sentence and the space is trimmed, got %u", (unsigned)s);
+    CHECK(box_select_snap_sentence(t5, n5, 0, n5, 13, 16, +1, &s, &e) && e == n5,
+          "S11: ASCII '.' at the page end counts, got %u", (unsigned)e);
+
+    static const char t6[] = "One. Pi is 3.14 here."; /* '.'3 ' '4 P5 3(11) .12 1(13) */
+    const size_t n6 = sizeof(t6) - 1;
+    CHECK(box_select_snap_sentence(t6, n6, 0, n6, 11, 12, -1, &s, &e) && s == 5,
+          "S12: 3.14 is not a sentence end, head still goes to after 'One. ', got %u",
+          (unsigned)s);
+    CHECK(box_select_snap_sentence(t6, n6, 0, n6, 11, 12, +1, &s, &e) && e == n6,
+          "S13: the decimal point is skipped and the real '.' closes it, got %u", (unsigned)e);
+
+    static const char t7[] = "Why? Because."; /* '?'3 ' '4 B5 */
+    const size_t n7 = sizeof(t7) - 1;
+    CHECK(box_select_snap_sentence(t7, n7, 0, n7, 5, 12, -1, &s, &e) && s == 5,
+          "S14: ASCII '? ' ends a sentence, got %u", (unsigned)s);
+
+    /* ---- 参数与边界 ---- */
+    CHECK(!box_select_snap_sentence(NULL, 0, 0, 0, 0, 1, -1, &s, &e),
+          "S15: a NULL text is refused");
+    CHECK(!box_select_snap_sentence(t1, n1, 0, n1, 10, 10, -1, &s, &e),
+          "S16: an empty span is refused");
+    CHECK(!box_select_snap_sentence(t1, n1, 12, n1, 0, 3, -1, &s, &e),
+          "S17: a span before the page start is refused");
+    CHECK(!box_select_snap_sentence(t1, n1, 0, n1, 30, 34, -1, &s, &e),
+          "S18: a span past the page end is refused");
+    // page_end 超出 text_len 时夹紧，而不是越界读。
+    CHECK(box_select_snap_sentence(t4, n4, 0, 999, 9, 12, +1, &s, &e) && e == n4,
+          "S19: an over-long page_end is clamped to text_len, got %u", (unsigned)e);
+    // 无任何标点的整段：向前到页首、向后到页尾。
+    static const char t8[] = "甲乙丙丁";
+    const size_t n8 = sizeof(t8) - 1;
+    CHECK(box_select_snap_sentence(t8, n8, 0, n8, 6, 9, -1, &s, &e) && s == 0,
+          "S20: no terminator at all → head falls back to the page start, got %u", (unsigned)s);
+    CHECK(box_select_snap_sentence(t8, n8, 0, n8, 6, 9, +1, &s, &e) && e == n8,
+          "S21: no terminator at all → tail falls back to the page end, got %u", (unsigned)e);
+
+    /* ---- 性质：任何被接受的结果都必须**包含**原点按区间 ---- */
+    for (size_t ws = 0; ws + 3 <= n1; ws += 3) {
+        for (int dir = -1; dir <= 1; dir += 2) {
+            size_t a = 0, b = 0;
+            if (!box_select_snap_sentence(t1, n1, 0, n1, ws, ws + 3, dir, &a, &b)) continue;
+            CHECK(a <= ws && b >= ws + 3, "S22: snap must contain the tapped span (dir=%d ws=%u → "
+                                          "[%u,%u))", dir, (unsigned)ws, (unsigned)a, (unsigned)b);
+            CHECK(b <= n1, "S23: snap must not run past the page (got %u)", (unsigned)b);
+        }
+    }
+    /* ---- 与状态机合体：吸附后的整句区间直接进 box_select_tap ---- */
+    box_selection_t sel;
+    box_select_begin(&sel, 0, 0);
+    size_t hs = 0, he = 0, ts = 0, te = 0;
+    CHECK(box_select_snap_sentence(t1, n1, 0, n1, 15, 18, -1, &hs, &he), "S24: head snap");
+    CHECK(box_select_tap(&sel, hs, he, 10), "S24: the snapped head is accepted");
+    CHECK(box_select_snap_sentence(t1, n1, 0, n1, 27, 30, +1, &ts, &te), "S24: tail snap");
+    CHECK(box_select_tap(&sel, ts, te, 20), "S24: the snapped tail is accepted");
+    CHECK(box_select_ready(&sel) && sel.off_start == 12 && sel.off_end == 33,
+          "S24: 首句到末句整段 [12,33)，got [%u,%u)", (unsigned)sel.off_start,
+          (unsigned)sel.off_end);
+}
+
 int main(void) {
     test_enter_and_wait();
     test_reverse_selection();
@@ -137,6 +252,7 @@ int main(void) {
     test_copy_text();
     test_cancel();
     test_zero_span();
+    test_snap_sentence();
     if (s_fail) {
         printf("BOXSEL_FAIL: %d check(s) failed\n", s_fail);
         return 1;

@@ -92,11 +92,31 @@ def check_invert_owner():
         bad("draw_page must derive the invert base from hit_line_source_offset(off, s_line)")
 
 
+def check_ink_width_single_source():
+    """26.9.12 P2：绘制与反色底必须共用 line_ink_width()，否则右侧必然短一截。
+    这里钉三件事：函数在、计算只有一处、反色矩形按 ink 而不是裸 line_width 铺。"""
+    src = strip_comments(read(LAYOUT_C))
+    if "static inline int line_ink_width(" not in src:
+        bad("line_ink_width() is gone — drawing and the inversion box drift apart again "
+            "(26.9.11: the fill stopped half a glyph short)")
+        return
+    start = src.find("void book_layout_draw_page(")
+    end = src.find("\nint book_layout_draw_slice", start)
+    body = src[start:end if end > 0 else len(src)]
+    if "line_ink_width(" not in body:
+        bad("draw_page does not call line_ink_width() — the fill and the glyphs can diverge")
+    if "justify_target_px" in body:
+        bad("draw_page computes justify_target_px itself; it must read the shared ink width "
+            "so the inversion rect and the text cannot disagree")
+    if re.search(r"EpdRect\s+line_rect\s*=\s*\{[^}]*\bline_width\b", src):
+        bad("the inversion rect is sized from line_width again — it must use the ink width")
+
+
 def check_public_api():
     hdr = strip_comments(read(SEL_H))
     for sym in ("box_select_begin", "box_select_tap", "box_select_expired",
                 "box_select_cancel", "box_select_copy_text", "box_select_active",
-                "box_select_ready"):
+                "box_select_ready", "box_select_snap_sentence"):
         if sym + "(" not in hdr:
             bad("book_select.h lost %s()" % sym)
     if "BOX_SELECT_TIMEOUT_MS" not in hdr:
@@ -186,6 +206,7 @@ def check_single_exit_wired():
 
 def main():
     check_pure_logic()
+    check_ink_width_single_source()
     check_no_full_screen_invert()
     check_invert_owner()
     check_public_api()
@@ -196,7 +217,8 @@ def main():
     if fails:
         print("check_boxsel: FAIL (%d)" % len(fails))
         return 1
-    print("check_boxsel: PASS (pure logic / no full-screen invert / single invert owner / single exit)")
+    print("check_boxsel: PASS (pure logic / ink-width single source / no full-screen invert / "
+          "single invert owner / single exit)")
     return 0
 
 

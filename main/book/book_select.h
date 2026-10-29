@@ -50,6 +50,28 @@ void box_select_begin(box_selection_t *sel, size_t page, int64_t now_ms);
 /// tail after it unions — a range is an interval, order of taps does not matter.
 bool box_select_tap(box_selection_t *sel, size_t ws, size_t we, int64_t now_ms);
 
+/// 按句吸附（26.9.12）：把点中的词/字扩展成整句，**纯字节运算**，不碰排版与坐标。
+/// 句界 = 中英文句末标点（。！？；…．以及 . ! ? ;）与换行；英文的 . ! ? ; 后面必须
+/// 跟空白或页尾才算（否则 3.14、Mr. 会被切断，一期不做缩写特判，接受误扩）。
+/// dir < 0：从 ws 向前找最近句界之后，作为句首（跳过行首缩进）；
+/// dir > 0：从 we 向后找最近句界之后（含该标点），作为句末（换行本身不含）。
+/// [page_start, page_end) 是本页范围：句子跨页时按页截断（冻结的不变量 R2 不破）。
+/// 返回 false 表示无法吸附（参数非法或结果不含原区间），调用方保留原词区间即可。
+/// Sentence snapping (26.9.12): widen the tapped word into a whole sentence, **byte
+/// arithmetic only** - no layout, no coordinates. Boundaries are CJK/ASCII terminators
+/// (。！？；…． . ! ? ;) and newlines; an ASCII terminator only counts when followed by
+/// whitespace or the page end so 3.14 and Mr. are not cut (no abbreviation special-casing
+/// in phase one - over-extension is accepted). dir < 0 walks back from ws to just after
+/// the previous boundary (skipping leading indent); dir > 0 walks forward from we to just
+/// after the next boundary, punctuation included, a newline itself excluded.
+/// [page_start, page_end) is the page: a sentence crossing a page break is clipped there,
+/// so frozen invariant R2 still holds. False means "cannot snap" (bad arguments, or the
+/// result does not contain the tapped span); the caller then keeps the word span.
+bool box_select_snap_sentence(const char *text, size_t text_len,
+                              size_t page_start, size_t page_end,
+                              size_t ws, size_t we, int dir,
+                              size_t *out_s, size_t *out_e);
+
 /// 超时判定：到点返回 true 并把状态打回 OFF（调用方随后整页重绘）。
 /// Expiry: true when the deadline passed; the state drops to OFF and the caller repaints.
 bool box_select_expired(box_selection_t *sel, int64_t now_ms);

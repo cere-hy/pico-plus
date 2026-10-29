@@ -385,6 +385,36 @@ typedef struct {
     int axis;              ///< 0=未定轴 1=横向 2=纵向 / 0=undecided 1=horizontal 2=vertical
     bool suppress;         ///< 吞掉后续单指，直到两指全部抬起（硬语义 2）
                            ///< Swallow later single-finger input until both lift (hard rule 2)
+    /// **26.9.12 · 重入守卫**：两指还没全部抬离（count 从未回到 0）之前，不承认新手势。
+    /// 它与 `suppress` 是**两件事**，必须分开：`suppress` 管「单指要不要派发」，本字段管
+    /// 「能不能重开一次手势」。混成一个字段时，框选态为了不饿死单指而关掉 `suppress`，
+    /// 会顺带打开重入——病灶帧收尾后坐标一旦恢复有效，同一段按住就会被重新识别、
+    /// 再发一次 RETRACT，正是注释里警告过的「一次长按被刷新反复识别」。
+    /// **26.9.12 - re-entry guard**: a new gesture is not accepted until both contacts have
+    /// really left (count reached 0). It is a DIFFERENT fact from `suppress` and must stay
+    /// separate: `suppress` decides whether the single finger dispatches, this one decides
+    /// whether a new gesture may start. Folded into one field, the box mode has to clear
+    /// `suppress` (to stop starving the single finger) and thereby opens re-entry - once a
+    /// sick frame's coordinates come back valid the same hold is re-recognized and fires a
+    /// second RETRACT, exactly the "one hold re-read after every refresh" the comment warns of.
+    bool need_lift;
+    /// **26.9.12 · 本次调用方是否允许「抑制单指」**。默认 true（硬语义 2 的原意：双指
+    /// 判定后，剩下一指不得被解释成点击/翻页）。框选态把它置 false：那里两次精确点按
+    /// 是唯一输入，"抑制把单指饿死"的代价远大于"双指瞬间误选一个字"——因为双指一旦
+    /// 成立就会立刻退出框选，误选可再点一次纠正，而饿死要等 30 s 超时才恢复。
+    /// 置 false 时双指**照常**判定方向/字号/落定撤销，只是不再驱动 ui_dual_engaged()；
+    /// `suppress` 本身照常置位，重入仍由 `need_lift` 挡住。
+    /// **26.9.12 - whether the caller allows the single-finger swallow for this session**.
+    /// True by default (hard rule 2: once two fingers are judged, the leftover finger must
+    /// not read as a tap or a page turn). The box-selection mode sets it false: there two
+    /// precise taps are the only input, so starving the single finger costs far more than
+    /// the occasional stray glyph picked up while two fingers land - a landed pair exits the
+    /// mode at once, so a wrong pick is one tap away from fixed, whereas starvation waits
+    /// out the 30 s timeout. With false the dual layer still judges orientation, font steps
+    /// and the landing retract; it just stops driving ui_dual_engaged(). `suppress` is still
+    /// set as usual - re-entry stays blocked by `need_lift`.
+    /// The main loop re-applies it before every feed; see app_loop.c.
+    bool allow_suppress;
 } ui_dual_t;
 
 /// 清除状态；进出页面时调用。/ Clear state when entering or leaving a page.
