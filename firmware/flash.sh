@@ -2200,9 +2200,21 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 # Re-anchor (2026-10-30, pico26.9.19): blackbox incremental spill + prep stack to PSRAM.
 #   Size 4,115,952 B (+1,168 = text +736 + rodata +432); bootloader/partition/otadata
 #   byte-identical to 26.9.18.
+# 重锚记录（2026-10-30，pico26.9.20 / 0.3.9-pico26.9.20，短码 [110]）：
+#   本版五件事：S9(b) 挂载两步发布（先报已挂载，3.5 s 的 FAT 扫描挪到后台）、
+#   S10 开书五个堆路标、S11 黑匣子 512 点 / 64 事件 + 分块吐点、S12 修 D4（at= 改
+#   相对时间）与 D5（stage 1/2 不再印 FAIL）、S13 任务栈反查（点名那个 8,192 B 块）。
+#   体积 4,121,552 B（相对 26.9.19 的 4,115,952 **+5,600** = .flash.text +4,448 +
+#   .flash.rodata +1,104，另有 bss +384 / data +48 不占镜像），sha256 `14800d4a…`。
+#   其中约 2,000 B 是 `CONFIG_FREERTOS_USE_TRACE_FACILITY=y`（S13 的前提），
+#   其余是 26.9.20 自己的打点与日志。
+# Re-anchor (2026-10-30, pico26.9.20): two-step mount publish, open-book heap marks,
+#   512/64 blackbox ring with chunked spill, D4/D5 fake-log fixes, task-stack attribution.
+#   Size 4,121,552 B (+5,600 = text +4,448 + rodata +1,104); ~2,000 B of that is the
+#   FreeRTOS trace facility S13 needs. bootloader/partition/otadata byte-identical.
 # 烧前自检：Read_Pico.bin 的 sha256 必须与锚定值逐字一致，杜绝烧错 bin。
 # Pre-flash self-check: Read_Pico.bin's sha256 must match the anchor exactly.
-EXPECTED="fce93b4092d88baf5f29c36967ad58f3d9b732a91e335b5d11885ed84a639fa9"
+EXPECTED="14800d4ae36c35793c23b2a6efdc64d33cd8f1df3719b79f99787dec5e0dbae2"
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL=$(sha256sum "$DIR/Read_Pico.bin" | cut -d' ' -f1)
 elif command -v shasum >/dev/null 2>&1; then
