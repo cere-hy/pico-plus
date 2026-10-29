@@ -54,30 +54,32 @@ config CLOCK_OFFLINE_AUTO_SYNC
         path cover calibration; manual calibration keeps its radio path.
 
 config PICO_BOOTBB
-    bool "Arm the boot blackbox (26.9.15 B1, re-landed in 26.9.17)"
-    default n
+    bool "Arm the boot blackbox (26.9.15 B1, ON by default since 26.9.18)"
+    default y
     depends on SPIRAM
     help
-        在 `app_main` 里启动开机黑匣子：每 200 ms 采一次内部堆水位，只在数值变化时
+        在 `app_main` 里启动开机黑匣子：每 50 ms 采一次内部堆水位，只在数值变化时
         落点，缓冲放 PSRAM，等 USB 主机连上再以 `[DELAYED-BOOT]` 前缀一次性吐出。
+        除堆水位外还记两类**非堆事件**：`poll_media` 的 SD 状态四元组、以及
+        `mount_card()` 的三段时刻（进入 / 进 VFS 挂载 / 返回）。
 
-        **默认关闭，而且必须默认关闭。** 26.9.15 把它插在 `app_main` 的第一条语句
-        （早于 `usb_storage_phy_init()`），真机结果是 **TF 卡完全不挂载**：
-        `books=7 roots=2` → `books=0 roots=1`，`dict: opendir failed errno=2`（ENOENT，
-        `/sdcard` 不存在），池 A 的 alloc_blocks 从 14 掉到 11（挂载留下的三个块根本
-        没建过）。26.9.16 把那段代码挪到 PHY 交还之后并上了这个开关，用「关掉它卡就
-        回来」把因果关系钉死；26.9.17 再单独开它，用 R2 的错误码记录去查那 10 KB。
+        **26.9.18 起默认打开。** 这个开关的历史值得留着：26.9.15 把它插在 `app_main`
+        的第一条语句（早于 `usb_storage_phy_init()`），真机结果是 **TF 卡完全不挂载**
+        （`books=7 roots=2` → `books=0 roots=1`，`dict opendir errno=2`，池 A 的
+        alloc_blocks 从 14 掉到 11）。26.9.16 把它挪到 PHY 交还之后并改成默认 n，用
+        「关掉它卡就回来」把因果关系钉死——26.9.17 真机验证成立（三轮热插拔全恢复）。
+        26.9.18 因诊断需要重新打开，**位置约束一条都没放松**。
 
         打开它的必要条件（`tools/check_boot_order.py` 会检查）：
           - `pico_bootbb_start()` 必须排在 `usb_storage_phy_init()` **之后**；
           - 调用点必须被 `#if CONFIG_PICO_BOOTBB` 包住；
           - 缓冲必须来自 `MALLOC_CAP_SPIRAM`，拿不到就整体禁用，不许降级。
 
-        Arm the boot blackbox. DEFAULT OFF and it must stay that way: 26.9.15 called it
-        as the very first statement of app_main (before usb_storage_phy_init()) and the
-        field unit stopped mounting the TF card entirely - books went 7 -> 0, opendir
-        returned ENOENT for /sdcard, and pool A's alloc_blocks fell from 14 to 11 (the
-        three blocks a successful mount leaves behind were never created). 26.9.16 moves
-        it after the PHY hand-back and puts it behind this switch, so "turn it off and the
-        card comes back" pins the causality. 26.9.17 turns it back on alone.
+        ON by default since 26.9.18. The history is worth keeping: 26.9.15 called it as
+        the very first statement of app_main (before usb_storage_phy_init()) and the field
+        unit stopped mounting the TF card entirely - books 7 -> 0, ENOENT for /sdcard, pool
+        A's alloc_blocks 14 -> 11. 26.9.16 moved it after the PHY hand-back and defaulted
+        the switch to n, so "turn it off and the card comes back" pinned the causality; the
+        26.9.17 field run confirmed it across three hot-plug cycles. 26.9.18 turns it back
+        on for diagnosis and relaxes NONE of the ordering rules above.
 endmenu

@@ -163,23 +163,19 @@ if [ "$FAILED" -eq 0 ]; then
     run_mutation "M42" "start call deleted outright: the switch can never turn it back on"
 fi
 
-# ---- M43：poll 挪到 early return 之后 -----------------------------------------
+# ---- M43：把 poll 塞回 boot_probe（26.9.18 反转）------------------------------
+# 26.9.15/26.9.16 的 M43 是「挪到 early return 之后」。26.9.17 真机证明整个位置都是
+# 错的：boot_probe 被「10 s 无输入」门控，用户一直摸屏就 13.8 s 都不吐。出口已挪到
+# 主循环，所以现在的变异方向反过来——把它塞回去，H7 必须当场红。
+# 26.9.15/26.9.16 moved the poll after an early return. The 26.9.17 field log proved the
+# whole position was wrong (boot_probe is gated on 10 s without input). The outlet moved to
+# the main loop, so the mutation is now the reverse: put it back and H7 must go red.
 mutate "M43" "$TIME_C" \
-    '    pico_bootbb_poll();
-
-    if (!s_boot_pre_done) {
-        s_boot_pre_done = true;
-        pico_heap_dump("boot-pre", "time_service:boot_probe");
-        return;
-    }' \
-    '    if (!s_boot_pre_done) {
-        s_boot_pre_done = true;
-        pico_heap_dump("boot-pre", "time_service:boot_probe");
-        return;
-    }
-    pico_bootbb_poll(); /* MUTATION M43 */' || true
+    'static void boot_probe(int64_t monotonic_us) {' \
+    'static void boot_probe(int64_t monotonic_us) {
+    pico_bootbb_poll(); /* MUTATION M43: back behind the idle gate */' || true
 if [ "$FAILED" -eq 0 ]; then
-    run_mutation "M43" "poll after the first early return: stops watching once boot-pre is done"
+    run_mutation "M43" "poll back inside boot_probe: gated on 10 s without input (the 13.8 s of 26.9.15)"
 fi
 
 # ---- M44：不判连接就打印 ------------------------------------------------------

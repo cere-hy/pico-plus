@@ -18,7 +18,10 @@ B3  `poll_media` 里针对 `ESP_ERR_INVALID_STATE` 的探测分支**不得**再�
     探测永不启动、日志一行不出。
 B4  `poll_media` 必须保留状态变化日志（`sd: err=`）与自愈日志（`sd: remount`）。
     这是 26.9.15 现场「书库空了但什么都不说」的直接补救。
-B5  Kconfig 里 `PICO_BOOTBB` 默认 n。侵入性诊断默认必须是关的。
+B5  Kconfig 里 `PICO_BOOTBB` 默认 **y**（26.9.18 反转）。26.9.16～26.9.17 这条守的是
+    「默认 n」，理由是「一次杀死卡槽的诊断不能默认开」；26.9.18 审计批准重开做归因，
+    B1（位置）与 check_heapdiag 的 H4（缓冲必须在 PSRAM）一条都没放松，所以 B5 现在
+    守的是反面：默认必须是**显式**的 y，不许靠依赖项顺带。
 
 用法：python3 tools/check_boot_order.py   （0 = 通过）
 """
@@ -123,19 +126,24 @@ if not re.search(r'(?m)^\s*ESP_LOG[WIDE]\([^,\n]+,\s*"sd: remount', loop_src):
     bad("B4 poll_media() has no executable `ESP_LOGx(TAG, \"sd: remount...\")` line: a failed "
         "mount must not stay failed until the user re-seats the card")
 
-# ---- B5：Kconfig 默认关 ------------------------------------------------------
+# ---- B5：Kconfig 默认开（26.9.18 反转）----------------------------------------
+# 26.9.16/26.9.17 守的是「默认 n」。26.9.18 审计批准重开做归因：热插拔已修完、
+# TF 卡回归已由真机三轮验证，位置约束（B1）与缓冲位置（H4）两条硬牙都还在，
+# 所以这里反过来要求显式的 `default y`——不能靠依赖项顺带默认，必须是写死的。
+# 26.9.16/26.9.17 guarded "default n". 26.9.18 re-arms it for attribution: hot-plug is
+# fixed and the card regression was confirmed gone across three field cycles, while B1 and
+# H4 both still hold. So this now requires an EXPLICIT `default y`, not an inherited one.
 m = re.search(r"config\s+PICO_BOOTBB\b(.*?)(?=\nconfig\s|\nendmenu|\Z)", kcfg, re.S)
 if not m:
     bad("B5 Kconfig has no `config PICO_BOOTBB`")
 else:
     block = m.group(1)
-    if re.search(r"default\s+y", block):
-        bad("B5 PICO_BOOTBB defaults to y: a diagnostic that once killed the card slot must "
-            "not be on by default")
-    elif not re.search(r"default\s+n", block):
-        bad("B5 PICO_BOOTBB has no explicit `default n`")
+    if re.search(r"default\s+n", block):
+        bad("B5 PICO_BOOTBB defaults to n: 26.9.18 needs it armed for heap attribution")
+    elif not re.search(r"default\s+y", block):
+        bad("B5 PICO_BOOTBB has no explicit `default y`")
 
 if fails:
     print("\ncheck_boot_order: %d violation(s)" % len(fails))
     sys.exit(1)
-print("check_boot_order: PASS (B1 order, B2 switch, B3 probe condition, B4 logs, B5 default n)")
+print("check_boot_order: PASS (B1 order, B2 switch, B3 probe condition, B4 logs, B5 default y)")

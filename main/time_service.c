@@ -159,12 +159,10 @@ static bool s_boot_pre_done;
 static bool s_boot_post_done;
 
 static void boot_probe(int64_t monotonic_us) {
-    // 26.9.15 B1：黑匣子的出口。每拍问一句「主机回来了吗」，回来就把 0~20 s 缓冲吐出去。
-    // **必须在所有 early-return 之前**——`boot-post` 打完之后还要继续等，用户可能 40 s
-    // 之后才打开串口软件。/ The blackbox's outlet: ask every tick whether the host is back
-    // and spill the 0-20 s buffer when it is. It must sit BEFORE every early return, because
-    // the wait continues after `boot-post` for a user who opens the terminal late.
-    pico_bootbb_poll();
+    // 26.9.18 S2-a：黑匣子的出口已挪到主循环的 500 ms 块（那里不受「10 s 无输入」门控）。
+    // 26.9.15 把出口留在这里，实测 13.8 s 才吐——用户一直摸屏幕时这个函数根本不跑。
+    // 26.9.18 S2-a: the blackbox outlet now lives in the main loop's 500 ms block, which is
+    // not gated on "10 s without input". Leaving it here is what made 26.9.15 spill at 13.8 s.
 
     if (!s_boot_pre_done) {
         s_boot_pre_done = true;

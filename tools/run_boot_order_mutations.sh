@@ -15,16 +15,22 @@ cd "$(dirname "$0")/.."
 APP_MAIN=main/app_main.c
 APP_LOOP=main/app/app_loop.c
 KCFG=main/Kconfig.projbuild
+BB_C=components/pico_heapdiag/pico_bootbb.c
+BB_H=components/pico_heapdiag/include/pico_bootbb.h
+SD_C=components/read_pico/read_pico_sd.c
+
+# 26.9.18 起 B6–B11 要动黑匣子与 SD 组件，备份面随之扩大。
+FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C")
 
 BACKUPS=()
-for f in "$APP_MAIN" "$APP_LOOP" "$KCFG"; do
+for f in "${FILES[@]}"; do
     b=$(mktemp)
     cp "$f" "$b"
     BACKUPS+=("$b")
 done
 restore() {
     local i=0
-    for f in "$APP_MAIN" "$APP_LOOP" "$KCFG"; do
+    for f in "${FILES[@]}"; do
         cp "${BACKUPS[$i]}" "$f"
         rm -f "${BACKUPS[$i]}"
         i=$((i + 1))
@@ -66,8 +72,8 @@ EOF
 }
 
 run_mutation() {
-    local name="$1" desc="$2"
-    if python3 tools/check_boot_order.py >/dev/null 2>&1; then
+    local name="$1" desc="$2" checker="${3:-tools/check_boot_order.py}"
+    if python3 "$checker" >/dev/null 2>&1; then
         echo "SURVIVED: $name $desc"
         FAILED=1
     else
@@ -76,7 +82,7 @@ run_mutation() {
     fi
     restore
     BACKUPS=()
-    for f in "$APP_MAIN" "$APP_LOOP" "$KCFG"; do
+    for f in "${FILES[@]}"; do
         b=$(mktemp); cp "$f" "$b"; BACKUPS+=("$b")
     done
 }
@@ -134,18 +140,101 @@ if [ "$FAILED" -eq 0 ]; then
     run_mutation "M50" "the retry goes silent, so a self-heal and a never-tried look identical"
 fi
 
-# ---- M51：Kconfig 默认翻成开 --------------------------------------------------
+# ---- M51：Kconfig 默认翻成关（26.9.18 反转）-----------------------------------
+# 26.9.16/26.9.17 的 M51 是「翻成 y」。26.9.18 起正确状态就是 y（审计批准重开做归因），
+# 所以变异方向反过来：翻成 n，B5 必须红——否则说明「默认开」这件事没有任何牙。
+# 26.9.16/26.9.17 flipped it to y. Since 26.9.18 the correct state IS y, so the mutation
+# now flips it to n; if B5 stays green the "armed by default" rule has no teeth.
 mutate "M51" "$KCFG" \
-    '    bool "Arm the boot blackbox (26.9.15 B1, re-landed in 26.9.17)"
-    default n' \
-    '    bool "Arm the boot blackbox (26.9.15 B1, re-landed in 26.9.17)"
-    default y' || true
+    '    bool "Arm the boot blackbox (26.9.15 B1, ON by default since 26.9.18)"
+    default y' \
+    '    bool "Arm the boot blackbox (26.9.15 B1, ON by default since 26.9.18)"
+    default n' || true
 if [ "$FAILED" -eq 0 ]; then
-    run_mutation "M51" "switch defaults to y, so the module that killed the card slot ships on"
+    run_mutation "M51" "switch defaults to n: the heap attribution cannot run"
+fi
+
+# ================== 26.9.18：黑匣子与日志（B6–B11）======================
+# 这一组守的是「证据链」，不是「功能」。它们对应的六个缺陷都不会让任何断言变红：
+# 黑匣子照样采样、别的日志照样打、探测照样工作——只是证据没了，或者印错了字。
+# This group guards the evidence chain, not the feature. None of the six defects turns an
+# assertion red: sampling continues, other lines still print, probing still works - only
+# the evidence is missing or mislabelled.
+
+# ---- M58：主循环不再调 poll（B6）---------------------------------------------
+mutate "M58" "$APP_LOOP" \
+    '            pico_bootbb_poll();
+            read_pico_transfer_service_poll();' \
+    '            read_pico_transfer_service_poll(); /* MUTATION M58: poll deleted */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M58" "main loop never polls the blackbox: nothing ever spills" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M59：采样周期退回 200 ms（B7）-------------------------------------------
+mutate "M59" "$BB_H" \
+    '#define PICO_BOOTBB_PERIOD_US 50000' \
+    '#define PICO_BOOTBB_PERIOD_US 200000 /* MUTATION M59 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M59" "back to 200 ms: the 1 ms book-open drop becomes unresolvable" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M60：逐段 delta 改名（B8）-----------------------------------------------
+mutate "M60" "$BB_C" \
+    '"[DELAYED-BOOT] cut %u: largest' \
+    '"[DELAYED-BOOT] step %u: largest' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M60" "per-cut lines renamed away: the ledger needs hand arithmetic again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M61：删掉 stage 2 打点（B9）---------------------------------------------
+mutate "M61" "$SD_C" \
+    '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 2, SD_STAGE_MS());' \
+    '        /* MUTATION M61: stage 2 note deleted */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M61" "stage 2 gone: the 4 s can no longer be split by the blackbox" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M62：probe start 判据再翻回去（B10）-------------------------------------
+mutate "M62" "$APP_LOOP" \
+    '            if (perr == ESP_ERR_NOT_FINISHED) {' \
+    '            if (perr != ESP_ERR_NOT_FINISHED) { /* MUTATION M62 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M62" "probe start only reports failures again: a dead line, 26.9.17 style" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M63：release= 退回错误码（B11）------------------------------------------
+mutate "M63" "$APP_LOOP" \
+    '                 !s_release_known
+                     ? "-"
+                     : ((s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND)
+                            ? "ok" : "fail"),' \
+    '                 esp_err_to_name(s_last_release), /* MUTATION M63 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M63" "release= prints the raw code again: a success reads like a failure" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M64：poll 重新挂上 idle 门控（B6 第二条分支）----------------------------
+# 13.8 s 的真因不是 `is_connected()` 迟钝，而是出口落在「10 s 无输入」后面。
+# 这条变异把那道门原样加回来：黑匣子照样工作，只是用户一直摸屏时它就不吐。
+# The 13.8 s was never a slow `is_connected()`; the outlet sat behind "10 s without
+# input". This mutation puts that gate back: the blackbox still works, it just starves
+# whenever the user keeps touching the screen.
+mutate "M64" "$APP_LOOP" \
+    '            pico_bootbb_poll();' \
+    '            if (!touch.touched && ctx.now_ms - last_input_ms >= 10000) pico_bootbb_poll(); /* MUTATION M64 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M64" "poll gated on touch/input again: a touching user starves the spill" \
+        tools/check_bootbb_ready.py
 fi
 
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 6 --"
+echo "-- caught: $CAUGHT / 13 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1

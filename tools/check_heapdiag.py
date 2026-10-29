@@ -22,9 +22,13 @@ H5  黑匣子拿不到 PSRAM 必须自我禁用并打印 DISABLED，且失败路
 H6  pico_bootbb_start() 必须排在 usb_storage_phy_init() **之后**（26.9.16 R1 反转了
     26.9.15 的结论：放第一条会让 TF 卡完全不挂载）。权威检查在 check_boot_order.py 的
     B1，这里是同向冗余——两处都留着，任何一处被误删还有另一处兜底。
-H7  pico_bootbb_poll() 必须排在 boot_probe 的每一条 early return 之前。
+H7  `boot_probe()` **不得**再调用 `pico_bootbb_poll()`，出口必须落在主循环。
+    26.9.15 把它放在这里（还要求排在 early return 之前），真机 13.8 s 才吐：
+    `boot_probe()` 被 `!touch.touched && 距上次输入 >= 10 s` 门控，用户一直摸屏
+    就永远轮不到它。26.9.18 把出口挪到主循环的 500 ms 块（`check_bootbb_ready`
+    的 B6 守具体位置），所以这条反过来守：这里出现它，就是又回到了被门控的老路。
 H8  打印前必须检查 usb_serial_jtag_is_connected()。
-H9  delta 计算必须存在（否则曲线要人眼比对，等于没有）。
+H9  delta 必须**逐段**列（`cut` 行 + `delta: none` 空分支），不能只报最大一次。
 
 用法：python3 tools/check_heapdiag.py   （0 = 通过）
 """
@@ -142,19 +146,23 @@ else:
         bad("H6 pico_bootbb_start() runs BEFORE usb_storage_phy_init(): that is 26.9.15, and "
             "it stopped the TF card from mounting (books 7 -> 0, opendir ENOENT)")
 
-# ---- H7：poll 必须排在 boot_probe 的所有 early return 之前 -------------------
+# ---- H7：出口不许再留在 boot_probe（26.9.18 反转）----------------------------
+# 26.9.15/26.9.16 这条守的是「poll 必须在 boot_probe 的每条 early return 之前」。
+# 26.9.17 真机证明那个位置本身就是病根：boot_probe 只在「10 s 无输入」时才跑，
+# 用户一直摸屏，黑匣子就 13.8 s 都不吐。出口已挪到主循环，这条现在守反面：
+# 这里一旦再出现 poll，就等于又把它塞回 idle 门控后面。
+# 26.9.15/26.9.16 guarded "poll before every early return in boot_probe". The 26.9.17
+# field log proved the position itself was the disease: boot_probe only runs after 10 s
+# without input. The outlet moved to the main loop; this now guards the opposite.
 i = time_c.find("static void boot_probe(")
 if i < 0:
     bad("H7 boot_probe not found")
 else:
     body = time_c[i:time_c.find("\n}", i)]
-    poll_at = body.find("pico_bootbb_poll()")
-    first_ret = body.find("return;")
-    if poll_at < 0:
-        bad("H7 boot_probe never calls pico_bootbb_poll(): the buffer would never spill")
-    elif first_ret >= 0 and poll_at > first_ret:
-        bad("H7 pico_bootbb_poll() sits after an early return: once boot-pre is done the "
-            "blackbox stops checking for the host")
+    if "pico_bootbb_poll()" in body:
+        bad("H7 pico_bootbb_poll() is back inside boot_probe(): that function is gated on "
+            "'10 s without input', so a user who keeps touching the screen starves the "
+            "spill - this is the 13.8 s of 26.9.15")
 
 # ---- H8：打印前必须检查连接 --------------------------------------------------
 if not re.search(r"if\s*\(\s*!\s*usb_serial_jtag_is_connected\(\)\s*\)\s*\{", bb_c):
@@ -168,15 +176,17 @@ if not re.search(r"if\s*\(\s*!\s*usb_serial_jtag_is_connected\(\)\s*\)\s*\{", bb
 # branch be renamed and still pass (that is how v1 of M45 survived).
 if '"[DELAYED-BOOT] delta: none' not in bb_c:
     bad("H9 the 'delta: none' branch is missing or renamed: a flat curve must still be stated")
-if '"[DELAYED-BOOT] delta: largest' not in bb_c:
-    bad("H9 the 'delta: largest' branch is missing or renamed: this is the line that says "
-        "when and by how much")
+# 26.9.18 S2-b：从「只报最大一次」改成逐段列。26.9.17 的两块 1 KB 是先后掉的，
+# 只报最大那块把另一次藏了，逼得账要手算才知道是 −2,048。
+if '"[DELAYED-BOOT] cut %u: largest' not in bb_c:
+    bad("H9 the per-cut line ('[DELAYED-BOOT] cut %u: largest') is missing: only the "
+        "biggest drop would be reported, and the 26.9.17 ledger had two")
 
 if fails:
     print("check_heapdiag: FAIL (%d)" % len(fails))
     sys.exit(1)
 
 print("check_heapdiag: PASS (%d slots >= %d sites / budget %s / DROPPED loud / blackbox in "
-      "PSRAM / fail-closed / start after PHY hand-back / spill before early return / "
-      "host-gated / delta)"
+      "PSRAM / fail-closed / start after PHY hand-back / outlet in main loop / "
+      "host-gated / per-cut delta)"
       % (slots, len(sites), m_tot.group(1) if m_tot else "?"))

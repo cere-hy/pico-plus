@@ -563,6 +563,10 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // unmount. `*invalidated` must never be cleared on failure: that re-arms the
     // deadlock on reinsertion while `card` still points at the card that left.
     static esp_err_t s_last_release = ESP_OK;
+    // 26.9.18 N2：`release=` 是否还该说话。只有真的卸载过才有意义，ready 那拍归 false。
+    // 26.9.18 N2: whether `release=` still means anything. Only a real removal sets it;
+    // the `ready` tick clears it.
+    static bool s_release_known;
     static bool s_release_pending;
     static uint8_t s_release_tries;
     static int64_t s_next_release_us;
@@ -585,12 +589,57 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
         return false;
     }
 
+    // ---- 26.9.18 N3：判决先落，再说话 -----------------------------------------
+    // 26.9.17 是「先打印、后判定」，于是每次拔卡印两行：先 `invalidated=0`，1 ms 后
+    // `invalidated=1`。两行都对，并排放着却像「第一次没标记、第二次才标记」。
+    // 现在先算 ready/lost/gained、把 `*invalidated` 落下去，再打这一行。
+    // 26.9.17 printed BEFORE judging, so every removal produced two lines (`invalidated=0`
+    // then `=1`). Both were true, but read side by side they look like the flag needed two
+    // attempts. Judge first, then speak once.
+    const bool ready = err == ESP_OK && info.mounted;
+    const bool lost = *mounted && !ready;
+    const bool gained = !*mounted && ready;
+
+    // ---- 26.9.18 N2：release= 说人话 ------------------------------------------
+    // `s_last_release` 只在 lost 和补卸载里写，插回后一直挂着上一轮的
+    // `ESP_ERR_NOT_FOUND`，于是「恢复成功」那行也印着错误码。而 NOT_FOUND 在这里是
+    // **成功**（卡已不在，卸载本来就是幂等的）。现在映射成 ok/fail，并在 ready 那一拍
+    // 归 `-`（当前没有卸载记录）。
+    // `release=` used to keep the previous removal's error code forever, so the successful
+    // re-mount line also read like a failure. NOT_FOUND is a success here (the card is gone,
+    // unmount is idempotent). Map to ok/fail and reset to `-` once the card is back.
+    if (ready) {
+        *invalidated = false;
+        s_release_known = false;
+    } else if (lost) {
+        *invalidated = true;
+    }
+
     const uint8_t flags = (uint8_t)((info.present ? 1u : 0u) | (info.mounted ? 2u : 0u) |
                                     (*invalidated ? 4u : 0u));
-    if (err != s_last_err || flags != s_last_flags) {
+    // `changed` 同时门控下面那条 `probe start`——探测每拍都会被重新调用（`probe_state`
+    // 停在 1 时返回 NOT_FINISHED），若不门控就是 500 ms 一条，四秒八条。
+    // `changed` also gates the `probe start` line below: the probe is re-asked every tick
+    // and returns NOT_FINISHED while `probe_state` sits at 1, so without the gate it would
+    // log eight lines over four seconds.
+    const bool changed = (err != s_last_err || flags != s_last_flags);
+    if (changed) {
+        // `release=` 的三态就地算：`-` 没有卸载记录、`ok` 卸载成功（NOT_FOUND 也算——
+        // 卡已不在，卸载本来幂等）、`fail` 才是真失败。写成内联三元而不是先取一个
+        // 变量，是因为宿主套件把日志宏定义成 `((void)0)`，那种变量会被 `-Werror
+        // =unused-variable` 判成死代码。
+        // The three-state `release=` is computed inline: `-` no removal on record, `ok` the
+        // removal succeeded (NOT_FOUND counts - the card is gone and unmount is idempotent),
+        // `fail` is a real failure. Inline rather than a local because the host suites
+        // define the log macros as `((void)0)`, where such a local trips -Wunused-variable.
         ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d release=%s retries=%u",
                  esp_err_to_name(err), (int)info.present, (int)info.mounted,
-                 (int)*invalidated, esp_err_to_name(s_last_release), (unsigned)s_retries);
+                 (int)*invalidated,
+                 !s_release_known
+                     ? "-"
+                     : ((s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND)
+                            ? "ok" : "fail"),
+                 (unsigned)s_retries);
         // 错误码低 8 位进 a，高 4 位与三个标志进 b——黑匣子只有 8 B 的预算。
         // Low byte of err into a; upper nibble plus the three flags into b - the blackbox
         // has 8 bytes per note and no more.
@@ -651,9 +700,24 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // holding until `observe_media_locked()`'s `inserted` branch resets it to 0.
     if (err == ESP_ERR_INVALID_STATE && !*mounted) {
         esp_err_t perr = read_pico_sd_start_probe();
-        if (perr != ESP_ERR_NOT_FINISHED) {
-            ESP_LOGW(TAG, "sd: probe start -> %s (present=%d)", esp_err_to_name(perr),
-                     (int)info.present);
+        // ---- 26.9.18 N1：这条日志以前是死的 ---------------------------------
+        // `start_probe()` 成功启动任务时返回 `ESP_ERR_NOT_FINISHED`，而 26.9.17 写的是
+        // `if (perr != ESP_ERR_NOT_FINISHED)` 才打——**启动成功恰恰不打，只在失败时报丧**。
+        // 结果 26.9.17 的验收清单让测试端去看一条永远不会出现的日志，而它其实一直在正常
+        // 工作。现在反过来：NOT_FINISHED 是「探测在跑」，其余才是失败。
+        // ---- 26.9.18 N1: this line used to be dead -------------------------
+        // `start_probe()` returns NOT_FINISHED on a successful start, and 26.9.17 only
+        // printed when `perr != NOT_FINISHED` - i.e. it stayed silent exactly when the
+        // probe started, and only spoke on failure. The 26.9.17 acceptance list then sent
+        // the tester to look for a line that could never appear, while probing had been
+        // working all along. Inverted now: NOT_FINISHED means "probe is running".
+        if (changed) {
+            if (perr == ESP_ERR_NOT_FINISHED) {
+                ESP_LOGW(TAG, "sd: probe start ok (present=%d)", (int)info.present);
+            } else {
+                ESP_LOGW(TAG, "sd: probe start failed: %s (present=%d)",
+                         esp_err_to_name(perr), (int)info.present);
+            }
             pico_bootbb_note(PICO_BOOTBB_NOTE_SD_PROBE, (uint8_t)((unsigned)perr & 0xFFu),
                              (uint16_t)(info.present ? 1u : 0u));
         }
@@ -661,11 +725,8 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     }
     if (err == ESP_ERR_NOT_FINISHED) return false;
 
-    bool ready = err == ESP_OK && info.mounted;
-    bool lost = *mounted && !ready;
-    bool gained = !*mounted && ready;
     *mounted = ready;
-    if (ready) { *invalidated = false; s_retries = 0; }
+    if (ready) s_retries = 0;
     if (gained || lost) { ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); book_lock_collage_invalidate(); }
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
 
@@ -695,7 +756,8 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     }
 
     if (!lost) return false;
-    *invalidated = true;
+    // `*invalidated` 已在上面判决时置位（N3），这里不再重复。
+    // `*invalidated` was already set by the judgement above (N3); no repeat here.
     if (current->on_media_lost) current->on_media_lost(ctx);
     if (ttf_font_ready() && !ttf_font_is_builtin()) ttf_font_open_builtin();
     ui_text_set_system_font(false);
@@ -722,6 +784,7 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // instead of ENOENT, and 83 `sdmmc_read_blocks failed (0x107)` - the volume was
     // still mounted, spinning on a card that had left.
     s_last_release = read_pico_sd_remount();
+    s_release_known = true;   // 26.9.18 N2：从现在起 `release=` 有意义，插回那拍再归 "-"
     if (s_last_release != ESP_OK && s_last_release != ESP_ERR_NOT_FOUND) {
         // 卸载没成：保留 `*invalidated`，交给上面的补卸载闩锁，绝不在这里放假消息。
         // Release failed: keep `*invalidated` and leave it to the retry latch above.
@@ -906,6 +969,19 @@ void app_loop_run(const app_loop_config_t* config) {
         if (err == ESP_OK && (touch.touched || released)) last_input_ms = ctx.now_ms;
         if (ctx.now_ms - last_network_poll_ms >= 500) {
             last_network_poll_ms = ctx.now_ms;
+            // ---- 26.9.18 S2-a：黑匣子的出口挪到主循环 -------------------------
+            // 26.9.15 实测「13.8 s 才吐」，原因不是 `is_connected()` 迟钝，而是这个出口
+            // 原本挂在 `app_time_service_poll()` 里，而后者被 `!touch.touched &&
+            // 距上次输入 >= 10 s` 门控——**只要用户一直在摸屏幕，它就一直不执行**。
+            // 现在挪到 500 ms 的网络轮询块里无条件调用，`poll()` 自己幂等且自己判时机。
+            // 4 s 的物理窗口一过、主机一连上，最迟 0.5 s 就吐。
+            // 26.9.18 S2-a: move the blackbox outlet into the main loop. The 26.9.15
+            // "spilled at 13.8 s" was not a slow `is_connected()`: the outlet lived inside
+            // `app_time_service_poll()`, which is gated on "no touch and 10 s since last
+            // input" - a user who keeps poking the screen starves it forever. It now runs
+            // unconditionally in the 500 ms block; `poll()` is idempotent and self-gating,
+            // so the buffer spills at most 0.5 s after the host is heard.
+            pico_bootbb_poll();
             read_pico_transfer_service_poll();
             app_time_service_poll(!touch.touched && ctx.now_ms - last_input_ms >= 10000 &&
                 !current->holds_pmu && !usb_storage_active() && !pico_online_busy() && !ble_pt_connected());

@@ -134,6 +134,7 @@ static const char *note_name(uint8_t code) {
         case PICO_BOOTBB_NOTE_SD_STATE: return "sd-state";
         case PICO_BOOTBB_NOTE_SD_PROBE: return "sd-probe";
         case PICO_BOOTBB_NOTE_SD_DONE:  return "sd-done";
+        case PICO_BOOTBB_NOTE_SD_STAGE: return "sd-stage";
         default:                        return "?";
     }
 }
@@ -159,31 +160,36 @@ static void bb_spill(bool full) {
     }
 
     if (from == 0) {
-        // delta：全篇最值钱的一行——把「什么时候掉的、掉了多少、切了几刀」算好。
-        // The single most valuable line: when it fell, by how much, and in how many cuts.
-        uint32_t best = 0, at = 0, before = 0, after = 0;
-        uint16_t blk0 = 0, blk1 = 0;
+        // ---- 26.9.18 S2-b：逐段列，不只报最大一次 ---------------------------
+        // 26.9.15 的 delta 只报「最大的一次跌幅」。可 26.9.17 真机上那两块 1 KB 是
+        // **先后两次**掉的（词典一次、开书清场一次），只报最大那块等于把另一次藏起来
+        // ——正是这个盲区让 26.9.17 的账得手算才知道是 −2,048。
+        // 现在列出所有 ≥ 512 B 的跌幅，再给一行合计。
+        // 26.9.18 S2-b: list EVERY cut, not just the biggest. The two 1 KB drops in the
+        // 26.9.17 field log were two separate events (dictionary, then the book-open
+        // teardown); reporting only the largest hid the other, which is why that ledger had
+        // to be reconciled by hand to see the -2,048. Now every cut >= 512 B gets a line.
+        uint32_t cuts = 0, total = 0;
         for (uint32_t i = 1; i < s_n; ++i) {
-            if (s_blob->pts[i].largest < s_blob->pts[i - 1].largest) {
-                const uint32_t d = s_blob->pts[i - 1].largest - s_blob->pts[i].largest;
-                if (d > best) {
-                    best = d;
-                    at = s_blob->pts[i].t_ms;
-                    before = s_blob->pts[i - 1].largest;
-                    after = s_blob->pts[i].largest;
-                    blk0 = s_blob->pts[i - 1].blocks;
-                    blk1 = s_blob->pts[i].blocks;
-                }
-            }
+            const uint32_t prev_l = s_blob->pts[i - 1].largest;
+            const uint32_t cur_l = s_blob->pts[i].largest;
+            if (cur_l + 512u > prev_l) continue;
+            const uint32_t d = prev_l - cur_l;
+            cuts++;
+            total += d;
+            ESP_LOGW(TAG,
+                     "[DELAYED-BOOT] cut %u: largest %u -> %u at t=%u ms (-%u B, blocks %u -> %u)",
+                     (unsigned)cuts, (unsigned)prev_l, (unsigned)cur_l,
+                     (unsigned)s_blob->pts[i].t_ms, (unsigned)d,
+                     (unsigned)s_blob->pts[i - 1].blocks, (unsigned)s_blob->pts[i].blocks);
         }
-        if (best == 0) {
+        if (cuts == 0) {
             ESP_LOGI(TAG, "[DELAYED-BOOT] delta: none - largest held at %u the whole way",
                      (unsigned)s_blob->pts[0].largest);
         } else {
-            ESP_LOGW(TAG,
-                     "[DELAYED-BOOT] delta: largest %u -> %u at t=%u ms (-%u B, blocks %u -> %u)",
-                     (unsigned)before, (unsigned)after, (unsigned)at, (unsigned)best,
-                     (unsigned)blk0, (unsigned)blk1);
+            ESP_LOGW(TAG, "[DELAYED-BOOT] delta: %u cut(s), largest %u -> %u, total -%u B",
+                     (unsigned)cuts, (unsigned)s_blob->pts[0].largest,
+                     (unsigned)s_blob->pts[s_n - 1].largest, (unsigned)total);
         }
         // 200 ms 采样会漏掉瞬时峰值；`minimum_free_bytes` 是 heap 自己记的，漏不掉。
         // 200 ms sampling can miss a transient peak; `minimum_free_bytes` is the heap's own
@@ -203,6 +209,17 @@ static void bb_spill(bool full) {
                      (unsigned)s_note_drops);
             for (uint32_t i = 0; i < s_notes; ++i) {
                 const bb_note_t *n = &s_blob->notes[i];
+                // 26.9.18 S3：`sd-stage` 的 a 是「阶段号 | 0x80 表示成功」，b 是绝对
+                // 毫秒。用 0x%04x 印出来是给人添堵，所以单独一条格式。
+                // 26.9.18 S3: for sd-stage, `a` is "stage | 0x80 on success" and `b` is an
+                // absolute millisecond count; printing that as 0x%04x would be cruel.
+                if (n->code == PICO_BOOTBB_NOTE_SD_STAGE) {
+                    ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s stage=%u%s  at=%u ms",
+                             (unsigned)n->t_ms, note_name(n->code),
+                             (unsigned)(n->a & 0x7Fu), (n->a & 0x80u) ? " ok" : " FAIL",
+                             (unsigned)n->b);
+                    continue;
+                }
                 ESP_LOGW(TAG,
                          "[DELAYED-BOOT] t=%5u ms  %-8s a=%u b=0x%04x",
                          (unsigned)n->t_ms, note_name(n->code), (unsigned)n->a,

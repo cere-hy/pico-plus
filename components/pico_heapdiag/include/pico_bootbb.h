@@ -72,16 +72,27 @@ enum {
     PICO_BOOTBB_NOTE_SD_STATE = 1,  // poll_media 看到的状态 / what poll_media observed
     PICO_BOOTBB_NOTE_SD_PROBE = 2,  // 发起探测 / a probe was started
     PICO_BOOTBB_NOTE_SD_DONE  = 3,  // 探测结束 / a probe finished
+    // 26.9.18 S3：挂载内部的三段耗时。`a` = 阶段号（1 host / 2 card / 3 vfs），
+    // `b` = 该阶段返回时距 `start_probe()` 的毫秒数（低 16 位，65 s 内够用）。
+    // 26.9.17 真机上插回到挂载完成固定是 4.0 s，而 `input line delay` 只出现一次，
+    // 说明四档降速重试一次都没走——4 s 全在一次成功的挂载内部。这三条 note 就是去分它。
+    // 26.9.18 S3: the three stages inside a mount. `a` = stage (1 host / 2 card / 3 vfs),
+    // `b` = milliseconds since `start_probe()` when that stage returned (low 16 bits).
+    // The 26.9.17 unit took 4.0 s from reinsert to mounted while `input line delay` printed
+    // only once - so no clock-fallback retry happened, and all 4 s sat inside ONE successful
+    // mount. These three notes split it.
+    PICO_BOOTBB_NOTE_SD_STAGE = 4,
 };
 
 #if CONFIG_PICO_BOOTBB
 
-/// 采样点数上限。20 s / 200 ms = 100 个「时刻」，但只在数值变化时才真正落一个点，
-/// 所以 64 个点通常够用；写满则停止记录并在输出里标 truncated。
-/// Upper bound on stored points. 100 instants over 20 s, but a point is stored only when
-/// the numbers CHANGE; 64 is normally plenty. When full, recording stops and the output
-/// says so.
-#define PICO_BOOTBB_POINTS 64
+/// 采样点数上限。26.9.18 起周期降到 50 ms，20 s 是 400 个「时刻」，但只在数值变化时
+/// 才真正落一个点。128 点 × 16 B = 2 KB，全部在 PSRAM，池 A 一字节不占。
+/// 写满则停止记录并在输出里标 truncated。
+/// Upper bound on stored points. Since 26.9.18 the period is 50 ms, i.e. 400 instants over
+/// 20 s, but a point is stored only when the numbers CHANGE. 128 points cost 2 KB of PSRAM
+/// and zero bytes of pool A. When full, recording stops and the output says truncated.
+#define PICO_BOOTBB_POINTS 128
 
 /// 事件记录条数上限。用来把「日志还没人听的那几秒」里发生的**非堆事件**也搬出盲区：
 /// TF 卡探测的每次尝试、每个错误码。26.9.15 的 TF 卡事故里，最缺的就是这 5 行。
@@ -90,9 +101,14 @@ enum {
 /// card vanished in 26.9.15.
 #define PICO_BOOTBB_NOTES 16
 
-/// 采样周期（µs）。200 ms 足够分辨「在哪一秒掉的」，又不至于把 heap 锁抢坏。
-/// Sampling period. 200 ms resolves "which second" without hammering the heap lock.
-#define PICO_BOOTBB_PERIOD_US 200000
+/// 采样周期（µs）。26.9.18 由 200 ms 降到 **50 ms**：200 ms 抓不住连续分配，
+/// 而 26.9.17 真机上「开书清场」那 1 KB 是在 **1 毫秒内**掉的，200 ms 只能看到
+/// 「有过这么一回事」，看不到它和谁相邻。50 ms 会让 heap 锁每 50 ms 被摸一次，
+/// 单次几微秒，代价可忽略。
+/// Sampling period. Lowered from 200 ms to 50 ms in 26.9.18: 200 ms cannot resolve
+/// consecutive allocations, and the field unit dropped its 1 KB in ONE millisecond.
+/// 50 ms touches the heap lock for a few microseconds at a time - negligible.
+#define PICO_BOOTBB_PERIOD_US 50000
 
 /// 首次允许打印的时刻（µs）。实测 RST→COM7 回来约 4 s，在这之前打也是白打。
 /// Earliest instant we may print. The measured RST→COM7 reconnect is about 4 s; printing

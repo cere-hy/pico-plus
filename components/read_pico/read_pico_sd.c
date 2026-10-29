@@ -19,10 +19,12 @@
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "read_pico_board.h"
+#include "pico_bootbb.h"
 #include "sdmmc_cmd.h"
 #include "ff.h"
 #include "diskio_sdmmc.h"
@@ -186,7 +188,18 @@ done:
     return unsupported;
 }
 
+// 26.9.18 S3：挂载阶段打点。`b` 放绝对毫秒的低 16 位——相邻两点相减就是阶段耗时，
+// 65 s 内不会回绕，而插回场景全程不到 6 s。
+// 26.9.18 S3: mount-stage notes. `b` carries the low 16 bits of the absolute millisecond
+// count; neighbouring points subtract into the stage duration, no wrap inside 65 s, and a
+// reinsertion spans under 6 s end to end.
+#define SD_STAGE_MS() ((uint16_t)(esp_timer_get_time() / 1000))
+
 static esp_err_t mount_card(bool format_if_failed) {
+    // 阶段 1 = 进入挂载。与前面 `poll_media` 的 sd-state note 相隔的就是「判定→建任务」。
+    // Stage 1 = entering the mount. What separates it from poll_media's sd-state note is
+    // the judgement and the task creation.
+    pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 1, SD_STAGE_MS());
     filesystem_unreadable = false;
     // 26.9.17 T3：`card` 非空意味着上一张卡没有被卸载。以前这里直接返回 ESP_OK，
     // 于是「拔卡后忘了 unmount」会被 `fill_info()` 当成挂载成功——UI 宣布有卡，
@@ -237,7 +250,19 @@ static esp_err_t mount_card(bool format_if_failed) {
         if (detect_err != ESP_OK) ESP_LOGW(TAG, "SD detect unavailable: %s; try card I/O", esp_err_to_name(detect_err));
         host.max_freq_khz = clocks[attempt];
         card = NULL;
+        // 阶段 2 = 真正进 `esp_vfs_fat_sdmmc_mount`（host init + slot + card init + f_mount
+        // 全在它内部），阶段 3 = 它返回。26.9.17 现场这段是 3.535 s，而驱动自己的
+        // `input line delay` 只出现一次，说明四档降速一次都没走——4 s 全在一次成功的
+        // 挂载内部。2→3 的差值就是它的真身。
+        // Stage 2 = entering esp_vfs_fat_sdmmc_mount (host init + slot + card init + f_mount
+        // all live inside it), stage 3 = its return. In the 26.9.17 field log this span was
+        // 3.535 s with `input line delay` appearing once, i.e. no clock fallback at all.
+        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 2, SD_STAGE_MS());
         err = esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot, &mount_config, &card);
+        // `a` 的最高位标记成功（1 = ESP_OK），低 7 位是阶段号。
+        // The top bit of `a` flags success (1 = ESP_OK); the low 7 bits are the stage.
+        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE,
+                         (uint8_t)(3u | (err == ESP_OK ? 0x80u : 0u)), SD_STAGE_MS());
         if (err == ESP_OK) break;
         if (err == ESP_ERR_NO_MEM || err == ESP_ERR_INVALID_ARG) break;
         ESP_LOGW(TAG, "SD probe %u at %d kHz failed: %s", (unsigned)attempt + 1,
