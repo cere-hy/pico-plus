@@ -110,8 +110,8 @@ fi
 
 # ---- M48：探测条件加回 info.present（26.9.15 原样）--------------------------
 mutate "M48" "$APP_LOOP" \
-    'if (err == ESP_ERR_INVALID_STATE && !*invalidated) {' \
-    'if (err == ESP_ERR_INVALID_STATE && info.present && !*invalidated) { /* MUTATION M48 */' || true
+    'if (err == ESP_ERR_INVALID_STATE && !*mounted && !*invalidated) {' \
+    'if (err == ESP_ERR_INVALID_STATE && info.present && !*mounted && !*invalidated) { /* MUTATION M48 */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M48" "probe gated on info.present again: never starts, never logs (26.9.15)"
 fi
