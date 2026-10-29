@@ -106,7 +106,7 @@ static void invalidate_mount_space(void) {
 #endif
 }
 
-static void fill_info(read_pico_sd_info_t* info, esp_err_t mount_err) {
+static void fill_info(read_pico_sd_info_t* info, esp_err_t mount_err, bool with_space) {
     memset(info, 0, sizeof(*info));
     bool present = false;
     esp_err_t detect_err = read_pico_sd_detect(&present);
@@ -125,6 +125,22 @@ static void fill_info(read_pico_sd_info_t* info, esp_err_t mount_err) {
     info->capacity_bytes = (uint64_t)card->csd.capacity * card->csd.sector_size;
     // 空间统计失败不覆盖「挂载成功」，仍允许正常读取文件。
     // Allocation-query failure must not turn a mounted filesystem into a mount failure.
+    //
+    // 26.9.20 S9(b)：**关键路径上不再算空间**。`invalidate_mount_space()` 把 FSInfo 作废
+    // 之后，`f_getfree()` 必须逐簇扫完整张 FAT 表——32 GB 卡约 8 MB FAT，1-bit SD 上
+    // 约 3.5 s，而这段时间插回早已完成，用户看到的是「卡回来了但界面卡住」。
+    // `with_space = false` 时不扫，`space_valid = false` + `space_error = NOT_FINISHED`
+    // 明确表示「还没算」，由 probe_task 在**发布之后**补算并回填。
+    // 26.9.20 S9(b): no space accounting on the critical path. After
+    // invalidate_mount_space() the FSInfo is void, so f_getfree() must scan the whole FAT
+    // (about 8 MB on a 32 GB card, ~3.5 s on 1-bit SD) - by which time the reinsert has
+    // long finished and the user just sees a frozen screen. With with_space = false the
+    // scan is skipped and space_error = NOT_FINISHED says "not counted yet".
+    if (!with_space) {
+        info->space_valid = false;
+        info->space_error = ESP_ERR_NOT_FINISHED;
+        return;
+    }
     (void)fill_space(info);
 }
 
@@ -188,18 +204,41 @@ done:
     return unsupported;
 }
 
-// 26.9.18 S3：挂载阶段打点。`b` 放绝对毫秒的低 16 位——相邻两点相减就是阶段耗时，
-// 65 s 内不会回绕，而插回场景全程不到 6 s。
-// 26.9.18 S3: mount-stage notes. `b` carries the low 16 bits of the absolute millisecond
-// count; neighbouring points subtract into the stage duration, no wrap inside 65 s, and a
-// reinsertion spans under 6 s end to end.
-#define SD_STAGE_MS() ((uint16_t)(esp_timer_get_time() / 1000))
+// 26.9.20 S12/D4：阶段时刻改成**相对**本次探测起点的毫秒数。
+// 26.9.18/26.9.19 存的是绝对毫秒的低 16 位，142.6 s 处回绕成 11,557——真实值是
+// 142,629 ms，读日志的人会把 11,557 当成「11.5 秒」，整条时间线错一个小时。
+// 审计 26.9.20 的方法论第 2 条：任何存绝对时间戳的变量都必须在**源头**扣掉起点。
+// 26.9.20 S12/D4: stage instants are milliseconds SINCE THIS PROBE STARTED. 26.9.18/19
+// stored the low 16 bits of the absolute count, which wrapped at 142.6 s into 11,557 and
+// read like "11.5 s". Subtract the origin at the source, never store an absolute stamp.
+static int64_t s_probe_t0;   // 本次探测起点（µs）/ origin of this probe
+
+// 26.9.20 S9(b)：发布「已挂载」之后，等多久才去扫 FAT 算剩余空间（ms）。
+// 不是「藏起来」，是**让先来的先走**：用户看到有卡之后的第一件事是列目录/画封面，
+// 那几下只读几个扇区；扫盘一跑就是 8 MB，抢在它前面会让界面干等 3.5 s。
+// 26.9.20 S9(b): how long to wait before the FAT scan, in ms. Not hiding the work - the
+// first thing the UI does after "mounted" is list a directory and paint a cover (a few
+// sectors); the scan moves 8 MB and would otherwise make that wait 3.5 s.
+#define SD_SPACE_DELAY_MS 1200
+
+static uint16_t sd_stage_ms(void) {
+    const int64_t dt = esp_timer_get_time() - s_probe_t0;
+    return (uint16_t)((dt > 0 ? dt : 0) / 1000);
+}
+#define SD_STAGE_MS() sd_stage_ms()
+
+// `a` 的位域（26.9.20 S12/D5）：低 3 位阶段号，0x08 = 进入点（还没有结果），
+// 0x80 = 成功。26.9.19 只有 stage 3 带结果位，于是 stage 1/2 永远印 FAIL——而两次
+// 挂载全都成功了。打印端不再用「有没有 0x80」判断「成功还是失败」，而是先看是不是
+// 进入点：**没有结果不是失败**，这是同族错误的第三次，必须从语义上断根。
+// `a` bits (26.9.20 S12/D5): low 3 = stage, 0x08 = entry point (no result yet), 0x80 = ok.
+#define SD_STAGE_ENTER(stage) ((uint8_t)((stage) | 0x08u))
 
 static esp_err_t mount_card(bool format_if_failed) {
     // 阶段 1 = 进入挂载。与前面 `poll_media` 的 sd-state note 相隔的就是「判定→建任务」。
     // Stage 1 = entering the mount. What separates it from poll_media's sd-state note is
     // the judgement and the task creation.
-    pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 1, SD_STAGE_MS());
+    pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, SD_STAGE_ENTER(1), SD_STAGE_MS());
     filesystem_unreadable = false;
     // 26.9.17 T3：`card` 非空意味着上一张卡没有被卸载。以前这里直接返回 ESP_OK，
     // 于是「拔卡后忘了 unmount」会被 `fill_info()` 当成挂载成功——UI 宣布有卡，
@@ -257,10 +296,10 @@ static esp_err_t mount_card(bool format_if_failed) {
         // Stage 2 = entering esp_vfs_fat_sdmmc_mount (host init + slot + card init + f_mount
         // all live inside it), stage 3 = its return. In the 26.9.17 field log this span was
         // 3.535 s with `input line delay` appearing once, i.e. no clock fallback at all.
-        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 2, SD_STAGE_MS());
+        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, SD_STAGE_ENTER(2), SD_STAGE_MS());
         err = esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot, &mount_config, &card);
-        // `a` 的最高位标记成功（1 = ESP_OK），低 7 位是阶段号。
-        // The top bit of `a` flags success (1 = ESP_OK); the low 7 bits are the stage.
+        // `a` 的低 3 位是阶段号，0x80 表示成功；没有 0x08（进入位）= 这个点**带结果**。
+        // Low 3 bits are the stage, 0x80 means ok; no 0x08 means this point carries a result.
         pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE,
                          (uint8_t)(3u | (err == ESP_OK ? 0x80u : 0u)), SD_STAGE_MS());
         if (err == ESP_OK) break;
@@ -295,6 +334,37 @@ static esp_err_t close_card(void) {
     return ESP_OK;
 }
 
+// 26.9.20 S9(b)：挂载后补算空间。必须**在 publish 之后**调用，且要被卡的身份检查
+// 守住——扫盘那 3.5 s 里用户完全可能把卡拔了或又插了一张。
+// 26.9.20 S9(b): the deferred free-space scan. It runs AFTER publish and is guarded by the
+// card's identity, because the user can pull or swap the card during those 3.5 s.
+static void probe_fill_space_deferred(sdmmc_card_t *owner, read_pico_sd_info_t *info) {
+    // 先让「已挂载」这一帧和用户的第一屏（目录、封面）先走：它们只读几个扇区。
+    // Let the "mounted" frame and the user's first listing go first - they touch a few
+    // sectors, not eight megabytes.
+    vTaskDelay(pdMS_TO_TICKS(SD_SPACE_DELAY_MS));
+    if (card != owner) return;
+    // 降到最低优先级：这 3.5 s 是纯后台工作，任何时候都该让位给界面。
+    // Drop to the lowest priority: this is background work and must yield to the UI.
+    vTaskPrioritySet(NULL, 1);
+    const int64_t t0 = esp_timer_get_time();
+    const esp_err_t err = fill_space(info);
+    // 三个数各自先落成局部量：宿主测试的日志桩把变参整个丢掉，直接写进 ESP_LOGI
+    // 会让 `-Werror=unused-variable` 把这里判成死代码。
+    // Bind the numbers to locals first: the host log stub drops varargs entirely, so
+    // writing them straight into ESP_LOGI trips -Werror=unused-variable.
+    const uint32_t scan_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    const uint32_t probe_ms = (uint32_t)((esp_timer_get_time() - s_probe_t0) / 1000);
+    const unsigned long long free_mb = (unsigned long long)(info->free_bytes / (1024 * 1024));
+    pico_bootbb_note(PICO_BOOTBB_NOTE_SD_SPACE, err == ESP_OK ? 1u : 0u, SD_STAGE_MS());
+    ESP_LOGI(TAG, "space scan: %s in %u ms, free=%llu MB (probe total %u ms)",
+             esp_err_to_name(err), (unsigned)scan_ms, free_mb, (unsigned)probe_ms);
+    (void)scan_ms;
+    (void)probe_ms;
+    (void)free_mb;
+    if (card == owner && err == ESP_OK) publish_info(info);
+}
+
 static void probe_task(void* arg) {
     (void)arg;
     read_pico_sd_info_t info = { 0 };
@@ -308,17 +378,23 @@ static void probe_task(void* arg) {
     }
 
     esp_err_t err = mount_card(false);
-    fill_info(&info, err);
+    // 26.9.20 S9(b)：`with_space = false` —— 先发布「挂载成功」，空间随后补。
+    // 26.9.20 S9(b): publish the mount first, account for the space afterwards.
+    fill_info(&info, err, false);
     if (err == ESP_OK) {
+        sdmmc_card_t *owner = card;
         ESP_LOGI(
             TAG,
-            "Mounted %s, capacity=%llu MB, free=%llu MB",
+            "Mounted %s, capacity=%llu MB (space pending) at %u ms",
             info.name,
             (unsigned long long)(info.capacity_bytes / (1024 * 1024)),
-            (unsigned long long)(info.free_bytes / (1024 * 1024))
+            (unsigned)SD_STAGE_MS()
         );
+        publish_info(&info);
+        probe_fill_space_deferred(owner, &info);
+    } else {
+        publish_info(&info);
     }
-    publish_info(&info);
     vTaskDelete(NULL);
 }
 
@@ -344,6 +420,11 @@ esp_err_t read_pico_sd_start_probe(void) {
     bool start = err == ESP_OK && probe_state == 1;
     portEXIT_CRITICAL(&state_lock);
     if (!start) return err;
+    // 26.9.20 S12/D4：时间原点在**发起探测的那一刻**取，之后所有 sd-stage 的 `at=`
+    // 都是「距此刻多少毫秒」。这样 `at=343` 就是 343 ms，不再是回绕后的 11,557。
+    // Take the origin the instant a probe is launched; every sd-stage `at=` is then
+    // milliseconds since here, never a wrapped absolute stamp.
+    s_probe_t0 = esp_timer_get_time();
     BaseType_t created = xTaskCreate(
         probe_task, "sd_probe", 4096, NULL, 5, NULL
     );
@@ -385,6 +466,12 @@ esp_err_t read_pico_sd_refresh_space(void) {
     read_pico_sd_info_t info;
     esp_err_t err = read_pico_sd_get_info(&info);
     if (err != ESP_OK || !info.mounted) return err != ESP_OK ? err : ESP_ERR_INVALID_STATE;
+    // 26.9.20 S9(b)：本次挂载的空间还是「待统计」（后台正在排队/正在扫）时，**不要**
+    // 在调用者（界面任务）里再扫一遍——那等于把刚从挂载路径上摘下来的 3.5 s 搬到
+    // 界面线程里。等后台回填即可，`publish_info()` 会让界面自己重画。
+    // 26.9.20 S9(b): while this mount's space is still pending, do NOT rescan on the
+    // caller's thread - that just moves the 3.5 s from the mount path into the UI task.
+    if (info.space_error == ESP_ERR_NOT_FINISHED) return ESP_ERR_NOT_FINISHED;
     if (!begin_operation()) return ESP_ERR_NOT_FINISHED;
     err = fill_space(&info);
     publish_info(&info);
@@ -450,10 +537,14 @@ esp_err_t read_pico_sd_format(void) {
     }
 
     read_pico_sd_info_t info = { 0 };
-    fill_info(&info, err);
+    // 格式化是用户明确发起的动作，等它算完空间是对的（而且刚格式化完 FSInfo 是新的，
+    // `f_getfree` 走的是缓存值，不是全表扫描）。
+    // Formatting is an explicit user action: blocking for the counts is correct (and right
+    // after a format the FSInfo is fresh, so f_getfree reads the cached value).
+    fill_info(&info, err, true);
     if (err == ESP_OK) {
         ensure_media_dirs();
-        fill_info(&info, ESP_OK);
+        fill_info(&info, ESP_OK, true);
         ESP_LOGI(TAG, "formatted %s", info.name);
     }
     publish_info(&info);

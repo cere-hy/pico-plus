@@ -275,10 +275,139 @@ if "vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle())" not in app_book:
         "would leak the 6 K PSRAM stack and its TCB, silently undoing S8")
 
 
+# ================== 26.9.20：容量、相对时间、两步发布、路标 ==================
+
+# ---- B14：黑匣子容量与「关键事件不丢」（S11）---------------------------------
+_m = re.search(r"#define\s+PICO_BOOTBB_POINTS\s+(\d+)", bootbb_h)
+if not _m or int(_m.group(1)) < 512:
+    bad("B14 PICO_BOOTBB_POINTS is %s, needs >= 512: the 128-point ring filled at t=172.6 s "
+        "and every later event (2nd book open, BLE, 3rd reinsert) was dropped"
+        % (_m.group(1) if _m else "missing"))
+_m = re.search(r"#define\s+PICO_BOOTBB_NOTES\s+(\d+)", bootbb_h)
+if not _m or int(_m.group(1)) < 64:
+    bad("B14 PICO_BOOTBB_NOTES is %s, needs >= 64: the 16-note ring filled at 160 s, so every "
+        "later reinsert lost its three sd-stage notes" % (_m.group(1) if _m else "missing"))
+if not re.search(r"#define\s+PICO_BOOTBB_SPILL_LINES\s+(\d+)", bootbb_h):
+    bad("B14 PICO_BOOTBB_SPILL_LINES is missing: 512 points dumped at once block the main "
+        "loop for seconds")
+elif int(re.search(r"#define\s+PICO_BOOTBB_SPILL_LINES\s+(\d+)", bootbb_h).group(1)) > 128:
+    bad("B14 PICO_BOOTBB_SPILL_LINES is over 128: one spill would hold the main loop again")
+if "note_is_critical" not in bootbb_c:
+    bad("B14 pico_bootbb.c has no note_is_critical(): with a 64-note ring a long session still "
+        "loses the only structured evidence a hotplug leaves")
+else:
+    # 函数体必须**真的**把 sd-stage / sd-space 判成关键——只查函数名存在，
+    # 把函数体换成 `return false;` 也照样绿（M74 第一版就是这么活下来的）。
+    # The body must really name both codes: checking the function name alone lets a
+    # `return false;` body pass, which is how v1 of M74 survived.
+    _ci = bootbb_c.find("static bool note_is_critical(")
+    _ci_body = bootbb_c[_ci:_ci + 400] if _ci >= 0 else ""
+    for _code in ("PICO_BOOTBB_NOTE_SD_STAGE", "PICO_BOOTBB_NOTE_SD_SPACE"):
+        if _code not in _ci_body:
+            bad("B14 note_is_critical() does not treat %s as critical: once the ring fills, "
+                "that evidence is dropped again" % _code)
+if "s_note_evicted" not in bootbb_c:
+    bad("B14 critical notes evict plain ones but the eviction is not counted: a silent "
+        "eviction is the same sin as a silent drop")
+
+# ---- B15：`at=` 必须是相对时间（S12 / D4）------------------------------------
+# 必须查 `sd_stage_ms()` **自己**的函数体：26.9.20 的日志行里还有一处
+# `esp_timer_get_time() - s_probe_t0`（打印总耗时用），全文搜索会被它蒙过去。
+# Check the body of sd_stage_ms() itself: the log line elsewhere also subtracts s_probe_t0,
+# and a whole-file search lets that one stand in for the stamp.
+_sm = sd_c.find("static uint16_t sd_stage_ms(void)")
+_sm_body = sd_c[_sm:_sm + 400] if _sm >= 0 else ""
+if not _sm_body:
+    bad("B15 cannot find sd_stage_ms()")
+elif not re.search(r"esp_timer_get_time\(\)\s*-\s*s_probe_t0", _sm_body):
+    bad("B15 the SD stage stamp is not relative to s_probe_t0: the absolute low-16-bit "
+        "version wrapped at 142.6 s into 11,557 and read like '11.5 s'")
+if re.search(r"#define\s+SD_STAGE_MS\(\)\s*\(\(uint16_t\)\(esp_timer_get_time\(\)", sd_c):
+    bad("B15 SD_STAGE_MS() still takes the absolute millisecond count")
+if not re.search(r"s_probe_t0\s*=\s*esp_timer_get_time\(\)", sd_c):
+    bad("B15 s_probe_t0 is never set: a zero origin makes every at= a wrap of the uptime")
+
+# ---- B16：stage 的「进入」与「失败」必须分开（S12 / D5）-----------------------
+if "SD_STAGE_ENTER" not in sd_c:
+    bad("B16 stage 1/2 carry no entry marker: without it they print FAIL forever (26.9.19)")
+else:
+    for stage in ("1", "2"):
+        if not re.search(r"SD_STAGE_ENTER\(%s\)" % stage, sd_c):
+            bad("B16 stage %s is not marked as an entry point" % stage)
+if not re.search(r"0x08u", bootbb_c):
+    bad("B16 pico_bootbb.c never looks at the 0x08 entry bit, so 'no result yet' still "
+        "prints as FAIL")
+if not re.search(r"\bentry\b", bootbb_c):
+    bad("B16 the stage printer has no entry/success split")
+
+# ---- B17：两步发布（S9b）----------------------------------------------------
+if not re.search(r"static\s+void\s+fill_info\([^)]*bool\s+with_space", sd_c):
+    bad("B17 fill_info() has no with_space switch: the 3.5 s f_getfree is back on the mount "
+        "path and the reinsert answer waits for the FAT scan")
+_probe = sd_c.find("static void probe_task(void* arg)")
+_probe_body = sd_c[_probe:_probe + 2600] if _probe >= 0 else ""
+if not _probe_body:
+    bad("B17 cannot find probe_task()")
+else:
+    # 从 `owner = card;` 之后开窗：probe_task 上面还有一处「没卡」分支也会 publish，
+    # 从函数头开窗会命中那一处，把顺序检查变成永远通过（M78 第一版就是这么活下来的）。
+    # Window after `owner = card;`: the no-card branch above also publishes, and starting at
+    # the function head makes the order check vacuous - how v1 of M78 survived.
+    _mt = _probe_body.find("sdmmc_card_t *owner = card;")
+    _mounted = _probe_body[_mt:] if _mt >= 0 else ""
+    if not _mounted:
+        bad("B17 cannot find the mounted branch of probe_task()")
+    pub = _mounted.find("publish_info(&info)")
+    scan = _mounted.find("probe_fill_space_deferred(")
+    if pub < 0 or scan < 0:
+        bad("B17 probe_task() no longer publishes first and scans afterwards")
+    elif pub > scan:
+        bad("B17 probe_task() scans the FAT BEFORE publishing: the mount answer is back "
+            "behind the 3.5 s scan")
+if "space pending" not in sd_c:
+    bad("B17 the mount line no longer says 'space pending': a reader cannot tell a deferred "
+        "count from a failed one")
+if "PICO_BOOTBB_NOTE_SD_SPACE" not in sd_c:
+    bad("B17 the deferred scan leaves no blackbox note: the 3.5 s would be invisible")
+if not re.search(r"space_error\s*==\s*ESP_ERR_NOT_FINISHED\)\s*return\s+ESP_ERR_NOT_FINISHED",
+                 sd_c):
+    bad("B17 read_pico_sd_refresh_space() can rescan a pending mount on the caller's thread: "
+        "that moves the 3.5 s into the UI task")
+app_files = read(ROOT / "main/apps/app_files.c")
+if "正在统计空间" not in app_files:
+    bad("B17 the file page still tells the user 'space unavailable, re-enter the page' during "
+        "the normal pending window")
+
+# ---- B18：开书五个路标（S10）-------------------------------------------------
+_marks = re.findall(r'pico_heap_mark\("([a-z0-9_]+)"\)', app_book)
+_want = ["reserve1", "save", "free", "font", "reserve2"]
+if _marks[:5] != _want:
+    bad("B18 the open-book landmarks are %r, expected %r: without them the permanent -1,024 B "
+        "per book open has three indistinguishable suspects" % (_marks[:5], _want))
+if "pico_heap_mark" not in read(ROOT / "components/pico_heapdiag/include/pico_heapdiag.h"):
+    bad("B18 pico_heap_mark() is not declared")
+
+# ---- B19：8,192 B 块归因（S13）-----------------------------------------------
+if "pico_heap_attr" not in time_service:
+    bad("B19 nothing calls pico_heap_attr(): the 8,192 B merge killer stays anonymous and "
+        "largest can never reach 20,480")
+_heap_c = read(ROOT / "components/pico_heapdiag/pico_heapdiag.c")
+if "heap_caps_get_allocated_size" not in _heap_c:
+    bad("B19 pico_heap_attr() does not reverse-look-up task stacks")
+if "CONFIG_FREERTOS_USE_TRACE_FACILITY=y" not in sdkconfig:
+    bad("B19 CONFIG_FREERTOS_USE_TRACE_FACILITY is off: uxTaskGetSystemState() would be a "
+        "compile-time stub and the attribution impossible")
+if "CONFIG_FREERTOS_USE_TRACE_FACILITY=y" not in sdkconfig_defaults:
+    bad("B19 sdkconfig.defaults does not enable the trace facility: a fresh clone rebuilds "
+        "without the attribution")
+
+
 if fails:
     print("check_bootbb_ready: %d failure(s)" % len(fails))
     sys.exit(1)
 
 print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut delta, "
       "B9 three stage notes, B10 unconditional probe start, B11 release mapping, "
-      "B12 incremental spill, B13 prep stack in PSRAM)")
+      "B12 incremental spill, B13 prep stack in PSRAM, B14 512/64 ring + critical notes, "
+      "B15 relative at=, B16 entry vs FAIL, B17 two-step mount publish, B18 open marks, "
+      "B19 8,192 B attribution)")

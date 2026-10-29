@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
+#include "freertos/task.h"
 
 static const char *TAG = "heapdiag";
 
@@ -165,4 +166,91 @@ void pico_heap_dump_blocks(const char *site, unsigned only_if_largest_below) {
     ESP_LOGW(TAG, "blocks: %s walking (largest=%u < %u)", site, (unsigned)largest,
              only_if_largest_below);
     heap_caps_dump(MALLOC_CAP_INTERNAL);
+}
+
+// ---- 26.9.20 S10：一行路标 ------------------------------------------------------
+// 只回答「这一步让内部最大块掉了多少」。相邻两行的 delta= 直接点名是谁偷的。
+// 26.9.20 S10: a one-line landmark. Neighbouring `delta=` values name the thief.
+static int s_mark_largest = -1;
+
+void pico_heap_mark(const char *step) {
+    if (step == NULL) step = "?";
+    multi_heap_info_t info;
+    memset(&info, 0, sizeof(info));
+    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const int largest = (int)info.largest_free_block;
+    if (s_mark_largest < 0) {
+        ESP_LOGW(TAG, "mark %s internal free=%u largest=%u blocks=%u/%u delta=-",
+                 step, (unsigned)info.total_free_bytes, (unsigned)largest,
+                 (unsigned)info.free_blocks, (unsigned)info.allocated_blocks);
+    } else {
+        ESP_LOGW(TAG, "mark %s internal free=%u largest=%u blocks=%u/%u delta=%+d",
+                 step, (unsigned)info.total_free_bytes, (unsigned)largest,
+                 (unsigned)info.free_blocks, (unsigned)info.allocated_blocks,
+                 largest - s_mark_largest);
+    }
+    s_mark_largest = largest;
+}
+
+// ---- 26.9.20 S13：8,192 B 的块是谁的 -------------------------------------------
+// 任务栈在堆里是「栈 + 紧邻的 TCB」两笔分配，块表里就是 8192 紧跟 100。反查每个任务
+// 栈的**真实块大小**，对上了就等于点名。数组放 PSRAM：这个工具绝不能自己变成池 A 的
+// 租户，否则它测出来的数就先被自己污染了。
+// A task stack is "stack + adjacent TCB" in the heap - 8192 then 100 in the table. Reverse
+// look-up each task's real block size and the match names the owner. The array lives in
+// PSRAM: the instrument must never become a tenant of pool A.
+#define PICO_HEAP_ATTR_TASKS 24
+
+void pico_heap_attr(const char *site) {
+    if (site == NULL) site = "?";
+    ESP_LOGW(TAG, "attr %s: internal largest=%u", site,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+#if CONFIG_FREERTOS_USE_TRACE_FACILITY
+    TaskStatus_t *st = (TaskStatus_t *)heap_caps_malloc(
+        sizeof(TaskStatus_t) * PICO_HEAP_ATTR_TASKS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (st == NULL) {
+        ESP_LOGW(TAG, "attr: no PSRAM for %u task records - attribute by hand from the table",
+                 (unsigned)(sizeof(TaskStatus_t) * PICO_HEAP_ATTR_TASKS));
+        return;
+    }
+    const UBaseType_t n = uxTaskGetSystemState(st, PICO_HEAP_ATTR_TASKS, NULL);
+    const char *biggest_name = "?";
+    unsigned biggest = 0;
+    uintptr_t biggest_base = 0;
+    for (UBaseType_t i = 0; i < n; ++i) {
+        // 空闲任务的栈是静态数组（.bss），不在任何堆区里；`heap_caps_get_allocated_size()`
+        // 对这类指针会直接 `assert(heap)` 把固件打死。所以先用公开的
+        // `heap_caps_check_integrity_addr(addr, false)` 问一句「这个地址在堆里吗」——
+        // 它在区间外只返回 false，不打印、不 assert。
+        // Idle-task stacks are static arrays in .bss, outside every heap region, and
+        // heap_caps_get_allocated_size() would `assert(heap)` and kill the firmware. Ask the
+        // public integrity probe first: outside every region it just returns false.
+        const bool in_heap =
+            heap_caps_check_integrity_addr((intptr_t)st[i].pxStackBase, false);
+        if (!in_heap) {
+            ESP_LOGW(TAG, "attr task %-14s stack=0x%08x static (not heap-backed)",
+                     st[i].pcTaskName, (unsigned)(uintptr_t)st[i].pxStackBase);
+            continue;
+        }
+        const unsigned sz = (unsigned)heap_caps_get_allocated_size(st[i].pxStackBase);
+        const unsigned hwm = (unsigned)(st[i].usStackHighWaterMark * sizeof(StackType_t));
+        ESP_LOGW(TAG, "attr task %-14s stack=0x%08x alloc=%u hwm=%u",
+                 st[i].pcTaskName, (unsigned)(uintptr_t)st[i].pxStackBase, sz, hwm);
+        if (sz > biggest) {
+            biggest = sz;
+            biggest_name = st[i].pcTaskName;
+            biggest_base = (uintptr_t)st[i].pxStackBase;
+        }
+    }
+    heap_caps_free(st);
+    // 结论行：块表里那个「最大的已分配块」如果等于这里的最大的任务栈，凶手就是它。
+    // Verdict: if the table's biggest allocated block equals the biggest task stack here,
+    // that task is the owner.
+    ESP_LOGW(TAG, "attr %s: %u tasks, biggest task stack = %u B (%s @0x%08x) - compare with "
+                  "the table's 'size: %u bytes, Free: No'",
+             site, (unsigned)n, biggest, biggest_name, (unsigned)biggest_base, biggest);
+#else
+    ESP_LOGW(TAG, "attr %s: CONFIG_FREERTOS_USE_TRACE_FACILITY is off, so the task list is "
+                  "not walkable - enable it (read-only) to name the 8,192 B block", site);
+#endif
 }

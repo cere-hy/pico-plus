@@ -90,6 +90,44 @@ unsigned pico_heap_dump_count(void);
 /// @param only_if_largest_below 仅当内部堆最大空闲块**小于**该值时打印。
 void pico_heap_dump_blocks(const char *site, unsigned only_if_largest_below);
 
+/// 一行「路标」（26.9.20 S10）。与 `pico_heap_dump` 的分工：那份是重武器（汇总 + 逐块
+/// 清单 + 限额），这份只回答一件事——**这一步让内部最大块掉了多少**。
+///
+/// 26.9.19 真机发现「每开一次书 largest 永久少 1,024 B」，位置已缩到 `open start` 与
+/// `close before` 之间那 1 ms（三个候选：`pending_reserve`、`save_progress`、
+/// `book_progress_watch_create`），但没有打点就分不出是谁。五个路标按顺序摆开，
+/// 相邻两行的 `delta=` 直接点名。
+///
+/// One-line landmark (26.9.20 S10). The dump above is the heavy weapon; this answers a
+/// single question: how much did this step cost the largest internal block. 26.9.19 found
+/// a permanent -1,024 B per book open, narrowed to the 1 ms between `open start` and
+/// `close before`, with three candidates and no instrumentation to tell them apart.
+///
+/// @param step 稳定短名（`reserve1` / `save` / `free` / `font` / `reserve2`），离线按它排序。
+void pico_heap_mark(const char *step);
+
+/// 把「大块是谁的」问出来（26.9.20 S13）。
+///
+/// 背景：`boot-post` 的块表里有个 8,192 B 的已分配块，后面紧跟着 100 B 块，把 21,564 B
+/// 的空闲块一分为二——它才是「合并杀手」。**只要它在，largest 就上不了 20,480**，面板
+/// 也就永远转不了绿。块表能说「多大、挨着谁」，说不出「谁申请的」。
+///
+/// 办法：列出所有任务，用 `heap_caps_get_allocated_size(pxStackBase)` 反查每个任务栈
+/// 在堆里的真实块大小。任务栈是「栈 + 紧邻的 TCB」这种成对结构，和块表里的
+/// `8192` 紧跟 `100` 一模一样；对上了就等于点名。
+///
+/// 只在开机打一次。`TaskStatus_t` 需要 `CONFIG_FREERTOS_USE_TRACE_FACILITY=y`；关掉时
+/// 只打一行说明，绝不让取证工具自己变成故障源。
+///
+/// Ask "whose block is it" (26.9.20 S13). The boot-post block table holds an allocated
+/// 8,192 B block with a 100 B block right behind it, splitting the 21,564 B free block in
+/// two - that is the merge killer, and while it exists largest cannot reach 20,480.
+/// The table says how big and who its neighbour is, never who asked for it. This walks the
+/// task list and reverse-looks-up each task's stack block via
+/// `heap_caps_get_allocated_size(pxStackBase)`; a stack plus its adjacent TCB is exactly
+/// the "8192 then 100" pattern in the table. Printed once at boot.
+void pico_heap_attr(const char *site);
+
 #ifdef __cplusplus
 }
 #endif

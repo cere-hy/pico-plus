@@ -72,34 +72,51 @@ enum {
     PICO_BOOTBB_NOTE_SD_STATE = 1,  // poll_media 看到的状态 / what poll_media observed
     PICO_BOOTBB_NOTE_SD_PROBE = 2,  // 发起探测 / a probe was started
     PICO_BOOTBB_NOTE_SD_DONE  = 3,  // 探测结束 / a probe finished
-    // 26.9.18 S3：挂载内部的三段耗时。`a` = 阶段号（1 host / 2 card / 3 vfs），
-    // `b` = 该阶段返回时距 `start_probe()` 的毫秒数（低 16 位，65 s 内够用）。
-    // 26.9.17 真机上插回到挂载完成固定是 4.0 s，而 `input line delay` 只出现一次，
-    // 说明四档降速重试一次都没走——4 s 全在一次成功的挂载内部。这三条 note 就是去分它。
-    // 26.9.18 S3: the three stages inside a mount. `a` = stage (1 host / 2 card / 3 vfs),
-    // `b` = milliseconds since `start_probe()` when that stage returned (low 16 bits).
-    // The 26.9.17 unit took 4.0 s from reinsert to mounted while `input line delay` printed
-    // only once - so no clock-fallback retry happened, and all 4 s sat inside ONE successful
-    // mount. These three notes split it.
+    // 26.9.18 S3：挂载内部的三段耗时。`a` 的位域（26.9.20 S12 定稿）：
+    //   低 3 位 = 阶段号（1 host / 2 进 VFS 挂载 / 3 挂载返回）
+    //   0x08   = **进入点**（还没有结果，不许判 ok/FAIL）
+    //   0x80   = 成功（只有带结果的点才置）
+    // `b` = 距本次 `read_pico_sd_start_probe()` 的毫秒数（26.9.20 S12/D4：以前存的是
+    // **绝对**毫秒的低 16 位，142.6 s 处回绕成 11,557，读日志的人会把它当成 11.5 秒）。
+    // 26.9.18 S3: the three stages inside a mount. `a` bit layout (finalised in 26.9.20
+    // S12): low 3 bits = stage, 0x08 = entry point (no result yet, never ok/FAIL),
+    // 0x80 = success (only on points that carry a result). `b` = milliseconds since THIS
+    // probe started. It used to be the low 16 bits of the ABSOLUTE millisecond count, which
+    // wrapped at 142.6 s into 11,557 and read like "11.5 s" to anyone doing arithmetic.
     PICO_BOOTBB_NOTE_SD_STAGE = 4,
+    // 26.9.20 S9(b)：挂载后的空间统计（f_getfree）。`a` = 1 表示成功，`b` = 距本次
+    // `start_probe()` 的毫秒数。它证明「4.5 s 里的那 3.5 s 已经挪出关键路径」——
+    // 没有这条，读者只能看到 `Mounted` 之后安静了几秒，看不出那几秒在干什么。
+    // 26.9.20 S9(b): the post-mount free-space scan. `a` = 1 on success, `b` = ms since this
+    // probe started. It is the proof that the 3.5 s left the critical path.
+    PICO_BOOTBB_NOTE_SD_SPACE = 5,
 };
 
 #if CONFIG_PICO_BOOTBB
 
-/// 采样点数上限。26.9.18 起周期降到 50 ms，20 s 是 400 个「时刻」，但只在数值变化时
-/// 才真正落一个点。128 点 × 16 B = 2 KB，全部在 PSRAM，池 A 一字节不占。
-/// 写满则停止记录并在输出里标 truncated。
-/// Upper bound on stored points. Since 26.9.18 the period is 50 ms, i.e. 400 instants over
-/// 20 s, but a point is stored only when the numbers CHANGE. 128 points cost 2 KB of PSRAM
-/// and zero bytes of pool A. When full, recording stops and the output says truncated.
-#define PICO_BOOTBB_POINTS 128
+/// 26.9.20 S11：128 → **512**。26.9.19 真机上 128 点在 **172.6 s** 写满，此后 300 秒
+/// 的数据全被丢弃——而第二次开书（326.6 s）、蓝牙（301 s）、第三轮拔插（173 s）全在
+/// 那个窗口里，于是「18,432 是谁造成的」根本没有数据可查。512 点在同样的变化密度下
+/// 覆盖约 690 s（11 分钟），代价是 PSRAM 8 KB，池 A 依旧零字节。
+/// 512. On the 26.9.19 unit the 128-point ring filled at t=172.6 s and everything after it
+/// was dropped - and the second book open (326.6 s), the BLE session (301 s) and the third
+/// reinsert (173 s) all sat inside that blind window, so "who made it 18,432" had no data
+/// at all. 512 points cover about 690 s at the same change density for 8 KB of PSRAM.
+#define PICO_BOOTBB_POINTS 512
 
-/// 事件记录条数上限。用来把「日志还没人听的那几秒」里发生的**非堆事件**也搬出盲区：
-/// TF 卡探测的每次尝试、每个错误码。26.9.15 的 TF 卡事故里，最缺的就是这 5 行。
-/// Upper bound on event records. Carries non-heap events out of the deaf window - mainly
-/// every SD probe attempt and its error code, which is exactly what was missing when the
-/// card vanished in 26.9.15.
-#define PICO_BOOTBB_NOTES 16
+/// 26.9.20 S11：16 → **64**。26.9.19 真机上 16 条在 160 s 写满，之后每次拔插的三段
+/// sd-stage 全被丢弃——S3 的打点第二次白做。
+/// 64. The 16-note ring filled at 160 s, after which every reinsert's three sd-stage notes
+/// were dropped - S3's instrumentation wasted a second time.
+#define PICO_BOOTBB_NOTES 64
+
+/// 26.9.20：一次 spill 最多打几行点。512 点一次性吐出去约 36 KB 文本，串口阻塞会把
+/// 主循环按住好几秒（26.9.19 实测 30～90 行就能让 `I()` 时间戳漂 1.2～1.7 s）。
+/// 分块后每次最多 64 行，剩下的下一个 poll（500 ms）继续——**证据不会丢，只是分几口吐**。
+/// Max point lines per spill call. Dumping 512 points at once is ~36 KB of text and blocks
+/// the main loop for seconds (26.9.19 measured 1.2-1.7 s of timestamp drift from only
+/// 30-90 lines). Chunked to 64 lines per call, the rest follows on the next 500 ms poll.
+#define PICO_BOOTBB_SPILL_LINES 64
 
 /// 采样周期（µs）。26.9.18 由 200 ms 降到 **50 ms**：200 ms 抓不住连续分配，
 /// 而 26.9.17 真机上「开书清场」那 1 KB 是在 **1 毫秒内**掉的，200 ms 只能看到

@@ -88,6 +88,7 @@ static uint32_t s_cut_total;      // 跨段累计跌幅 / accumulated fall in by
 static bool s_announced;          // 「以下是实时」只打一次 / said once, then never again
 static bool s_full_logged;        // 「缓冲满了」只喊一次 / shout once when the ring is full
 static uint32_t s_hb_ms;          // 上次心跳的毫秒 / last heartbeat, ms since t0
+static uint32_t s_note_evicted;   // 关键事件挤掉普通事件的次数 / critical notes that evicted a plain one
 
 // 采一个点。**只有数值变化才落点**：20 s 里通常只有 3～6 次变化，不会写满。
 // 判据：largest 变、总块数变、或 free 变动 ≥ 512 B（512 是「不是抖一下」的量级）。
@@ -142,20 +143,50 @@ static void bb_tick(void *arg) {
     bb_sample();
 }
 
+// 26.9.20 S11：哪些事件「永不丢弃」。拔插的三段 sd-stage 与挂载后的空间统计，是每次
+// 热插拔唯一的结构化证据；26.9.19 的 16 条环在 160 s 就满了，之后三轮拔插一条都没留下。
+// 现在环满时，关键事件可以**挤掉一条还没吐出去的普通事件**（不是覆盖已打印的，那会让
+// 游标倒流），挤掉的次数单独计数并打印——静默丢证据和静默丢日志一样不可接受。
+// 26.9.20 S11: critical events. A reinsert's stage notes and the space scan are the only
+// structured evidence a hotplug leaves; the 16-note ring filled at 160 s and the next three
+// reinserts left nothing at all. When the ring is full a critical note may now evict a
+// plain note that has NOT been spilled yet, and the eviction count is reported.
+static bool note_is_critical(uint8_t code) {
+    return code == PICO_BOOTBB_NOTE_SD_STAGE || code == PICO_BOOTBB_NOTE_SD_SPACE;
+}
+
+static void note_store(uint32_t idx, uint8_t code, uint8_t a, uint16_t b) {
+    bb_note_t *n = &s_blob->notes[idx];
+    n->t_ms = (uint32_t)((esp_timer_get_time() - s_t0) / 1000);
+    n->code = code;
+    n->a = a;
+    n->b = b;
+}
+
 void pico_bootbb_note(uint8_t code, uint8_t a, uint16_t b) {
     if (s_blob == NULL) return;   // 未武装或已禁用：静默丢弃是对的，没有更早的出口
     if (s_notes >= PICO_BOOTBB_NOTES) {
+        // 26.9.20 S11：关键事件优先。从尾部往前找第一条「还没吐出去、也不关键」的，
+        // 用它换掉；找不到（全是关键事件或全都已打印）才计入 dropped。
+        // Critical first: walk back to the newest plain note that has not been spilled and
+        // take its slot. If every unprinted note is critical, count a drop instead.
+        if (note_is_critical(code)) {
+            for (uint32_t i = s_notes; i > s_notes_printed; --i) {
+                if (!note_is_critical(s_blob->notes[i - 1].code)) {
+                    s_note_evicted++;
+                    note_store(i - 1, code, a, b);
+                    return;
+                }
+            }
+        }
         // 记「丢过几条」而不是逐条刷屏——现场要的是「有没有漏」，不是漏了什么。
         // Count drops instead of spamming: the field question is "did we lose any",
         // not "which ones".
         s_note_drops++;
         return;
     }
-    bb_note_t *n = &s_blob->notes[s_notes++];
-    n->t_ms = (uint32_t)((esp_timer_get_time() - s_t0) / 1000);
-    n->code = code;
-    n->a = a;
-    n->b = b;
+    note_store(s_notes, code, a, b);
+    s_notes++;
 }
 
 static const char *note_name(uint8_t code) {
@@ -164,6 +195,7 @@ static const char *note_name(uint8_t code) {
         case PICO_BOOTBB_NOTE_SD_PROBE: return "sd-probe";
         case PICO_BOOTBB_NOTE_SD_DONE:  return "sd-done";
         case PICO_BOOTBB_NOTE_SD_STAGE: return "sd-stage";
+        case PICO_BOOTBB_NOTE_SD_SPACE: return "sd-space";
         default:                        return "?";
     }
 }
@@ -187,12 +219,19 @@ static const char *note_name(uint8_t code) {
 static void bb_spill(bool full) {
     const uint32_t from_p = full ? 0u : s_printed;
     const uint32_t from_n = full ? 0u : s_notes_printed;
-    const bool have_pts = from_p < s_n;
-    const bool have_notes = from_n < s_notes;
-    if (!have_pts && !have_notes) return;
+    if (from_p >= s_n && from_n >= s_notes) return;
     if (full) { s_cut_seq = 0; s_cut_total = 0; }
 
-    if (have_pts) {
+    // 26.9.20 S11：512 点一次性吐出去约 36 KB 文本，串口 FIFO 阻塞会把主循环按住好几秒，
+    // 而主循环正是 poll 的调用方。分块：一次最多 64 行，剩下的等下一次 poll（500 ms）。
+    // 证据一条不少，只是分几口吐；`s_printed` 因此**只推进到本块末尾**，不是 s_n。
+    // 26.9.20 S11: 512 points is ~36 KB of text and would block the main loop for seconds.
+    // Chunked to 64 lines per call; `s_printed` advances to the chunk end, not to s_n.
+    uint32_t end = s_n;
+    if (from_p < s_n && end - from_p > PICO_BOOTBB_SPILL_LINES)
+        end = from_p + PICO_BOOTBB_SPILL_LINES;
+
+    if (from_p < s_n) {
         // 段头每次 spill 都打。它回答的是「这一段覆盖哪几毫秒、采样器还活着吗」——
         // `sampled` 是**采样次数**（含被判为「没变化」而丢掉的），`stored` 是真正
         // 落下的点数。两者一起看，D3 那种「停采」立刻能定性。
@@ -200,12 +239,12 @@ static void bb_spill(bool full) {
         // (including the ones dropped as "no change"); `stored` counts real points.
         ESP_LOGW(TAG,
                  "[DELAYED-BOOT] == pts %u..%u of %u/%u%s | sampled %u | notes %u/%u%s ==",
-                 (unsigned)from_p, (unsigned)(s_n - 1), (unsigned)s_n,
+                 (unsigned)from_p, (unsigned)(end - 1), (unsigned)s_n,
                  (unsigned)PICO_BOOTBB_POINTS, s_n >= PICO_BOOTBB_POINTS ? " FULL" : "",
                  (unsigned)s_samples, (unsigned)s_notes, (unsigned)PICO_BOOTBB_NOTES,
                  s_notes >= PICO_BOOTBB_NOTES ? " FULL" : "");
 
-        for (uint32_t i = from_p; i < s_n; ++i) {
+        for (uint32_t i = from_p; i < end; ++i) {
             ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  free=%u  largest=%u  blocks=%u%s",
                      (unsigned)s_blob->pts[i].t_ms, (unsigned)s_blob->pts[i].free_bytes,
                      (unsigned)s_blob->pts[i].largest, (unsigned)s_blob->pts[i].blocks,
@@ -227,7 +266,8 @@ static void bb_spill(bool full) {
         // 26.9.19: start at `from_p` (only 1 on the first pass) so the step ACROSS two
         // spills is still counted - pts[from_p-1] was printed long ago but is still there.
         uint32_t cuts = 0, total = 0;
-        for (uint32_t i = (from_p ? from_p : 1u); i < s_n; ++i) {
+        const uint32_t cut_from = from_p ? from_p : 1u;
+        for (uint32_t i = cut_from; i < end; ++i) {
             const uint32_t prev_l = s_blob->pts[i - 1].largest;
             const uint32_t cur_l = s_blob->pts[i].largest;
             if (cur_l + 512u > prev_l) continue;
@@ -243,13 +283,13 @@ static void bb_spill(bool full) {
         }
         if (cuts == 0) {
             ESP_LOGI(TAG, "[DELAYED-BOOT] delta: none - largest held at %u through t=%u ms",
-                     (unsigned)s_blob->pts[s_n - 1].largest,
-                     (unsigned)s_blob->pts[s_n - 1].t_ms);
+                     (unsigned)s_blob->pts[end - 1].largest,
+                     (unsigned)s_blob->pts[end - 1].t_ms);
         } else {
             ESP_LOGW(TAG, "[DELAYED-BOOT] delta: %u cut(s) this window, largest %u -> %u, "
                           "total -%u B (accumulated -%u B)",
                      (unsigned)cuts, (unsigned)s_blob->pts[from_p ? from_p - 1 : 0].largest,
-                     (unsigned)s_blob->pts[s_n - 1].largest, (unsigned)total,
+                     (unsigned)s_blob->pts[end - 1].largest, (unsigned)total,
                      (unsigned)s_cut_total);
         }
         // 50 ms 采样也会漏掉瞬时峰值；`minimum_free_bytes` 是 heap 自己记的，漏不掉。
@@ -258,6 +298,14 @@ static void bb_spill(bool full) {
         ESP_LOGI(TAG, "[DELAYED-BOOT] floor: min_free=%u (heap's own low-water mark, "
                       "immune to a missed sample)",
                  (unsigned)s_min_free);
+        s_printed = end;
+        if (end < s_n) {
+            // 本块结束但还有剩：明说一句，否则读者会以为「t=本块末尾」就是全部。
+            // Say so when the chunk ends early, otherwise the last t= looks like the end.
+            ESP_LOGW(TAG, "[DELAYED-BOOT] chunk: %u point(s) still queued, next spill on the "
+                          "next poll (printing them all at once blocks the main loop)",
+                     (unsigned)(s_n - end));
+        }
     }
 
     // 26.9.16 R2：非堆事件。26.9.15 缺的就是这段——TF 卡的每次探测尝试都发生在
@@ -266,22 +314,34 @@ static void bb_spill(bool full) {
     // 26.9.18 再没有任何代码路径会去打印它们——S3 那一版等于白做。
     // 26.9.16 R2: non-heap events. 26.9.19 S5-b: now incremental - a reinsert at t=100 s
     // used to leave its three sd-stage notes with no reader at all.
-    if (have_notes || (s_note_drops > 0 && !s_announced)) {
-        ESP_LOGW(TAG, "[DELAYED-BOOT] events: +%u this window, %u/%u stored%s%u",
+    if (from_n < s_notes || (s_note_drops > 0 && !s_announced)) {
+        ESP_LOGW(TAG, "[DELAYED-BOOT] events: +%u this window, %u/%u stored%s%u%s%u",
                  (unsigned)(s_notes - from_n), (unsigned)s_notes,
                  (unsigned)PICO_BOOTBB_NOTES, s_note_drops ? ", dropped " : "",
-                 (unsigned)s_note_drops);
+                 (unsigned)s_note_drops, s_note_evicted ? ", evicted " : "",
+                 (unsigned)s_note_evicted);
         for (uint32_t i = from_n; i < s_notes; ++i) {
             const bb_note_t *n = &s_blob->notes[i];
-            // 26.9.18 S3：`sd-stage` 的 a 是「阶段号 | 0x80 表示成功」，b 是绝对
-            // 毫秒。用 0x%04x 印出来是给人添堵，所以单独一条格式。
-            // 26.9.18 S3: for sd-stage, `a` is "stage | 0x80 on success" and `b` is an
-            // absolute millisecond count; printing that as 0x%04x would be cruel.
+            // 26.9.20 S12/D5：`a` 的位域拆开——低 3 位阶段号、0x08 进入点、0x80 成功。
+            // 26.9.19 只有 stage 3 设了 0x80，于是 stage 1/2 永远印 `FAIL`，而两次挂载
+            // 全都成功了。这是同族错误的第三次：把「没有结果」当成「失败」。
+            // 26.9.20 S12/D5: `a` is now stage | 0x08 (entry) | 0x80 (success). In 26.9.19
+            // only stage 3 set 0x80, so stages 1 and 2 always printed FAIL while both mounts
+            // succeeded - the third time this family of bug appeared.
             if (n->code == PICO_BOOTBB_NOTE_SD_STAGE) {
-                ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s stage=%u%s  at=%u ms",
+                const unsigned st = (unsigned)(n->a & 0x07u);
+                const bool entry = (n->a & 0x08u) != 0;
+                const bool ok = (n->a & 0x80u) != 0;
+                ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s stage=%u  at=%u ms  (%s)",
+                         (unsigned)n->t_ms, note_name(n->code), st, (unsigned)n->b,
+                         entry ? "enter" : (ok ? "ok" : "FAIL"));
+                continue;
+            }
+            // 26.9.20 S9(b)：空间统计也是「有结果」的点，`a` 直接是 0/1，不需要掩码。
+            if (n->code == PICO_BOOTBB_NOTE_SD_SPACE) {
+                ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s %s  at=%u ms",
                          (unsigned)n->t_ms, note_name(n->code),
-                         (unsigned)(n->a & 0x7Fu), (n->a & 0x80u) ? " ok" : " FAIL",
-                         (unsigned)n->b);
+                         n->a ? "ok" : "FAIL", (unsigned)n->b);
                 continue;
             }
             ESP_LOGW(TAG,
@@ -289,25 +349,27 @@ static void bb_spill(bool full) {
                      (unsigned)n->t_ms, note_name(n->code), (unsigned)n->a,
                      (unsigned)n->b);
         }
+        s_notes_printed = s_notes;
     }
 
-    if (!s_announced && have_pts) {
+    if (!s_announced && s_printed > 0) {
         s_announced = true;
         ESP_LOGI(TAG, "===== end of buffered data - everything below is LIVE, not history =====");
     }
 
-    s_printed = s_n;
-    s_notes_printed = s_notes;
     s_hb_ms = (uint32_t)((esp_timer_get_time() - s_t0) / 1000);
 
     // 审计 26.9.19 点名要的那一行：缓冲用了多少、还剩多少、满了没有。
     // 26.9.18 的「140 s 后停采 104 秒」就是缺这一行才判不出来——「点满了」和
     // 「定时器停摆」在日志里长得一模一样。
-    // The line the 26.9.19 audit asked for by name. 26.9.18's "nothing after t=140 s"
-    // could not be explained precisely because "ring full" and "timer died" look alike.
-    ESP_LOGW(TAG, "[DELAYED-BOOT] spill: %u/%u points, notes %u/%u, sampled %u, last @%u ms%s",
-             (unsigned)s_n, (unsigned)PICO_BOOTBB_POINTS, (unsigned)s_notes,
-             (unsigned)PICO_BOOTBB_NOTES, (unsigned)s_samples,
+    // 26.9.20：多一个 `printed`——分块吐点后，「存了几个」与「吐了几个」不再相等，
+    // 只报 stored 会把「还有一批在路上」看成「已经吐完」。
+    // The line the 26.9.19 audit asked for by name, plus `printed` since 26.9.20: after
+    // chunking, stored != printed and reporting only stored hides the queued tail.
+    ESP_LOGW(TAG, "[DELAYED-BOOT] spill: %u/%u points stored, %u printed, notes %u/%u, "
+                  "sampled %u, last @%u ms%s",
+             (unsigned)s_n, (unsigned)PICO_BOOTBB_POINTS, (unsigned)s_printed,
+             (unsigned)s_notes, (unsigned)PICO_BOOTBB_NOTES, (unsigned)s_samples,
              s_n ? (unsigned)s_blob->pts[s_n - 1].t_ms : 0u,
              s_n >= PICO_BOOTBB_POINTS ? " FULL - later changes are LOST" : "");
 }

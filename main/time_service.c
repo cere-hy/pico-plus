@@ -175,6 +175,11 @@ static void boot_probe(int64_t monotonic_us) {
     // Backstop: if the 4 s attempt never went out, retry at 40 s; no-op once spilled.
     pico_bootbb_replay();
     pico_heap_dump("boot-post", "time_service:boot_probe");
+    // 26.9.20 S13：块表能说「8,192 B、后面紧跟 100 B」，说不出「谁的」。这里把任务栈
+    // 的真实块大小列出来反查——任务栈在堆里就是「栈 + 紧邻 TCB」，对上了就点名。
+    // 26.9.20 S13: the table says "8,192 B, a 100 B block behind it", never whose. This
+    // lists every task's real stack block so the pattern can be matched to a name.
+    pico_heap_attr("boot-post");
     // 26.9.14 D2：只有最大块掉到 BLE 闸门以下才逐块打印。健康时沉默，病了才开仓库——
     // 431 个块逐条打印在正常使用里毫无价值，但在「11 颗石子」那种现场是唯一能定责的东西。
     // D2: walk every block ONLY when the largest block is under the BLE gate. Silence when

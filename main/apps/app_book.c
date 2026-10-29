@@ -127,6 +127,7 @@
 #include "book_title.h"
 #include "book_ticket.h"
 #include "book_excerpt.h"
+#include "pico_heapdiag.h"
 #include "book_toc.h"
 #include "app_font_context.h"
 
@@ -5212,19 +5213,30 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
              (unsigned)(reclaimed / 1024),
              (unsigned)((psram_after - psram_before) / 1024));
+    // 26.9.20 S10：每开一次书 largest 永久少 1,024 B，位置已缩到「open start 与
+    // close before 之间那 1 ms」。五个路标按执行顺序摆开，相邻两行的 `delta=` 直接
+    // 点名——本版**只加打点、不动手**（审计 26.9.18 的「先归因后动刀」仍然适用）。
+    // 26.9.20 S10: opening a book permanently costs 1,024 B of largest, narrowed to the
+    // 1 ms between `open start` and `close before`. Five landmarks in execution order;
+    // neighbouring `delta=` values name the culprit. Instrumentation only, no fix yet.
+    pico_heap_mark("reserve1");
     if (!pending_reserve(path)) {
         copy_text(s_message, sizeof(s_message), "内存不足，无法保留待保存进度");
         return false;
     }
     save_progress();
+    pico_heap_mark("save");
     free_book();
+    pico_heap_mark("free");
     s_reader_fullscreen = s_requested_fullscreen;
     app_font_activate_reading();
+    pico_heap_mark("font");
     if (!pending_reserve(path)) {
         copy_text(s_message, sizeof(s_message), "内存不足，无法打开图书");
         app_font_activate_system();
         return false;
     }
+    pico_heap_mark("reserve2");
     esp_err_t err = book_open(path);
     // 书源打开后再把书内字体开关接上：EPUB 才有效，TXT 是空操作。
     // Wire the embedded-face switch only after the source is open: it only applies to EPUB,

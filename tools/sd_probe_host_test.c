@@ -17,7 +17,7 @@ static bool detect_failure;
 static int mount_calls, unmount_calls, test_fail_above_khz;
 static int task_creations;
 static esp_err_t test_mount_error = ESP_ERR_TIMEOUT;
-static int clock_history[64], delays;
+static int clock_history[64], delays, space_delays;
 static uint64_t test_total=1024*512,test_free=768*512;
 static esp_err_t test_info_error=ESP_OK;
 static unsigned space_calls, invalidations;
@@ -56,7 +56,17 @@ BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
     fn(arg);
     return pdPASS;
 }
-void vTaskDelay(int ticks) { assert(ticks == 250); ++delays; }
+// 250 tick 是降速重试的退避，计入 `delays`（原有断言全都靠它）。
+// 26.9.20 S9(b) 之后还有一次「让首屏先走」的等待：它不是重试，单独计数，
+// 否则每一处 `delays==N` 都会被它顶掉，测试变成「为了过而改数字」。
+// 250 ticks is the clock-retry backoff and feeds `delays`; the 26.9.20 S9(b) wait before
+// the FAT scan is not a retry and gets its own counter.
+void vTaskDelay(int ticks) {
+    if (ticks == 250) { ++delays; return; }
+    assert(ticks == SD_SPACE_DELAY_MS);
+    ++space_delays;
+}
+void vTaskPrioritySet(void* handle, int priority) { (void)handle; assert(priority == 1); }
 void vTaskDelete(void* handle) { (void)handle; }
 esp_err_t esp_vfs_fat_sdmmc_mount(const char* path, const sdmmc_host_t* host,
                                   const sdmmc_slot_config_t* slot,

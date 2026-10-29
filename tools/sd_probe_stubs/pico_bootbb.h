@@ -18,6 +18,8 @@ enum {
     PICO_BOOTBB_NOTE_SD_PROBE = 2,
     PICO_BOOTBB_NOTE_SD_DONE  = 3,
     PICO_BOOTBB_NOTE_SD_STAGE = 4,
+    // 26.9.20 S9(b)：挂载发布之后的空间统计。桩里同样要有，否则调用点无法编译。
+    PICO_BOOTBB_NOTE_SD_SPACE = 5,
 };
 
 static inline void pico_bootbb_note(uint8_t code, uint8_t a, uint16_t b) {

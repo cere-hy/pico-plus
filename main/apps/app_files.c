@@ -524,7 +524,15 @@ static void storage_amount(char *text,size_t size,uint64_t bytes) {
 }
 static void storage_usage(const read_pico_sd_info_t *info,char *total,size_t total_size,char *usage,size_t usage_size) {
     storage_amount(total,total_size,info->space_valid?info->filesystem_bytes:info->capacity_bytes);
-    if (!storage_space_valid(info)) { snprintf(usage,usage_size,"空间统计暂不可用，请重新进入此页"); return; }
+    // 26.9.20 S9(b)：挂载已发布、空间还在后台算，是**正常的两步发布中间态**，
+    // 不是故障。以前这里只有一句「暂不可用，请重新进入此页」——用户会以为卡坏了。
+    // 26.9.20 S9(b): "mounted, space still being counted" is the normal midpoint of the
+    // two-step publish, not a fault. The old wording told the user to re-enter the page.
+    if (!storage_space_valid(info)) {
+        if (info->mounted && info->space_error==ESP_ERR_NOT_FINISHED) snprintf(usage,usage_size,"正在统计空间…");
+        else snprintf(usage,usage_size,"空间统计暂不可用，请重新进入此页");
+        return;
+    }
     char used[24],available[24];
     storage_amount(used,sizeof(used),info->filesystem_bytes-info->free_bytes);
     storage_amount(available,sizeof(available),info->free_bytes);
@@ -713,6 +721,17 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
             ? rename_paint(ctx, false) : APP_REDRAW_NONE;
     }
     if (!s_scan_pending) {
+        // 26.9.20 S9(b)：空间由后台补算，界面只负责「到点看一眼、变了就重画」。
+        // 500 ms 一次，纯读缓存结构（不碰 FAT 表），所以不会把界面拖住。
+        // 26.9.20 S9(b): the space arrives from the background task; the UI only glances
+        // every 500 ms and repaints on change. It reads cached fields, never the FAT.
+        if (s_sd.mounted && !s_sd.space_valid && ctx->now_ms - s_space_poll_ms >= 500) {
+            s_space_poll_ms = ctx->now_ms;
+            read_pico_sd_info_t previous = s_sd;
+            (void)read_pico_sd_get_info(&s_sd);
+            if (previous.space_valid != s_sd.space_valid || previous.free_bytes != s_sd.free_bytes)
+                return APP_REDRAW_PAGE;
+        }
         if (s_folder<0 && s_sd.mounted && !(ctx->touch && ctx->touch->touched) && ctx->now_ms-s_space_poll_ms>=15000) {
             s_space_poll_ms=ctx->now_ms;
             read_pico_sd_info_t previous=s_sd;

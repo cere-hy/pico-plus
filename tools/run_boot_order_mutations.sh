@@ -19,11 +19,15 @@ BB_C=components/pico_heapdiag/pico_bootbb.c
 BB_H=components/pico_heapdiag/include/pico_bootbb.h
 SD_C=components/read_pico/read_pico_sd.c
 APP_BOOK=main/apps/app_book.c
+TIME_SERVICE=main/time_service.c
+SDKCONFIG=sdkconfig
 
 # 26.9.18 起 B6–B11 要动黑匣子与 SD 组件，备份面随之扩大。
 # 26.9.19 起 B13（S8）要动 app_book.c 的任务创建/删除，一并备份。
 # 26.9.18 widened the backup set for B6-B11; 26.9.19 adds app_book.c for B13 (S8).
-FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C" "$APP_BOOK")
+# 26.9.20 起 B19（S13）要动 time_service.c 与 sdkconfig，一并备份。
+# 26.9.20 widens the set for B19 (S13): time_service.c and sdkconfig.
+FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C" "$APP_BOOK" "$TIME_SERVICE" "$SDKCONFIG")
 
 BACKUPS=()
 for f in "${FILES[@]}"; do
@@ -194,7 +198,7 @@ fi
 
 # ---- M61：删掉 stage 2 打点（B9）---------------------------------------------
 mutate "M61" "$SD_C" \
-    '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 2, SD_STAGE_MS());' \
+    '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, SD_STAGE_ENTER(2), SD_STAGE_MS());' \
     '        /* MUTATION M61: stage 2 note deleted */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M61" "stage 2 gone: the 4 s can no longer be split by the blackbox" \
@@ -253,7 +257,7 @@ fi
 
 # ---- M66：spill 诊断行删掉（B12 / D3）---------------------------------------
 mutate "M66" "$BB_C" \
-    '"[DELAYED-BOOT] spill: %u/%u points, notes %u/%u, sampled %u, last @%u ms%s"' \
+    '"[DELAYED-BOOT] spill: %u/%u points stored, %u printed, notes %u/%u, "' \
     '"[DELAYED-BOOT] spill: done"' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M66" "the spill line loses its counters: 'full' and 'timer died' merge" \
@@ -280,8 +284,8 @@ fi
 
 # ---- M69：汇总块重新门控到第一次（B12 / D1）---------------------------------
 mutate "M69" "$BB_C" \
-    '    if (have_pts) {' \
-    '    if (have_pts && from_p == 0) { /* MUTATION M69 */' || true
+    '    if (from_p < s_n) {' \
+    '    if (from_p < s_n && from_p == 0) { /* MUTATION M69 */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M69" "summary block is back behind 'first spill only' - D1 verbatim" \
         tools/check_bootbb_ready.py
@@ -316,8 +320,107 @@ if [ "$FAILED" -eq 0 ]; then
         tools/check_bootbb_ready.py
 fi
 
+# ================== 26.9.20：容量、相对时间、两步发布、路标（B14–B19）==========
+# 这一组守的是「下一个读日志的人还看得懂」：512 点的环、相对时间戳、进入/成功分开、
+# 挂载先发布后算、开书五个路标、8 KB 块点名。六项里没有一项会让功能坏掉，
+# 全部只会让证据再一次变成谜语。
+# This group keeps the next reader from being lied to. None of the six breaks a feature;
+# each one turns the evidence back into a riddle.
+
+# ---- M73：环退回 128 点（B14）------------------------------------------------
+mutate "M73" "$BB_H" \
+    '#define PICO_BOOTBB_POINTS 512' \
+    '#define PICO_BOOTBB_POINTS 128 /* MUTATION M73 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M73" "ring back to 128 points: everything after t=172 s is lost again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M74：关键事件不再优先（B14）--------------------------------------------
+mutate "M74" "$BB_C" \
+    '    return code == PICO_BOOTBB_NOTE_SD_STAGE || code == PICO_BOOTBB_NOTE_SD_SPACE;' \
+    '    return false; /* MUTATION M74 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M74" "sd-stage can be dropped again once the ring fills" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M75：at= 退回绝对毫秒（B15 / D4）---------------------------------------
+mutate "M75" "$SD_C" \
+    '    const int64_t dt = esp_timer_get_time() - s_probe_t0;' \
+    '    const int64_t dt = esp_timer_get_time(); /* MUTATION M75 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M75" "absolute milliseconds again: at= wraps into 11,557 at 142.6 s" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M76：stage 2 丢掉进入位（B16 / D5）-------------------------------------
+mutate "M76" "$SD_C" \
+    '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, SD_STAGE_ENTER(2), SD_STAGE_MS());' \
+    '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 2u, SD_STAGE_MS()); /* MUTATION M76 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M76" "stage 2 back to 'no result bits': it prints FAIL forever again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M77：打印端不再认进入位（B16 第二条）-----------------------------------
+mutate "M77" "$BB_C" \
+    '                const bool entry = (n->a & 0x08u) != 0;' \
+    '                const bool entry = false; /* MUTATION M77 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M77" "the printer ignores the entry bit: 'no result' reads as FAIL again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M78：先算空间再发布（B17 / S9b）---------------------------------------
+mutate "M78" "$SD_C" \
+    '        publish_info(&info);
+        probe_fill_space_deferred(owner, &info);' \
+    '        probe_fill_space_deferred(owner, &info); /* MUTATION M78 */
+        publish_info(&info);' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M78" "the 3.5 s FAT scan is back in front of the mount answer" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M79：refresh_space 守卫拆掉（B17）-------------------------------------
+mutate "M79" "$SD_C" \
+    '    if (info.space_error == ESP_ERR_NOT_FINISHED) return ESP_ERR_NOT_FINISHED;' \
+    '    /* MUTATION M79: the pending guard is gone */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M79" "the UI task may rescan a pending mount: the 3.5 s moves into the UI" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M80：删掉一个开书路标（B18 / S10）-------------------------------------
+mutate "M80" "$APP_BOOK" \
+    '    pico_heap_mark("font");' \
+    '    /* MUTATION M80: the font landmark is gone */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M80" "one landmark deleted: the -1,024 B falls between two candidates again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M81：不再点名 8 KB 块（B19 / S13）-------------------------------------
+mutate "M81" "$TIME_SERVICE" \
+    '    pico_heap_attr("boot-post");' \
+    '    /* MUTATION M81: the attribution is gone */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M81" "no task-stack attribution: the 8,192 B merge killer stays anonymous" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M82：关掉任务枚举（B19）-----------------------------------------------
+mutate "M82" "$SDKCONFIG" \
+    'CONFIG_FREERTOS_USE_TRACE_FACILITY=y' \
+    '# CONFIG_FREERTOS_USE_TRACE_FACILITY is not set /* MUTATION M82 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M82" "trace facility off: uxTaskGetSystemState cannot name anything" \
+        tools/check_bootbb_ready.py
+fi
+
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 21 --"
+echo "-- caught: $CAUGHT / 31 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1

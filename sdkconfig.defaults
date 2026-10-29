@@ -175,3 +175,15 @@ CONFIG_APP_REPRODUCIBLE_BUILD=y
 # a permanent 100-byte block sits behind it. Moving the stack to PSRAM removes that hole
 # from pool A by construction. Roll back to shrink-to-3,584 on any cache-off-window crash.
 CONFIG_BOOK_PREP_STACK_PSRAM=y
+
+# ── 任务栈反查（26.9.20 S13）────────────────────────────────────────────────
+# boot-post 块表里那个 8,192 B 的已分配块后面紧跟 100 B 块，把 21,564 B 的空闲块切成
+# 两半——只要它在，largest 就永远上不了 20,480，面板也就永远转不了绿。块表能说「多大、
+# 挨着谁」，说不出「谁的」。打开 FreeRTOS 的任务枚举（只读、不改调度），用
+# heap_caps_get_allocated_size(pxStackBase) 反查每个任务栈的真实块大小即可点名。
+# 代价：每个任务多几个字节的记录开销，`uxTaskGetSystemState` 约 1 KB 代码。
+# The 8,192 B allocated block in the boot-post table has a 100 B block right behind it and
+# splits the 21,564 B free block in two; while it exists largest can never reach 20,480.
+# The table cannot name the owner, but the task list can: a stack is "stack + adjacent TCB",
+# and heap_caps_get_allocated_size(pxStackBase) gives its real block size. Read-only.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
