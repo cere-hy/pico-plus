@@ -7,6 +7,7 @@ typedef int esp_err_t;
 #define ESP_OK 0
 #define ESP_ERR_NOT_FINISHED 1
 #define ESP_ERR_INVALID_STATE 2
+#define ESP_ERR_NOT_FOUND 0x105   // 26.9.16 R3：无卡时 read_pico_sd_get_info 的错误码
 const char* esp_err_to_name(int err);
 typedef void* cst836u_handle_t;
 typedef void* sc7a20h_handle_t;
@@ -68,7 +69,8 @@ int ttf_font_open(const char*);
 int ttf_font_open_builtin(void);
 typedef struct { bool present, mounted; } read_pico_sd_info_t;
 int read_pico_sd_get_info(read_pico_sd_info_t*);
-void read_pico_sd_start_probe(void);
+int read_pico_sd_start_probe(void);
+int read_pico_sd_remount(void);   // 26.9.16 R3：挂载失败后的自愈重挂
 
 // 旋转尺寸带头定义：宿主测试默认竖屏 684x1216，各测试无需再自带替身。
 // Define the rotation sizes here: host tests default to portrait 684x1216, so

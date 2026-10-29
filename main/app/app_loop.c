@@ -575,6 +575,14 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // ---- R3-b：兜底探测（去掉 info.present 这个致命条件）--------------------
     // `ESP_ERR_INVALID_STATE` 本身就是「还没探测过」的信号，不需要再问 `info.present`。
     //
+    // 但**必须**问 `!*mounted`：这条分支的语义是「从没挂上过、而系统说还没探测过，
+    // 那就探一次」。已经挂上过再收到 INVALID_STATE，交给下面的 lost 判定——
+    // 否则拔卡时会被这条兜底拦下来，`on_media_lost` 一次都不触发（宿主测试当场抓到）。
+    // There is one more condition, and it is `!*mounted`, not `info.present`: this branch
+    // means "never mounted, and the stack says it has never probed - so probe once". Once
+    // mounted, an INVALID_STATE belongs to the lost check below; letting the fallback catch
+    // it would swallow every card removal (the host suite caught exactly that).
+    //
     // 原条件在 `s_ioe == NULL` 时会**同时**不成立：`read_pico_sd_detect()` 返回
     // `ESP_ERR_INVALID_STATE` 且不动 `*present`，于是 `cached_info.present` 停在 false，
     // `get_info()` 把同一个错误原样返回，而这里的 `&& info.present` 把它挡死——
@@ -588,7 +596,7 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // the same error back, and the `&& info.present` guard blocks the probe forever - with
     // zero log lines. Re-seating the card recovers it because `observe_media_locked()`'s
     // `inserted` branch resets probe_state from 2 to 0.
-    if (err == ESP_ERR_INVALID_STATE && !*invalidated) {
+    if (err == ESP_ERR_INVALID_STATE && !*mounted && !*invalidated) {
         esp_err_t perr = read_pico_sd_start_probe();
         if (perr != ESP_ERR_NOT_FINISHED) {
             ESP_LOGW(TAG, "sd: probe start -> %s (present=%d)", esp_err_to_name(perr),
@@ -614,7 +622,11 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // "Card present, mount failed" is the second shape: when IOE/I2C comes up late the
     // first probe is bound to fail, probe_state lands on 2, and nobody ever retries until
     // the user re-seats the card.
-    if (!ready && !*invalidated && info.present && err != ESP_ERR_NOT_FOUND &&
+    // `!lost` 是必须的：刚丢卡（*mounted 由真变假）时应当走下面的 on_media_lost，
+    // 而不是在这里提前 return 把它跳过去。
+    // `!lost` is required: a card that just went away must reach on_media_lost below,
+    // not be short-circuited by a silent retry.
+    if (!ready && !lost && !*invalidated && info.present && err != ESP_ERR_NOT_FOUND &&
         s_retries < SD_PROBE_RETRY_MAX) {
         const int64_t now = esp_timer_get_time();
         if (now >= s_next_retry_us) {
