@@ -32,6 +32,11 @@ trap 'cp "$BACKUP" "$TARGET"; cp "$HEADER_BACKUP" "$HEADER_TARGET"; cp "$LOOP_BA
 FAILED=0
 
 build_run() {
+    # 26.9.15：`build/` 被 idf.py 清过之后这里不存在，`cc -o` 会失败而 `2>/dev/null` 把
+    # 原因吞掉，基线表现为「未变异也红」——查了半天才知道是目录没建。自己建。
+    # 26.9.15: after an `idf.py` clean, `build/` may not exist; `cc -o` then fails and
+    # `2>/dev/null` swallows why, so the baseline reads RED on unmutated code. Create it.
+    mkdir -p build/book-tests
     cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined \
        -Itools/ui_dualgesture_stubs -Imain/ui \
        -o build/book-tests/ui_dualgesture_mut \
