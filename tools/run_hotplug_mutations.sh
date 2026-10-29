@@ -109,11 +109,12 @@ if ! python3 tools/check_hotplug.py >/dev/null 2>&1; then
 fi
 
 # ---- M52：拔卡不再卸载（26.9.16 原样）---------------------------------------
+# 26.9.18 N2 在 remount 与 if 之间插了一行 `s_release_known = true;`，锚点跟着走。
 mutate "M52" "$APP_LOOP" \
     '    s_last_release = read_pico_sd_remount();
-    if (s_last_release != ESP_OK && s_last_release != ESP_ERR_NOT_FOUND) {' \
+    s_release_known = true;' \
     '    if (0) s_last_release = read_pico_sd_remount(); /* MUTATION M52: never unmounts */
-    if (s_last_release != ESP_OK && s_last_release != ESP_ERR_NOT_FOUND) {' || true
+    s_release_known = true;' || true
 if [ "$FAILED" -eq 0 ]; then
     run_gate "M52" "removal no longer unmounts: the FAT volume keeps spinning on a card that left"
 fi
