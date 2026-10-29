@@ -4252,7 +4252,8 @@ static bool kick_prep(void) {
        //   ② flash 操作在关中断 + 另一核被 stall 的窗口里进行，窗口内不会发生任务切换，
        //      PSRAM 栈任务只能在 cache 恢复之后才被恢复运行。
        // 仍然保留开关而不是删掉：真机判据只有一行——
-       // `book: open start ... largest=` ≥ 20,480 即成立（见 26.9.13 报告 §2.6）。
+       // `book: open start ... largest=` 应从 13,312 回到 19,456 左右（见 26.9.13 报告 §2.6、
+       // 26.9.18 真机账本）。19,456 仍低于 BLE 闸门 20,480，闸门放行不归本开关管。
        // 26.9.13 P0-a (experiment, default off): the stack lives in PSRAM.
        // Why this may overrule the hot/cold discipline at app_book.c:4707 ("a task stack is
        // per-frame hot, never move it to PSRAM"), which stays where it is: prep is NOT a
@@ -4271,7 +4272,9 @@ static bool kick_prep(void) {
        // and the other core stalled, so no task switch can happen inside the window and a
        // PSRAM-stack task only resumes after the cache is back.
        // It stays a switch rather than a new default because it is an inference, not a heap
-       // dump. The hardware verdict is one line: `book: open start ... largest=` >= 20,480.
+       // dump. The hardware verdict is one line: `book: open start ... largest=` should come
+       // back from 13,312 to about 19,456 (the 6,144 this stack used to eat). 19,456 still
+       // sits below the BLE gate of 20,480 - opening that gate is a later job, not this one.
        xTaskCreatePinnedToCoreWithCaps(prep_task,"book_prep",BOOK_PREP_STACK_SZ,NULL,3,&s_prep_task,1,
                                        MALLOC_CAP_SPIRAM)!=pdPASS)s_prep_task=NULL;
 #else
