@@ -1,6 +1,6 @@
 # ReadPico 修改版固件 · 更新日志
 
-**当前版本：pico26.9.16（固件版本号 `0.3.7-pico26.9.16`，配套 APK `v1.6.2 / code 14`）**
+**当前版本：pico26.9.17（固件版本号 `0.3.7-pico26.9.17`，配套 APK `v1.6.2 / code 14`）**
 
 > 关于"双版本"：**`0.3.3-pico26.6.5` 是固件内部版本串**（设备里显示、TF 卡升级判重用
 > 的就是这个串）；本包为详解页字形与装行修复轮的终版，待最后一轮复测全绿后 M2 结案。
@@ -12,7 +12,7 @@
 
 | 文件 | SHA-256 | 说明 |
 |---|---|---|
-| `Read_Pico.bin`（4,110,816 B） | `de857d24…` | 主固件，烧到 `0x10000` |
+| `Read_Pico.bin`（4,111,264 B） | `411669a3…` | 主固件，烧到 `0x10000` |
 | `bootloader.bin`（21,184 B） | `21db5ba3…`（可复现构建后重编，去掉了编译时刻） | 烧到 `0x0` |
 | `partition-table.bin` | `9d5d890b…` | 烧到 `0x8000`（与 gen20/21 起逐字节一致） |
 | `ota_data_initial.bin` | `7d2c7ac4…` | 烧到 `0xb10000`（与 gen20/21 起逐字节一致） |
@@ -22,6 +22,34 @@
   **不要写成上游的 `0xD10000`**。
 - **首次刷机必须连电脑**（网页一键刷机 或 命令行线刷）；刷过一次后可用 TF 卡升级。
 - **固件与 APK 必须同时更新**：旧 APK 在多台设备并存时可能连到非目标设备。
+- **固件 pico26.9.17（热插拔修复：拔卡真卸载 + 拆自锁门 + 拒假成功；只换固件，APK v1.6.2 不变）**：
+  **这一版只干一件事——把"拔了再插回来"这条路打通。**
+  26.9.16 让冷启动的卡回来了，但"开机有卡 → 拔 → 插回"永远认不出，必须重启。真机日志
+  `gen26.9.16.txt` 把病灶钉死在两处，且两处互为表里。
+  **第一处：拔卡没有卸载。** `esp_vfs_fat_sdcard_unmount()` 只在 `close_card()` 里被调，
+  而 `close_card()` 只被 `remount()` / `sync()` 调；主循环的 lost 分支两个都不调。于是 FAT 卷、
+  pdrv、VFS 挂载点、SDMMC host 全部原样保留：`dict: opendir /sdcard/dict errno=5 (EIO)`
+  （26.9.15 同位置是 `errno=2 (ENOENT)`——2 变 5 本身就是"目录还在、底层读不动"），
+  外加拔卡后 **83 条** `sdmmc_read_blocks failed (0x107)` 砸在 sector 16386，卷一直在空转。
+  **第二处：插回被自己的门锁住。** 26.9.16 为挡"拔卡瞬间被兜底拦下"加的 `!*invalidated`
+  成了闭环：`*invalidated` 只有 `ready` 能清，`ready` 要 `mounted`，`mounted` 要探测，
+  探测要 `!*invalidated`。日志签名是两个零——`sd: probe start` 0 条、`sd: remount` 0 条，
+  而 `present=1` 早在 64.81 s 那一拍就被正确捕获了。
+  本版三刀：
+  ① **T1 拔卡即卸载**：lost 分支在 `on_media_lost()` 关完句柄之后调 `read_pico_sd_remount()`。
+  卡不在槽里时它只做三件不碰卡的事（unmount + host deinit + free、清 `media_invalidated`、
+  `probe_state` 归位），随后的探测看见 `!present` 直接落 `NOT_FOUND`，**不建任务**。
+  卸载失败保留 `*invalidated`，走 1 s 退避 ×3 的补卸载闩锁，绝不放假消息。
+  ② **T2 拆门**：兜底探测条件改回 `ESP_ERR_INVALID_STATE && !*mounted`。判据本来就够严——
+  拔卡返回 `NOT_FOUND`、I²C 抖动返回 detect 错误码、已挂载返回 `ESP_OK`、探测中返回
+  `NOT_FINISHED`，**只有"卡在位且从未探测过"会返回 `INVALID_STATE`**。
+  ③ **T3 拒假成功**：`mount_card()` 的 `if (card != NULL) return ESP_OK;` 改成报错返回。
+  那行会让"忘了卸载"伪装成挂载成功——UI 宣布有卡、每次读都是 0x107，比不认卡更难查。
+  另：状态行扩成五元组加 `release=`（卸载结果），宿主 stub 对齐真实分支顺序
+  （`!present` → `NOT_FOUND`），并把那条写着 `!probes` 的"缺陷当规格"的断言改掉。
+  新增结构牙 `tools/check_hotplug.py`（K1 卸载调用 / K2 探测条件不得含 invalidated /
+  K3 拒假成功 / K4 五元组 / K5 先关句柄再卸载）+ `tools/run_hotplug_mutations.sh`
+  （M52–M57，**6/6 caught**）。体积 **+448 B**。
 - **固件 pico26.9.16（止血版：关掉开机黑匣子 + 把它的调用挪到 PHY 交还之后 + SD 兜底探测与状态日志；只换固件，APK v1.6.2 不变）**：
   **这一版只干一件事——把 TF 卡救回来。**
   26.9.15 把 `pico_bootbb_start()` 放在 `app_main` 的第一条语句（早于

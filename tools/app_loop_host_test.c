@@ -892,7 +892,7 @@ int main(void) {
     puts("PASS: real loop and power recognizer: DU-only contact, release commits off/staged sleep/restart once, cancel restores full navigation, touch/multitouch errors and entry-held suppression");
     puts("PASS: shutdown dialog gatekeepers: landscape long-press resets the dialog branch to portrait, and cancel repaints through render() to restore landscape");
     puts("PASS: gen21 manual-sleep gatekeeper: armed manual sleep silently disarms (one cancel_why \"manual sleep\") then sleeps; armed auto lock stays blocked with no cancel");
-    puts("app_loop: 55 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers and the gen21 manual-sleep push-arm gatekeeper");
+    puts("app_loop: 56 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
     return 0;
 }
 

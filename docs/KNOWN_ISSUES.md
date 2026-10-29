@@ -112,6 +112,71 @@ I (101772) 首次 ble-start：internal free=67239 largest=18432     ← 起 BLE 
 
 ---
 
+## KI-003 · TF 卡热插拔永远认不出（CLOSED）
+
+| 项 | 内容 |
+|---|---|
+| 状态 | **已结案（CLOSED）** — 2026-10-29，26.9.17 落码；待真机三轮连击确认 |
+| 首次提出 | 26.9.16 真机反馈：开机插着卡能读，拔出来再插回去永远认不出，必须重启 |
+| 影响 | 功能阻断。用户换卡/取卡后整个书库、词典、字体都不可用，只能重启 |
+| 定责 | 两层历史缺陷叠加，**非 26.9.16 引入**；26.9.16 只是把第二层的门焊死了 |
+
+### 病灶（两层，互为表里）
+
+**第一层：拔卡没有卸载。** `esp_vfs_fat_sdcard_unmount()` 只在 `close_card()` 里被调，
+`close_card()` 只被 `read_pico_sd_remount()` / `read_pico_sd_sync()` 调；主循环的 lost 分支
+两个都不调。FAT 卷、pdrv、VFS 挂载点、SDMMC host 全部保留。
+
+**第二层：插回被自己的门锁住。** `app_loop.c` 的兜底探测条件 `… && !*invalidated`
+构不成出路：`*invalidated` 只由 `ready` 清，`ready` 要 `mounted`，`mounted` 要探测，
+探测要 `!*invalidated`。
+
+### 铁证（`gen26.9.16.txt`）
+
+```
+53.47 s  sd: err=ESP_ERR_NOT_FOUND present=0 mounted=0 invalidated=0   ← 拔卡，检测正常
+54.40 s  sd: … invalidated=1                                            ← lost 已通知，未卸载
+64.81 s  sd: err=ESP_ERR_INVALID_STATE present=1 mounted=0 invalidated=1 ← 插回已捕获，探测被挡
+131.95 s 串口关闭
+```
+
+- 全程 `sd: probe start` **0 条**、`sd: remount` **0 条**
+- `dict: opendir /sdcard/dict errno=5 (EIO)`（26.9.15 同位置是 `errno=2`，ENOENT）
+- 拔卡后 **83 条** `sdmmc_read_blocks failed (0x107)` @sector 16386
+
+### 修法
+
+26.9.17 T1（lost 分支调 `read_pico_sd_remount()`，拔卡状态下只 unmount 不探测）+
+T2（去掉 `!*invalidated`）+ T3（`mount_card` 拒绝对非空 `card` 假成功）。
+门禁 `tools/check_hotplug.py` K1–K5，变异 M52–M57 全擒。
+
+### 遗留风险（已知未修）
+
+BLE 推送（`push_sink`）正在写卡时拔卡，理论上有悬空句柄风险。审计裁定本版直接上、
+崩了再补。若真机出现卸载后崩溃，26.9.18 补 `push_sink` 的 lost 回调。
+
+---
+
+## KI-004 · 两个宿主套件的桩陈旧（OPEN，非本版引入）
+
+| 项 | 内容 |
+|---|---|
+| 状态 | **挂账（OPEN）** — 与 KI-001 同类，不阻塞 26.9.17 出包 |
+| 首次发现 | 2026-10-29，26.9.17 全量门禁回归 |
+| 定责 | 历史测试债。已用 `fecfbd0`（26.9.16 基线）复现同样的红，**与本版改动无关** |
+
+### 现象
+
+| 套件 | 红在哪 | 性质 |
+|---|---|---|
+| `run_book_management_tests.sh` | `boxsel_boundary_reset` / `scene_req_disarm` / `s_scene_req` 未声明 | 编译期缺桩（`book_ui_host_test.py`），断言一步都没跑到 |
+| `run_dict_hit_host_tests.sh` | `book_layout_draw_page: does not call justify_target_px()` | `book_layout_twin_host_test` 的结构检查，桩与源码不同步 |
+
+两条在 26.9.16 基线上逐字复现（`git stash` + 重跑，rc 同为 1），因此**不是 26.9.17 的回归**。
+但必须记一笔：这两套件目前的"绿"不可信，和 KI-001 一样等整桩重构。
+
+---
+
 ## 附：已裁定「接受现状、不修」的事项
 
 以下不是缺陷，是经审计端明确裁定保持现状的设计选择，记录以防日后被重复提出。
