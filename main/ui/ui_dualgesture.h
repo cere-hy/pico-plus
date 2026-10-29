@@ -398,23 +398,37 @@ typedef struct {
     /// sick frame's coordinates come back valid the same hold is re-recognized and fires a
     /// second RETRACT, exactly the "one hold re-read after every refresh" the comment warns of.
     bool need_lift;
-    /// **26.9.12 · 本次调用方是否允许「抑制单指」**。默认 true（硬语义 2 的原意：双指
-    /// 判定后，剩下一指不得被解释成点击/翻页）。框选态把它置 false：那里两次精确点按
-    /// 是唯一输入，"抑制把单指饿死"的代价远大于"双指瞬间误选一个字"——因为双指一旦
-    /// 成立就会立刻退出框选，误选可再点一次纠正，而饿死要等 30 s 超时才恢复。
-    /// 置 false 时双指**照常**判定方向/字号/落定撤销，只是不再驱动 ui_dual_engaged()；
-    /// `suppress` 本身照常置位，重入仍由 `need_lift` 挡住。
-    /// **26.9.12 - whether the caller allows the single-finger swallow for this session**.
-    /// True by default (hard rule 2: once two fingers are judged, the leftover finger must
-    /// not read as a tap or a page turn). The box-selection mode sets it false: there two
-    /// precise taps are the only input, so starving the single finger costs far more than
-    /// the occasional stray glyph picked up while two fingers land - a landed pair exits the
+    /// **26.9.12/26.9.13 · 本次会话是否「单指优先」**。默认 false（硬语义 2 的原意：双指
+    /// 判定后，剩下一指不得被解释成点击/翻页）。框选态置 true：那里两次精确点按是唯一
+    /// 输入，"抑制把单指饿死"的代价远大于"双指瞬间误选一个字"——双指一旦成立就立刻退出
+    /// 框选，误选可再点一次纠正，而饿死要等 30 s 超时才恢复。
+    /// 置 true 时：双指**照常**判定方向/字号/落定撤销，但 `ui_dual_engaged()` **恒为 false**，
+    /// 主循环因此整个双指态都不再挡住单指通道。`suppress` 本身照常置位，重入仍由
+    /// `need_lift` 挡住——三件事各有各的字段，不许再合并。
+    /// **26.9.13 极性翻转的来由**：这个字段 26.9.12 叫 `allow_suppress`（true = 允许抑制），
+    /// 而 `ui_dual_engaged()` 写成 `if (state != IDLE) return true;`，把合取短路掉了——
+    /// 置 false 根本不起作用。审计裁定把它升成策略位时改成正极性：**一个叫 "priority"
+    /// 的布尔值，取反才是语义，读代码的人迟早会漏掉那个 `!`**。同一位同时约束
+    /// 「不饿死单指」（本文件）与「count>1 不取消 TAP」（ui_gesture.c），一个意图一个名字。
+    /// **26.9.12/26.9.13 - whether this session gives the single finger priority**. False by
+    /// default (hard rule 2: once two fingers are judged, the leftover finger must not read
+    /// as a tap or a page turn). The box-selection mode sets it true: two precise taps are
+    /// the only input there, so starving the single finger costs far more than the
+    /// occasional stray glyph picked up while two fingers land - a landed pair exits the
     /// mode at once, so a wrong pick is one tap away from fixed, whereas starvation waits
-    /// out the 30 s timeout. With false the dual layer still judges orientation, font steps
-    /// and the landing retract; it just stops driving ui_dual_engaged(). `suppress` is still
-    /// set as usual - re-entry stays blocked by `need_lift`.
-    /// The main loop re-applies it before every feed; see app_loop.c.
-    bool allow_suppress;
+    /// out the 30 s timeout. With true the dual layer still judges orientation, font steps
+    /// and the landing retract, but `ui_dual_engaged()` is **always false**, so the loop
+    /// stops blocking the single path for the whole dual session. `suppress` is still set
+    /// as usual and re-entry stays blocked by `need_lift` - three facts, three fields,
+    /// never merged again.
+    /// **26.9.13, why the polarity flipped**: in 26.9.12 this field was `allow_suppress`
+    /// (true = may swallow) and `ui_dual_engaged()` short-circuited the conjunction with
+    /// `if (state != IDLE) return true;`, so setting it false did nothing at all. Raised to
+    /// a policy bit by adjudication, it now reads positively: **a boolean named "priority"
+    /// whose meaning is the negation is a trap someone will eventually miss**. The same bit
+    /// constrains "do not starve the single finger" (here) and "count>1 must not cancel a
+    /// TAP" (ui_gesture.c) - one intent, one name.
+    bool single_finger_priority;
 } ui_dual_t;
 
 /// 清除状态；进出页面时调用。/ Clear state when entering or leaving a page.

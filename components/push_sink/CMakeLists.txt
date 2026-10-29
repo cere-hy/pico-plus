@@ -11,5 +11,5 @@ idf_component_register(
         "src/ai_segasm.c"
         "src/push_tts.c"
     INCLUDE_DIRS "include"
-    REQUIRES bt nvs_flash esp_timer esp_hw_support read_pico_pmu
+    REQUIRES bt nvs_flash esp_timer esp_hw_support read_pico_pmu pico_heapdiag
 )

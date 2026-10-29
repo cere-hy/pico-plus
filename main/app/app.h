@@ -77,6 +77,20 @@ typedef struct {
     /// 本轮已经被别的分支处理掉了，页内的跟随逻辑要跳过这一轮。
     /// / Another branch already handled this tick; skip in-page tracking.
     bool consumed;
+    /// **26.9.13 · 单指优先策略位**（由主循环每拍从 `app_desc_t::single_finger_priority`
+    /// 下发，两个输入层都只读这一份）。为真时同时约束两件事：
+    ///   ① `ui_dual_engaged()` 恒假——双指态不得再饿死单指通道；
+    ///   ② `ui_gesture_feed()` 遇 `count > 1` **不再**取消进行中的序列（TAP 照常成立）。
+    /// 一个意图（"这一页靠精确点按吃饭"）一个位；26.9.12 只接了①的一半，②仍是历史
+    /// 行为，于是两次点按照样会被一帧幻点吃掉。
+    /// **26.9.13 - single-finger priority**, applied every tick by the loop from
+    /// `app_desc_t::single_finger_priority`; both input layers read this one copy. True
+    /// constrains two things at once: (1) `ui_dual_engaged()` is always false, so a dual
+    /// session cannot starve the single path; (2) `ui_gesture_feed()` stops cancelling an
+    /// in-flight sequence on `count > 1`, so the TAP still lands. One intent ("this page
+    /// lives on precise taps"), one bit - 26.9.12 wired only half of (1) and left (2) at
+    /// its historical behaviour, so two taps were still eaten by a single phantom frame.
+    bool single_finger_priority;
     /// 页面识别到输入时置位，主循环消费后清除，避免晃动翻页被当成空闲。
     /// Set for recognized input; the loop consumes and clears it so shake turns reset idle time.
     bool user_activity;
@@ -146,17 +160,17 @@ struct app_desc_s {
     /// Shaped like on_gesture yet independent: the dual layer owns count==2 only
     /// and never touches the single-finger path.
     app_redraw_t (*on_dual_gesture)(app_ctx_t* ctx, const ui_dual_event_t* event);
-    /// M5-A：可选。本页此刻是否允许双指层「抑制单指」（不返 false 时默认允许）。
-    /// 抑制是硬语义 2 的本意——双指判定后，剩下一指不得被解释成点击；但框选态要求两次
-    /// 精确点按，抑制一旦拖长就是「点了没反应」，所以那里返回 false：双指照常判定、
-    /// 照常撤销，只是不再饿死单指通道（26.9.12 真机缺陷 P1-1）。
-    /// M5-A: optional. Whether this page lets the dual layer swallow the single finger
-    /// (allowed unless this returns false). The swallow is hard rule 2's intent - after a
-    /// dual verdict the leftover finger must not read as a tap - but the box-selection mode
-    /// lives on two precise taps, where a dragged-out swallow is "the tap does nothing", so
-    /// it returns false there: the dual layer still judges and still retracts, it just stops
-    /// starving the single path (26.9.12 hardware defect P1-1).
-    bool (*dual_allow_suppress)(app_ctx_t* ctx);
+    /// M5-A / 26.9.13：可选。本页此刻是否要求**单指优先**（框选态返回 true）。
+    /// 一个位统一约束「双指不饿死单指」与「多点不取消 TAP」两件事——它们本是同一个
+    /// 意图。策略只在主循环里下发一次（写进 `app_ctx_t::single_finger_priority`），
+    /// 双指层与单指识别器都读那一份，谁都不许再自己判一遍。
+    /// M5-A / 26.9.13: optional. Whether this page wants **single-finger priority** right
+    /// now (the box-selection mode says true). One bit governs both "the dual layer must
+    /// not starve the single finger" and "multitouch must not cancel a TAP" - they were
+    /// always one intent. The loop applies it once per tick into
+    /// `app_ctx_t::single_finger_priority`; both layers read that copy and neither is
+    /// allowed to judge it again.
+    bool (*single_finger_priority)(app_ctx_t* ctx);
     app_redraw_t (*on_touch)(app_ctx_t* ctx, const cst836u_touch_t* touch);
     /// 默认只收 UI_KEY_1；owns_keys 页面在菜单外接收三键。
     /// / Only KEY1 normally; owns_keys pages receive all three keys outside the menu.

@@ -41,6 +41,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
+#include "pico_heapdiag.h"
 
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
@@ -756,6 +757,17 @@ static void adv_start(void) {
         return;
     }
     ESP_LOGI(TAG, "advertising as %s (svc in scan rsp)", s_adv_name);
+    // 26.9.13 P0-d：广播起来这一刻的堆快照。26.9.12 现场最刺眼的一条就是「面板判红
+    // 14.0 K，`advertising as` 却照打」——两行之间没有任何堆数字，读完只能猜闸门
+    // 是「判过了」还是「没参与」。这一份让两者可分辨：largest ≥ 闸门 = 真判过；
+    // largest < 闸门 = 走的不是闸门（见 push-bypass 站点）。
+    // 26.9.13 P0-d: heap at the moment advertising comes up. The most jarring pair in
+    // the 26.9.12 field log was the panel reading red at 14.0 K while `advertising as`
+    // printed anyway, with no heap figures between them - leaving "the gate passed" and
+    // "the gate never took part" indistinguishable. This dump separates them: largest at
+    // or above the gate means it really judged; below it means some other path armed
+    // (see the push-bypass site).
+    pico_heap_dump("push-adv", "push_sink:adv_start");
     if (s_sess.state == PUSH_STATE_ARMED) {
         exec_actions(push_session_event(&s_sess, PUSH_EVT_ADV_UP, NULL));
     }
@@ -1841,10 +1853,34 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
         // yet and every notify would be dropped (see ai_on_subscribed). They are
         // delivered in the SUBSCRIBE event instead.
         unlock();
+        // 26.9.13 P0-d：连接建立后的堆快照。放在 unlock 之后：上面那段持着 s_lock，
+        // printf 几十行不该占着这把锁。真机上「连上就断」若源于进连接时的分配失败，
+        // 这一份是唯一能对上号的定格（NimBLE 自己的 alloc 失败不打堆数字）。
+        // 26.9.13 P0-d: heap at connection establishment, after unlock - the section
+        // above holds s_lock and dozens of printf lines have no business holding it.
+        // If "connects then drops" is an allocation failure at connect time, this is
+        // the only freeze-frame that lines up (NimBLE's own alloc failure prints no
+        // heap figures).
+        pico_heap_dump("push-connect", "push_sink:connect");
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnected: %d", event->disconnect.reason);
+        // 26.9.13 P0-d：断开这一刻的堆快照。26.9.12 的日志里**没有任何断开行**，
+        // 于是「连接失效」到底是分配失败、8 s 监督超时还是应用收摊，只能猜三选一。
+        // 这里把 reason 与当时的 free/largest 定格在同一行附近：reason=8（监督超时）
+        // 与 reason=19/22（对端/本地主动断）在判读上是完全不同的两条路，而 largest
+        // 低于 NimBLE 单次分配需求则指向「控制器分配失败」。**先有这一行，才允许谈
+        // 是否要动 BLE 参数**——参数盲调是本仓库反复付学费的同一类错误。
+        // 26.9.13 P0-d: the heap at the instant of disconnect. The 26.9.12 log had NO
+        // disconnect line at all, so "the link fails sometimes" could only be guessed
+        // among three causes. Freezing reason and free/largest together separates them:
+        // reason=8 (supervision timeout) and reason=19/22 (peer/local terminated) are
+        // different paths, and a largest block below NimBLE's allocation need points at
+        // controller allocation failure. **This line has to exist before anyone touches
+        // a BLE parameter** - blind parameter tuning is the mistake this repo keeps
+        // paying tuition for.
+        pico_heap_dump("push-disc", "push_sink:disconnect");
         lock();
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_status_subscribed = false;

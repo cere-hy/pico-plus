@@ -29,6 +29,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "pico_heapdiag.h"
 #include "push_sink.h"
 #include "read_pico_crashlog.h"
 
@@ -1504,39 +1505,21 @@ static void host_task(void *param) {
     vTaskDelete(NULL);
 }
 
-// 26.9.12 P0 取证（S1）：闸门拒绝时把**内部堆的块分布**打进串口，而不是只报两个数。
-// 现场只有 `free 60675 / largest 19456` 时，唯一能做的判断是「差 1 KB」，却无法回答
-// 「这 1 KB 卡在谁身上」——也就无法在三条处置路（迁走小分配 / 下调
-// SPIRAM_MALLOC_ALWAYSINTERNAL / prep 栈改 PSRAM）之间做选择。heap_caps_print_heap_info
-// 会把每个内部堆的每一块（地址 + 大小 + 是否已分配）逐行打出，这才是能定责的证据。
-// 只在失败时触发，且只打前两次：退避重试每 30 s 一次，不节流会把串口刷满而把真正的
-// 上下文冲掉。
-// 26.9.12 P0 evidence run (S1): when the gate refuses, dump the **internal heap block
-// layout** instead of two numbers. With only `free 60675 / largest 19456` on the wire the
-// only conclusion available is "1 KB short" - it cannot answer *who* is holding that 1 KB,
-// which is exactly what choosing among the three remedies needs (move small allocations
-// out, lower SPIRAM_MALLOC_ALWAYSINTERNAL, move the prep stack to PSRAM).
-// heap_caps_print_heap_info prints every block of every internal heap (address, size,
-// allocated or free); that is the evidence that assigns blame. Failure-only, and only the
-// first two times: the retry backs off 30 s at a time, and without throttling the dump
-// would bury the surrounding context.
-static void dump_internal_heap(const char *why) {
-    static unsigned s_dumps;
-    if (s_dumps >= 2) return;
-    ++s_dumps;
-    multi_heap_info_t info;
-    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
-    ESP_LOGW(TAG,
-             "heap[%u/%s] internal: free=%u largest=%u min_free=%u blocks=%u (free %u / alloc %u)",
-             s_dumps, why, (unsigned)info.total_free_bytes, (unsigned)info.largest_free_block,
-             (unsigned)info.minimum_free_bytes, (unsigned)info.total_blocks,
-             (unsigned)info.free_blocks, (unsigned)info.allocated_blocks);
-    // 逐块清单由 IDF 直接 printf 到控制台，不受日志级别过滤——取证包必须看得到它。
-    // The per-block listing is printf'd straight to the console by IDF and is not filtered
-    // by the log level - the evidence build has to be able to see it.
-    heap_caps_print_heap_info(MALLOC_CAP_INTERNAL);
-}
-
+// 26.9.12 P0 取证（S1）→ 26.9.13 P0-d：实现已提成公共组件 pico_heapdiag。
+// 26.9.13 改这一处的原因是**位置错了**：同一个函数埋在本文件里、还是 static，就只有
+// 「翻页器起栈被拒」这一条路会触发；而真机上失败的是手机推送（push_sink），两条 BLE
+// 路径两套闸门。26.9.12 的真机日志因此出现最坏组合：面板判红、这边一行输出都没有、
+// 广播照起。现在各站点共用一个实现、一种格式、一份限额，`who=` 直接点名调用方。
+// 本文件的站点名是 `ble-start`，语义与 26.9.12 等价（同样失败才打、同样限次），
+// 只是从「本文件独有」变成「全线同口径」。
+// 26.9.12 P0 evidence run (S1) -> 26.9.13 P0-d: the implementation moved to the shared
+// pico_heapdiag component. It moved because it was in the WRONG PLACE: buried here and
+// static, only the page-turner's start-gate refusal could ever fire it - while the field
+// failure was the phone push (push_sink), two BLE paths with two separate gates. The
+// 26.9.12 log therefore showed the worst combination: the panel read red, this side said
+// nothing, and the radio came up. Every site now shares one implementation, one format and
+// one budget, and `who=` names the caller. The site here is `ble-start` and the semantics
+// are unchanged (failure-only, rate-limited) - it merely stopped being private.
 static esp_err_t start_locked(void) {
     if (atomic_load(&s_network_users)) return ESP_ERR_INVALID_STATE;
     if (s_running) return ESP_OK;
@@ -1557,9 +1540,10 @@ static esp_err_t start_locked(void) {
     if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram)) {
         ESP_LOGW(TAG, "not enough memory: internal %u B free / %u B largest, psram %u B free",
                  (unsigned)free_internal, (unsigned)largest_internal, (unsigned)free_psram);
-        // 26.9.12 S1：把块分布打出来，供 P0 定责（见 dump_internal_heap 的说明）。
-        // 26.9.12 S1: dump the block layout so P0 can be charged to a real allocation.
-        dump_internal_heap("ble-start");
+        // 26.9.13 P0-d：块分布走公共取证组件（原来这里是本文件私有的 static）。
+        // 26.9.13 P0-d: the block layout comes from the shared evidence component
+        // (this used to be a private static in this file).
+        pico_heap_dump("ble-start", "ble_page_turner:start_locked");
         // 26.9.12 S3：把「内存不足」换成能指导动作的话。原提示只说了缺多少，用户唯一
         // 能做的却是「重启」——而真机上的实际解法是**先开蓝牙再开书**（开机态最大块
         // 21,504 刚好过闸，进过阅读就掉到 19,456）。提示要直接说这件事。

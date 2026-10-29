@@ -48,6 +48,7 @@
 #include "read_pico_transfer.h"
 #include "read_pico_sd.h"
 #include "ble_page_turner.h"
+#include "pico_heapdiag.h"
 #include "push_sink.h"
 #include "read_pico_pmu.h"
 #include "settings.h"
@@ -1756,6 +1757,10 @@ static void push_button_action(void) {
             ESP_LOGW(TAG, "push precheck refused: internal %u B free / %u B largest (gate %u K), psram %u B free",
                      (unsigned)free_internal, (unsigned)largest_internal,
                      (unsigned)(BLE_PT_MIN_LARGEST_INTERNAL / 1024), (unsigned)free_psram);
+            // 26.9.13 P0-d：拒绝时打一份块分布，站点名与 ble-start 分开统计。
+            // 26.9.13 P0-d: dump the block layout on refusal, grouped under its own site
+            // name so offline statistics never mix it with ble-start.
+            pico_heap_dump("push-precheck", "app_transfer:push_button_action");
             // gen24.1（D1 文案说真话）：gen24 原文案「重启设备后可用」被真机证伪——
             // NVS 自锁（tries+why）跨重启存活，重启 alone 并不解锁；且重启后开大书
             // 几秒内 largest 再破闸（boot2：70.4s 开书 → 76.2s 跌到 19K）。boot1
@@ -1801,6 +1806,25 @@ static void push_button_action(void) {
             s_method_inline_enable = false;
             return;
         }
+    } else {
+        // 26.9.13 P0-d（本轮最要紧的一条取证）：栈已在跑 → 上面整段内存预检**被跳过**。
+        // 跳过本身是 gen24.1 的 D2 裁定，不是缺陷；缺陷是它不留痕——26.9.12 的真机日志
+        // 里 `push precheck refused` 一条都没有、`ble_pt` 一条都没有，广播却起来了，
+        // 于是「谁放行的」无从回答。这里补一行 `who=`，把跳过这件事点名：
+        //   stack_up=1 + 站点 push-bypass = 这一次根本没有内存闸门参与。
+        // 同时打一份堆证据：如果 largest 确实低于闸门（14 K），那就说明**跳过是唯一的
+        // 放行原因**，而不是「闸门判定通过」——两者在日志上从此可分辨。
+        // 26.9.13 P0-d (this round's most important evidence): with the stack already
+        // up, the whole memory precheck above is SKIPPED. Skipping is gen24.1's D2
+        // ruling, not a defect; the defect is that it leaves no trace - the 26.9.12
+        // log had no `push precheck refused` and no `ble_pt` line at all, yet the radio
+        // came up, so "who let it through" had no answer. This line names the bypass:
+        //   stack_up=1 + site push-bypass = no memory gate took part in this arm at all.
+        // The heap dump rides along: if largest really is below the gate (14 K), the
+        // bypass is the ONLY reason it armed - not a gate that judged "pass". The two
+        // are distinguishable on the wire from now on.
+        ESP_LOGW(TAG, "push gate skipped: stack already up (who=app_transfer:push_button_action)");
+        pico_heap_dump("push-bypass", "app_transfer:push_button_action");
     }
     // gen24.2 门 2（块 3，B 模型）：蓝牙总开关。开关关着时不武装、不进
     // pending——给行内提示 + 【开启】按钮，用户原地写设置项继续，不必跳
@@ -1888,6 +1912,14 @@ static void on_enter(app_ctx_t* ctx) {
         ESP_LOGI(TAG, "on_enter internal free=%u largest=%u psram free=%u largest=%u",
                  (unsigned)free_internal, (unsigned)largest_internal, (unsigned)free_psram,
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        // 26.9.13 P0-d：除了上面两行数字，再落一份**逐块清单**。现场那张照片上的
+        // 「31.5 K / 14.0 K / 55%」只够证明面板没算错，不够说明 14 K 之外的那 17 K
+        // 碎在谁身上；进页这一刻的块分布才是「关书之后到底还剩什么」的定格。
+        // 26.9.13 P0-d: beyond the two numbers above, drop a per-block listing. The
+        // field photo's "31.5 K / 14.0 K / 55%" only proves the panel did the math; it
+        // cannot say who owns the 17 K outside the largest block. The layout at page
+        // entry is the freeze-frame of "what is left after closing a book".
+        pico_heap_dump("transfer-enter", "app_transfer:on_enter");
     }
     s_start_pending = false;
     s_usb_message[0] = 0;

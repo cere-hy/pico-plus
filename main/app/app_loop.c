@@ -806,6 +806,29 @@ void app_loop_run(const app_loop_config_t* config) {
         ctx.pressed = pressed;
         ctx.released = released;
         ctx.consumed = false;
+        // 26.9.13（审计裁定：升成策略位）：**单指优先每拍只下发一次**，写进 ctx 与
+        // 双指状态机各自那一份，后面两个识别器都只读这份结果、谁都不再自己判一遍。
+        // 26.9.12 的写法是「在双指块里给 dual.allow_suppress 赋值」，而单指识别器另走
+        // 一条完全独立的 `count > 1 → CANCEL` 老路——同一个意图两个判据，正是本仓库
+        // 反复记在台账上的那类缺陷。现在一个位管两件事：
+        //   ① dual.single_finger_priority → ui_dual_engaged() 恒假，双指态不饿死单指；
+        //   ② ctx.single_finger_priority  → ui_gesture_feed() 遇 count>1 不再取消 TAP。
+        // 没实现该回调的页面维持默认（false = 允许抑制、多点照旧取消），与本改动前
+        // 逐字等价——这一条对全仓库其余页面是**零行为变化**的保证。
+        // **位置也是内容**：这一段必须放在「本拍刚拍下快照」的地方，而不是紧贴双指块。
+        // 放在 13 KB 的 app_loop_run 后半段（紧挨 ui_dual_feed）时，多出来的这一次间接
+        // 调用会把一大票活跃变量挤到栈上，实测让整个函数胖 **588 B**；挪到拍子开头
+        // （此处活跃变量最少）后整个函数反而比 26.9.12 **小 40 B**。同一份逻辑，两个位置
+        // 差 628 B——这不是优化技巧，是把代价放回它该在的地方（见 26.9.13 体积对账 §三）。
+        // **Placement is content**: this has to sit where the tick's snapshot is taken,
+        // not next to the dual block. Placed late in the 13 KB app_loop_run (right before
+        // ui_dual_feed), the extra indirect call spilled a pile of live values and the
+        // function grew **588 B**; moved to the head of the tick (fewest live values) the
+        // whole function ends up **40 B smaller** than 26.9.12. Same logic, 628 B apart -
+        // not a trick, just paying the price where it belongs (see the size report §3).
+        ctx.single_finger_priority =
+            current->single_finger_priority != NULL && current->single_finger_priority(&ctx);
+        dual.single_finger_priority = ctx.single_finger_priority;
         // A load may have captured navigation after the prior switch. Consume it at the normal boundary.
 
         ctx.request_menu = false;
@@ -1110,6 +1133,10 @@ void app_loop_run(const app_loop_config_t* config) {
                 }
             }
         }
+        // 单指优先策略位已在本拍开头（拍快照处）下发，见那里的长注释。
+        // The single-finger priority bit was applied at the head of this tick (where the
+        // snapshot is taken); see the long note there.
+
         // ---- M4-A 双指旁路：与 on_gesture 同构，但只吃 count==2 ----
         // 双指事件先于单指结算：单指早已照常即时派发（不挂起、零延迟），这里
         // 只是把「双指成立」这件事交给页面去撤销/执行。
@@ -1120,16 +1147,11 @@ void app_loop_run(const app_loop_config_t* config) {
         if (!power_input_owned && !quick_input_owned && !menu_open && !usb_storage_active() &&
             current->on_dual_gesture && err == ESP_OK) {
             ui_dual_event_t dev = {0};
-            // 26.9.12：抑制开关按当前页面每拍重设——框选态会关掉它，让单指复活
-            // （否则幻点帧的 `end=zero` 收尾会把抑制拖到 30 s 超时，点按全被吞）。
-            // 没实现该回调的页面一律维持「允许抑制」，行为与本改动前逐字等价。
-            // 26.9.12: re-apply the swallow switch from the current page every tick - the
-            // box-selection mode turns it off so the single finger comes back (otherwise a
-            // sick frame's `end=zero` terminal drags the swallow to the 30 s timeout and
-            // every tap is eaten). Pages without the callback keep "swallow allowed", which
-            // is byte-for-byte the behaviour before this change.
-            dual.allow_suppress =
-                current->dual_allow_suppress == NULL || current->dual_allow_suppress(&ctx);
+            // 策略位已在上面每拍下发过（见那段注释），这里不再重设——双指块可能因为
+            // 菜单/自检/USB 被整段跳过，而策略位必须对「这一刻的页面」成立。
+            // The policy bit was applied above for this tick; nothing to re-apply here.
+            // This block can be skipped wholesale (menu, self-test, USB) while the bit
+            // still has to describe the page as it is right now.
             const bool fired = ui_dual_feed(&dual, &ctx, &dev);
             // 抬手判定这一拍**必有日志**（含「判了但丢弃」）：dx/dy/dist/axis/steps
             // 是「偶尔串扰」的照妖镜。上一轮这里完全无打点，只能靠猜；有了它，

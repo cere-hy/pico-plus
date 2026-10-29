@@ -104,21 +104,35 @@ static bool midpoint(const cst836u_touch_t *t, int *mx, int *my) {
 void ui_dual_reset(ui_dual_t *dual) {
     if (dual == NULL) return;
     *dual = (ui_dual_t){0};
-    // 抑制默认开着：这是硬语义 2 的原意，只有框选态会临时关掉（见 ui_dual_t）。
-    // Swallowing is on by default - the original hard rule 2; only the box-selection mode
-    // turns it off for the duration (see ui_dual_t).
-    dual->allow_suppress = true;
+    // 单指优先默认关闭：这是硬语义 2 的原意，只有框选态会临时打开（见 ui_dual_t）。
+    // Single-finger priority is off by default - the original hard rule 2; only the
+    // box-selection mode turns it on for the duration (see ui_dual_t).
+    dual->single_finger_priority = false;
 }
 
 bool ui_dual_engaged(const ui_dual_t *dual) {
     if (dual == NULL) return false;
+    // 26.9.13（P1 路径 A 的修法，审计裁定）：**先把策略位站在最前面**。
+    // 26.9.12 写的是 `if (state != IDLE) return true;` 再 `return suppress && allow_suppress`，
+    // 于是 `allow_suppress` 只在 IDLE 分支里生效——而框选态恰恰是在 DOWN2/TRACK 期间被
+    // 饿死的（真机：两段 525/537 ms 输入真空，位移恒为 0）。头文件当时已经写明「置 false
+    // 时不再驱动 ui_dual_engaged()」，代码没做到：契约与实然相反，是最难查的那一类。
+    // 现在只要策略位为真就恒返回 false：整个双指态都不再挡住单指通道。
+    // 26.9.13 (the fix for P1 path A, by adjudication): **the policy bit comes first**.
+    // 26.9.12 read `if (state != IDLE) return true;` and only then
+    // `return suppress && allow_suppress`, so `allow_suppress` only ever applied in the
+    // IDLE branch - while the box mode was starved precisely during DOWN2/TRACK (field:
+    // two input blackouts of 525/537 ms with zero travel). The header already promised
+    // "false stops driving ui_dual_engaged()"; the code did not. A contract that says the
+    // opposite of the code is the hardest kind to find. Now the policy bit short-circuits
+    // to false: the whole dual session stops blocking the single path.
+    if (dual->single_finger_priority) return false;
     if (dual->state != UI_DUAL_IDLE) return true;
-    // 抑制只对「单指要不要派发」生效，且允许调用方关掉它（框选态）。`suppress` 本身
-    // 仍照常置位——它不再是重入判据，重入由 need_lift 管（见 ui_dual_t 的说明）。
-    // The swallow only governs single-finger dispatch, and the caller may switch it off
-    // (box mode). `suppress` is still set as usual - it no longer gates re-entry, which
-    // need_lift owns (see ui_dual_t).
-    return dual->suppress && dual->allow_suppress;
+    // 抑制只对「单指要不要派发」生效。`suppress` 本身仍照常置位——它不再是重入判据，
+    // 重入由 need_lift 管（见 ui_dual_t 的说明）。
+    // The swallow only governs single-finger dispatch. `suppress` is still set as usual -
+    // it no longer gates re-entry, which need_lift owns (see ui_dual_t).
+    return dual->suppress;
 }
 
 /// 收尾方式的**唯一**判定处（见 ui_dual_end_t）。只读 count 与坐标，**不查 active**。

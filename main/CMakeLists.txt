@@ -23,6 +23,11 @@ set(main_requires
     # ble_page_turner (peripheral role + radio mutex) and must stay in the
     # dependency graph for the same Kconfig reason.
     push_sink
+    # 26.9.13 P0-d：内部堆取证的公共实现（原来埋在 ble_page_turner.c 里且是 static，
+    # 只在翻页器那条路上触发，抓不到手机推送那条）。/ 26.9.13 P0-d: the shared
+    # internal-heap dump (it used to be a static inside ble_page_turner.c and only fired
+    # on the page-turner path, never on the phone-push one).
+    pico_heapdiag
     continuous_du
     e0470_epaper_waveform
     e0470_page_turn

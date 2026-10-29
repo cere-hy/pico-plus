@@ -1,0 +1,31 @@
+menu "Read Pico application options"
+
+config BOOK_PREP_STACK_PSRAM
+    bool "Put the book_prep task stack in PSRAM (26.9.13 P0-a experiment)"
+    default n
+    depends on SPIRAM
+    help
+        把 book_prep（翻页预排）的任务栈从内部 DRAM 搬到 PSRAM。
+
+        背景：26.9.12 真机日志实测，开书瞬间内部最大连续块从 21,504 掉到 14,336
+        （差 7,168 = 6,144 栈 + 1,024 TCB 及对齐），关书后栈已归还但块再也合并不回去，
+        于是整代会话都过不了 BLE 的 20 K 闸门——只有重启能复位。26.9.13 P0-d 的取证
+        已经把这个推断写进日志口径，这一项是把推断变成对照实验的开关。
+
+        **默认关闭**：这是实验开关，不是已验收的修复。打开后真机只需看一行
+        `book: open start ... largest=` —— ≥ 20,480 即成立，< 20,480 说明还有第二个
+        6 K 级租户（那就回到取证，不许继续调参）。
+
+        前提与代价（写在 app_book.c 的调用点）：
+          - prep 不是每帧热路径，是翻页预排，一次几十到几百毫秒，延迟可接受；
+          - 它的重缓冲（字体 working 区、预取页位图）本来就在 PSRAM；
+          - 真正的风险是 cache 关闭窗口（NVS 提交 / OTA 写 flash）。prep 自身不碰
+            这两类 API（已逐条核对），且 flash 操作期间调度器不会切进 PSRAM 栈任务。
+
+        Put book_prep's task stack in PSRAM instead of internal DRAM.
+        Measured on hardware: opening a book drops the internal largest block from
+        21,504 to 14,336 (7,168 = 6,144 stack + 1,024 TCB/alignment) and closing never
+        merges it back, so the BLE 20 K gate fails for the rest of the boot. This switch
+        turns that inference into a controlled experiment. Default OFF: it is an
+        experiment, not an accepted fix.
+endmenu

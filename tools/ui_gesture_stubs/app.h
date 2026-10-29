@@ -32,4 +32,10 @@ typedef struct {
     int64_t now_ms;
     const cst836u_touch_t *touch;
     bool pressed, released, consumed, continuous_ready;
+    /* 26.9.13：单指优先策略位。识别器靠它决定「一帧两点是否作废这次点按」，
+     * 桩必须同构，否则 26.9.13 的两条缺陷根本进不了测试面。
+     * 26.9.13: the single-finger priority bit. The recognizer uses it to decide whether a
+     * two-contact frame voids the tap; the stub has to mirror it or the two 26.9.13
+     * defects stay outside the tested surface. */
+    bool single_finger_priority;
 } app_ctx_t;

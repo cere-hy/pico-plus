@@ -644,14 +644,17 @@ int main(void) {
     assert(!feed(60300));
     assert(d.suppress);
 
-    // 框选态：allow_suppress = false → 双指照常判定与撤销，但不再占住单指。
-    // 观察点必须选在「state 已回 IDLE、suppress 仍为真」的那一拍：那正是 26.9.11 里
-    // 单指被饿死的位置。默认模式下同一拍 engaged 为真（单指继续被挡），框选态为假。
-    // Box mode: allow_suppress = false - the dual layer judges and retracts as usual but
-    // no longer owns the single finger. The observation point must be the tick where the
-    // state has settled back to IDLE while suppress is still set: that is exactly where
-    // 26.9.11 starved the single finger. In the default mode engaged is true there; in
-    // box mode it must be false.
+    // 框选态：single_finger_priority = true → 双指照常判定与撤销，但不再占住单指。
+    // 两个观察点缺一不可：
+    //   ① **TRACK 期间**（26.9.13 路径 A 的牙）：26.9.12 在这一拍先判 `state != IDLE`
+    //      就 return true，策略位根本没被读——真机两段 525/537 ms 输入真空正是这里；
+    //   ② **state 回 IDLE、suppress 仍为真**那一拍（26.9.11 的饿死位置）。
+    // Box mode: single_finger_priority = true - the dual layer judges and retracts as usual
+    // but no longer owns the single finger. Two observation points, both required:
+    // (1) DURING TRACK (the tooth for 26.9.13 path A) - 26.9.12 returned true on
+    // `state != IDLE` before ever reading the policy bit, which is exactly the two
+    // 525/537 ms input blackouts on hardware; (2) the tick where state settled back to
+    // IDLE while suppress is still set (26.9.11's starvation spot).
     ui_dual_reset(&d);
     land_and_track(200, 200, 61000);
     assert(!slide(200, 320, 61100));
@@ -661,9 +664,14 @@ int main(void) {
     assert(d.state == UI_DUAL_IDLE && d.suppress && ui_dual_engaged(&d));
 
     ui_dual_reset(&d);
-    d.allow_suppress = false;
+    d.single_finger_priority = true;
     land_and_track(200, 200, 62000);
+    // ① 双指态**活着**的每一拍，单指通道都必须是通的（26.9.12 在这里断线）。
+    // (1) Every tick the dual session is alive, the single path must be open (26.9.12
+    // cut it here).
+    assert(d.state == UI_DUAL_TRACK && !ui_dual_engaged(&d));
     assert(!slide(200, 320, 62100));
+    assert(d.state == UI_DUAL_TRACK && !ui_dual_engaged(&d));
     put(1, 200, 320, 0, 0);
     assert(feed(62150) && ev.type == UI_DUAL_EVT_FONT_STEP); // 判定与撤销照旧
     assert(!feed(62160));
@@ -683,7 +691,7 @@ int main(void) {
     put(2, 100, 200, 300, 200);
     assert(feed(62300) && ev.type == UI_DUAL_EVT_RETRACT);
     ui_dual_reset(&d);
-    assert(d.allow_suppress && !d.need_lift);                 // reset 恢复默认
+    assert(!d.single_finger_priority && !d.need_lift);        // reset 恢复默认
 
     puts("dual gesture host tests passed");
     return 0;

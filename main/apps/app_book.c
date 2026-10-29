@@ -139,7 +139,7 @@ static bool boxsel_active(void);
 static void boxsel_reset(void);
 static void boxsel_draw(uint8_t* fb);
 static void boxsel_boundary_reset(void);
-static bool boxsel_dual_allow_suppress(app_ctx_t* ctx);
+static bool boxsel_single_finger_priority(app_ctx_t* ctx);
 #include "book_source.h"
 #include "book_store.h"
 #include "book_shelf_categories.h"
@@ -158,6 +158,11 @@ static bool boxsel_dual_allow_suppress(app_ctx_t* ctx);
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#if CONFIG_BOOK_PREP_STACK_PSRAM
+// 26.9.13 P0-a（实验开关）：带内存属性的任务创建/删除。只在开关打开时引入。
+// 26.9.13 P0-a (experiment switch): memory-caps task create/delete, only when enabled.
+#include "freertos/idf_additions.h"
+#endif
 #include "read_pico_init.h"
 #include "read_pico_sd.h"
 #include "read_pico_transfer.h"
@@ -4146,7 +4151,26 @@ static void prep_task_self_stop(void) {
     // delete self.
     s_prep_task = NULL;
     if (s_prep_done) xSemaphoreGive(s_prep_done);
+#if CONFIG_BOOK_PREP_STACK_PSRAM
+    // 26.9.13 P0-a：栈是用 xTaskCreatePinnedToCoreWithCaps 建的（静态缓冲，内核不会
+    // 替你回收），必须走配套的 vTaskDeleteWithCaps，且**传自己的句柄**才能命中它的
+    // 自删分支。用 vTaskDelete(NULL) 会漏掉 6 K 的 PSRAM 栈与 TCB——恰好把这项开关的
+    // 全部收益赔回去，而且漏得无声无息。
+    // 代价（写在这里，免得下一个人以为是免费的）：IDF 的自删分支会临时建一个
+    // configMINIMAL_STACK_SIZE 的**内部 RAM** 清理任务，建不出来就 abort。当前内部
+    // 可用 ~32 K / 最大块 ~14 K，够；但这一条是实验开关默认关闭的又一个理由。
+    // 26.9.13 P0-a: the stack came from xTaskCreatePinnedToCoreWithCaps (static buffers the
+    // kernel will not reclaim), so it must go through vTaskDeleteWithCaps **with its own
+    // handle** to hit the self-delete branch. A plain vTaskDelete(NULL) would quietly leak
+    // the 6 K PSRAM stack and the TCB - giving back exactly the win this switch buys.
+    // The cost, recorded so nobody assumes it is free: IDF's self-delete branch creates a
+    // temporary configMINIMAL_STACK_SIZE cleanup task in INTERNAL RAM, and aborts if that
+    // allocation fails. Internal free is ~32 K / largest ~14 K today, so it fits - and it
+    // is one more reason this stays an experiment switch, off by default.
+    vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+#else
     vTaskDelete(NULL);
+#endif
 }
 
 // 外部停机请求：置位 → 唤醒 → 等任务自删；**超时从不强删**，只记日志保留任务
@@ -4202,7 +4226,48 @@ static bool kick_prep(void) {
     if(!s_draw_lock)s_draw_lock=xSemaphoreCreateMutex();
     if(!s_prep_done)s_prep_done=xSemaphoreCreateBinary();
     if(!s_prep_task&&s_draw_lock&&s_prep_done&&
+#if CONFIG_BOOK_PREP_STACK_PSRAM
+       // 26.9.13 P0-a（实验，默认关）：栈落 PSRAM。
+       // 为什么可以推翻 app_book.c 里「任务栈是每帧热路径，不可搬 PSRAM」那条冷热纪律
+       // （00:4707 附近，原文保留在原处不删）：prep **不是每帧路径**，它是翻页预排——
+       // 一次只跑几十到几百毫秒，晚一拍用户看不见；而它的重缓冲（字体 working 区、
+       // 预取页位图）本来就在 PSRAM，栈跟过去不改变任何访问局部性。
+       // 为什么这就是 P0 的根因解法：开书瞬间内部最大连续块 21,504 → 14,336，
+       // 差 7,168 = 6,144（栈）+ 1,024（TCB 及对齐），关书后栈已归还但洞合不回去。
+       // 把 6,144 从内部堆里**永久**拿走，这一代就再也不用为「开过书」付 7,168。
+       // 风险与守卫（审计裁定要求写明）：真正的危险是 cache 关闭窗口（NVS 提交 /
+       // OTA 写 flash）期间被调度——那时读 PSRAM 会崩。两条都不成立：
+       //   ① prep_task 的调用链只有 lock_draw/unlock_draw、book_layout_draw_slice、
+       //      字体栅格与 fb 写入，**一次性**核对过，不含 nvs_commit / esp_ota_* /
+       //      esp_flash_*；
+       //   ② flash 操作在关中断 + 另一核被 stall 的窗口里进行，窗口内不会发生任务切换，
+       //      PSRAM 栈任务只能在 cache 恢复之后才被恢复运行。
+       // 仍然保留开关而不是直接改默认：这是推断，不是 dump 实证。真机判据只有一行——
+       // `book: open start ... largest=` ≥ 20,480 即成立（见 26.9.13 报告 §2.6）。
+       // 26.9.13 P0-a (experiment, default off): the stack lives in PSRAM.
+       // Why this may overrule the hot/cold discipline at app_book.c:4707 ("a task stack is
+       // per-frame hot, never move it to PSRAM"), which stays where it is: prep is NOT a
+       // per-frame path - it pre-renders the next page over tens to hundreds of ms, and one
+       // tick of delay is invisible - and its heavy buffers (font working area, prefetched
+       // page bitmap) already live in PSRAM, so moving the stack changes no locality.
+       // Why this is the root-cause fix: opening a book drops the internal largest block
+       // from 21,504 to 14,336, exactly 7,168 = 6,144 (stack) + 1,024 (TCB/alignment), and
+       // closing never merges the hole back. Taking those 6,144 out of the internal heap
+       // for good means this boot generation never pays the 7,168 again.
+       // Risks and guards (required by adjudication): the real danger is being scheduled
+       // inside a cache-off window (NVS commit / OTA flash write), where touching PSRAM
+       // crashes. Neither applies: (1) prep_task's call chain is lock_draw/unlock_draw,
+       // book_layout_draw_slice, font raster and fb writes - checked line by line, no
+       // nvs_commit / esp_ota_* / esp_flash_*; (2) flash operations run with interrupts off
+       // and the other core stalled, so no task switch can happen inside the window and a
+       // PSRAM-stack task only resumes after the cache is back.
+       // It stays a switch rather than a new default because it is an inference, not a heap
+       // dump. The hardware verdict is one line: `book: open start ... largest=` >= 20,480.
+       xTaskCreatePinnedToCoreWithCaps(prep_task,"book_prep",BOOK_PREP_STACK_SZ,NULL,3,&s_prep_task,1,
+                                       MALLOC_CAP_SPIRAM)!=pdPASS)s_prep_task=NULL;
+#else
        xTaskCreatePinnedToCore(prep_task,"book_prep",BOOK_PREP_STACK_SZ,NULL,3,&s_prep_task,1)!=pdPASS)s_prep_task=NULL;
+#endif
     if(!s_prep_task)return false;
     xSemaphoreTake(s_prep_done,0);
     atomic_store_explicit(&s_prep_stop,false,memory_order_release);
@@ -8171,19 +8236,26 @@ static void boxsel_boundary_reset(void) {
     if (s_boxsel.state != BOX_STATE_OFF) boxsel_reset();
 }
 
-// 框选态关掉双指对单指的抑制（26.9.12 P1-1 的 B 方案）：这里两次精确点按是唯一输入，
-// 抑制一旦被病灶帧拖长就等于「点了没反应」，要等 30 s 超时才恢复；代价是双指落定那一
-// 瞬可能误选一个字，而双指会立刻退出框选，再点一次就纠正得回来。这个取舍已由审计裁定
-// 接受：**点不出来（卡死 30 s）的伤害远大于点错一个字**。
-// The box-selection mode turns off the dual layer's single-finger swallow (26.9.12 P1-1
-// plan B): two precise taps are the only input here, and a swallow dragged out by a sick
-// frame reads as "taps do nothing" until the 30 s timeout. The cost is one stray glyph
-// picked up the instant a pair lands - and a landed pair exits the mode at once, so one
-// more tap corrects it. Adjudicated and accepted: **failing to respond for 30 s hurts far
-// more than picking the wrong glyph once**.
-static bool boxsel_dual_allow_suppress(app_ctx_t* ctx) {
+// 框选态要求**单指优先**（26.9.12 P1-1 的 B 方案，26.9.13 升成策略位）：这里两次
+// 精确点按是唯一输入，双指一旦把单指饿死就等于「点了没反应」，要等 30 s 超时才恢复；
+// 代价是双指落定那一瞬可能误选一个字，而双指会立刻退出框选，再点一次就纠正得回来。
+// 这个取舍已由审计裁定接受：**点不出来（卡死 30 s）的伤害远大于点错一个字**。
+// 26.9.13 起这一个位**同时**管住另一半：单指识别器遇 count>1 也不再取消 TAP
+// （见 ui_gesture_feed）。26.9.12 只接线了前半，于是按下与抬起之间插进一帧幻点，
+// 这次点按照样作废——用户说的「十次里有一两次没反应」就是那半条。
+// The box-selection mode requires **single-finger priority** (26.9.12 P1-1 plan B,
+// raised to a policy bit in 26.9.13): two precise taps are the only input here, and a
+// dual session swallowing the single finger reads as "taps do nothing" until the 30 s
+// timeout. The cost is one stray glyph the instant a pair lands - and a landed pair
+// exits the mode at once, so one more tap corrects it. Adjudicated and accepted:
+// **failing to respond for 30 s hurts far more than picking the wrong glyph once**.
+// Since 26.9.13 the same bit governs the other half as well: the single-finger
+// recognizer no longer cancels a TAP on count>1 (see ui_gesture_feed). 26.9.12 wired
+// only the first half, so a single phantom two-contact frame between press and release
+// still voided the tap - the "one in ten does nothing" the user reported.
+static bool boxsel_single_finger_priority(app_ctx_t* ctx) {
     (void)ctx;
-    return !boxsel_active();
+    return boxsel_active();
 }
 
 static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
@@ -8911,7 +8983,7 @@ const app_desc_t app_book = {
     .on_before_lock = before_lock,
     .on_gesture = gesture_event, .on_key = on_key, .on_key_long = on_key_long,
     .on_dual_gesture = dual_gesture_event,
-    .dual_allow_suppress = boxsel_dual_allow_suppress,
+    .single_finger_priority = boxsel_single_finger_priority,
     .on_power_short = on_power_short, .on_quick_box = boxsel_enter_cb,
     .on_tick = on_tick, .area_hint = area_hint,
 };

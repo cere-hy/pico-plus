@@ -171,15 +171,52 @@ mutate "M25" "$TARGET" \
   'if (t->count == 0) { /* MUTATION M25: the sick terminal frame keeps the swallow */'
 run_mutation "M25 release reverted to count==0 only (sick frame starves the single finger)"
 
-# ---- M26：allow_suppress 被忽略（框选态重新被饿死）----
-# 26.9.12 定型后的靶子在 ui_dual_engaged()：抑制是否生效由它决定，落定处一律置位
-# （suppress 已不再兼任重入判据）。
-# The settled anchor is ui_dual_engaged(): it decides whether the swallow applies, and the
-# landing site always sets it (suppress no longer doubles as the re-entry latch).
+# ---- M26：单指优先策略位被忽略（框选态重新被饿死）----
+# 26.9.13：靶子从「合取里的 allow_suppress」搬到「策略位那一行」——极性翻转之后，
+# 这句 `if (single_finger_priority) return false;` 就是整条修复的唯一闸口。
+# 26.9.13: the target moved from the `allow_suppress` conjunct to the policy line. After the
+# polarity flip this single statement is the whole fix's only gate.
 mutate "M26" "$TARGET" \
-  '    return dual->suppress && dual->allow_suppress;' \
-  '    return dual->suppress; /* MUTATION M26: allow_suppress ignored */'
-run_mutation "M26 allow_suppress ignored (box mode starves the single finger again)"
+  '    if (dual->single_finger_priority) return false;' \
+  '    /* MUTATION M26: policy bit ignored */'
+run_mutation "M26 single-finger priority ignored (box mode starves the single finger again)"
+
+# ---- M28：26.9.12 的短路顺序被还原（策略位只在 IDLE 生效）----
+# 这是**真机上真的发生过的**那个写法：先判 `state != IDLE` 就 return true，策略位根本
+# 没被读到。它必须被「TRACK 期间 engaged==false」那条断言擒住——那条断言就是本轮的牙。
+# This is literally the shape that shipped in 26.9.12: `state != IDLE` returns true before the
+# policy bit is ever read. The "engaged==false while TRACK" assertion is the tooth that has
+# to catch it.
+mutate "M28" "$TARGET" \
+  '    if (dual->single_finger_priority) return false;
+    if (dual->state != UI_DUAL_IDLE) return true;' \
+  '    if (dual->state != UI_DUAL_IDLE) return true; /* MUTATION M28: 26.9.12 short-circuit */
+    if (dual->single_finger_priority) return false;'
+run_mutation "M28 engaged short-circuits before the policy bit (the 26.9.12 defect verbatim)"
+
+# ---- M29：策略位默认值翻错（等于把「单指优先」变成全局默认）----
+# 这条一旦存活，框选态「修好了」而全仓库其他页面全部退化：硬语义 2 被取消，双指判定后
+# 剩下一指会被当成点击/翻页。它不是框选态的问题，是「一个位管两件事」的代价——所以
+# 默认值也必须被断言钉住。
+# If this survives, the box mode looks fixed while every other page regresses: hard rule 2 is
+# gone and the leftover finger reads as a tap or a page turn. This is the price of one bit
+# serving two behaviours, so the default is pinned by an assertion too.
+mutate "M29" "$TARGET" \
+  '    dual->single_finger_priority = false;' \
+  '    dual->single_finger_priority = true; /* MUTATION M29: priority on for every page */'
+run_mutation "M29 priority defaults to true (every page loses hard rule 2)"
+
+# ---- M30：只修一半（策略位只在 IDLE 生效，手势进行中失效）----
+# 与 M28 形似而不同：M28 是顺序错，M30 是**条件错**——`&& state == IDLE` 让修复恰好
+# 在最需要它的那一段（DOWN2/TRACK）失效。两者都必须被同一条断言擒住，否则那条断言
+# 只是在测「这行代码存在」，不是在测「这行代码有用」。
+# Similar to M28 but not the same: M28 is ordering, M30 is the CONDITION - `&& state == IDLE`
+# disables the fix exactly where it is needed (DOWN2/TRACK). Both must die on the same
+# assertion, otherwise that assertion only tests "the line exists", not "the line works".
+mutate "M30" "$TARGET" \
+  '    if (dual->single_finger_priority) return false;' \
+  '    if (dual->single_finger_priority && dual->state == UI_DUAL_IDLE) return false; /* MUTATION M30 */'
+run_mutation "M30 priority honoured only in IDLE (fix disabled during the gesture)"
 
 # ---- M27：重入守卫被拆（手没抬就重开手势 → 同一段按住反复发 RETRACT）----
 # `need_lift` 与 `suppress` 拆开正是为了防止这一类：抑制在病灶帧解除后，若没有独立
@@ -637,24 +674,58 @@ else
     FAILED=1
 fi
 
-# ---- S5：allow_suppress 的接线必须存在且早于喂入 ----
-# 光有字段没有接线等于没修：主循环必须每拍按当前页面重设，而且必须在 ui_dual_feed
-# **之前**——写在后面用的是上一拍的决定，正好错一拍（框选进入的第一拍仍被饿死）。
-# A field without wiring fixes nothing: the loop must re-apply it every tick from the
-# current page, and it must sit BEFORE ui_dual_feed - after it the recognizer acts on the
-# previous tick's decision, which is off by exactly one tick (the first box-mode tick is
-# still starved).
+# ---- S5：策略位的接线必须存在，且必须在两个识别器**之前**各下发一次 ----
+# 光有字段没有接线等于没修。26.9.13 起这一个位要同时管两个识别器，所以检查三件事：
+#   ① `ctx.single_finger_priority` 被赋值（喂给单指识别器的那一份）；
+#   ② `dual.single_finger_priority` 被同一拍下发（喂给双指状态机的那一份）；
+#   ③ 两处都在 `ui_dual_feed` / `ui_gesture_feed` **之前**——写在后面用的是上一拍的
+#      决定，正好错一拍，框选进入的第一拍仍然被饿死（26.9.12 就差点这么写）。
+#   ④ 页面侧确实挂了 `.single_finger_priority =`（否则整个机制永远不会被打开）。
+# A field without wiring fixes nothing. Since 26.9.13 the bit drives two recognizers, so four
+# things are checked: (1) ctx gets the value (the single recognizer's copy); (2) the dual state
+# machine gets the same tick's value; (3) both assignments precede ui_dual_feed /
+# ui_gesture_feed - after them the recognizer acts on the previous tick, off by one, and the
+# first box-mode tick is still starved; (4) the page really installs the callback.
 if python3 - <<'PY_S5'
 import pathlib, sys
-src = pathlib.Path('main/app/app_loop.c').read_text()
-set_at = src.find('dual.allow_suppress')
-feed_at = src.find('ui_dual_feed(&dual')
-sys.exit(0 if (set_at >= 0 and feed_at > set_at) else 1)
+loop = pathlib.Path('main/app/app_loop.c').read_text()
+book = pathlib.Path('main/apps/app_book.c').read_text()
+ctx_at = loop.find('ctx.single_finger_priority =')
+dual_at = loop.find('dual.single_finger_priority = ctx.single_finger_priority')
+feed_at = loop.find('ui_dual_feed(&dual')
+gest_at = loop.find('ui_gesture_feed(&gesture')
+wired = '.single_finger_priority =' in book
+ok = (0 <= ctx_at < feed_at and 0 <= dual_at < feed_at and 0 <= feed_at < gest_at and wired)
+sys.exit(0 if ok else 1)
 PY_S5
 then
-    echo "ok: allow_suppress is re-applied every tick, before the recognizer is fed"
+    echo "ok: the policy bit is applied once per tick to ctx and the dual machine, before both feeds, and the page installs it"
 else
-    echo "SURVIVOR: allow_suppress is not wired (or wired after the feed) - the box mode starves again"
+    echo "SURVIVOR: policy bit is not wired (or wired after a feed, or no page installs it) - the box mode starves again"
+    FAILED=1
+fi
+
+# ---- S6：单指识别器里的「裸 CANCEL」必须被策略位挡住（结构牙）----
+# 26.9.13 之前 `if (touch && touch->count > 1) invalid = true;` 是一句裸判断：不管页面
+# 要不要单指优先，一帧两点就把进行中的点按作废。这条牙要求：全文件里所有给 invalid
+# 赋真的多点判断都必须带 `single_finger_priority` 条件，且这样的判断**至少存在一条**
+# （删掉它同样是缺陷：两指手势会顺手触发一次点击）。
+# Before 26.9.13 `if (touch && touch->count > 1) invalid = true;` was a bare test: a
+# two-contact frame voided the tap no matter what the page wanted. This tooth requires every
+# multitouch test that sets invalid to carry the policy condition, and at least one such test
+# to exist at all (deleting it is the opposite defect: a two-finger gesture would click too).
+if python3 - <<'PY_S6'
+import pathlib, re, sys
+s = pathlib.Path('main/ui/ui_gesture.c').read_text()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+code = '\n'.join(re.sub(r'//.*$', '', l) for l in code.split('\n'))
+hits = [l.strip() for l in code.split('\n') if 'count > 1' in l]
+sys.exit(0 if (len(hits) >= 1 and all('single_finger_priority' in l for l in hits)) else 1)
+PY_S6
+then
+    echo "ok: every multitouch cancel in the single-finger recognizer is gated by the policy bit"
+else
+    echo "SURVIVOR: a bare count>1 cancel (or no such check at all) - the tap dies with no policy"
     FAILED=1
 fi
 
