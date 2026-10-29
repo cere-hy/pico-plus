@@ -8180,7 +8180,22 @@ static app_redraw_t boxsel_touch(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
         return APP_REDRAW_PAGE;
     }
     size_t ws = 0, we = 0;
-    if (!book_layout_hit_test(s_page, ev->x0, ev->y0, &ws, &we)) return APP_REDRAW_NONE;
+    // 26.9.14 D3：逐击日志。26.9.13 的真机日志里框选进了 5 次、只出 1 次摘抄，而这一
+    // 段代码**一声不响**——「点了没反应」和「点了但用户自己走了」在日志里长得一模一样，
+    // 这正是 P1 判不了的唯一原因。三句话覆盖三种结局：miss（没点中正文）/ ignored
+    // （点中了但状态机不收）/ ok（收下并改了选区）。有了这三句，「点 10 次响应 10 次」
+    // 才是可数的，而不是一句手感。
+    // D3: per-tap logging. The 26.9.13 log had five boxsel entries and one excerpt, and
+    // this code said nothing at all - "the tap was swallowed" and "the user moved on"
+    // look identical on the wire, which is the only reason P1 could not be judged. Three
+    // phrases cover three endings: miss (no text under the finger) / ignored (text hit,
+    // state machine declined) / ok (taken, range changed). With them, "10 taps, 10
+    // responses" becomes countable instead of a feeling.
+    if (!book_layout_hit_test(s_page, ev->x0, ev->y0, &ws, &we)) {
+        ESP_LOGI(TAG, "boxsel: tap (%d,%d) page=%u -> miss", (int)ev->x0, (int)ev->y0,
+                 (unsigned)s_page);
+        return APP_REDRAW_NONE;
+    }
     // 按句吸附（26.9.12 P1-2）：首点向前找句首，尾点向后找句末。方向由**相对锚点的
     // 位置**决定，不由点击次序决定——先点尾再点头时，第二点落在锚前、成为新的起点，
     // 该向前拓；按次序定方向会把这种情况扩反。首次点按（ARM）没有锚点，默认向前。
@@ -8204,7 +8219,11 @@ static app_redraw_t boxsel_touch(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
         ws = snap_s;
         we = snap_e;
     }
-    if (!box_select_tap(&s_boxsel, ws, we, ctx->now_ms)) return APP_REDRAW_NONE;
+    const bool took = box_select_tap(&s_boxsel, ws, we, ctx->now_ms);
+    ESP_LOGI(TAG, "boxsel: tap (%d,%d) page=%u word=[%u,%u) state=%d -> %s",
+             (int)ev->x0, (int)ev->y0, (unsigned)s_page, (unsigned)ws, (unsigned)we,
+             (int)s_boxsel.state, took ? "ok" : "ignored");
+    if (!took) return APP_REDRAW_NONE;
     book_layout_set_invert_range(s_boxsel.off_start, s_boxsel.off_end);
     return APP_REDRAW_PAGE;
 }

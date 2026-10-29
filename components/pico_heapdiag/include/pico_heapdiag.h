@@ -60,6 +60,31 @@ void pico_heap_dump(const char *site, const char *who);
 /// How many dumps actually went out this boot (blocked calls are not counted).
 unsigned pico_heap_dump_count(void);
 
+/// 逐块清单（26.9.14 D2）：把内部堆里**每一个块**的地址、大小、空闲与否打到串口。
+///
+/// 与 `pico_heap_dump` 的分工：那份只给每个池的**汇总**（容量/空闲/最大块/块数），
+/// 足以判断「病没病」，但判断不了「谁把池子切开的」——26.9.13 的现场就是
+/// `len 32767 free 30935 largest 18432 blocks 11/5/16`：一眼看出有 11 个残块，
+/// 但残块多大、挨着谁，汇总里没有。定责需要逐块。
+///
+/// **只在病发时打印**：`only_if_largest_below` 是病发判据，通常填调用方的闸门值
+/// （BLE 是 20 * 1024）。健康时一行不出——431 个块的清单在正常使用里只是噪声，
+/// 在「11 颗石子」的现场却是唯一能点名凶手的东西。
+///
+/// Per-block inventory (26.9.14 D2): address, size and free/used for EVERY block in the
+/// internal heap. `pico_heap_dump` gives per-pool aggregates - enough to tell "is it
+/// sick", not enough to tell "who chopped the pool". The 26.9.13 scene was
+/// `len 32767 free 30935 largest 18432 blocks 11/5/16`: eleven remnants visible, their
+/// sizes and neighbours not. Naming the culprit needs the block walk.
+///
+/// Printed ONLY when ill: `only_if_largest_below` is the illness predicate, normally the
+/// caller's gate value (20 * 1024 for BLE). Silent when healthy - 431 lines are noise in
+/// normal use and the only thing that names the culprit on a "11 pebbles" scene.
+///
+/// @param site                 站点名，与 `pico_heap_dump` 同表；只用于日志定位。
+/// @param only_if_largest_below 仅当内部堆最大空闲块**小于**该值时打印。
+void pico_heap_dump_blocks(const char *site, unsigned only_if_largest_below);
+
 #ifdef __cplusplus
 }
 #endif

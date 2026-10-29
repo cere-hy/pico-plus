@@ -28,4 +28,28 @@ config BOOK_PREP_STACK_PSRAM
         merges it back, so the BLE 20 K gate fails for the rest of the boot. This switch
         turns that inference into a controlled experiment. Default OFF: it is an
         experiment, not an accepted fix.
+
+config CLOCK_OFFLINE_AUTO_SYNC
+    bool "Let the idle clock poll open a temporary radio link when offline (26.9.14 A1)"
+    default n
+    help
+        允许「空闲对时」在**没有在线网络**时自行拉起一条临时 WiFi 链路去连已保存的
+        热点。默认关闭。
+
+        背景（26.9.13 真机日志，gen26.9.13.txt）：开机 16,301 ms 处 esp_wifi_init，
+        31,405 ms 处超时 teardown，中间正好 15,104 ms。这一次 init/deinit 把一个
+        32,767 B 的内部堆池切成 5 段（30,935 B 空闲、最大块只剩 18,432 B、11 个约
+        96 B 的残块），此后整个开机周期内 BLE 的「20 K 连续块」闸门再也过不了——
+        「开过书就再也开不了蓝牙」的真身其实是「开机 16 秒后」。
+        同一份日志内部可复现：WiFi 在跑时 largest=19,456，teardown 之后 18,432。
+
+        关掉它之后，无网场景的校时由**蓝牙校时**（push_sink 收到手机时间）承担，
+        在线场景由 sync_time_online_impl 承担；用户仍可在设置页手动校准（那条路
+        保留临时射频通路，因为它是显式请求）。
+
+        Let the idle clock poll bring up a temporary radio link while offline. Default
+        OFF: the 26.9.13 field log shows one 15.1 s esp_wifi_init/deinit cycle chopping a
+        32 KB internal pool into five fragments (18,432 B largest, 11 ~96 B remnants),
+        after which the BLE 20 K gate can never pass again. BLE time sync and the online
+        path cover calibration; manual calibration keeps its radio path.
 endmenu

@@ -106,3 +106,22 @@ void pico_heap_dump(const char *site, const char *who) {
 }
 
 unsigned pico_heap_dump_count(void) { return s_total; }
+
+void pico_heap_dump_blocks(const char *site, unsigned only_if_largest_below) {
+    if (site == NULL) site = "?";
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (largest >= (size_t)only_if_largest_below) {
+        // 健康时沉默。这一行本身就是结论：largest 没掉到闸门以下。/ Silent when
+        // healthy; this single line IS the verdict: largest never fell below the gate.
+        ESP_LOGI(TAG, "blocks: %s skipped (largest=%u >= %u)", site, (unsigned)largest,
+                 only_if_largest_below);
+        return;
+    }
+    // 病发：先把判据写清楚，再让 IDF 把 431 个块逐条倒出来。逐块清单是 printf 到
+    // 控制台的，不受日志级别过滤——取证包必须看得到。/ Ill: state the predicate first,
+    // then let IDF pour out every block. The listing goes to the console via printf and is
+    // not filtered by log level - the evidence build has to see it.
+    ESP_LOGW(TAG, "blocks: %s walking (largest=%u < %u)", site, (unsigned)largest,
+             only_if_largest_below);
+    heap_caps_dump(MALLOC_CAP_INTERNAL);
+}
