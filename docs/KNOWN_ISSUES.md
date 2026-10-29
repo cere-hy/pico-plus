@@ -77,6 +77,41 @@ $ cd /tmp/head_tree && python3 tools/settings_entry_clock_host_test.py
 
 ---
 
+## KI-002 · P0-a「6 KB prep 栈切碎内部堆」假设证伪（CLOSED）
+
+| 项 | 内容 |
+|---|---|
+| 状态 | **已结案（CLOSED）** — 2026-10-29，26.9.13 真机日志判读后 |
+| 首次提出 | 26.9.12 真机诊断：开书瞬间内部最大块 21,504 → 14,336，差值 7,168 ≈ 6,144 栈 + 1,024 TCB |
+| 原方案 | 把 prep 栈搬进 PSRAM（`CONFIG_BOOK_PREP_STACK_PSRAM`），26.9.13 已预置开关、默认关 |
+| 裁定 | 审计端 2026-10-29：**坚决结案，永不启用**。代码保留、开关仍 `default n` |
+
+### 证伪证据（`gen26.9.13.txt`）
+
+```
+I (75153) book: close before internal free=59871 largest=13312
+I (75163) book: prep stack HWM: 3412 B free (peak used 2732 B) of 6144 B stack
+I (75163) book: prep task stopped (close): 6K stack returned
+I (75359) book: close after  internal free=66763 largest=18432   ← +6,892，栈确实归还
+I (101772) 首次 ble-start：internal free=67239 largest=18432     ← 起 BLE 时它早已不在场
+```
+
+自删路径正常工作，栈在关书时回到内部堆并参与合并（largest 13,312 → 18,432）。
+起 BLE 发生在 101,772（关书之后 26 s），free 已是 67,239 —— **搬走那 6 KB，largest 也不会涨**。
+
+### 真正的病灶（改由 26.9.14 A 档处理）
+
+开机一次注定失败的离线对时（`esp_wifi_init` 16,301 ms → 超时 teardown 31,405 ms，正好 15,104 ms）
+把 32,767 B 的池切成 5 段：30,935 B 空闲 / 最大块 18,432 / 11 个约 96 B 残块 / `min_free=0`。
+详见 `26.9.13-真机战报与P0-e方案-20261029.md`。
+
+### 遗留价值
+
+`prep stack HWM` 那行白捡了一个事实：**6,144 B 的栈峰值只用 2,732 B（44% 水位）**。
+将来若真要省这 6 KB，**缩栈**比搬 PSRAM 便宜（无 cache 关闭窗口风险）。本条只记录，不触发动作。
+
+---
+
 ## 附：已裁定「接受现状、不修」的事项
 
 以下不是缺陷，是经审计端明确裁定保持现状的设计选择，记录以防日后被重复提出。
