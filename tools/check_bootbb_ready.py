@@ -143,14 +143,25 @@ if "sd: probe start ok" not in app_loop:
         "of read_pico_sd_start_probe(), so a `!= NOT_FINISHED` guard makes the line dead")
 else:
     # 行级：`read_pico_sd_start_probe()` 之后 14 行内，不许出现把它反过来的判据。
-    idx = app_loop.find("read_pico_sd_start_probe()")
+    # 认准 poll_media 里那一处：字体重试分支也调 start_probe()，只是不接返回值，
+    # 从第一处开窗会截在完全无关的代码上（M62 第一版就是这么活下来的）。
+    # Anchor on the poll_media call: the font-retry branch calls start_probe() too, and it
+    # discards the result. Opening the window at the first hit lands in unrelated code -
+    # which is exactly how v1 of M62 survived.
+    idx = app_loop.find("esp_err_t perr = read_pico_sd_start_probe();")
     window = app_loop[idx:idx + 1400] if idx >= 0 else ""
     if idx < 0:
-        bad("B10 cannot find the read_pico_sd_start_probe() call in app_loop.c")
-    elif re.search(r"perr\s*!=\s*ESP_ERR_NOT_FINISHED", window):
+        bad("B10 cannot find `esp_err_t perr = read_pico_sd_start_probe();` in app_loop.c")
+    # 注释里必须允许出现这个判据——26.9.18 就是靠那条注释记住 26.9.17 怎么错的。
+    # 所以先剥掉整行注释，只在**可执行代码**里找。
+    # The comment MUST be allowed to spell the wrong predicate out - that is how 26.9.18
+    # remembers what 26.9.17 did. Strip comment lines and look at executable code only.
+    window_code = "\n".join(ln for ln in window.splitlines()
+                            if not ln.strip().startswith("//"))
+    if idx >= 0 and re.search(r"perr\s*!=\s*ESP_ERR_NOT_FINISHED", window_code):
         bad("B10 the probe-start log is still gated on `perr != ESP_ERR_NOT_FINISHED`: "
             "that makes it print only on failure, never on success")
-    if re.search(r"if\s*\(\s*!changed\s*\)", window):
+    if re.search(r"if\s*\(\s*!changed\s*\)", window_code):
         bad("B10 the probe-start log is inverted against `changed`")
 
 
