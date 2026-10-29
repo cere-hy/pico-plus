@@ -80,6 +80,8 @@
 #include "ui_click_feedback.h"
 #include "usb_storage.h"
 #include "local_latency_probe.h"
+#include "esp_err.h"      // 26.9.16 R3：sd: 状态行要打错误码名字
+#include "pico_bootbb.h"  // 26.9.16 R2：把 SD 的每次尝试搬出 0~4 s 的失明窗口
 
 #define TAG "app_loop"
 
@@ -526,6 +528,17 @@ static bool try_load_saved_sd_font(bool allow_probe) {
     return app_font_retry_active();
 }
 
+// 26.9.16 R3：SD 的兜底探测与自愈。
+// 26.9.15 的事故形状是「一次不成立的探测条件 + 一条都不打的日志」：卡从头到尾没进
+// 初始化流程，而三处告警（`SD_CD absent` / `Mount failed` / `Mounted`）全在 SD 组件
+// 内部、全落在 0～4 s 的失明窗口里，于是现场看到的是「书库空了，一句解释都没有」。
+// 26.9.16 R3: fallback probing and self-healing for SD. The 26.9.15 failure shape was
+// "a probe condition that never held plus not one log line": the card never entered the
+// init path, and all three warnings lived inside the SD component, inside the 0-4 s deaf
+// window - so the field saw an empty shelf and no explanation at all.
+#define SD_PROBE_RETRY_MAX 3
+#define SD_PROBE_RETRY_GAP_US (8LL * 1000000)
+
 // 先停文件使用者，再换字体；此处只观察挂载，不卸载也不重新挂载。
 // Stop file consumers before font fallback; observe mounting without unmounting or remounting.
 static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
@@ -533,18 +546,89 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (usb_storage_active()) { *mounted = false; *invalidated = false; return false; }
     read_pico_sd_info_t info = {0};
     esp_err_t err = read_pico_sd_get_info(&info);
-    if (err == ESP_ERR_INVALID_STATE && info.present && !*invalidated) {
-        (void)read_pico_sd_start_probe();
+
+    // ---- R3-a：状态一变就说话 ------------------------------------------------
+    // 只在 (err, present, mounted, invalidated) 这个四元组变化时打印，稳定后完全静默，
+    // 所以它既能在现场留下证据，又不会把日志刷没。
+    // Only when the (err, present, mounted, invalidated) tuple changes, so it leaves
+    // evidence in the field without flooding the log once things settle.
+    static esp_err_t s_last_err = ESP_OK;
+    static uint8_t s_last_flags = 0xFF;
+    static uint32_t s_retries;
+    static int64_t s_next_retry_us;
+
+    const uint8_t flags = (uint8_t)((info.present ? 1u : 0u) | (info.mounted ? 2u : 0u) |
+                                    (*invalidated ? 4u : 0u));
+    if (err != s_last_err || flags != s_last_flags) {
+        ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d retries=%u",
+                 esp_err_to_name(err), (int)info.present, (int)info.mounted,
+                 (int)*invalidated, (unsigned)s_retries);
+        // 错误码低 8 位进 a，高 4 位与三个标志进 b——黑匣子只有 8 B 的预算。
+        // Low byte of err into a; upper nibble plus the three flags into b - the blackbox
+        // has 8 bytes per note and no more.
+        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STATE, (uint8_t)((unsigned)err & 0xFFu),
+                         (uint16_t)(flags | ((((unsigned)err >> 8) & 0x0Fu) << 8)));
+        s_last_err = err;
+        s_last_flags = flags;
+    }
+
+    // ---- R3-b：兜底探测（去掉 info.present 这个致命条件）--------------------
+    // `ESP_ERR_INVALID_STATE` 本身就是「还没探测过」的信号，不需要再问 `info.present`。
+    //
+    // 原条件在 `s_ioe == NULL` 时会**同时**不成立：`read_pico_sd_detect()` 返回
+    // `ESP_ERR_INVALID_STATE` 且不动 `*present`，于是 `cached_info.present` 停在 false，
+    // `get_info()` 把同一个错误原样返回，而这里的 `&& info.present` 把它挡死——
+    // **一次都不探测，一句日志不打**。用户插一次卡就恢复，因为
+    // `observe_media_locked()` 的 `inserted` 分支会把 `probe_state` 从 2 重置为 0。
+    // 26.9.15 的 TF 卡就是这样"消失"的。
+    //
+    // `ESP_ERR_INVALID_STATE` already means "never probed"; asking `info.present` as well
+    // is what killed it. When `s_ioe == NULL` the detect call returns INVALID_STATE and
+    // leaves `*present` untouched, so `cached_info.present` stays false, `get_info()` hands
+    // the same error back, and the `&& info.present` guard blocks the probe forever - with
+    // zero log lines. Re-seating the card recovers it because `observe_media_locked()`'s
+    // `inserted` branch resets probe_state from 2 to 0.
+    if (err == ESP_ERR_INVALID_STATE && !*invalidated) {
+        esp_err_t perr = read_pico_sd_start_probe();
+        if (perr != ESP_ERR_NOT_FINISHED) {
+            ESP_LOGW(TAG, "sd: probe start -> %s (present=%d)", esp_err_to_name(perr),
+                     (int)info.present);
+            pico_bootbb_note(PICO_BOOTBB_NOTE_SD_PROBE, (uint8_t)((unsigned)perr & 0xFFu),
+                             (uint16_t)(info.present ? 1u : 0u));
+        }
         return false;
     }
     if (err == ESP_ERR_NOT_FINISHED) return false;
+
     bool ready = err == ESP_OK && info.mounted;
     bool lost = *mounted && !ready;
     bool gained = !*mounted && ready;
     *mounted = ready;
-    if (ready) *invalidated = false;
+    if (ready) { *invalidated = false; s_retries = 0; }
     if (gained || lost) { ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); book_lock_collage_invalidate(); }
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
+
+    // ---- R3-c：挂载失败后自愈（有上限、有间隔，不刷屏）----------------------
+    // 「卡在、但挂载失败」是 26.9.15 的第二种形状：IOE/I2C 晚就绪时第一次探测必然失败，
+    // 失败后 `probe_state` 落到 2，再没有任何人重试，直到用户插拔。
+    // "Card present, mount failed" is the second shape: when IOE/I2C comes up late the
+    // first probe is bound to fail, probe_state lands on 2, and nobody ever retries until
+    // the user re-seats the card.
+    if (!ready && !*invalidated && info.present && err != ESP_ERR_NOT_FOUND &&
+        s_retries < SD_PROBE_RETRY_MAX) {
+        const int64_t now = esp_timer_get_time();
+        if (now >= s_next_retry_us) {
+            ++s_retries;
+            s_next_retry_us = now + SD_PROBE_RETRY_GAP_US;
+            ESP_LOGW(TAG, "sd: remount %u/%u after err=%s", (unsigned)s_retries,
+                     (unsigned)SD_PROBE_RETRY_MAX, esp_err_to_name(err));
+            pico_bootbb_note(PICO_BOOTBB_NOTE_SD_PROBE, (uint8_t)s_retries,
+                             (uint16_t)((unsigned)err & 0xFFFFu));
+            (void)read_pico_sd_remount();
+            return false;
+        }
+    }
+
     if (!lost) return false;
     *invalidated = true;
     if (current->on_media_lost) current->on_media_lost(ctx);

@@ -116,22 +116,36 @@ static bool images_match_panel(void) {
 }
 
 void app_main(void) {
-    // 26.9.15 B1：黑匣子必须在**第一条语句**。这台机器的日志通道是 USB-Serial-JTAG，
-    // RST 后主机侧 COM 口会物理消失约 4 s，而 app_main 的 `fw:` 版本串那时就已经打完了
-    // （26.9.14 的真机日志里连 `fw:` 都没抓到）。黑匣子把 0~20 s 的堆水位先存进 PSRAM，
-    // 等主机连上再吐——用 PSRAM 是因为放 .bss 会从池 A 里吃掉 1 KB，把「21,504」测成
-    // 「20,480」，数据当场作废。
-    // 26.9.15 B1: the blackbox must be the FIRST statement. The log channel is
-    // USB-Serial-JTAG, and the host COM port physically disappears for ~4 s after reset -
-    // by which time `fw:` is long gone (26.9.14's field log did not even capture it).
-    // The blackbox buffers 0-20 s of heap watermark in PSRAM and spills it once the host is
-    // back. PSRAM because .bss would eat 1 KB out of pool A and measure 21,504 as 20,480.
-    pico_bootbb_start();
-
     // 共享 TF 卡期间复位后，先把内部 PHY 交回串口，再清理已用完的 BOOT 请求。
     // Reclaim Serial/JTAG after a reset during card sharing, then clear the served BOOT request.
     usb_storage_phy_init();
     REG_CLR_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+
+    // 26.9.16 R1：黑匣子**必须**排在 PHY 交还之后，而且必须挂在开关后面。
+    //
+    // 26.9.15 把它放在 app_main 的第一条语句，真机结果是 **TF 卡完全不挂载**：
+    // books 7→0、dict opendir errno=2（ENOENT，/sdcard 不存在）、池 A 的 alloc_blocks
+    // 从 14 掉到 11——挂载成功会留下三个块，一个都没建，说明 SD 根本没进初始化流程。
+    // 用户插拔一次卡书库就回来了，因为 observe_media_locked() 的 inserted 分支会把
+    // probe_state 重置、把探测唤醒。
+    //
+    // 当时写在这里的理由是「早于 fw:，是目前能拿到的最早时刻」。这个理由不值一条卡命：
+    // PHY 交还只动寄存器、没有任何堆分配，挪后几十毫秒丢掉的只是时间轴起点，
+    // 不是任何一个采样点。
+    //
+    // 26.9.16 R1: the blackbox MUST sit after the PHY hand-back and MUST be behind the
+    // switch. 26.9.15 called it as the first statement of app_main and the field unit
+    // stopped mounting the TF card entirely: books 7 -> 0, opendir errno=2 (ENOENT, no
+    // /sdcard), and pool A's alloc_blocks fell 14 -> 11 - a successful mount leaves three
+    // blocks behind, none existed, so SD never entered the init path. Re-seating the card
+    // brought the shelf back, because observe_media_locked()'s `inserted` branch resets
+    // probe_state and wakes the probe. The old rationale ("earlier than `fw:`, the
+    // earliest instant reachable") is not worth a dead card slot: the PHY hand-back only
+    // touches registers and allocates nothing, so moving it later costs the time origin,
+    // not a single sample.
+#if CONFIG_PICO_BOOTBB
+    pico_bootbb_start();
+#endif
 
     // 26.9.6 · 固件自证版本串（审计裁定③：**每版必修**，与 APK 的 0x09 装锚对齐）。
     // 由来：PROJECT_VER 此前只存在于 CMakeLists.txt，固件运行期没有任何一处打印它，

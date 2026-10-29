@@ -74,7 +74,12 @@ EOF
 
 run_mutation() {
     local name="$1" desc="$2"
-    if python3 tools/check_heapdiag.py >/dev/null 2>&1; then
+    # 两颗牙一起看：某些变异（例如删掉 start 调用）只有 check_boot_order 的 B1 管得住。
+    # 只看一颗会把「被另一颗擒住」误报成存活。
+    # Both teeth: some mutations (e.g. deleting the start call) are only covered by
+    # check_boot_order's B1. Checking one would report a kill by the other as a survivor.
+    if python3 tools/check_heapdiag.py >/dev/null 2>&1 && \
+       python3 tools/check_boot_order.py >/dev/null 2>&1; then
         echo "SURVIVED: $name $desc"
         FAILED=1
     else
@@ -125,35 +130,37 @@ fi
 
 # ---- M40：黑匣子缓冲改吃内部 RAM ---------------------------------------------
 mutate "M40" "$BB_C" \
-    's_pts = (bb_point_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);' \
-    's_pts = (bb_point_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);' || true
+    's_blob = (bb_blob_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);' \
+    's_blob = (bb_blob_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M40" "blackbox buffer in internal RAM: measures 21,504 as 20,480"
 fi
 
 # ---- M41：拿不到 PSRAM 就降级到内部 RAM（污染数据）---------------------------
 mutate "M41" "$BB_C" \
-    '    if (s_pts == NULL) {' \
-    '    if (s_pts == NULL) {
-        s_pts = (bb_point_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL); /* M41 */
+    '    if (s_blob == NULL) {' \
+    '    if (s_blob == NULL) {
+        s_blob = (bb_blob_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL); /* M41 */
     }
-    if (s_pts == NULL) {' || true
+    if (s_blob == NULL) {' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M41" "falls back to internal RAM on PSRAM failure (poisoned, not disabled)"
 fi
 
-# ---- M42：start 挪到 usb_storage_phy_init 之后 --------------------------------
+# ---- M42：直接删掉 start 调用（26.9.16 反转了方向）----------------------------
+# 26.9.15 的 M42 是「挪到 PHY 之后」，那时候「之后」是错的；26.9.16 的真机结果证明
+# 「之后」才对。所以这条变异改成「把能力整个删掉」——`#if` 是预处理，源文件里的调用
+# 必须一直在，删掉它就等于把开关改成永远关不回来。
+# 26.9.15's M42 moved the call after the PHY swap, which was wrong then and is right now.
+# This mutation deletes the call instead: the switch acts at preprocess time, so removing
+# the call in source deletes the capability rather than switching it off.
 mutate "M42" "$APP_C" \
-    '    pico_bootbb_start();
-
-    // 共享 TF 卡期间复位后，先把内部 PHY 交回串口，再清理已用完的 BOOT 请求。
-    // Reclaim Serial/JTAG after a reset during card sharing, then clear the served BOOT request.
-    usb_storage_phy_init();' \
-    '    // MUTATION M42: blackbox starts only after the PHY swap
-    usb_storage_phy_init();
-    pico_bootbb_start();' || true
+    '#if CONFIG_PICO_BOOTBB
+    pico_bootbb_start();
+#endif' \
+    '/* MUTATION M42: start call deleted */' || true
 if [ "$FAILED" -eq 0 ]; then
-    run_mutation "M42" "blackbox starts after the PHY swap: the window it exists for is gone"
+    run_mutation "M42" "start call deleted outright: the switch can never turn it back on"
 fi
 
 # ---- M43：poll 挪到 early return 之后 -----------------------------------------

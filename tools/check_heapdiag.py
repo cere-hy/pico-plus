@@ -19,7 +19,9 @@ H2  总预算 ≥ 站点数 × 每站点份数。
 H3  满表分支必须打印 DROPPED（不许静默）。
 H4  黑匣子缓冲必须是 PSRAM 分配，且源码里不存在静态数组形态的 s_pts。
 H5  黑匣子拿不到 PSRAM 必须自我禁用并打印 DISABLED，且失败路径不得出现 MALLOC_CAP_INTERNAL。
-H6  pico_bootbb_start() 必须是 app_main 的第一条语句（早于 usb_storage_phy_init）。
+H6  pico_bootbb_start() 必须排在 usb_storage_phy_init() **之后**（26.9.16 R1 反转了
+    26.9.15 的结论：放第一条会让 TF 卡完全不挂载）。权威检查在 check_boot_order.py 的
+    B1，这里是同向冗余——两处都留着，任何一处被误删还有另一处兜底。
 H7  pico_bootbb_poll() 必须排在 boot_probe 的每一条 early return 之前。
 H8  打印前必须检查 usb_serial_jtag_is_connected()。
 H9  delta 计算必须存在（否则曲线要人眼比对，等于没有）。
@@ -101,27 +103,34 @@ if "DROPPED" not in hd_c:
 # ---- H4：缓冲必须是 PSRAM，且不存在静态数组形态 ------------------------------
 if not re.search(r"heap_caps_malloc\([^;]*MALLOC_CAP_SPIRAM", bb_c, re.S):
     bad("H4 pico_bootbb.c: buffer is not allocated with MALLOC_CAP_SPIRAM")
-if re.search(r"static\s+bb_point_t\s+s_pts\s*\[", bb_c):
-    bad("H4 pico_bootbb.c: s_pts is a static array - it would live in .bss, i.e. INSIDE pool A, "
-        "and measure 21,504 as 20,480")
+if re.search(r"static\s+bb_(blob|point)_t\s+s_(blob|pts)\s*\[", bb_c):
+    bad("H4 pico_bootbb.c: the buffer is a static array - it would live in .bss, i.e. INSIDE "
+        "pool A, and measure 21,504 as 20,480")
+if "MALLOC_CAP_SPIRAM" not in bb_c:
+    bad("H4 pico_bootbb.c never asks for MALLOC_CAP_SPIRAM")
 
 # ---- H5：拿不到 PSRAM 必须自我禁用，且失败路径不许碰内部 RAM ----------------
 if "DISABLED" not in bb_c:
     bad("H5 no DISABLED line: a failed blackbox would be invisible on the wire")
 # 任何形态的「用内部 RAM 装黑匣子缓冲」都要抓——不管是改 caps（M40）还是加一条降级重试（M41）。
-# 注意不能用 `find("if (s_pts == NULL)")` 定位：`bb_sample()` 开头也有同样的一行，
-# 第一版就是这么漏掉 M41 的（检查抓的是错的那一处）。
+# 注意不能用 `find("if (s_blob == NULL)")` 定位：`bb_sample()` 与 `pico_bootbb_note()` 开头
+# 也有同样的一行，第一版就是这么漏掉 M41 的（检查抓的是错的那一处）。
 # Catch ANY form of "buffer allocated from internal RAM" - whether by swapping the caps
-# (M40) or by adding a fallback retry (M41). Do NOT locate it via `find("if (s_pts == NULL)")`:
-# `bb_sample()` opens with the same line, and v1 of this check latched onto the wrong one.
-if re.search(r"s_pts\s*=\s*\(bb_point_t\s*\*\)\s*heap_caps_malloc\s*\([^;]*MALLOC_CAP_INTERNAL",
+# (M40) or by adding a fallback retry (M41). Do NOT locate it via `find("if (s_blob == NULL)")`:
+# `bb_sample()` and `pico_bootbb_note()` open with the same line, and v1 of this check
+# latched onto the wrong one.
+if re.search(r"s_blob\s*=\s*\(bb_blob_t\s*\*\)\s*heap_caps_malloc\s*\([^;]*MALLOC_CAP_INTERNAL",
              bb_c):
     bad("H5 the blackbox buffer is allocated from internal RAM somewhere: that is the "
         "poisoned-data scenario the ruling forbade (pool A would read 20,480 instead of 21,504)")
-if "if (s_pts == NULL)" not in bb_c:
-    bad("H5 the s_pts == NULL failure branch is missing entirely")
+if "if (s_blob == NULL)" not in bb_c:
+    bad("H5 the s_blob == NULL failure branch is missing entirely")
 
-# ---- H6：start 必须是 app_main 的第一条语句 ----------------------------------
+# ---- H6：start 必须排在 PHY 交还之后（与 check_boot_order.py 的 B1 同向）--------
+# 26.9.15 的结论是「越早越好」，26.9.16 的真机事实把它推翻了：放第一条会让 TF 卡
+# 完全不挂载。这条检查现在是「不许回到第一条」，而不是「必须在第一条」。
+# 26.9.15 said "the earlier the better"; the 26.9.16 field result reversed it - calling it
+# first stops the TF card from mounting at all. The check now forbids the old order.
 i = app_c.find("void app_main(void)")
 if i < 0:
     bad("H6 app_main not found")
@@ -129,11 +138,9 @@ else:
     body = app_c[i:]
     start_at = body.find("pico_bootbb_start()")
     phy_at = body.find("usb_storage_phy_init()")
-    if start_at < 0:
-        bad("H6 app_main never calls pico_bootbb_start()")
-    elif phy_at >= 0 and start_at > phy_at:
-        bad("H6 pico_bootbb_start() runs AFTER usb_storage_phy_init(): it would miss the "
-            "very window it exists for")
+    if start_at >= 0 and phy_at >= 0 and start_at < phy_at:
+        bad("H6 pico_bootbb_start() runs BEFORE usb_storage_phy_init(): that is 26.9.15, and "
+            "it stopped the TF card from mounting (books 7 -> 0, opendir ENOENT)")
 
 # ---- H7：poll 必须排在 boot_probe 的所有 early return 之前 -------------------
 i = time_c.find("static void boot_probe(")
@@ -170,5 +177,6 @@ if fails:
     sys.exit(1)
 
 print("check_heapdiag: PASS (%d slots >= %d sites / budget %s / DROPPED loud / blackbox in "
-      "PSRAM / fail-closed / first statement / spill before early return / host-gated / delta)"
+      "PSRAM / fail-closed / start after PHY hand-back / spill before early return / "
+      "host-gated / delta)"
       % (slots, len(sites), m_tot.group(1) if m_tot else "?"))

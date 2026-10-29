@@ -1,6 +1,6 @@
 # ReadPico 修改版固件 · 更新日志
 
-**当前版本：pico26.9.15（固件版本号 `0.3.7-pico26.9.15`，配套 APK `v1.6.2 / code 14`）**
+**当前版本：pico26.9.16（固件版本号 `0.3.7-pico26.9.16`，配套 APK `v1.6.2 / code 14`）**
 
 > 关于"双版本"：**`0.3.3-pico26.6.5` 是固件内部版本串**（设备里显示、TF 卡升级判重用
 > 的就是这个串）；本包为详解页字形与装行修复轮的终版，待最后一轮复测全绿后 M2 结案。
@@ -12,7 +12,7 @@
 
 | 文件 | SHA-256 | 说明 |
 |---|---|---|
-| `Read_Pico.bin`（4,112,432 B） | `06fac4b4…` | 主固件，烧到 `0x10000` |
+| `Read_Pico.bin`（4,110,896 B） | `36f3563f…` | 主固件，烧到 `0x10000` |
 | `bootloader.bin`（21,184 B） | `21db5ba3…`（可复现构建后重编，去掉了编译时刻） | 烧到 `0x0` |
 | `partition-table.bin` | `9d5d890b…` | 烧到 `0x8000`（与 gen20/21 起逐字节一致） |
 | `ota_data_initial.bin` | `7d2c7ac4…` | 烧到 `0xb10000`（与 gen20/21 起逐字节一致） |
@@ -22,6 +22,33 @@
   **不要写成上游的 `0xD10000`**。
 - **首次刷机必须连电脑**（网页一键刷机 或 命令行线刷）；刷过一次后可用 TF 卡升级。
 - **固件与 APK 必须同时更新**：旧 APK 在多台设备并存时可能连到非目标设备。
+- **固件 pico26.9.16（止血版：关掉开机黑匣子 + 把它的调用挪到 PHY 交还之后 + SD 兜底探测与状态日志；只换固件，APK v1.6.2 不变）**：
+  **这一版只干一件事——把 TF 卡救回来。**
+  26.9.15 把 `pico_bootbb_start()` 放在 `app_main` 的第一条语句（早于
+  `usb_storage_phy_init()`），真机结果是 **TF 卡完全不挂载**：`book: shelf books=7 roots=2`
+  变成 `books=0 roots=1`，`dict: opendir failed errno=2`（ENOENT，`/sdcard` 根本不存在），
+  手机推书 `begin precheck err=5`。旁证在内存里：同一时刻池 A 的 `allocated_blocks` 从
+  26.9.14 的 **14** 掉到 **11**，少掉的正是挂载成功会留下的三个块——**卡从来没有进过
+  初始化流程**，而不是"读得慢"。用户把卡拔出来再插回去，书库当场回来，因为
+  `observe_media_locked()` 的 `inserted` 分支会把 `probe_state` 从 2 重置为 0。
+  本版三刀：
+  ① **R1 挪位置**：`pico_bootbb_start()` 移到 `usb_storage_phy_init()` 之后。那几十毫秒
+  里 PHY 交还只动寄存器、没有任何堆分配，丢掉的是时间轴起点，不是任何一个采样点。
+  ② **R5 上开关**：`CONFIG_PICO_BOOTBB` **默认 n**，关掉时整个模块退化成空 inline，
+  **一个字节代码、一个字节 RAM 都不生成**（实测 bin 比 26.9.15 小 1,536 B，
+  `DELAYED-BOOT` 串在二进制里 0 处）。
+  ③ **R3 给 SD 装兜底**：`poll_media()` 的探测条件去掉了那个致命的 `&& info.present`——
+  `s_ioe == NULL` 时 `read_pico_sd_detect()` 返回 `ESP_ERR_INVALID_STATE` 且**不动** `present`，
+  于是原条件两个都不成立，探测永不启动、三处告警（`SD_CD absent` / `Mount failed` /
+  `Mounted`）全落在 0～4 s 的失明窗口里，**一句日志都没有**。现在改成
+  `ESP_ERR_INVALID_STATE` 即探测（它本身就是"还没探测过"的信号），并且：
+  四元组 `(err, present, mounted, invalidated)` 变化就打一行 `sd: err=… present=… mounted=… invalidated=… retries=…`；
+  挂载失败且卡在时，每 8 s 自愈重试一次、最多 3 次，打 `sd: remount N/3 after err=…`。
+  ④ **R2 预留**：`pico_bootbb_note(code, a, b)` 把 SD 的每次尝试搬进黑匣子（128 B 全在
+  PSRAM，池 A 零占用）。本版开关关着，它是空 inline；26.9.17 开黑匣子时才真正生效。
+  新增结构牙 `tools/check_boot_order.py`（B1 启动顺序 / B2 开关守卫 / B3 探测条件 /
+  B4 两条日志必须可执行 / B5 默认 n）+ `tools/run_boot_order_mutations.sh`
+  （M46–M51，**6/6 caught**）。
 - **固件 pico26.9.15（诊断版：开机黑匣子 + 站点表静默丢弃修复；不修任何用户可见行为，只换固件，APK v1.6.2 不变）**：
   26.9.14 在真机上确认了两件事——单击已经不吞（9 组 18 击零 `ignored`）、WiFi 反初始化留下的
   2,048 B 碎石也没了（`free_blocks` 5 → 1）。但它同时暴露了一个**测不下去的地方**：池 A 里
