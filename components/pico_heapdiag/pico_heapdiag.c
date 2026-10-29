@@ -27,10 +27,18 @@ typedef struct {
     unsigned n;
 } site_slot_t;
 
-#define SITE_SLOTS 8
+// 26.9.15 E0：8 → 16。上一版实测有 9 个不同站点（boot-pre / boot-post /
+// transfer-enter / push-precheck / push-bypass / push-adv / push-connect / push-disc /
+// ble-start），却只有 8 格——第 9 个撞上满表，`slot` 取 −1，dump 被**静默**丢弃。
+// 为了取证而引入的新风险，而且失败无声，必须在它咬人之前修掉。
+// 8 -> 16. The previous build had nine distinct sites and eight slots; the ninth hit a
+// full table, got slot = -1, and was dropped SILENTLY. A risk introduced by the evidence
+// tooling itself, failing without a word - fixed before it bites.
+#define SITE_SLOTS 16
 
 static site_slot_t s_sites[SITE_SLOTS];
 static unsigned s_total;
+static bool s_budget_warned;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 void pico_heap_dump(const char *site, const char *who) {
@@ -44,8 +52,12 @@ void pico_heap_dump(const char *site, const char *who) {
     // for that long buys nothing.
     bool take = false;
     bool blocks = false;
+    bool table_full = false;
+    bool budget_out = false;
+    bool warn_budget = false;
     unsigned seq = 0;
     unsigned nth = 0;
+    unsigned used = 0;
     portENTER_CRITICAL(&s_lock);
     {
         int slot = -1;
@@ -60,16 +72,45 @@ void pico_heap_dump(const char *site, const char *who) {
                 break;
             }
         }
-        if (slot >= 0 && s_total < PICO_HEAP_DUMP_TOTAL &&
-            s_sites[slot].n < PICO_HEAP_DUMP_PER_SITE) {
+        for (int i = 0; i < SITE_SLOTS; ++i) {
+            if (s_sites[i].site != NULL) used++;
+        }
+        if (slot < 0) {
+            table_full = true;
+        } else if (s_total >= PICO_HEAP_DUMP_TOTAL) {
+            budget_out = true;
+            if (!s_budget_warned) {
+                s_budget_warned = true;
+                warn_budget = true;
+            }
+        } else if (s_sites[slot].n < PICO_HEAP_DUMP_PER_SITE) {
             nth = ++s_sites[slot].n;
             seq = ++s_total;
             take = true;
             blocks = (nth == 1); // 逐块清单只随每站第一份走 / block list rides the first per site
         }
+        // 剩下的情况是「该站点已打满 PICO_HEAP_DUMP_PER_SITE 份」——这是设计行为，
+        // 静默返回，不算丢弃。
+        // The remaining case is "this site already used its budget" - by design, silent.
     }
     portEXIT_CRITICAL(&s_lock);
 
+    if (table_full) {
+        // 满表必须吼出来：这是配置错，不是策略。26.9.14 就是在这里一声不吭地丢了一个站点。
+        // A full table must shout: it is a configuration bug, not a policy. 26.9.14 dropped
+        // one site here without a word.
+        ESP_LOGW(TAG, "DROPPED site=%s: site table full (%u/%u used) - raise SITE_SLOTS",
+                 site, used, (unsigned)SITE_SLOTS);
+        return;
+    }
+    if (budget_out) {
+        if (warn_budget) {
+            ESP_LOGW(TAG, "budget exhausted: %u/%u dumps handed out; further sites are dropped "
+                          "(per-site cap %u still applies until then)",
+                     s_total, (unsigned)PICO_HEAP_DUMP_TOTAL, (unsigned)PICO_HEAP_DUMP_PER_SITE);
+        }
+        return;
+    }
     if (!take) return;
 
     multi_heap_info_t info;

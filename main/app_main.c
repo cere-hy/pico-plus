@@ -38,6 +38,7 @@
 #include "soc/rtc_cntl_reg.h"
 #include "read_pico_board.h"
 #include "read_pico_crashlog.h"
+#include "pico_bootbb.h" // 26.9.15 B1：开机黑匣子（必须最先启动）
 #include "read_pico_init.h"
 #include "read_pico_pmu.h"
 #include "read_pico_pmu_protocol.h"
@@ -115,6 +116,18 @@ static bool images_match_panel(void) {
 }
 
 void app_main(void) {
+    // 26.9.15 B1：黑匣子必须在**第一条语句**。这台机器的日志通道是 USB-Serial-JTAG，
+    // RST 后主机侧 COM 口会物理消失约 4 s，而 app_main 的 `fw:` 版本串那时就已经打完了
+    // （26.9.14 的真机日志里连 `fw:` 都没抓到）。黑匣子把 0~20 s 的堆水位先存进 PSRAM，
+    // 等主机连上再吐——用 PSRAM 是因为放 .bss 会从池 A 里吃掉 1 KB，把「21,504」测成
+    // 「20,480」，数据当场作废。
+    // 26.9.15 B1: the blackbox must be the FIRST statement. The log channel is
+    // USB-Serial-JTAG, and the host COM port physically disappears for ~4 s after reset -
+    // by which time `fw:` is long gone (26.9.14's field log did not even capture it).
+    // The blackbox buffers 0-20 s of heap watermark in PSRAM and spills it once the host is
+    // back. PSRAM because .bss would eat 1 KB out of pool A and measure 21,504 as 20,480.
+    pico_bootbb_start();
+
     // 共享 TF 卡期间复位后，先把内部 PHY 交回串口，再清理已用完的 BOOT 请求。
     // Reclaim Serial/JTAG after a reset during card sharing, then clear the served BOOT request.
     usb_storage_phy_init();

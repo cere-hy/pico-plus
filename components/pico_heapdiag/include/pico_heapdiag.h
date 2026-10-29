@@ -34,10 +34,15 @@ extern "C" {
 /// and the value of evidence is in the FIRST occurrence, not in every one.
 #define PICO_HEAP_DUMP_PER_SITE 2
 
-/// 全系统最多几份。四个站点各两份正好 8；多出来的站点不会挤掉前面已经打过的。
-/// System-wide cap. Four sites at two each is exactly eight; extra sites can never
-/// push out dumps that already went out.
-#define PICO_HEAP_DUMP_TOTAL 8
+/// 全系统最多几份。26.9.15 E0：8 → 24。原先「四个站点各两份正好 8」的算法漏算了两件事：
+/// 实际站点是 **9 个**（不是 4 个），而且 `push-*` 那四个会随用户反复开关蓝牙持续触发，
+/// 8 份在真实使用里连一轮「开关两次蓝牙 + 进出两次传书页」都撑不过，之后最关键的
+/// `push-bypass` 一句都不剩。24 份 = 12 个站点 × 2，留足余量。
+/// System-wide cap, 8 -> 24. The old "four sites at two each" arithmetic missed two things:
+/// there are NINE sites, and the `push-*` set keeps firing whenever the user toggles the
+/// radio - eight dumps do not survive one round of "toggle twice + enter the transfer page
+/// twice", after which the crucial `push-bypass` line is gone. 24 = 12 sites x 2.
+#define PICO_HEAP_DUMP_TOTAL 24
 
 /// 打一份内部堆证据。
 ///

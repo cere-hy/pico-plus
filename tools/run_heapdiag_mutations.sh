@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# 中文：26.9.15 结构牙（check_heapdiag.py）的变异验证。逐个把护栏拆回 26.9.14 的形态或
+# 更糟的形态，确认每一刀都被擒住（exit 1 = 擒住）。任何存活变异说明牙有洞。
+# English: mutation sweep for the 26.9.15 structural teeth. Each mutation reverts one guard
+# to its 26.9.14 shape (or worse) and check_heapdiag.py must catch every one.
+#
+# 靶点漂移保护：锚点必须**存在且唯一**，否则直接判失败——重构后「变异根本没植入、
+# 检查照过」会伪装成 SURVIVED，那种假绿灯比红灯危险。
+# Target-drift guard: every anchor must exist AND be unique; otherwise the sweep fails.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+HD_C=components/pico_heapdiag/pico_heapdiag.c
+HD_H=components/pico_heapdiag/include/pico_heapdiag.h
+BB_C=components/pico_heapdiag/pico_bootbb.c
+APP_C=main/app_main.c
+TIME_C=main/time_service.c
+
+FILES=("$HD_C" "$HD_H" "$BB_C" "$APP_C" "$TIME_C")
+
+BACKUPS=()
+snapshot() {
+    BACKUPS=()
+    for f in "${FILES[@]}"; do
+        b=$(mktemp)
+        cp "$f" "$b"
+        BACKUPS+=("$b")
+    done
+}
+restore() {
+    local i=0
+    for f in "${FILES[@]}"; do
+        cp "${BACKUPS[$i]}" "$f"
+        rm -f "${BACKUPS[$i]}"
+        i=$((i + 1))
+    done
+}
+trap restore EXIT
+snapshot
+
+FAILED=0
+CAUGHT=0
+
+mutate() {
+    local name="$1" file="$2" old="$3" new="$4" rc=0
+    OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF' || rc=$?
+import os, pathlib
+p = pathlib.Path(os.environ['FILE'])
+s = p.read_text(encoding='utf-8')
+old, new = os.environ['OLD'], os.environ['NEW']
+n = s.count(old)
+if n == 0:
+    raise SystemExit(3)
+if n > 1:
+    raise SystemExit(4)
+p.write_text(s.replace(old, new, 1), encoding='utf-8')
+EOF
+    if [ "$rc" -eq 3 ]; then
+        echo "TARGET MISSING: $name"
+        FAILED=1
+        return 1
+    elif [ "$rc" -eq 4 ]; then
+        echo "TARGET AMBIGUOUS: $name"
+        FAILED=1
+        return 1
+    elif [ "$rc" -ne 0 ]; then
+        echo "MUTATE ERROR: $name ($rc)"
+        FAILED=1
+        return 1
+    fi
+    return 0
+}
+
+run_mutation() {
+    local name="$1" desc="$2"
+    if python3 tools/check_heapdiag.py >/dev/null 2>&1; then
+        echo "SURVIVED: $name $desc"
+        FAILED=1
+    else
+        echo "caught: $name $desc"
+        CAUGHT=$((CAUGHT + 1))
+    fi
+    restore
+    snapshot
+}
+
+if ! python3 tools/check_heapdiag.py >/dev/null 2>&1; then
+    echo "BASELINE RED: check_heapdiag.py fails before any mutation"
+    exit 1
+fi
+
+# ---- M37：槽位退回 8 格（26.9.14 的原样，9 站点必丢一个）----------------------
+mutate "M37" "$HD_C" \
+    '#define SITE_SLOTS 16' \
+    '#define SITE_SLOTS 8' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M37" "site table back to 8 slots while 9 sites exist (26.9.14 verbatim)"
+fi
+
+# ---- M38：总预算退回 8 份 ------------------------------------------------------
+mutate "M38" "$HD_H" \
+    '#define PICO_HEAP_DUMP_TOTAL 24' \
+    '#define PICO_HEAP_DUMP_TOTAL 8' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M38" "budget back to 8: two radio toggles exhaust it before push-bypass"
+fi
+
+# ---- M39：满表静默（把 DROPPED 那行拿掉）-------------------------------------
+mutate "M39" "$HD_C" \
+    '    if (table_full) {
+        // 满表必须吼出来：这是配置错，不是策略。26.9.14 就是在这里一声不吭地丢了一个站点。
+        // A full table must shout: it is a configuration bug, not a policy. 26.9.14 dropped
+        // one site here without a word.
+        ESP_LOGW(TAG, "DROPPED site=%s: site table full (%u/%u used) - raise SITE_SLOTS",
+                 site, used, (unsigned)SITE_SLOTS);
+        return;
+    }' \
+    '    if (table_full) {
+        return; /* MUTATION M39: silent drop restored */
+    }' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M39" "table-full drop goes silent again (the 26.9.14 defect)"
+fi
+
+# ---- M40：黑匣子缓冲改吃内部 RAM ---------------------------------------------
+mutate "M40" "$BB_C" \
+    's_pts = (bb_point_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);' \
+    's_pts = (bb_point_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M40" "blackbox buffer in internal RAM: measures 21,504 as 20,480"
+fi
+
+# ---- M41：拿不到 PSRAM 就降级到内部 RAM（污染数据）---------------------------
+mutate "M41" "$BB_C" \
+    '    if (s_pts == NULL) {' \
+    '    if (s_pts == NULL) {
+        s_pts = (bb_point_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL); /* M41 */
+    }
+    if (s_pts == NULL) {' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M41" "falls back to internal RAM on PSRAM failure (poisoned, not disabled)"
+fi
+
+# ---- M42：start 挪到 usb_storage_phy_init 之后 --------------------------------
+mutate "M42" "$APP_C" \
+    '    pico_bootbb_start();
+
+    // 共享 TF 卡期间复位后，先把内部 PHY 交回串口，再清理已用完的 BOOT 请求。
+    // Reclaim Serial/JTAG after a reset during card sharing, then clear the served BOOT request.
+    usb_storage_phy_init();' \
+    '    // MUTATION M42: blackbox starts only after the PHY swap
+    usb_storage_phy_init();
+    pico_bootbb_start();' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M42" "blackbox starts after the PHY swap: the window it exists for is gone"
+fi
+
+# ---- M43：poll 挪到 early return 之后 -----------------------------------------
+mutate "M43" "$TIME_C" \
+    '    pico_bootbb_poll();
+
+    if (!s_boot_pre_done) {
+        s_boot_pre_done = true;
+        pico_heap_dump("boot-pre", "time_service:boot_probe");
+        return;
+    }' \
+    '    if (!s_boot_pre_done) {
+        s_boot_pre_done = true;
+        pico_heap_dump("boot-pre", "time_service:boot_probe");
+        return;
+    }
+    pico_bootbb_poll(); /* MUTATION M43 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M43" "poll after the first early return: stops watching once boot-pre is done"
+fi
+
+# ---- M44：不判连接就打印 ------------------------------------------------------
+mutate "M44" "$BB_C" \
+    '    if (!usb_serial_jtag_is_connected()) {' \
+    '    if (false && !usb_serial_jtag_is_connected()) { /* MUTATION M44 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M44" "spills without checking the host: VFS returns EIO, lost silently"
+fi
+
+# ---- M45：删掉 delta 行 -------------------------------------------------------
+mutate "M45" "$BB_C" \
+    '"[DELAYED-BOOT] delta: none - largest held at %u the whole way"' \
+    '"[DELAYED-BOOT] flat: %u"' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M45" "delta wording removed: the reader must diff the curve by eye again"
+fi
+
+echo "---- mutation sweep done ----"
+echo "-- caught: $CAUGHT / 9 --"
+if [ "$FAILED" -ne 0 ]; then
+    echo "heapdiag mutations: FAILED"
+    exit 1
+fi
+echo "heapdiag mutations: all killed"

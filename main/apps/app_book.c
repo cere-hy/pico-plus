@@ -5182,10 +5182,20 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     size_t psram_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     size_t reclaimed = ttf_font_cache_clear_all();
     size_t psram_after = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    ESP_LOGI(TAG, "open start wifi=%d internal=%u/%u psram=%u/%u cache=%uK freed=%uK",
+    // 26.9.15 E3：加 blocks=free/alloc 两个字段。开书会让内部最大块掉 1,024 B
+    // （21,504 → 20,480），但「掉的是新分配」还是「又切了一刀」在 free/largest 上看不出来：
+    // 前者表现为 alloc 块数 +1，后者表现为 free 块数 −1。两个数字并列就能当场分辨。
+    // Add blocks=free/alloc. Opening a book costs 1,024 B of the largest internal block
+    // (21,504 -> 20,480), and free/largest alone cannot say whether that is a NEW allocation
+    // (alloc count +1) or another cut (free count -1). Side by side, they answer it on sight.
+    multi_heap_info_t bsi;
+    memset(&bsi, 0, sizeof(bsi));
+    heap_caps_get_info(&bsi, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "open start wifi=%d internal=%u/%u blocks=%u/%u psram=%u/%u cache=%uK freed=%uK",
              network.network_ready,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)bsi.free_blocks, (unsigned)bsi.allocated_blocks,
              (unsigned)psram_after,
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
              (unsigned)(reclaimed / 1024),

@@ -92,11 +92,23 @@ else:
         bad("C3 CLOCK_BOOT_PROBE_US is %d s: must be past the old 31.4 s teardown, "
             "otherwise boot-post samples mid-radio and proves nothing" % secs)
 
-# ---- C4：逐块清单挂在 boot-post、病发判据 20 K -------------------------------
-if 'pico_heap_dump_blocks("boot-post", CLOCK_BLE_GATE_LARGEST)' not in time_src:
-    bad("C4 time_service.c: boot-post does not walk blocks with the BLE gate predicate")
+# ---- C4：逐块清单挂在 boot-post、判据必须**高于**闸门 -------------------------
+# 26.9.15 E2 修正了 C4 的判据：旧版要求「病发判据 = 闸门值 20,480」，结果 26.9.14 那台机
+# 读到 21,504（刚好过线）就把唯一次点名机会省掉了。新判据是「不宽裕就点名」：阈值必须
+# 严格高于闸门，否则「刚好过线」这一档永远看不到逐块清单。
+if 'pico_heap_dump_blocks("boot-post", CLOCK_BOOT_BLOCKS_LARGEST)' not in time_src:
+    bad("C4 time_service.c: boot-post does not walk blocks with CLOCK_BOOT_BLOCKS_LARGEST")
 if "#define CLOCK_BLE_GATE_LARGEST (20 * 1024)" not in time_src:
     bad("C4 CLOCK_BLE_GATE_LARGEST must be (20 * 1024) - the same number the BLE gate uses")
+m = re.search(r"#define\s+CLOCK_BOOT_BLOCKS_LARGEST\s+\(\s*(\d+)\s*\*\s*1024\s*\)", time_src)
+if not m:
+    bad("C4 CLOCK_BOOT_BLOCKS_LARGEST literal not found")
+elif int(m.group(1)) * 1024 <= 20 * 1024:
+    bad("C4 CLOCK_BOOT_BLOCKS_LARGEST is %d K: must be STRICTLY above the 20 K gate, "
+        "otherwise a unit reading 21,504 again walks nothing" % int(m.group(1)))
+elif int(m.group(1)) * 1024 < 24 * 1024:
+    bad("C4 CLOCK_BOOT_BLOCKS_LARGEST is %d K: the 4 KB safety pad (24 K) was the ruling"
+        % int(m.group(1)))
 
 # ---- C5：单击三种结局都要留痕 ------------------------------------------------
 if 'boxsel: tap (%d,%d) page=%u -> miss' not in book_src:

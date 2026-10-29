@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "pico_bootbb.h"
 #include "pico_heapdiag.h"
 #include "read_pico_transfer.h"
 #include "push_sink.h"
@@ -33,6 +34,17 @@
 // the teardown whether the switch is on or off - the same point can serve as control.
 #define CLOCK_BOOT_PROBE_US (40LL * 1000000)
 #define CLOCK_BLE_GATE_LARGEST (20 * 1024)
+// 26.9.15 E2：逐块点名的触发阈值，从闸门值 20,480 抬到 24,576。
+// 26.9.14 的教训：那台机 largest=21,504 **刚好越过** 20,480，于是「健康时沉默」的规则
+// 把唯一一次点名机会省掉了——最想看明细的那一次，恰恰是它决定不说话的那一次。
+// 新语义不是「病了才点名」，而是「不宽裕就点名」：24,576 = 闸门 + 4 KB 的安全垫宽度。
+// 代价是每次开机都会倒一次 431 行；诊断版刻意接受，结案时收回。
+// Raise the block-walk trigger from the gate value (20,480) to 24,576. In 26.9.14 the unit
+// read 21,504 - just ABOVE the gate - so the "silent when healthy" rule skipped the one
+// chance we had to see the inventory. The new predicate is "not roomy" rather than "ill":
+// 24,576 = gate + a 4 KB safety pad. Cost: 431 lines on every boot; accepted for a
+// diagnostic build, withdrawn at closure.
+#define CLOCK_BOOT_BLOCKS_LARGEST (24 * 1024)
 static atomic_bool s_running;
 static bool s_loaded;
 static uint64_t s_last_sync;
@@ -147,6 +159,13 @@ static bool s_boot_pre_done;
 static bool s_boot_post_done;
 
 static void boot_probe(int64_t monotonic_us) {
+    // 26.9.15 B1：黑匣子的出口。每拍问一句「主机回来了吗」，回来就把 0~20 s 缓冲吐出去。
+    // **必须在所有 early-return 之前**——`boot-post` 打完之后还要继续等，用户可能 40 s
+    // 之后才打开串口软件。/ The blackbox's outlet: ask every tick whether the host is back
+    // and spill the 0-20 s buffer when it is. It must sit BEFORE every early return, because
+    // the wait continues after `boot-post` for a user who opens the terminal late.
+    pico_bootbb_poll();
+
     if (!s_boot_pre_done) {
         s_boot_pre_done = true;
         pico_heap_dump("boot-pre", "time_service:boot_probe");
@@ -154,13 +173,16 @@ static void boot_probe(int64_t monotonic_us) {
     }
     if (s_boot_post_done || monotonic_us < CLOCK_BOOT_PROBE_US) return;
     s_boot_post_done = true;
+    // 兜底：若 4 s 那次没吐成（主机还没回来），40 s 时再试一次；已经吐过就什么都不做。
+    // Backstop: if the 4 s attempt never went out, retry at 40 s; no-op once spilled.
+    pico_bootbb_replay();
     pico_heap_dump("boot-post", "time_service:boot_probe");
     // 26.9.14 D2：只有最大块掉到 BLE 闸门以下才逐块打印。健康时沉默，病了才开仓库——
     // 431 个块逐条打印在正常使用里毫无价值，但在「11 颗石子」那种现场是唯一能定责的东西。
     // D2: walk every block ONLY when the largest block is under the BLE gate. Silence when
     // healthy, full inventory when ill: 431 lines are worthless in normal use and are the
     // only way to name the culprit on a "11 pebbles" scene.
-    pico_heap_dump_blocks("boot-post", CLOCK_BLE_GATE_LARGEST);
+    pico_heap_dump_blocks("boot-post", CLOCK_BOOT_BLOCKS_LARGEST);
 }
 
 void app_time_service_poll(bool idle) {
