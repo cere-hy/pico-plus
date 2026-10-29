@@ -187,9 +187,10 @@ if [ "$FAILED" -eq 0 ]; then
 fi
 
 # ---- M45：删掉 delta 行 -------------------------------------------------------
+# 26.9.19 S5 把这一行改成增量语义（"through t=%u ms"），锚点跟着走。
 mutate "M45" "$BB_C" \
-    '"[DELAYED-BOOT] delta: none - largest held at %u the whole way"' \
-    '"[DELAYED-BOOT] flat: %u"' || true
+    '"[DELAYED-BOOT] delta: none - largest held at %u through t=%u ms"' \
+    '"[DELAYED-BOOT] flat: %u %u"' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M45" "delta wording removed: the reader must diff the curve by eye again"
 fi

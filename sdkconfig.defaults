@@ -164,3 +164,14 @@ CONFIG_LWIP_SNTP_STARTUP_DELAY=n
 # and turns off the *_COMPILE_TIME_DATE options via their depends, leaving esp_app_desc
 # date/time empty. The build instant is injected as a fixed PICO_BUILD_DATE/TIME instead.
 CONFIG_APP_REPRODUCIBLE_BUILD=y
+
+# ── prep 栈进 PSRAM（26.9.19 审计裁定，推翻 26.9.13「永不启用」）──────────────
+# 26.9.18 真机的 boot-post 块表证明：6,144 B 的 prep 栈后面紧跟着一个 100 B 常驻块，
+# 关书归还后无法与后面 13,632 B 的空闲块合并，largest 永远停在 13,312（< 面板红线
+# 15,360），用户长期看到「内存不足，请重启」。该栈峰值只用 2,788 B（45%）。
+# 把栈搬进 PSRAM，池 A 从构造上就不再付这 6,144 B。
+# 回滚条件：真机在 cache 关闭窗口（NVS 提交 / OTA 写 flash）崩溃 → 改走缩栈方案 (b)。
+# The 26.9.18 boot-post block table proved the 6,144-byte prep stack can never merge back:
+# a permanent 100-byte block sits behind it. Moving the stack to PSRAM removes that hole
+# from pool A by construction. Roll back to shrink-to-3,584 on any cache-off-window crash.
+CONFIG_BOOK_PREP_STACK_PSRAM=y

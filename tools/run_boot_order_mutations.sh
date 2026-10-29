@@ -18,9 +18,12 @@ KCFG=main/Kconfig.projbuild
 BB_C=components/pico_heapdiag/pico_bootbb.c
 BB_H=components/pico_heapdiag/include/pico_bootbb.h
 SD_C=components/read_pico/read_pico_sd.c
+APP_BOOK=main/apps/app_book.c
 
 # 26.9.18 起 B6–B11 要动黑匣子与 SD 组件，备份面随之扩大。
-FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C")
+# 26.9.19 起 B13（S8）要动 app_book.c 的任务创建/删除，一并备份。
+# 26.9.18 widened the backup set for B6-B11; 26.9.19 adds app_book.c for B13 (S8).
+FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C" "$APP_BOOK")
 
 BACKUPS=()
 for f in "${FILES[@]}"; do
@@ -233,8 +236,88 @@ if [ "$FAILED" -eq 0 ]; then
         tools/check_bootbb_ready.py
 fi
 
+# ================== 26.9.19：增量打印与移栈（B12–B13）======================
+# 这一组守的是「下一版别再瞎」：三个缺陷（一生只打一次 / 事件没有出口 / 停采无法
+# 定因）都不会让任何断言变红，只会让下一次真机日志再一次没有证据。
+# This group keeps the next version from being blind again. None of the three defects
+# turns an assertion red; they only make the next field log evidence-free.
+
+# ---- M65：事件游标退回「从 0 开始」（B12 / D2）-------------------------------
+mutate "M65" "$BB_C" \
+    'const uint32_t from_n = full ? 0u : s_notes_printed;' \
+    'const uint32_t from_n = full ? 0u : 0u; /* MUTATION M65 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M65" "notes are re-scanned from 0 every spill: the cursor is gone" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M66：spill 诊断行删掉（B12 / D3）---------------------------------------
+mutate "M66" "$BB_C" \
+    '"[DELAYED-BOOT] spill: %u/%u points, notes %u/%u, sampled %u, last @%u ms%s"' \
+    '"[DELAYED-BOOT] spill: done"' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M66" "the spill line loses its counters: 'full' and 'timer died' merge" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M67：心跳删掉（B12 / D3）-----------------------------------------------
+mutate "M67" "$BB_C" \
+    '                 "[DELAYED-BOOT] hb: t=%u ms, sampled %u, stored %u/%u%s, notes %u/%u, "' \
+    '                 "tick "' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M67" "no heartbeat: 140 s of silence has three indistinguishable causes" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M68：poll 判据退回只看点（B12 / D2）-------------------------------------
+mutate "M68" "$BB_C" \
+    'const bool fresh = (s_printed < s_n) || (s_notes_printed < s_notes);' \
+    'const bool fresh = (s_printed < s_n); /* MUTATION M68 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M68" "poll watches points only: a note written in a quiet second never ships" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M69：汇总块重新门控到第一次（B12 / D1）---------------------------------
+mutate "M69" "$BB_C" \
+    '    if (have_pts) {' \
+    '    if (have_pts && from_p == 0) { /* MUTATION M69 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M69" "summary block is back behind 'first spill only' - D1 verbatim" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M70：Kconfig 默认翻回 n（B13 / S8）-------------------------------------
+mutate "M70" "$KCFG" \
+    '    bool "Put the book_prep task stack in PSRAM (26.9.13 P0-a, shipped in 26.9.19)"
+    default y' \
+    '    bool "Put the book_prep task stack in PSRAM (26.9.13 P0-a, shipped in 26.9.19)"
+    default n' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M70" "switch defaults back to n: the 6,144 B hole returns to pool A" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M71：创建时不再要 PSRAM（B13 / S8）-------------------------------------
+mutate "M71" "$APP_BOOK" \
+    '                                       MALLOC_CAP_SPIRAM)!=pdPASS)s_prep_task=NULL;' \
+    '                                       MALLOC_CAP_INTERNAL)!=pdPASS)s_prep_task=NULL; /* MUTATION M71 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M71" "the stack is created with internal caps: S8 silently undone" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M72：自删退回 vTaskDelete(NULL)（B13）----------------------------------
+mutate "M72" "$APP_BOOK" \
+    '    vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());' \
+    '    vTaskDelete(NULL); /* MUTATION M72 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M72" "self-delete leaks the 6 K PSRAM stack and its TCB, without a word" \
+        tools/check_bootbb_ready.py
+fi
+
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 13 --"
+echo "-- caught: $CAUGHT / 21 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1

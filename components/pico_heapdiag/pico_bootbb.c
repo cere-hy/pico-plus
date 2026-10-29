@@ -75,6 +75,20 @@ static esp_timer_handle_t s_timer;
 static bool s_active;
 static bool s_gave_up;
 
+// ---- 26.9.19 S5：三条「一生只打一次」的游标 ------------------------------------
+// 26.9.18 真机上 header/cut/delta/floor/events 全部锁在 `if (from == 0)` 里，
+// 而那一次落在串口还没接稳的窗口——整块证据一次性丢光且永不补。现在改成三组游标：
+// 谁没吐过就吐谁，每段只吐新增的那一截。
+// 26.9.19 S5: three spill cursors. In 26.9.18 the summary block sat inside
+// `if (from == 0)`, so it was emitted exactly once - in the window where the port was
+// still settling - and never again. Now every cursor advances independently.
+static uint32_t s_notes_printed;  // 已经吐出去几条事件 / notes already spilled
+static uint32_t s_cut_seq;        // 跨段连续的 cut 编号 / global cut numbering
+static uint32_t s_cut_total;      // 跨段累计跌幅 / accumulated fall in bytes
+static bool s_announced;          // 「以下是实时」只打一次 / said once, then never again
+static bool s_full_logged;        // 「缓冲满了」只喊一次 / shout once when the ring is full
+static uint32_t s_hb_ms;          // 上次心跳的毫秒 / last heartbeat, ms since t0
+
 // 采一个点。**只有数值变化才落点**：20 s 里通常只有 3～6 次变化，不会写满。
 // 判据：largest 变、总块数变、或 free 变动 ≥ 512 B（512 是「不是抖一下」的量级）。
 // Take one sample. A point is stored ONLY when the numbers change: 20 s usually holds
@@ -98,7 +112,22 @@ static void bb_sample(void) {
         if (!moved) return;
     }
 
-    if (s_n >= PICO_BOOTBB_POINTS) return;   // 满了就停，输出里会标 truncated
+    if (s_n >= PICO_BOOTBB_POINTS) {
+        // 26.9.19 S5-d：满了必须**当场喊一声**。26.9.18 这里是无声的 `return`，
+        // 于是「140 s 后停采 104 秒」到底是缓冲区满还是定时器停摆，谁也判不出来。
+        // 现在满的那一刻打一行（只打一次），配合 20 s 心跳，两种原因就能分开。
+        // 26.9.19 S5-d: shout ONCE when the ring fills. 26.9.18 returned silently here,
+        // which is why "no samples for 104 s" could not be told apart from "timer died".
+        if (!s_full_logged) {
+            s_full_logged = true;
+            ESP_LOGW(TAG,
+                     "[DELAYED-BOOT] BUFFER FULL at %u ms: %u/%u points stored - every later "
+                     "change is DROPPED (raise PICO_BOOTBB_POINTS if this window matters)",
+                     (unsigned)((esp_timer_get_time() - s_t0) / 1000), (unsigned)s_n,
+                     (unsigned)PICO_BOOTBB_POINTS);
+        }
+        return;
+    }
 
     s_blob->pts[s_n].t_ms = (uint32_t)((esp_timer_get_time() - s_t0) / 1000);
     s_blob->pts[s_n].free_bytes = (uint32_t)info.total_free_bytes;
@@ -139,27 +168,50 @@ static const char *note_name(uint8_t code) {
     }
 }
 
-// 把尚未吐出的点打出去。`full` = 从第 0 点重来（replay 用）。
-// Spill the not-yet-printed points. `full` restarts from point 0 (used by replay).
+// 把尚未吐出的点和事件打出去。`full` = 从头重放（replay 用）。
+//
+// 26.9.19 S5：**增量**打印。26.9.18 的真机上 85 条点全打出来了，可 header / cut /
+// delta / floor / events / sd-stage **一条都没有**——因为它们全锁在 `if (from == 0)`
+// 里面，而 `from = full ? 0 : s_printed`、`full` 永远是 false，所以那一整块**一生只
+// 打一次**；偏偏那一次落在串口还没接稳的窗口（真机日志第 2 行就是两行被拼在一起的
+// 烂行），于是证据一次性丢光、永不补回。S3 的 sd-stage 更是结构上不可能被看到。
+//
+// 现在三组游标各自走：点 `s_printed`、事件 `s_notes_printed`、cut 编号 `s_cut_seq`
+// 跨段连续。任何时刻插上串口，看到的都是「从我上次之后新增的那一截」。
+// 26.9.19 S5: incremental. In 26.9.18 all 85 points came out but not one header, cut,
+// delta, floor, events or sd-stage line did - all of it sat inside `if (from == 0)`, and
+// since `full` is always false that block ran exactly once, in the window where the port
+// was still settling. The evidence was lost in one go and never came back; S3's sd-stage
+// was structurally unprintable. Now points, notes and cut numbering each keep their own
+// cursor, so whatever you connect you see only the new tail.
 static void bb_spill(bool full) {
-    const uint32_t from = full ? 0u : s_printed;
-    if (from >= s_n) return;
+    const uint32_t from_p = full ? 0u : s_printed;
+    const uint32_t from_n = full ? 0u : s_notes_printed;
+    const bool have_pts = from_p < s_n;
+    const bool have_notes = from_n < s_notes;
+    if (!have_pts && !have_notes) return;
+    if (full) { s_cut_seq = 0; s_cut_total = 0; }
 
-    if (from == 0) {
+    if (have_pts) {
+        // 段头每次 spill 都打。它回答的是「这一段覆盖哪几毫秒、采样器还活着吗」——
+        // `sampled` 是**采样次数**（含被判为「没变化」而丢掉的），`stored` 是真正
+        // 落下的点数。两者一起看，D3 那种「停采」立刻能定性。
+        // The window header is printed on EVERY spill. `sampled` counts every tick
+        // (including the ones dropped as "no change"); `stored` counts real points.
         ESP_LOGW(TAG,
-                 "===== [DELAYED-BOOT] 0~%u ms | sampled %u | stored %u%s =====",
-                 (unsigned)s_blob->pts[s_n - 1].t_ms, (unsigned)s_samples, (unsigned)s_n,
-                 s_n >= PICO_BOOTBB_POINTS ? " (TRUNCATED)" : "");
-    }
+                 "[DELAYED-BOOT] == pts %u..%u of %u/%u%s | sampled %u | notes %u/%u%s ==",
+                 (unsigned)from_p, (unsigned)(s_n - 1), (unsigned)s_n,
+                 (unsigned)PICO_BOOTBB_POINTS, s_n >= PICO_BOOTBB_POINTS ? " FULL" : "",
+                 (unsigned)s_samples, (unsigned)s_notes, (unsigned)PICO_BOOTBB_NOTES,
+                 s_notes >= PICO_BOOTBB_NOTES ? " FULL" : "");
 
-    for (uint32_t i = from; i < s_n; ++i) {
-        ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  free=%u  largest=%u  blocks=%u%s",
-                 (unsigned)s_blob->pts[i].t_ms, (unsigned)s_blob->pts[i].free_bytes,
-                 (unsigned)s_blob->pts[i].largest, (unsigned)s_blob->pts[i].blocks,
-                 i == 0 ? "" : "   <- change");
-    }
+        for (uint32_t i = from_p; i < s_n; ++i) {
+            ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  free=%u  largest=%u  blocks=%u%s",
+                     (unsigned)s_blob->pts[i].t_ms, (unsigned)s_blob->pts[i].free_bytes,
+                     (unsigned)s_blob->pts[i].largest, (unsigned)s_blob->pts[i].blocks,
+                     i == 0 ? "" : "   <- change");
+        }
 
-    if (from == 0) {
         // ---- 26.9.18 S2-b：逐段列，不只报最大一次 ---------------------------
         // 26.9.15 的 delta 只报「最大的一次跌幅」。可 26.9.17 真机上那两块 1 KB 是
         // **先后两次**掉的（词典一次、开书清场一次），只报最大那块等于把另一次藏起来
@@ -169,68 +221,95 @@ static void bb_spill(bool full) {
         // 26.9.17 field log were two separate events (dictionary, then the book-open
         // teardown); reporting only the largest hid the other, which is why that ledger had
         // to be reconciled by hand to see the -2,048. Now every cut >= 512 B gets a line.
+        //
+        // 26.9.19：起点从 `from_p` 开始（首次才从 1 开始），于是**跨段的那一步**也算
+        // 得上——`pts[from_p - 1]` 早打印过，但它还在数组里，照样能当 prev。
+        // 26.9.19: start at `from_p` (only 1 on the first pass) so the step ACROSS two
+        // spills is still counted - pts[from_p-1] was printed long ago but is still there.
         uint32_t cuts = 0, total = 0;
-        for (uint32_t i = 1; i < s_n; ++i) {
+        for (uint32_t i = (from_p ? from_p : 1u); i < s_n; ++i) {
             const uint32_t prev_l = s_blob->pts[i - 1].largest;
             const uint32_t cur_l = s_blob->pts[i].largest;
             if (cur_l + 512u > prev_l) continue;
             const uint32_t d = prev_l - cur_l;
             cuts++;
             total += d;
+            s_cut_total += d;
             ESP_LOGW(TAG,
                      "[DELAYED-BOOT] cut %u: largest %u -> %u at t=%u ms (-%u B, blocks %u -> %u)",
-                     (unsigned)cuts, (unsigned)prev_l, (unsigned)cur_l,
+                     (unsigned)++s_cut_seq, (unsigned)prev_l, (unsigned)cur_l,
                      (unsigned)s_blob->pts[i].t_ms, (unsigned)d,
                      (unsigned)s_blob->pts[i - 1].blocks, (unsigned)s_blob->pts[i].blocks);
         }
         if (cuts == 0) {
-            ESP_LOGI(TAG, "[DELAYED-BOOT] delta: none - largest held at %u the whole way",
-                     (unsigned)s_blob->pts[0].largest);
+            ESP_LOGI(TAG, "[DELAYED-BOOT] delta: none - largest held at %u through t=%u ms",
+                     (unsigned)s_blob->pts[s_n - 1].largest,
+                     (unsigned)s_blob->pts[s_n - 1].t_ms);
         } else {
-            ESP_LOGW(TAG, "[DELAYED-BOOT] delta: %u cut(s), largest %u -> %u, total -%u B",
-                     (unsigned)cuts, (unsigned)s_blob->pts[0].largest,
-                     (unsigned)s_blob->pts[s_n - 1].largest, (unsigned)total);
+            ESP_LOGW(TAG, "[DELAYED-BOOT] delta: %u cut(s) this window, largest %u -> %u, "
+                          "total -%u B (accumulated -%u B)",
+                     (unsigned)cuts, (unsigned)s_blob->pts[from_p ? from_p - 1 : 0].largest,
+                     (unsigned)s_blob->pts[s_n - 1].largest, (unsigned)total,
+                     (unsigned)s_cut_total);
         }
-        // 200 ms 采样会漏掉瞬时峰值；`minimum_free_bytes` 是 heap 自己记的，漏不掉。
-        // 200 ms sampling can miss a transient peak; `minimum_free_bytes` is the heap's own
-        // record and cannot be missed.
+        // 50 ms 采样也会漏掉瞬时峰值；`minimum_free_bytes` 是 heap 自己记的，漏不掉。
+        // 50 ms sampling can still miss a transient peak; `minimum_free_bytes` is the
+        // heap's own record and cannot be missed.
         ESP_LOGI(TAG, "[DELAYED-BOOT] floor: min_free=%u (heap's own low-water mark, "
                       "immune to a missed sample)",
                  (unsigned)s_min_free);
+    }
 
-        // 26.9.16 R2：非堆事件。26.9.15 缺的就是这段——TF 卡的每次探测尝试都发生在
-        // 0～4 s 的失明窗口里，普通 ESP_LOG 一个字节都进不了 FIFO。
-        // 26.9.16 R2: non-heap events. This is the part 26.9.15 was missing - every SD
-        // probe attempt landed inside the 0-4 s deaf window, where a plain ESP_LOG never
-        // reaches the FIFO.
-        if (s_notes > 0 || s_note_drops > 0) {
-            ESP_LOGW(TAG, "[DELAYED-BOOT] events: %u stored%s%u",
-                     (unsigned)s_notes, s_note_drops ? ", dropped " : "",
-                     (unsigned)s_note_drops);
-            for (uint32_t i = 0; i < s_notes; ++i) {
-                const bb_note_t *n = &s_blob->notes[i];
-                // 26.9.18 S3：`sd-stage` 的 a 是「阶段号 | 0x80 表示成功」，b 是绝对
-                // 毫秒。用 0x%04x 印出来是给人添堵，所以单独一条格式。
-                // 26.9.18 S3: for sd-stage, `a` is "stage | 0x80 on success" and `b` is an
-                // absolute millisecond count; printing that as 0x%04x would be cruel.
-                if (n->code == PICO_BOOTBB_NOTE_SD_STAGE) {
-                    ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s stage=%u%s  at=%u ms",
-                             (unsigned)n->t_ms, note_name(n->code),
-                             (unsigned)(n->a & 0x7Fu), (n->a & 0x80u) ? " ok" : " FAIL",
-                             (unsigned)n->b);
-                    continue;
-                }
-                ESP_LOGW(TAG,
-                         "[DELAYED-BOOT] t=%5u ms  %-8s a=%u b=0x%04x",
-                         (unsigned)n->t_ms, note_name(n->code), (unsigned)n->a,
+    // 26.9.16 R2：非堆事件。26.9.15 缺的就是这段——TF 卡的每次探测尝试都发生在
+    // 0～4 s 的失明窗口里，普通 ESP_LOG 一个字节都进不了 FIFO。
+    // 26.9.19 S5-b：改成**增量**。拔插发生在 100 s 之后，那三条 sd-stage 写进缓冲时，
+    // 26.9.18 再没有任何代码路径会去打印它们——S3 那一版等于白做。
+    // 26.9.16 R2: non-heap events. 26.9.19 S5-b: now incremental - a reinsert at t=100 s
+    // used to leave its three sd-stage notes with no reader at all.
+    if (have_notes || (s_note_drops > 0 && !s_announced)) {
+        ESP_LOGW(TAG, "[DELAYED-BOOT] events: +%u this window, %u/%u stored%s%u",
+                 (unsigned)(s_notes - from_n), (unsigned)s_notes,
+                 (unsigned)PICO_BOOTBB_NOTES, s_note_drops ? ", dropped " : "",
+                 (unsigned)s_note_drops);
+        for (uint32_t i = from_n; i < s_notes; ++i) {
+            const bb_note_t *n = &s_blob->notes[i];
+            // 26.9.18 S3：`sd-stage` 的 a 是「阶段号 | 0x80 表示成功」，b 是绝对
+            // 毫秒。用 0x%04x 印出来是给人添堵，所以单独一条格式。
+            // 26.9.18 S3: for sd-stage, `a` is "stage | 0x80 on success" and `b` is an
+            // absolute millisecond count; printing that as 0x%04x would be cruel.
+            if (n->code == PICO_BOOTBB_NOTE_SD_STAGE) {
+                ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s stage=%u%s  at=%u ms",
+                         (unsigned)n->t_ms, note_name(n->code),
+                         (unsigned)(n->a & 0x7Fu), (n->a & 0x80u) ? " ok" : " FAIL",
                          (unsigned)n->b);
+                continue;
             }
+            ESP_LOGW(TAG,
+                     "[DELAYED-BOOT] t=%5u ms  %-8s a=%u b=0x%04x",
+                     (unsigned)n->t_ms, note_name(n->code), (unsigned)n->a,
+                     (unsigned)n->b);
         }
+    }
 
+    if (!s_announced && have_pts) {
+        s_announced = true;
         ESP_LOGI(TAG, "===== end of buffered data - everything below is LIVE, not history =====");
     }
 
     s_printed = s_n;
+    s_notes_printed = s_notes;
+    s_hb_ms = (uint32_t)((esp_timer_get_time() - s_t0) / 1000);
+
+    // 审计 26.9.19 点名要的那一行：缓冲用了多少、还剩多少、满了没有。
+    // 26.9.18 的「140 s 后停采 104 秒」就是缺这一行才判不出来——「点满了」和
+    // 「定时器停摆」在日志里长得一模一样。
+    // The line the 26.9.19 audit asked for by name. 26.9.18's "nothing after t=140 s"
+    // could not be explained precisely because "ring full" and "timer died" look alike.
+    ESP_LOGW(TAG, "[DELAYED-BOOT] spill: %u/%u points, notes %u/%u, sampled %u, last @%u ms%s",
+             (unsigned)s_n, (unsigned)PICO_BOOTBB_POINTS, (unsigned)s_notes,
+             (unsigned)PICO_BOOTBB_NOTES, (unsigned)s_samples,
+             s_n ? (unsigned)s_blob->pts[s_n - 1].t_ms : 0u,
+             s_n >= PICO_BOOTBB_POINTS ? " FULL - later changes are LOST" : "");
 }
 
 void pico_bootbb_start(void) {
@@ -289,7 +368,12 @@ void pico_bootbb_start(void) {
 
 void pico_bootbb_poll(void) {
     if (!s_active || s_gave_up) return;
-    if (s_printed >= s_n) return;
+
+    // 26.9.19 S5-c：判据从「点」扩到「点或事件」。26.9.18 只盯点，于是拔插写进去的
+    // sd-stage 在没有新堆点的那几秒里**永远不会被吐出来**——S3 白做。
+    // 26.9.19 S5-c: gate on points OR notes. 26.9.18 watched points only, so a reinsert
+    // note written during a heap-quiet second had no path to the port at all.
+    const bool fresh = (s_printed < s_n) || (s_notes_printed < s_notes);
 
     const int64_t dt = esp_timer_get_time() - s_t0;
     if (dt < PICO_BOOTBB_FIRST_US) return;
@@ -306,7 +390,30 @@ void pico_bootbb_poll(void) {
         return;
     }
 
-    bb_spill(false);
+    if (fresh) {
+        bb_spill(false);
+        return;
+    }
+
+    // 26.9.19 S5-d：没新数据也要**定期报个平安**。这是 D3 的定因手段：
+    //   - `sampled` 在涨、`stored` 不动 → 定时器活着，只是这段时间堆真的没变；
+    //   - `sampled` 也不动了           → 采样定时器停摆（这才是缺陷）；
+    //   - `FULL`                      → 128 点写满，后面的变化确实丢了。
+    // 没有这一行，26.9.18 的「140 s 后安静 104 秒」三种原因长得一模一样。
+    // 26.9.19 S5-d: a heartbeat even when nothing is new. This is what pins D3 down:
+    // sampled rising + stored flat = timer alive, heap simply did not move; sampled flat
+    // too = the timer died; FULL = the ring filled and later changes are gone.
+    const uint32_t now_ms = (uint32_t)(dt / 1000);
+    if (now_ms - s_hb_ms >= PICO_BOOTBB_HB_MS) {
+        s_hb_ms = now_ms;
+        ESP_LOGI(TAG,
+                 "[DELAYED-BOOT] hb: t=%u ms, sampled %u, stored %u/%u%s, notes %u/%u, "
+                 "last change @%u ms",
+                 (unsigned)now_ms, (unsigned)s_samples, (unsigned)s_n,
+                 (unsigned)PICO_BOOTBB_POINTS, s_n >= PICO_BOOTBB_POINTS ? " FULL" : "",
+                 (unsigned)s_notes, (unsigned)PICO_BOOTBB_NOTES,
+                 s_n ? (unsigned)s_blob->pts[s_n - 1].t_ms : 0u);
+    }
 }
 
 void pico_bootbb_replay(void) {

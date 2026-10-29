@@ -4227,7 +4227,16 @@ static bool kick_prep(void) {
     if(!s_prep_done)s_prep_done=xSemaphoreCreateBinary();
     if(!s_prep_task&&s_draw_lock&&s_prep_done&&
 #if CONFIG_BOOK_PREP_STACK_PSRAM
-       // 26.9.13 P0-a（实验，默认关）：栈落 PSRAM。
+       // 26.9.19 起**默认开启**（审计裁定，推翻 26.9.13「永不启用」）。当年关掉的理由是
+       // 「有风险且没到绝境」；26.9.18 真机的 boot-post 块表把绝境摆到了台面上：这 6,144 B
+       // 后面紧跟着一个 100 B 的常驻块，关书归还后与后面 13,632 B 的空闲块**不相邻、
+       // 不合并**，largest 永远停在 13,312 < 面板红线 15,360，而这块栈峰值只用 2,788 B。
+       // 26.9.19 ships this ON (audit ruling, overruling 26.9.13's "never"). The 26.9.18
+       // boot-post table made the corner plain: a permanent 100-byte block sits right behind
+       // these 6,144 bytes, so the returned stack never merges into the 13,632-byte free
+       // block behind it; largest sticks at 13,312, under the panel's 15,360 red line, while
+       // this stack's peak use is only 2,788 B.
+       // 26.9.13 P0-a：栈落 PSRAM。
        // 为什么可以推翻 app_book.c 里「任务栈是每帧热路径，不可搬 PSRAM」那条冷热纪律
        // （00:4707 附近，原文保留在原处不删）：prep **不是每帧路径**，它是翻页预排——
        // 一次只跑几十到几百毫秒，晚一拍用户看不见；而它的重缓冲（字体 working 区、
@@ -4242,7 +4251,7 @@ static bool kick_prep(void) {
        //      esp_flash_*；
        //   ② flash 操作在关中断 + 另一核被 stall 的窗口里进行，窗口内不会发生任务切换，
        //      PSRAM 栈任务只能在 cache 恢复之后才被恢复运行。
-       // 仍然保留开关而不是直接改默认：这是推断，不是 dump 实证。真机判据只有一行——
+       // 仍然保留开关而不是删掉：真机判据只有一行——
        // `book: open start ... largest=` ≥ 20,480 即成立（见 26.9.13 报告 §2.6）。
        // 26.9.13 P0-a (experiment, default off): the stack lives in PSRAM.
        // Why this may overrule the hot/cold discipline at app_book.c:4707 ("a task stack is

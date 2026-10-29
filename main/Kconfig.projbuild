@@ -1,8 +1,8 @@
 menu "Read Pico application options"
 
 config BOOK_PREP_STACK_PSRAM
-    bool "Put the book_prep task stack in PSRAM (26.9.13 P0-a experiment)"
-    default n
+    bool "Put the book_prep task stack in PSRAM (26.9.13 P0-a, shipped in 26.9.19)"
+    default y
     depends on SPIRAM
     help
         把 book_prep（翻页预排）的任务栈从内部 DRAM 搬到 PSRAM。
@@ -12,9 +12,19 @@ config BOOK_PREP_STACK_PSRAM
         于是整代会话都过不了 BLE 的 20 K 闸门——只有重启能复位。26.9.13 P0-d 的取证
         已经把这个推断写进日志口径，这一项是把推断变成对照实验的开关。
 
-        **默认关闭**：这是实验开关，不是已验收的修复。打开后真机只需看一行
-        `book: open start ... largest=` —— ≥ 20,480 即成立，< 20,480 说明还有第二个
-        6 K 级租户（那就回到取证，不许继续调参）。
+        **26.9.19 起默认开启**（审计裁定，推翻 26.9.13「永不启用」）。原因不是推断变了，
+        是证据到了：26.9.18 真机的 boot-post 块表证明这 6,144 B 后面紧跟着一个 100 B 的
+        常驻块，关书归还后**不能与后面 13,632 B 的空闲块合并**，于是 largest 永远停在
+        13,312 < 面板红线 15,360，用户看到的是「内存不足，请重启」——而重启再开一次书
+        就回到原样。6,144 B 的常驻块只用得到 2,788 B（45%）。
+
+        真机判据（26.9.19 测试端）：
+          - 开机 → 开词典 → 开书 → 关书，`book: open start ... largest=` 应 ≥ 20,480；
+          - 内存面板不应再报红；
+          - 阅读 + 翻页 + 开蓝牙的整条链路不崩。
+
+        **回滚条件**：若真机在 cache 关闭窗口（NVS 提交 / OTA 写 flash）出现崩溃，
+        立刻回滚本开关，改走 26.9.19 方案里的 (b)：BOOK_PREP_STACK_SZ 6144 → 3584。
 
         前提与代价（写在 app_book.c 的调用点）：
           - prep 不是每帧热路径，是翻页预排，一次几十到几百毫秒，延迟可接受；
@@ -25,9 +35,14 @@ config BOOK_PREP_STACK_PSRAM
         Put book_prep's task stack in PSRAM instead of internal DRAM.
         Measured on hardware: opening a book drops the internal largest block from
         21,504 to 14,336 (7,168 = 6,144 stack + 1,024 TCB/alignment) and closing never
-        merges it back, so the BLE 20 K gate fails for the rest of the boot. This switch
-        turns that inference into a controlled experiment. Default OFF: it is an
-        experiment, not an accepted fix.
+        merges it back, so the BLE 20 K gate fails for the rest of the boot.
+
+        DEFAULT ON since 26.9.19. The 26.9.18 boot-post block table showed why the hole
+        never merges: a permanent 100-byte block sits right behind the 6,144-byte stack,
+        so the returned stack cannot join the 13,632-byte free block behind it. largest
+        therefore sticks at 13,312, below the panel's 15,360 red line, and the unit keeps
+        telling the user to reboot - which does not help. The stack's peak use is 2,788 B.
+        Roll back to (b) shrink-to-3,584 if a cache-off window ever crashes on hardware.
 
 config CLOCK_OFFLINE_AUTO_SYNC
     bool "Let the idle clock poll open a temporary radio link when offline (26.9.14 A1)"

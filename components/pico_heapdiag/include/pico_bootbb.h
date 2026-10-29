@@ -120,6 +120,14 @@ enum {
 /// buffer so `replay()` still works.
 #define PICO_BOOTBB_GIVEUP_US 60000000LL
 
+/// 心跳间隔（ms）。26.9.19 S5-d 新增：没有新数据时每 20 s 报一次「采样器还活着」，
+/// 带 `sampled`（采样次数）与 `stored`（落点数）。26.9.18 的「t=140 s 之后安静 104 秒」
+/// 之所以定不了因，就是因为「缓冲满了」「堆没变」「定时器停摆」在日志里长得一样。
+/// Heartbeat interval. Since 26.9.19 every 20 s of silence reports `sampled` (ticks) and
+/// `stored` (points), which is the only way to tell "ring full" from "heap flat" from
+/// "timer died" - 26.9.18 could not.
+#define PICO_BOOTBB_HB_MS 20000
+
 /// 启动黑匣子。**必须排在 `usb_storage_phy_init()` 之后**（26.9.16 R1）。
 /// 26.9.15 把它放在第一条，真机 TF 卡直接不挂载；那几十毫秒里没有任何堆分配，
 /// 挪后不损失任何数据。
