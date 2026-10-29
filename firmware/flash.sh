@@ -2194,7 +2194,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 #   本版两件事：① S5 黑匣子三修（增量打印 / 事件与 sd-stage 后续可见 / spill+FULL 诊断行
 #   + 20 s 心跳），② S8 prep 栈搬进 PSRAM（CONFIG_BOOK_PREP_STACK_PSRAM=y）。
 #   体积 4,115,952 B（相对 26.9.18 的 4,114,784 **+1,168** = .flash.text +736 +
-#   .flash.rodata +432），sha256 `40910c06…`，EXPECTED 随之重锚。
+#   .flash.rodata +432），sha256 `fce93b40…`，EXPECTED 随之重锚。
 #   bootloader / partition-table / ota_data_initial 与 26.9.18 逐字节相同
 #   （21db5ba3… / 9d5d890b… / 7d2c7ac4…）。
 # Re-anchor (2026-10-30, pico26.9.19): blackbox incremental spill + prep stack to PSRAM.
@@ -2202,7 +2202,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 #   byte-identical to 26.9.18.
 # 烧前自检：Read_Pico.bin 的 sha256 必须与锚定值逐字一致，杜绝烧错 bin。
 # Pre-flash self-check: Read_Pico.bin's sha256 must match the anchor exactly.
-EXPECTED="40910c0661004a31d1b8cd07e03f41b287a898422a0ee28ab9ff7454b2a92778"
+EXPECTED="fce93b4092d88baf5f29c36967ad58f3d9b732a91e335b5d11885ed84a639fa9"
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL=$(sha256sum "$DIR/Read_Pico.bin" | cut -d' ' -f1)
 elif command -v shasum >/dev/null 2>&1; then
