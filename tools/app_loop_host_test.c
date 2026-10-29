@@ -220,7 +220,21 @@ bool ttf_font_is_builtin(void) {return !sd_font;}
 const char* ttf_font_path(void) {return "other";}
 int ttf_font_open(const char*p) {(void)p;font_opens++;sd_font=true;return 0;}
 int ttf_font_open_builtin(void) {assert(media_lost>0);builtin_opens++;sd_font=font_due=false;return 0;}
-int read_pico_sd_get_info(read_pico_sd_info_t*i) {i->present=media_test?present_steps[step]:font_due;i->mounted=media_test?mounted_steps[step]:font_due;return media_test&&!i->mounted?ESP_ERR_INVALID_STATE:0;}
+// 26.9.17 T5：与 `read_pico_sd_get_info()` 的分支顺序对齐——`!present` 优先返回
+// NOT_FOUND，只有「卡在位且没挂载」才返回 INVALID_STATE。旧 stub 从不返回
+// NOT_FOUND，于是「拔卡其实是 NOT_FOUND、不是 INVALID_STATE」这个关键事实
+// 在宿主侧从未被验证过，`!*invalidated` 那道自锁门也就没人拦得住。
+// 26.9.17 T5: mirror the real branch order - `!present` yields NOT_FOUND first,
+// and only "card in place, not mounted" yields INVALID_STATE. The old stub never
+// returned NOT_FOUND, so the fact that a removal is NOT_FOUND rather than
+// INVALID_STATE was never exercised here, and nothing stopped the `!*invalidated`
+// deadlock from landing.
+int read_pico_sd_get_info(read_pico_sd_info_t*i) {
+    i->present = media_test ? present_steps[step] : font_due;
+    i->mounted = media_test ? mounted_steps[step] : font_due;
+    if (!i->present) return ESP_ERR_NOT_FOUND;
+    return i->mounted ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
 int read_pico_sd_start_probe(void) {probes++;return ESP_ERR_NOT_FINISHED;}
 int read_pico_sd_remount(void) {remounts++;return 0;}
 static void lost(app_ctx_t*c) {(void)c;media_lost++;loss_step=step;}
@@ -496,17 +510,17 @@ int main(void) {
     assert(exits==2&&enters==3&&menus==1&&last_menu_leaf==0&&menu_background==&first);
     // 拔卡先关资源再回退字体，取消本轮按键，持续无卡不重复通知。
     // Removal closes consumers before fallback, drops the current key and notifies only once.
-    reset();media_test=sd_font=true;mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;
+    reset();media_test=sd_font=true;present_steps[0]=mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;
     add(0,0,0,0);add(80,1500,1,0);add(0,0,0,0);run();
     assert(media_lost==1&&loss_step==1&&builtin_opens==1&&!keys[0]&&fulls==2);
     // 后台页即使被菜单遮盖也释放资源，仍保留菜单视图。
     // A menu-covered page still releases resources and retains the menu view.
-    reset();media_test=sd_font=true;mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;
+    reset();media_test=sd_font=true;present_steps[0]=mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;
     add(650,1150,1,0);add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&builtin_opens==1&&menus==2&&ticks==0);
     // 延迟挂载后拔卡同样被捕获，使用内置字体无需再打开一次。
     // Removal after a late mount is detected without reopening an already built-in font.
-    reset();media_test=true;mounted_steps[1]=true;time_step=600000;first.on_media_lost=lost;
+    reset();media_test=true;present_steps[1]=mounted_steps[1]=true;time_step=600000;first.on_media_lost=lost;
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&loss_step==2&&!builtin_opens);
     // 首次无卡时后插卡应触发探测，挂载完成只通知页面一次。
@@ -518,20 +532,34 @@ int main(void) {
     assert(probes>=1&&media_ready==1&&!media_lost);
     // 手势和长按在拔卡边界取消，不能把旧按住状态变成新的动作。
     // Removal cancels gestures and holds without turning an old contact into another action.
-    reset();media_test=true;mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;first.on_gesture=gesture;
+    reset();media_test=true;present_steps[0]=mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;first.on_gesture=gesture;
     add(100,400,1,0);add(100,400,1,0);add(0,0,0,0);run();
     assert(media_lost==1&&events[UI_GESTURE_CANCEL]==1&&!events[UI_GESTURE_TAP]);
-    reset();media_test=true;mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;first.owns_keys=true;first.on_key_long=long_key;
+    reset();media_test=true;present_steps[0]=mounted_steps[0]=true;time_step=600000;first.on_media_lost=lost;first.owns_keys=true;first.on_key_long=long_key;
     add(240,1500,1,0);add(240,1500,1,0);add(240,1500,1,0);run();
     assert(media_lost==1&&keys[1]==1&&!long_keys);
-    // 失效后不自动探测；显式恢复的挂载可重新加载保存字体并再次检测拔卡。
-    // No automatic probing after invalidation; an explicit remount restores saved-font loading and loss detection.
-    reset();media_test=sd_font=saved_sd_font=true;mounted_steps[0]=true;time_step=4000000;first.on_media_lost=lost;
+    // 卡不在位时不空转探测：没有卡就是 NOT_FOUND，兜底分支不该被点着。
+    // 这条不是「失效后永不探测」——那正是 26.9.16 把缺陷写成规格的那句话。
+    // No idle probing while the slot is empty: no card means NOT_FOUND, so the
+    // fallback never arms. This is NOT "never probe after invalidation" - that
+    // sentence was the 26.9.16 spec that encoded the bug.
+    reset();media_test=sd_font=saved_sd_font=true;present_steps[0]=mounted_steps[0]=true;time_step=4000000;first.on_media_lost=lost;
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&builtin_opens==1&&!probes&&!font_opens);
-    reset();media_test=sd_font=saved_sd_font=true;mounted_steps[0]=mounted_steps[2]=true;time_step=4000000;first.on_media_lost=lost;
+    reset();media_test=sd_font=saved_sd_font=true;present_steps[0]=mounted_steps[0]=present_steps[2]=mounted_steps[2]=true;time_step=4000000;first.on_media_lost=lost;
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==2&&builtin_opens==2&&!probes&&font_opens==1);
+    // 26.9.17 T1/T2：热插拔闭环——拔卡即卸载（remount 被调且只调一次），
+    // 插回自动重探测（probes 起），挂载成功通知页面（on_media_ready）。
+    // 26.9.17 T1/T2: the hot-plug loop - removal releases the volume (remount is
+    // called, exactly once), reinsertion re-probes on its own, and a successful
+    // mount notifies the page.
+    reset();media_test=true;time_step=600000;
+    present_steps[0]=mounted_steps[0]=true;
+    present_steps[2]=present_steps[3]=true;mounted_steps[3]=true;
+    first.on_media_lost=lost;first.on_media_ready=ready;
+    add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
+    assert(media_lost==1&&remounts==1&&probes>=1&&media_ready>=1);
     reset();idle_minutes=1;time_step=60000000;first.on_before_lock=before_lock;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(idle_locks==1&&before_locks==1&&!push_cancel_calls); // Real scheduler flushes before automatic lock. 自动锁屏（manual=false）从不取消武装（gen18 豁免）；武装期自动锁屏另被 idle_blocked 整体阻断，见下方 gen21 守门。

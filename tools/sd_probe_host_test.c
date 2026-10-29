@@ -15,6 +15,7 @@
 static bool test_present, test_exfat, test_raw_error;
 static bool detect_failure;
 static int mount_calls, unmount_calls, test_fail_above_khz;
+static int task_creations;
 static esp_err_t test_mount_error = ESP_ERR_TIMEOUT;
 static int clock_history[64], delays;
 static uint64_t test_total=1024*512,test_free=768*512;
@@ -51,6 +52,7 @@ const char* esp_err_to_name(esp_err_t err) { (void)err; return "test"; }
 BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
                        void* arg, int priority, void* handle) {
     (void)name; (void)stack; (void)priority; (void)handle;
+    ++task_creations;
     fn(arg);
     return pdPASS;
 }
@@ -184,6 +186,22 @@ int main(void) {
     test_present=false;before_space=space_calls;
     assert(read_pico_sd_refresh_space()==ESP_ERR_NOT_FOUND&&space_calls==before_space);
     assert(read_pico_sd_get_info(&info)==ESP_ERR_NOT_FOUND&&!info.mounted&&!info.space_valid);
-    puts("sd_probe: empty boot/insertion, checked CD, bounded settle/fallback, CMD6 busy, OOM, no format suggestion, 256 GiB passed");
+
+    // 26.9.17 T1：卡已拔、卷还挂着时，remount 必须真卸载，且不建探测任务——
+    // 槽里没有卡，探也探不出东西，建任务只是白占 4 KB 栈。
+    // 26.9.17 T1: with the card gone but the volume still mounted, remount must
+    // really unmount and start no probe task - there is nothing to probe and a
+    // task would only burn 4 KB of stack.
+    {
+        const int unmounts_before = unmount_calls, mounts_before = mount_calls;
+        const int tasks_before = task_creations;
+        assert(card != NULL);
+        assert(read_pico_sd_remount() == ESP_ERR_NOT_FOUND);
+        assert(card == NULL);
+        assert(unmount_calls == unmounts_before + 1);
+        assert(mount_calls == mounts_before && task_creations == tasks_before);
+        assert(read_pico_sd_get_info(&info) == ESP_ERR_NOT_FOUND && !info.mounted && !info.present);
+    }
+    puts("sd_probe: empty boot/insertion, checked CD, bounded settle/fallback, CMD6 busy, OOM, no format suggestion, 256 GiB, release-without-probe passed");
     return 0;
 }

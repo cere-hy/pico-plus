@@ -556,13 +556,41 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     static uint8_t s_last_flags = 0xFF;
     static uint32_t s_retries;
     static int64_t s_next_retry_us;
+    // 26.9.17 T1：拔卡释放的结果，以及卸载失败时的补卸载闩锁。
+    // 卸载一旦失败，绝不能把 `*invalidated` 清掉——那会让插回重新落进自锁，
+    // 而 `card` 仍指着那张已经离开的卡。
+    // 26.9.17 T1: outcome of the removal release plus the retry latch for a failed
+    // unmount. `*invalidated` must never be cleared on failure: that re-arms the
+    // deadlock on reinsertion while `card` still points at the card that left.
+    static esp_err_t s_last_release = ESP_OK;
+    static bool s_release_pending;
+    static uint8_t s_release_tries;
+    static int64_t s_next_release_us;
+
+    // 补卸载：上一拍 `close_card()` 没成，1 s 后重来，最多 3 次，仍不成则放弃并留痕。
+    // Retry latch: `close_card()` failed last tick; retry after 1 s, at most 3 times.
+    if (s_release_pending) {
+        const int64_t now = esp_timer_get_time();
+        if (now >= s_next_release_us) {
+            s_last_release = read_pico_sd_remount();
+            if (s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND) {
+                s_release_pending = false;
+            } else if (++s_release_tries >= SD_PROBE_RETRY_MAX) {
+                s_release_pending = false;
+                ESP_LOGE(TAG, "sd: release gave up (%s)", esp_err_to_name(s_last_release));
+            } else {
+                s_next_release_us = now + 1000000;
+            }
+        }
+        return false;
+    }
 
     const uint8_t flags = (uint8_t)((info.present ? 1u : 0u) | (info.mounted ? 2u : 0u) |
                                     (*invalidated ? 4u : 0u));
     if (err != s_last_err || flags != s_last_flags) {
-        ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d retries=%u",
+        ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d release=%s retries=%u",
                  esp_err_to_name(err), (int)info.present, (int)info.mounted,
-                 (int)*invalidated, (unsigned)s_retries);
+                 (int)*invalidated, esp_err_to_name(s_last_release), (unsigned)s_retries);
         // 错误码低 8 位进 a，高 4 位与三个标志进 b——黑匣子只有 8 B 的预算。
         // Low byte of err into a; upper nibble plus the three flags into b - the blackbox
         // has 8 bytes per note and no more.
@@ -596,7 +624,32 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // the same error back, and the `&& info.present` guard blocks the probe forever - with
     // zero log lines. Re-seating the card recovers it because `observe_media_locked()`'s
     // `inserted` branch resets probe_state from 2 to 0.
-    if (err == ESP_ERR_INVALID_STATE && !*mounted && !*invalidated) {
+    //
+    // ---- 26.9.17 T2：把 `!*invalidated` 拆掉 ---------------------------------
+    // 26.9.16 为挡住「拔卡瞬间被兜底拦下」加了 `!*invalidated`，结果焊死了热插拔：
+    // `*invalidated` 只有 `ready` 能清，`ready` 要 `mounted`，`mounted` 要探测，
+    // 探测要 `!*invalidated`——闭合成环，插回再多次也不探测。26.9.16 现场 0 条
+    // `sd: probe start`、0 条 `sd: remount` 就是这个环的签名。
+    //
+    // 拆得掉的理由是判据本来就够严：拔卡时 `get_info()` 走 `!info->present` 分支
+    // 返回 `ESP_ERR_NOT_FOUND`（不是 INVALID_STATE），I/O 抖动返回 detect 的错误码，
+    // 已挂载返回 ESP_OK，探测中返回 NOT_FINISHED。**只有「卡在位且从未探测过」
+    // 会返回 INVALID_STATE**，不存在把拔卡误当插卡的路径。重复起任务也不必另设节流：
+    // 探测一失败 `probe_state` 落到 2 且 `error != INVALID_STATE`，兜底自然不再成立，
+    // 只有 `observe_media_locked()` 的 `inserted` 分支把它归 0 才会重来。
+    // ---- 26.9.17 T2: drop `!*invalidated`. --------------------------------
+    // 26.9.16 added it to stop the fallback from swallowing a removal, and welded
+    // hot-plug shut: `*invalidated` is cleared only by `ready`, `ready` needs
+    // `mounted`, `mounted` needs a probe, and the probe needed `!*invalidated`.
+    // The 26.9.16 log's two zeros - no `sd: probe start`, no `sd: remount` - are
+    // that ring's signature. It is safe to drop because the remaining predicate is
+    // already exact: a removed card returns ESP_ERR_NOT_FOUND, a flaky I2C returns
+    // the detect error code, a mounted card returns ESP_OK, a probe in flight
+    // returns NOT_FINISHED. Only "card present, never probed" yields
+    // INVALID_STATE. No extra throttle is needed either: a failed probe leaves
+    // `probe_state` at 2 with `error != INVALID_STATE`, so the fallback stops
+    // holding until `observe_media_locked()`'s `inserted` branch resets it to 0.
+    if (err == ESP_ERR_INVALID_STATE && !*mounted) {
         esp_err_t perr = read_pico_sd_start_probe();
         if (perr != ESP_ERR_NOT_FINISHED) {
             ESP_LOGW(TAG, "sd: probe start -> %s (present=%d)", esp_err_to_name(perr),
@@ -646,6 +699,36 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (current->on_media_lost) current->on_media_lost(ctx);
     if (ttf_font_ready() && !ttf_font_is_builtin()) ttf_font_open_builtin();
     ui_text_set_system_font(false);
+
+    // ---- 26.9.17 T1：句柄关完就卸载 ----------------------------------------
+    // 顺序是硬的：先让各页关掉 FILE*/字体/词典句柄，再动 FAT 卷，否则 unregister
+    // pdrv 之后还有人在读，就是悬空句柄。
+    // 卡不在槽里时 `read_pico_sd_remount()` 只做三件不碰卡的事：`esp_vfs_fat_sdcard_unmount()`
+    // （f_mount(0) + ff_diskio_unregister + host deinit + free(card)）、清
+    // `media_invalidated`、把 `probe_state` 归 0；随后 `start_probe()` 先 detect，
+    // 看见 `!present` 直接落 `NOT_FOUND`，**不建任务、不访问卡**。
+    // 不卸载的后果 26.9.16 留了两行铁证：`dict opendir errno=5 (EIO)` 而不是 ENOENT，
+    // 以及拔卡后 83 条 `sdmmc_read_blocks failed (0x107)`——卷还挂着在空转。
+    // ---- 26.9.17 T1: unmount once the handles are closed -------------------
+    // The order is hard: every page closes its FILE*/font/dictionary handles first,
+    // then the FAT volume moves - otherwise someone is still reading after
+    // `ff_diskio_unregister(pdrv)` and that is a dangling handle.
+    // With no card in the slot `read_pico_sd_remount()` does three things that never
+    // touch the card: `esp_vfs_fat_sdcard_unmount()` (f_mount(0) +
+    // ff_diskio_unregister + host deinit + free(card)), clear `media_invalidated`,
+    // and reset `probe_state` to 0. The probe that follows detects `!present` and
+    // lands on NOT_FOUND without creating a task or touching the card.
+    // Skipping it left two proofs in the 26.9.16 log: `dict opendir errno=5 (EIO)`
+    // instead of ENOENT, and 83 `sdmmc_read_blocks failed (0x107)` - the volume was
+    // still mounted, spinning on a card that had left.
+    s_last_release = read_pico_sd_remount();
+    if (s_last_release != ESP_OK && s_last_release != ESP_ERR_NOT_FOUND) {
+        // 卸载没成：保留 `*invalidated`，交给上面的补卸载闩锁，绝不在这里放假消息。
+        // Release failed: keep `*invalidated` and leave it to the retry latch above.
+        s_release_pending = true;
+        s_release_tries = 0;
+        s_next_release_us = esp_timer_get_time() + 1000000;
+    }
     return true;
 }
 

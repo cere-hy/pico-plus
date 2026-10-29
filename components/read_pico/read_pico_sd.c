@@ -188,7 +188,19 @@ done:
 
 static esp_err_t mount_card(bool format_if_failed) {
     filesystem_unreadable = false;
-    if (card != NULL) return ESP_OK;
+    // 26.9.17 T3：`card` 非空意味着上一张卡没有被卸载。以前这里直接返回 ESP_OK，
+    // 于是「拔卡后忘了 unmount」会被 `fill_info()` 当成挂载成功——UI 宣布有卡，
+    // 实际每次读都是 0x107。这是比「不认卡」更难查的假成功，必须让它以错误码暴露。
+    // 合法调用方要么在 card == NULL 时进来（probe_task / format），要么根本不该来。
+    // 26.9.17 T3: a non-NULL `card` means the previous card was never unmounted.
+    // Returning ESP_OK here let `fill_info()` report a successful mount for a card
+    // that had already left - the UI says "card ready" while every read fails with
+    // 0x107. That false success is harder to debug than a plain failure, so expose
+    // it as an error instead. Every legitimate caller arrives with card == NULL.
+    if (card != NULL) {
+        ESP_LOGE(TAG, "stale card, close before mount");
+        return ESP_ERR_INVALID_STATE;
+    }
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     // 1-bit 只能靠提时钟换带宽。20MHz 默认对随机小读太慢，40MHz 多数卡能稳住。

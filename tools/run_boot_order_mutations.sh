@@ -109,17 +109,19 @@ if [ "$FAILED" -eq 0 ]; then
 fi
 
 # ---- M48：探测条件加回 info.present（26.9.15 原样）--------------------------
+# 26.9.17 T2 已把 `!*invalidated` 拆掉，锚点跟着改成新条件。
 mutate "M48" "$APP_LOOP" \
-    'if (err == ESP_ERR_INVALID_STATE && !*mounted && !*invalidated) {' \
-    'if (err == ESP_ERR_INVALID_STATE && info.present && !*mounted && !*invalidated) { /* MUTATION M48 */' || true
+    'if (err == ESP_ERR_INVALID_STATE && !*mounted) {' \
+    'if (err == ESP_ERR_INVALID_STATE && info.present && !*mounted) { /* MUTATION M48 */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M48" "probe gated on info.present again: never starts, never logs (26.9.15)"
 fi
 
 # ---- M49：状态变化日志删掉 ----------------------------------------------------
+# 26.9.17 T4 把状态行扩成五元组，锚点跟着走。
 mutate "M49" "$APP_LOOP" \
-    '        ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d retries=%u",' \
-    '        if (0) ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d retries=%u", /* MUTATION M49 */' || true
+    '        ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d release=%s retries=%u",' \
+    '        if (0) ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d release=%s retries=%u", /* MUTATION M49 */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M49" "state changes go silent again: an empty shelf with no explanation"
 fi
