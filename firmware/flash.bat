@@ -24,7 +24,7 @@ rem   3c7892f5…（2026-10-25 重锚，与 firmware/flash.sh 同值；拒烧语
 rem Anchor: the gen26.4.1 device-defect hotfix (the AI entry's self-referential
 rem alias) Read_Pico.bin 4,071,680 B / a13d0b5e... (re-anchored 2026-10-24, same
 rem value as firmware/flash.sh; refusal semantics match flash.sh: exit 1).
-set EXPECTED=e1bda5609278a75f54ad745608bb92701d73894a3295a0a6cd2cd888ad5534d3
+set EXPECTED=c190e491d5c3ca8bdbc38a63b1c1c62111adbecb795cdf91ff7a8c7f8a68c462
 set DIR=%~dp0
 set PORT=%1
 if "%PORT%"=="" set PORT=COM3
