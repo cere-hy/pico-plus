@@ -19,6 +19,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEL_C = ROOT / "main/book/book_select.c"
 SEL_H = ROOT / "main/book/book_select.h"
 LAYOUT_C = ROOT / "main/book/book_layout.c"
+BOOK_C = ROOT / "main/apps/app_book.c"  # S26-2 B31: host file of the exit discipline
 
 ALLOWED_INCLUDES = {"book_select.h", "string.h", "stdbool.h", "stddef.h", "stdint.h"}
 FORBIDDEN_SYMBOLS = (
@@ -110,6 +111,67 @@ def check_ink_width_single_source():
             "so the inversion rect and the text cannot disagree")
     if re.search(r"EpdRect\s+line_rect\s*=\s*\{[^}]*\bline_width\b", src):
         bad("the inversion rect is sized from line_width again — it must use the ink width")
+
+
+def check_exit_declaration():
+    """26.9.26 S26-2 B31 出口声明制：动作栏点击必退出，且每个出口必须报名字。
+
+    三条线的下巴 / three jaws:
+      1. app_book.c 里不许出现裸 boxsel_reset()——只有两个合法 caller：
+         boxsel_reset() 自己（清理实现）与 boxsel_exit()（带标签出口）。
+      2. boxsel_exit() 体内必须同时做「复位 + 整页重绘」，缺一半就是半个出口。
+      3. boxsel_action() 的每个 return 都必须经 boxsel_exit(某个标签)，不许 `return APP_REDRAW_PAGE`。
+    """
+    src = strip_comments(read(BOOK_C))
+
+    # 取函数的**定义**体（前向声明不算），用花括号配对而不是找第一个 \n}。
+    # Take a FUNCTION DEFINITION body (not a forward declaration) by matching braces.
+    def body_of(pattern):
+        m = re.search(pattern + r"[^;{]*\{", src)
+        if not m:
+            return None
+        depth, i = 0, m.end() - 1
+        while i < len(src):
+            if src[i] == '{':
+                depth += 1
+            elif src[i] == '}':
+                depth -= 1
+                if depth == 0:
+                    return src[m.end():i]
+            i += 1
+        return None
+
+    # 1) 唯一的出口必须既复位又整页重绘 / the single exit must reset AND repaint wholesale
+    exit_body = body_of(r"static app_redraw_t boxsel_exit\(")
+    if exit_body is None:
+        bad("B31 boxsel_exit() is gone: the exit disappeared and took its repaint with it")
+        return
+    if "boxsel_reset()" not in exit_body:
+        bad("B31 boxsel_exit() no longer resets: taps would leave the range selected")
+    if "APP_REDRAW_PAGE" not in exit_body:
+        bad("B31 boxsel_exit() no longer returns APP_REDRAW_PAGE: the inversion would survive "
+            "the tap on screen")
+
+    # 2) 裸 boxsel_reset() 只允许出现在 boxsel_exit() 体内，别处出现即为无标签出口。
+    # A bare boxsel_reset() may only live inside boxsel_exit(); anywhere else it is an
+    # unlabelled exit.
+    for m in re.finditer(r"\bboxsel_reset\s*\(\s*\)", src):
+        if exit_body and src[m.start():m.start() + 20] in exit_body:
+            continue
+        bad("B31 a bare boxsel_reset() at offset %d escapes boxsel_exit(): every way out must "
+            "carry a BOXSEL_EXIT_ label or the log cannot name it" % m.start())
+
+    # 3) 动作栏每个出口都要带标签 / every action-bar return carries a label
+    action_body = body_of(r"static app_redraw_t boxsel_action\(")
+    if action_body is None:
+        bad("B31 boxsel_action() is gone")
+        return
+    for m in re.finditer(r"return\s+([^;]+);", action_body):
+        val = m.group(1).strip()
+        if val.startswith("boxsel_exit("):
+            continue
+        bad("B31 boxsel_action() returns %r without a BOXSEL_EXIT_ label: an unlabelled exit "
+            "is how 'the tap was swallowed' comes back" % val)
 
 
 def check_public_api():
@@ -214,6 +276,7 @@ def main():
     check_swallow_first_line()
     check_quick_button()
     check_single_exit_wired()
+    check_exit_declaration()
     if fails:
         print("check_boxsel: FAIL (%d)" % len(fails))
         return 1

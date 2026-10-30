@@ -141,6 +141,18 @@ static void boxsel_reset(void);
 static void boxsel_draw(uint8_t* fb);
 static void boxsel_boundary_reset(void);
 static bool boxsel_single_finger_priority(app_ctx_t* ctx);
+// S26-2 出口声明制：任何离开框选态的路径都必须报名字，所以早期调用点（双指、按键）
+// 调的是这一个带标签的出口，而不是裸 boxsel_reset()。
+// S26-2 exit declaration: anything leaving box-select must name itself, so early call sites
+// (two-finger, keys) call this labelled exit rather than a bare boxsel_reset().
+typedef enum {
+    BOXSEL_EXIT_SAVE = 0, BOXSEL_EXIT_AI, BOXSEL_EXIT_CANCEL,
+    BOXSEL_EXIT_TAP_OUT, BOXSEL_EXIT_DUAL, BOXSEL_EXIT_TIMEOUT,
+    BOXSEL_EXIT_KEY,          ///< 短按：先退出框选，再把键交给常规处理 / short key: leave first, then handle the key
+    BOXSEL_EXIT_KEY_LONG,     ///< 长按 / long key
+    BOXSEL_EXIT_BOUNDARY,     ///< 行列边界失效后的清场（换书/熄屏等，非用户出口）/ cleared after a reflow or book switch
+} boxsel_exit_t;
+static app_redraw_t boxsel_exit(boxsel_exit_t why);
 #include "book_source.h"
 #include "book_store.h"
 #include "book_shelf_categories.h"
@@ -170,6 +182,7 @@ static bool boxsel_single_finger_priority(app_ctx_t* ctx);
 #include "read_pico_search.h"
 #include "settings.h"
 #include "book/book_reader_input.h"
+#include "book/excerpt_store.h"   // 26.9.26 S26-2：摘抄落盘（只剩入队 API 可用，见 B32'）/ excerpt storage (enqueue API only, see B32-prime)
 #include "ttf_font.h"
 #include "ui_kit.h"
 #include "ui_text_input.h"
@@ -1149,7 +1162,7 @@ static app_redraw_t dual_gesture_event(app_ctx_t* ctx, const ui_dual_event_t* ev
     // 双指在框选态一律只当「退出」：不翻页、不换横竖、不调字号（E6/R2）。
     // In the selection mode a two-finger gesture means exit only: no page turn, no
     // orientation flip and no font step (E6/R2).
-    if (boxsel_active()) { boxsel_reset(); return APP_REDRAW_PAGE; }
+    if (boxsel_active()) { return boxsel_exit(BOXSEL_EXIT_DUAL); }
     if (ev == NULL) return APP_REDRAW_NONE;
     switch (ev->type) {
         case UI_DUAL_EVT_RETRACT:
@@ -1664,6 +1677,115 @@ static pending_progress_t* pending_find(const char* path) {
     for (pending_progress_t* p = s_pending; p; p = p->next) if (!strcmp(p->path, path)) return p;
     return NULL;
 }
+
+// ---- 26.9.26 S26-2：摘抄回执走页脚（审计钉死项 1/2）----------------------
+// 26.9.26 S26-2: excerpt receipts live on the footer (audit items one and two).
+//
+// 为什么是页脚：48px 动作栏随 EXIT 的整页刷新消失，「按钮行原地提示」是空头支票。
+// 页脚每页都在、普通翻页必刷新，「待落盘 N」的常显由载体本身兑现。
+// Why the footer: the 48 px action bar vanishes with the EXIT repaint, so a hint there is a
+// promise nobody can see. The footer is on every page and refreshes on every ordinary turn,
+// so "pending N" stays visible by construction.
+//
+// 双状态并存规则（钉死项 2，写代码前定死）：**并列，不覆盖**。回执（瞬时）在前、
+// 警示（持久）在后，两者同时为真时同屏显示 —— 隐藏任何一条都是撒谎。
+// Dual-state rule (item two, fixed before coding): SHOW BOTH, never overwrite. The receipt
+// (transient) comes first, the warning (persistent) second; when both are true they appear
+// together, because hiding either one would be a lie.
+static char s_excerpt_hint[32];       // 单发回执 / one-shot receipt text
+static size_t s_excerpt_hint_page;    // 回执只对这一页有效（翻页即作废）/ valid on this page only
+static bool s_excerpt_footer_pending; // 局部刷页脚的 pending 标志（照 reader_clock_tick 范式）/ footer-only refresh flag
+
+static void excerpt_hint_set(const char *text) {
+    copy_text(s_excerpt_hint, sizeof(s_excerpt_hint), text);
+    s_excerpt_hint_page = s_page;
+}
+
+/// 尽力时间戳（细化账 2/4）：拿不到可信 UTC 就返回 0，由 excerpt_store 退化为当次开机
+/// 递增序号 `#n`——不扫文件、不承诺跨掉电连续。门槛取 2020-01-01：未校时的 RTC/新 `time()`
+/// 起点（1970 附近、或被清成极小值）一律当作「不知道」，绝不写假时间戳。
+/// Best-effort timestamp (items two and four): without a credible UTC we return 0 and let
+/// excerpt_store fall back to the per-boot `#n` sequence - no file scan, no cross-power
+/// continuity promise. The floor is 2020-01-01: an unset RTC or a fresh epoch start reads
+/// as "unknown" rather than as a fabricated date.
+static uint32_t book_now_unix(void) {
+    const time_t now = time(NULL);
+    return (now >= (time_t)1577836800) ? (uint32_t)now : 0u;
+}
+
+/// 页脚前缀：`已存 ✓ · 待落盘 N · `（各段可缺）。既有的 `未保存 · ` 排在它前面。
+/// Footer prefix, e.g. "已存 ✓ · 待落盘 3 · "; an existing "未保存 · " runs ahead of it.
+static void excerpt_footer_prefix(char *dst, size_t cap) {
+    dst[0] = 0;
+    if (cap == 0) return;
+    const bool hint_valid = s_excerpt_hint[0] && s_excerpt_hint_page == s_page;
+    const unsigned pending = excerpt_store_pending();
+    if (hint_valid) {
+        copy_text(dst, cap, s_excerpt_hint);
+        strncat(dst, " · ", cap - strlen(dst) - 1);
+    }
+    if (pending) {
+        char tail[32]; // 10B 汉字 + 10 位数字 + " · "（5B）= 25B，留 7B 余量 / 10 B of CJK + 10 digits + " · " (5 B) = 25 B, seven spare
+        snprintf(tail, sizeof(tail), "待落盘 %u · ", pending);
+        strncat(dst, tail, cap - strlen(dst) - 1);
+    }
+}
+
+/// 页脚文字带（不含进度条），从 draw_reader 抽出以便异步回执单独重绘这一段。
+/// The footer text band (without the progress bar), extracted from draw_reader so an
+/// asynchronous receipt can repaint just this strip.
+static void reader_footer_band_paint(uint8_t *fb, size_t page) {
+    EpdRect track = progress_rect();
+    char chapter_name[72] = {0};
+    reader_footer_chapter_name(chapter_name, sizeof(chapter_name));
+    const int footer_px = 24;
+    char progress[48];
+    // 页码按视觉页计：双栏时一屏两页，总数不再"书变厚了"。
+    // Page numbers count visual pages: two columns halve the total instead of fattening the book.
+    snprintf(progress, sizeof(progress), "%u/%u · 全书 %u%%",
+             (unsigned)reader_visual_index(page) + 1, (unsigned)reader_visual_count(), percent(page));
+    char chapter_line[208];
+    char excerpt_prefix[48];
+    excerpt_footer_prefix(excerpt_prefix, sizeof(excerpt_prefix));
+    snprintf(chapter_line, sizeof(chapter_line), "%s%s%s",
+             s_save_failed ? "未保存 · " : "", excerpt_prefix, chapter_name);
+    fit_fixed_text(chapter_line, footer_px,
+                   track.width - ui_text_fixed_width_px(footer_px, progress) - 16);
+    // 页码和全书进度靠右固定，长章节名仅截短左侧；字号不跟随正文设置。
+    // Keep page and book progress right-aligned; trim only long chapter titles and ignore body font settings.
+    ui_text_fixed(fb, track.x, track.y + 35, footer_px, chapter_line, EPD_DRAW_ALIGN_LEFT, false);
+    ui_text_fixed(fb, track.x + track.width, track.y + 35, footer_px,
+                  progress, EPD_DRAW_ALIGN_RIGHT, false);
+}
+
+/// 家务片驱动的一次落盘 + 回执。**页脚变化时返回 true**（调用方据此请求一次局部刷新），
+/// 没有变化就什么都不做——不为一帧墨水屏多花一次 DU。
+/// One flush driven by the housekeeping slot, plus the receipt. Returns true when the footer
+/// changed (the caller asks for one local refresh); otherwise nothing happens - no extra DU
+/// for a frame nobody asked for.
+static bool excerpt_footer_tick(app_ctx_t *ctx) {
+    const unsigned before = excerpt_store_pending();
+    const excerpt_flush_t r = excerpt_store_tick(ctx->now_ms);
+    if (r == EXCERPT_FLUSH_IDLE) return false; // 无事可做 / nothing queued
+
+    if (r == EXCERPT_FLUSH_OK) {
+        // 「已存 ✓」的唯一来源：f_sync 已经返回 FR_OK（先写后亮）。
+        // The one source of "saved": f_sync already returned FR_OK (write first, tick second).
+        (void)excerpt_store_take_saved();
+        excerpt_hint_set("已存 ✓");
+        ESP_LOGI(TAG, "excerpt: flushed, pending=%u", excerpt_store_pending());
+    } else if (r == EXCERPT_FLUSH_FAILED) {
+        ESP_LOGW(TAG, "excerpt: flush failed, keeping %u queued", excerpt_store_pending());
+    }
+    if (s_view != READING || !s_text || s_reader_fullscreen) return false;
+    if (r != EXCERPT_FLUSH_OK && before == excerpt_store_pending()) return false;
+    // 只重绘页脚这一条带（照 reader_clock_tick 的范式：fb 局部涂抹 + pending 标志）。
+    // Repaint only the footer strip (the reader_clock_tick pattern: patch fb locally, flag pending).
+    lock_draw(); reader_footer_band_paint(ctx->fb, s_page); unlock_draw();
+    s_excerpt_footer_pending = true;
+    return true;
+}
+
 static int layout_name(uint8_t* fb, const char* name, int y, bool draw);
 static EpdRect manage_panel(void) {
     int height = layout_name(NULL, s_managed.name, 0, false) + 495;
@@ -3979,24 +4101,7 @@ static void draw_reader_outer(uint8_t *fb,size_t page) {
         ui_fill_round_rect(fb, bar, 5, UI_GRAY_LIGHT);
         bar.width = bar.width * (int)percent(page) / 100;
         if (bar.width) ui_fill_round_rect(fb, bar, 5, UI_GRAY_BLACK);
-        char chapter_name[72] = {0};
-        reader_footer_chapter_name(chapter_name, sizeof(chapter_name));
-        const int footer_px = 24;
-        char progress[48];
-        // 页码按视觉页计：双栏时一屏两页，总数不再"书变厚了"。
-        // Page numbers count visual pages: two columns halve the total instead of fattening the book.
-        snprintf(progress, sizeof(progress), "%u/%u · 全书 %u%%",
-                 (unsigned)reader_visual_index(page) + 1, (unsigned)reader_visual_count(), percent(page));
-        char chapter_line[192];
-        snprintf(chapter_line, sizeof(chapter_line), "%s%s",
-                 s_save_failed ? "未保存 · " : "", chapter_name);
-        fit_fixed_text(chapter_line, footer_px,
-                       track.width - ui_text_fixed_width_px(footer_px, progress) - 16);
-        // 页码和全书进度靠右固定，长章节名仅截短左侧；字号不跟随正文设置。
-        // Keep page and book progress right-aligned; trim only long chapter titles and ignore body font settings.
-        ui_text_fixed(fb, track.x, track.y + 35, footer_px, chapter_line, EPD_DRAW_ALIGN_LEFT, false);
-        ui_text_fixed(fb, track.x + track.width, track.y + 35, footer_px,
-                      progress, EPD_DRAW_ALIGN_RIGHT, false);
+        reader_footer_band_paint(fb, page);
     }
     if (s_reader_notice[0]) {
         // 气泡跟随屏幕宽度居中：竖屏(684)与原坐标一致，横屏阅读时仍在视觉中心。
@@ -4517,6 +4622,17 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             enum EpdDrawError err=update_display_area_diff_with(ctx->hl,&E0470_WAVEFORM,MODE_GL16,reader_status_area());
             if (err==EPD_DRAW_SUCCESS) s_reader_clock_minute=s_reader_clock_painted_minute;
             guard_draw_result(ctx->hl,err);
+            return true;
+        }
+    }
+    // 26.9.26 S26-2：摘抄回执只重画页脚这一条带（照上面的时钟范式）。
+    // 26.9.26 S26-2: the excerpt receipt repaints one footer strip, the same way the clock
+    // branch above repaints the status strip.
+    if (s_excerpt_footer_pending) {
+        s_excerpt_footer_pending = false;
+        if (redraw == APP_REDRAW_AREA && s_view == READING && s_text && !s_reader_fullscreen) {
+            guard_draw_result(ctx->hl, update_display_area_diff_with(
+                ctx->hl, &E0470_WAVEFORM, MODE_GL16, progress_rect()));
             return true;
         }
     }
@@ -8196,8 +8312,57 @@ static app_redraw_t boxsel_enter_cb(app_ctx_t* ctx) { return boxsel_enter(ctx); 
 // when it does not fit, say so (truncated=1 plus the true length) - never silently log half.
 #define BOXSEL_ACTION_TEXT_CAP 768
 
+// 出口声明制（S26-2，B31 的结构前提）：**每一个离开框选态的出口都必须带标签**，
+// 且只能通过 boxsel_exit() 走——「点了没反应」和「点了但自己走了」必须能在日志里区分。
+// Exit declaration (S26-2, the premise of tooth B31): every exit from box-select carries a
+// label and goes through boxsel_exit() only - "the tap was swallowed" and "the user left on
+// their own" must be distinguishable in the log.
+static const char *boxsel_exit_name(boxsel_exit_t why) {
+    switch (why) {
+        case BOXSEL_EXIT_SAVE: return "save";
+        case BOXSEL_EXIT_AI: return "ai";
+        case BOXSEL_EXIT_CANCEL: return "cancel";
+        case BOXSEL_EXIT_TAP_OUT: return "tap-out";
+        case BOXSEL_EXIT_DUAL: return "dual";
+        case BOXSEL_EXIT_TIMEOUT: return "timeout";
+        case BOXSEL_EXIT_KEY: return "key";
+        case BOXSEL_EXIT_KEY_LONG: return "key-long";
+        case BOXSEL_EXIT_BOUNDARY: return "boundary";
+    }
+    return "?";
+}
+
+static app_redraw_t boxsel_exit(boxsel_exit_t why) {
+    boxsel_reset();
+    ESP_LOGI(TAG, "boxsel: exit (%s)", boxsel_exit_name(why));
+    return APP_REDRAW_PAGE;
+}
+
+// 动作栏二期（S26-2）：**真实业务闭环**。一期只打日志，这一期把「存摘抄」接到
+// excerpt_store。纪律三条：
+// The action bar, phase two (S26-2): a real closed loop. Phase one only logged; this one
+// wires the save button to excerpt_store. Three rules:
+//   1. 点击只做入队，**落盘不在这里发生**（B32'：事件路径只准与队列 API 说话）。
+//      A click only enqueues; the write never happens here (B32-prime).
+//   2. 每个分支都 EXIT：文本再长也不许留框选—— exceeding? No: 超长照常退出并按上限
+//      摘录 + 页脚明说 `[截]`，「例外迟早变漏洞」。
+//      Every branch exits, even for over-long text: it is saved truncated with a footer
+//      note, because an exception to the rule becomes a hole.
+//   3. UI 的每条提示都来自本次调用的返回值，**不猜结果**（没有 EXCERPT_OK 就一个字
+//      不许说已存）。Every hint comes from this call's return value - never a guess.
 static app_redraw_t boxsel_action(int which) {
     static char text[BOXSEL_ACTION_TEXT_CAP];
+
+    if (which == 2) return boxsel_exit(BOXSEL_EXIT_CANCEL);
+    if (which == 1) {
+        // S26-3 才接线（bit2 默认 n）：眼下如实告知，绝不装作已发。
+        // Wired in S26-3 (bit2 defaults to n): say so plainly rather than pretending it sent.
+        const bool again = box_select_ready(&s_boxsel);
+        ESP_LOGI(TAG, "boxsel: ai not enabled yet page=%u ready=%d", (unsigned)s_boxsel.page, (int)again);
+        excerpt_hint_set("AI 解析未开放");
+        return boxsel_exit(BOXSEL_EXIT_AI);
+    }
+
     const size_t len = box_select_length(&s_boxsel);
     size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(text));
     bool truncated = false;
@@ -8208,16 +8373,34 @@ static app_redraw_t boxsel_action(int which) {
         n = head;
         truncated = true;
     }
-    if (which == 0)
-        ESP_LOGI(TAG, "boxsel: excerpt page=%u [%u,%u) len=%u truncated=%d \"%s\"",
-                 (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start,
-                 (unsigned)s_boxsel.off_end, (unsigned)len, (int)truncated, n ? text : "");
-    else if (which == 1)
-        ESP_LOGI(TAG, "boxsel: ai not wired page=%u [%u,%u) len=%u truncated=%d \"%s\"",
-                 (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start,
-                 (unsigned)s_boxsel.off_end, (unsigned)len, (int)truncated, n ? text : "");
-    boxsel_reset();
-    return APP_REDRAW_PAGE;
+    // 膨胀不再 bail out：取不到文本也照常退出，并把「没内容」如实说出去。
+    // No bail-out any more: even with no text we exit and say so.
+    ESP_LOGI(TAG, "boxsel: excerpt page=%u [%u,%u) len=%u copy=%u truncated=%d \"%s\"",
+             (unsigned)s_boxsel.page, (unsigned)s_boxsel.off_start, (unsigned)s_boxsel.off_end,
+             (unsigned)len, (unsigned)n, (int)truncated, n ? text : "");
+
+    bool cut_by_line = false;
+    const excerpt_status_t st = excerpt_store_enqueue(
+        s_book_title[0] ? s_book_title : s_title, (size_t)reader_visual_index(s_page),
+        book_now_unix(), n ? text : NULL, &cut_by_line);
+    switch (st) {
+        case EXCERPT_OK:
+            // 点击那一刻不许报喜——回执由 tick 的 f_sync 结果给出（先写后亮）。
+            // No cheering at click time: the receipt comes from the tick's f_sync (write first).
+            if (cut_by_line || truncated) excerpt_hint_set("[截] 已按上限摘录");
+            break;
+        case EXCERPT_FULL:
+            excerpt_hint_set("摘抄已满");
+            break;
+        case EXCERPT_NO_MEM:
+            excerpt_hint_set("内存不足");
+            break;
+        case EXCERPT_EMPTY:
+            excerpt_hint_set("无选中文本");
+            break;
+    }
+    ESP_LOGI(TAG, "boxsel: excerpt enqueue -> %d (pending=%u)", (int)st, excerpt_store_pending());
+    return boxsel_exit(BOXSEL_EXIT_SAVE);
 }
 
 // 框选态独占单指：滑动、长按、双击一律吞掉，只有 TAP 有语义。
@@ -8232,8 +8415,7 @@ static app_redraw_t boxsel_touch(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
         // READY 后点选区外 = 取消（E3）。ARM/TAIL 下点空则是「没点中」，不改状态（E-R5）。
         // A tap outside the bar while READY cancels (E3); a miss while ARM/TAIL is simply
         // "not a hit" and changes nothing (E-R5).
-        boxsel_reset();
-        return APP_REDRAW_PAGE;
+        return boxsel_exit(BOXSEL_EXIT_TAP_OUT);
     }
     size_t ws = 0, we = 0;
     // 26.9.14 D3：逐击日志。26.9.13 的真机日志里框选进了 5 次、只出 1 次摘抄，而这一
@@ -8308,7 +8490,10 @@ static void boxsel_draw(uint8_t* fb) {
 // One exit sink: task boundaries (leaving the page, media loss, lock) and any view or page
 // drift all land here.
 static void boxsel_boundary_reset(void) {
-    if (s_boxsel.state != BOX_STATE_OFF) boxsel_reset();
+    // 没有例外：连清场也要报名字，否则日志里又出现一笔「不知道为什么没选中了」。
+    // No exceptions: even a boundary clear names itself, or the log gains another
+    // "the selection vanished for no recorded reason".
+    if (s_boxsel.state != BOX_STATE_OFF) (void)boxsel_exit(BOXSEL_EXIT_BOUNDARY);
 }
 
 // 框选态要求**单指优先**（26.9.12 P1-1 的 B 方案，26.9.13 升成策略位）：这里两次
@@ -8556,7 +8741,8 @@ static app_redraw_t on_key_impl(app_ctx_t* ctx, int key);
 // key changes nothing we repaint once so no inverse band is left on screen.
 static app_redraw_t on_key(app_ctx_t* ctx, int key) {
     if (boxsel_active()) {
-        boxsel_reset();
+        const bool left = boxsel_exit(BOXSEL_EXIT_KEY) == APP_REDRAW_PAGE;
+        (void)left;
         const app_redraw_t r = on_key_impl(ctx, key);
         return r == APP_REDRAW_NONE ? APP_REDRAW_PAGE : r;
     }
@@ -8651,7 +8837,7 @@ static app_redraw_t on_key_long_impl(app_ctx_t* ctx, int key);
 // key changes nothing we repaint once so no inverse band is left on screen.
 static app_redraw_t on_key_long(app_ctx_t* ctx, int key) {
     if (boxsel_active()) {
-        boxsel_reset();
+        (void)boxsel_exit(BOXSEL_EXIT_KEY_LONG);
         const app_redraw_t r = on_key_long_impl(ctx, key);
         return r == APP_REDRAW_NONE ? APP_REDRAW_PAGE : r;
     }
@@ -8815,9 +9001,14 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_boxsel.state != BOX_STATE_OFF &&
         (box_select_expired(&s_boxsel, ctx->now_ms) || s_view != READING ||
          s_boxsel.page != s_page || !s_text)) {
-        boxsel_reset();
-        return APP_REDRAW_PAGE;
+        return boxsel_exit(BOXSEL_EXIT_TIMEOUT);
     }
+    // S26-2 家务片：一个循环片至多落一条摘抄（答辩书一.4：书架扫描永远插得进来）。
+    // 先写后亮：只有这里 f_sync 成功，页脚才许出现「已存 ✓」。
+    // S26-2 housekeeping slot: at most one excerpt per loop turn (answer one point four: the
+    // shelf scan always interleaves). Write first, tick second: only a successful f_sync
+    // here earns the footer its "saved" receipt.
+    if (excerpt_footer_tick(ctx)) return APP_REDRAW_AREA;
     // M3-B：情景请求超时销号。等不到答案就撤——卡片由既有 pending 超时降级为
     // 失败提示，这里只管 armed，杜绝「发了请求就永远在等」的僵尸态。
     // M3-B: expire the scene request. No answer means disarm; the card degrades

@@ -35,7 +35,17 @@ IO_CALLS = ("f_open", "f_write", "f_sync", "f_mkdir", "f_close")
 # 事件路径不许碰的东西：文件操作 + 落盘驱动（tick 属家务片，不属点击）。
 # The event path must touch neither file IO nor the flush driver (tick belongs to the slot).
 EVENT_PATH_FORBIDDEN = IO_CALLS + ("excerpt_store_tick",)
-EVENT_PATH_FILES = ("main/apps/app_book.c",)
+# 粒度是**点击路径的函数体**，不是整个文件：家务片（on_tick）本来就该驱动 tick，
+# S26-2 接线后这一点要明确写在代码里，否则这颗牙会把正常工作一起咬掉。
+# Granularity is the CLICK-PATH FUNCTION BODY, not the whole file: the housekeeping slot
+# (on_tick) is supposed to drive tick(). Without this precision the tooth would bite the
+# very wiring it protects.
+EVENT_PATH_FUNCS = (
+    r"static app_redraw_t boxsel_action\(",
+    r"static app_redraw_t boxsel_touch\(",
+    r"static app_redraw_t on_key\(",
+    r"static app_redraw_t on_key_long\(",
+)
 
 PROTO_REGISTRY = ROOT / "components/push_sink/include/push_proto.h"
 SDKCONFIG = ROOT / "sdkconfig"
@@ -63,16 +73,40 @@ def check_b32_module_boundary():
             bad("B32' %s calls %s outside the whitelist %s: the flush belongs to the "
                 "housekeeping module, not to whichever file finds it convenient"
                 % (rel, "/".join(hits), list(IO_WHITELIST)))
-    for rel in EVENT_PATH_FILES:
-        path = ROOT / rel
-        if not path.exists():
-            bad("B32' missing %s: the event path file vanished" % rel)
+    book = strip_comments((ROOT / "main/apps/app_book.c").read_text(errors="replace"))
+
+    def func_body(pattern):
+        m = re.search(pattern + r"[^;{]*\{", book)
+        if not m:
+            return ""
+        depth, i = 0, m.end() - 1
+        while i < len(book):
+            if book[i] == '{':
+                depth += 1
+            elif book[i] == '}':
+                depth -= 1
+                if depth == 0:
+                    return book[m.end():i]
+            i += 1
+        return ""
+
+    for pattern in EVENT_PATH_FUNCS:
+        body = func_body(pattern)
+        if not body:
+            bad("B32' the click path %s vanished: the event path disappeared instead of being "
+                "guarded" % pattern)
             continue
-        body = strip_comments(path.read_text(errors="replace"))
         for sym in EVENT_PATH_FORBIDDEN:
             if re.search(r"\b%s\s*\(" % sym, body):
                 bad("B32' %s calls %s(): the click path may only enqueue - IO and flushing "
-                    "belong to the housekeeping slot" % (rel, sym))
+                    "belong to the housekeeping slot" % (pattern, sym))
+    # 反证：家务片必须真的挂着 tick，否则「先写后亮」永远等不到第二拍。
+    # Counter-proof: the housekeeping slot must really drive tick(), or "write first, tick
+    # second" waits forever for a second beat that never comes.
+    tick_body = func_body(r"static app_redraw_t on_tick\(")
+    if "excerpt_footer_tick(ctx)" not in tick_body:
+        bad("B32' on_tick() no longer drives excerpt_footer_tick(): the queue would fill and "
+            "never flush (half-wired modules are exactly what --gc-sections hides)")
 
     # 白名单里的文件必须真的有落盘实现（防「先列白名单再空实现」）。
     # A whitelisted file must really carry the implementation (no listing a file first and
