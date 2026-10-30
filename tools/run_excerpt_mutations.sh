@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 mindreset
+# SPDX-License-Identifier: Apache-2.0
+# 中文：26.9.26 S26-1 摘抄落盘的变异验证。逐个把纪律拆回「看起来也能跑」的形态，
+# 确认每一刀都被宿主用例 + 结构牙擒住（exit 1 = 擒住）。存活变异 = 牙有洞。
+# English: mutation sweep for S26-1 excerpt storage. Each mutation breaks one discipline
+# into a shape that still looks plausible; the host tests and the structure teeth must
+# catch every one. A survivor is a hole in a tooth.
+#
+# 靶点漂移保护：锚点必须**存在且唯一**，否则直接判失败——重构后「变异没植进去、
+# 检查照过」会伪装成 SURVIVED，那种假绿灯比红灯危险（26.9.23 已栽过一次）。
+# Target-drift guard: anchors must exist AND be unique, else the sweep fails outright.
+#
+# 串行纪律：本脚本与其他变异脚本共用工作区，并发会互相覆盖备份（26.9.24 事故）。
+# Serial only: it shares the worktree with the other mutation scripts; running them
+# concurrently clobbers each other's backups (the 26.9.24 incident).
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+EX_C=main/book/excerpt_store.c
+EX_H=main/book/excerpt_store.h
+FILES=("$EX_C" "$EX_H")
+
+BACKUPS=()
+snapshot() {
+    BACKUPS=()
+    for f in "${FILES[@]}"; do
+        b=$(mktemp); cp "$f" "$b"; BACKUPS+=("$b")
+    done
+}
+restore() {
+    local i=0
+    for f in "${FILES[@]}"; do cp "${BACKUPS[$i]}" "$f"; rm -f "${BACKUPS[$i]}"; i=$((i + 1)); done
+}
+trap restore EXIT
+snapshot
+
+FAILED=0
+CAUGHT=0
+
+mutate() {
+    local name="$1" file="$2" old="$3" new="$4" rc=0
+    OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF' || rc=$?
+import os, pathlib
+p = pathlib.Path(os.environ['FILE'])
+s = p.read_text(encoding='utf-8')
+old, new = os.environ['OLD'], os.environ['NEW']
+n = s.count(old)
+if n == 0:
+    raise SystemExit(3)
+if n > 1:
+    raise SystemExit(4)
+p.write_text(s.replace(old, new, 1), encoding='utf-8')
+EOF
+    if [ "$rc" -eq 3 ]; then echo "TARGET MISSING: $name"; FAILED=1; return 1
+    elif [ "$rc" -eq 4 ]; then echo "TARGET AMBIGUOUS: $name"; FAILED=1; return 1
+    elif [ "$rc" -ne 0 ]; then echo "MUTATE ERROR: $name ($rc)"; FAILED=1; return 1
+    fi
+    return 0
+}
+
+# 判定：宿主用例和结构牙都必须绿才算存活。/ Killed if either the host tests or a tooth fails.
+run_mutation() {
+    local name="$1" desc="$2"
+    if bash tools/run_excerpt_host_tests.sh >/dev/null 2>&1 && \
+       python3 tools/check_excerpt.py >/dev/null 2>&1; then
+        echo "SURVIVED: $name $desc"; FAILED=1
+    else
+        echo "caught: $name $desc"; CAUGHT=$((CAUGHT + 1))
+    fi
+    restore; snapshot
+}
+
+if ! bash tools/run_excerpt_host_tests.sh >/dev/null 2>&1; then
+    echo "BASELINE RED: the excerpt host tests fail before any mutation"
+    exit 1
+fi
+
+# ---- M101：队列上限漂移（11 连摘不再拒新）----------------------------------
+mutate "M101" "$EX_H" '#define EXCERPT_QUEUE_MAX 10u' '#define EXCERPT_QUEUE_MAX 11u' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M101" "queue cap drifts to 11: the 11th excerpt is no longer refused"
+
+# ---- M102：PSRAM 申请失败不拒新（拿 NULL 继续跑）----------------------------
+mutate "M102" "$EX_C" '    if (!line) {' '    if (false) {' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M102" "PSRAM failure no longer refuses the entry"
+
+# ---- M103：冲账不再先 mkdir（目录被删即永久写不进）--------------------------
+mutate "M103" "$EX_C" '    f_mkdir(EXCERPT_DIR);' '    /* mkdir forgotten */' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M103" "flush forgets f_mkdir: a deleted directory never heals"
+
+# ---- M104：只看 f_write，不看 f_sync（sync 失败假装成功）--------------------
+mutate "M104" "$EX_C" \
+    '    const FRESULT sy = (wr == FR_OK) ? f_sync(&f) : (FRESULT)wr;' \
+    '    const FRESULT sy = FR_OK;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M104" "f_sync result ignored: a failed sync looks like a save"
+
+# ---- M105：写失败也照弹出队（假成功）---------------------------------------
+mutate "M105" "$EX_C" \
+    '    if (sy != FR_OK || written != (UINT)it->len) {' \
+    '    if (false) {' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M105" "a failed write still pops the queue (fake success)"
+
+# ---- M106：一个家务片抽干整队（书架扫描插不进来）----------------------------
+mutate "M106" "$EX_C" \
+    '    if (s_count == 0) return EXCERPT_FLUSH_IDLE;' \
+    '    if (s_count == 0) return EXCERPT_FLUSH_IDLE;
+    if (s_count > 1u) { (void)excerpt_store_tick(now_ms); }' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M106" "one slot drains the whole queue: no room for the shelf scan"
+
+# ---- M107：取消挂载让行窗口--------------------------------------------------
+mutate "M107" "$EX_C" \
+    '    if (s_ready_at_ms && now_ms < s_ready_at_ms) return EXCERPT_FLUSH_YIELD;' \
+    '    (void)now_ms;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M107" "mount yield window removed: the flush races the shelf scan"
+
+# ---- M108：UTF-8 截断不回退（切半个汉字）-----------------------------------
+mutate "M108" "$EX_C" \
+    '    while (i > 0 && ((unsigned char)s[i] & 0xC0u) == 0x80u) --i;' \
+    '    while (false) --i;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M108" "UTF-8 cut stops backing off: a character gets sliced in half"
+
+# ---- M109：不拒空文本--------------------------------------------------------
+mutate "M109" "$EX_C" '    if (!text || !*text) return EXCERPT_EMPTY;' '    if (false) return EXCERPT_EMPTY;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M109" "empty text is no longer refused"
+
+# ---- M110：书名不按 160B 硬截（前缀吃穿单行上限）----------------------------
+mutate "M110" "$EX_C" \
+    '    const size_t title = copy_capped(line + at, EXCERPT_TITLE_MAX, book ? book : "未知");' \
+    '    const size_t title = copy_capped(line + at, EXCERPT_LINE_MAX, book ? book : "未知");' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M110" "title no longer capped at 160 B: the prefix eats the line budget"
+
+# ---- M111：开机序号不递增----------------------------------------------------
+mutate "M111" "$EX_C" \
+    '(unsigned)(++s_boot_seq));' \
+    '(unsigned)(s_boot_seq));' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M111" "per-boot sequence stops advancing"
+
+# ---- M112：不打 `[截]` 标记（截断还说没截）---------------------------------
+mutate "M112" "$EX_C" '    memcpy(dst + n, "[截]", 5);' '    (void)n;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M112" "truncation marker dropped: a cut excerpt looks complete"
+
+# ---- M113：f_open 不带 APPEND（覆盖历史摘抄）-------------------------------
+mutate "M113" "$EX_C" 'FA_WRITE | FA_OPEN_APPEND' 'FA_WRITE' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M113" "opened without APPEND: every save would overwrite the history"
+
+# ---- M114：落盘成功但不置「已存」闩（先写后亮断链）-------------------------
+mutate "M114" "$EX_C" '    s_saved_latch = true;' '    s_saved_latch = false;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M114" "the saved latch never sets: write-first-then-tick loses its tick"
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "excerpt mutations: FAILED (a target drifted or a mutation survived)"
+    exit 1
+fi
+echo "excerpt mutations: $CAUGHT/14 killed"

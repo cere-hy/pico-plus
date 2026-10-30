@@ -1,0 +1,102 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 中文：摘抄落盘（S26-1）。**纯逻辑 + 一个极薄的 FATFS 尾巴**，宿主可全量测试。
+ * English: excerpt storage (S26-1). Pure logic plus a very thin FATFS tail, fully host-testable.
+ *
+ * 纪律（26.9.26 审计终版，逐条对应答辩书）：
+ * Discipline (26.9.26 final audit, matching the design answers one by one):
+ *   1. **先写后亮**：UI 只在 f_sync 返回 FR_OK 之后才许亮「已存 ✓」。本模块提供
+ *      excerpt_store_pending() 与 excerpt_store_last_ok() 两个只读真值，UI 不许猜。
+ *      Write first, tick second: the UI may show "saved" only after f_sync returned
+ *      FR_OK. This module exposes two read-only truths - pending() and last_ok() -
+ *      so the UI never has to guess.
+ *   2. **不撒谎**：队列满 = 拒新（EXCERPT_FULL），不丢旧；PSRAM 申请失败 = 拒新
+ *      （EXCERPT_NO_MEM）。「待落盘 N」永远是队列深度本身，不是估算。
+ *      No lying: a full queue REFUSES the new entry (never drops the oldest); a PSRAM
+ *      failure refuses too. "Pending N" is always the queue depth itself, not an estimate.
+ *   3. **零新任务、零内部堆**：缓冲全走 PSRAM，落盘由调用方的家务片驱动（
+ *      excerpt_store_tick），本模块不起任务、不起定时器、不加 .bss 大数组。
+ *      No new task, no internal heap: buffers come from PSRAM and the caller's
+ *      housekeeping slot drives excerpt_store_tick(). No task, no timer, no big .bss.
+ *   4. **一个家务片至多落一条**：tick() 一次只处理队首一条，书架扫描永远插得进来。
+ *      One entry per housekeeping slot, so a shelf scan always interleaves.
+ *   5. **重试第一步恒为 f_mkdir**：目录被删后第一次冲账即自愈（细化账一.5）。
+ *      Every retry starts with f_mkdir, so a deleted directory self-heals on the
+ *      first flush (design item one point five).
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// 落盘路径。/ Where excerpts land.
+#define EXCERPT_PATH "/sdcard/.readpico/excerpts.txt"
+#define EXCERPT_DIR  "/sdcard/.readpico"
+
+/// 长度账（答辩书细化账 3，静态断言锁死在 .c）：书名 ≤160 + 前缀 ≈190 + 正文 700
+/// + `[截]` 5 + 换行 → 单行 ≈895B，恒低于 1,024B 上限。
+/// Length budget (design item three): title <= 160 + prefix ~ 190 + text 700 +
+/// `[truncated]` 5 + newline = ~895 B per line, always under the 1,024 B cap.
+#define EXCERPT_TITLE_MAX 160u
+#define EXCERPT_TEXT_MAX  700u
+#define EXCERPT_LINE_MAX  1024u
+
+/// 队列上限（细化账 1：满则拒新）。/ Queue cap (item one: refuse when full).
+#define EXCERPT_QUEUE_MAX 10u
+
+/// 挂载成功后冲账的让行窗口（细化账一.4：躲开书架扫描）。
+/// Yield window after a mount (item one point four: let the shelf scan run).
+#define EXCERPT_MOUNT_YIELD_MS 5000u
+
+typedef enum {
+    EXCERPT_OK = 0,     ///< 已入队（未落盘）/ queued, not yet on the card
+    EXCERPT_FULL,       ///< 队列满，拒新（不丢旧）/ full: refused the new one, kept all old ones
+    EXCERPT_NO_MEM,     ///< PSRAM 申请失败，拒新 / PSRAM allocation failed, refused
+    EXCERPT_EMPTY,      ///< 空文本/空书名，防御性拒绝 / empty text or title, defensive refusal
+} excerpt_status_t;
+
+typedef enum {
+    EXCERPT_FLUSH_IDLE = 0, ///< 队列空，本片无事 / nothing queued
+    EXCERPT_FLUSH_OK,       ///< 本片落盘成功（f_sync 已回）/ one entry written and synced
+    EXCERPT_FLUSH_FAILED,   ///< 本片落盘失败，条目仍在队列 / failed; the entry stays queued
+    EXCERPT_FLUSH_YIELD,    ///< 挂载让行窗口内，本片不落 / inside the mount yield window
+} excerpt_flush_t;
+
+/// 入队一条摘抄。book 可为空（取当前书名失败时按未知处理）；unix_now 为 0 时退化为
+/// 当次开机递增序号（细化账 4：不扫文件、不承诺跨掉电连续）。truncated 出参告诉调用方
+/// 正文是否被截（UI 走页脚提示，见 S26-2）。
+/// Queue one excerpt. book may be NULL; unix_now == 0 degrades to a per-boot sequence
+/// number (item four: no file scan, no cross-power continuity promise). truncated tells
+/// the caller the text was cut (the UI reports it on the footer, see S26-2).
+excerpt_status_t excerpt_store_enqueue(const char *book, size_t page, uint32_t unix_now,
+                                       const char *text, bool *truncated);
+
+/// 队列积压条数——「待落盘 N」的唯一真值。/ Queued entries: the only truth behind "pending N".
+unsigned excerpt_store_pending(void);
+
+/// 上一条是否落盘成功——「已存 ✓」的唯一真值（先写后亮）。消费一次即清。
+/// Whether the last entry landed: the only truth behind "saved". Clears on read.
+bool excerpt_store_take_saved(void);
+
+/// 家务片驱动：至多落一条。now_ms 由调用方给（不起定时器）。
+/// Housekeeping slot: flush at most one entry. now_ms comes from the caller (no timer).
+excerpt_flush_t excerpt_store_tick(uint32_t now_ms);
+
+/// 挂载成功后调用：设定让行窗口（细化账一.4，5s 由家务片状态机计，不起软件定时器）。
+/// Call after a mount: start the yield window (item one point four; the 5 s is counted by
+/// the housekeeping state machine, never by a software timer).
+void excerpt_store_notify_mounted(uint32_t now_ms);
+
+/// 清空队列（测试/切书用）。/ Drop everything (tests, book switch).
+void excerpt_store_reset(void);
+
+#ifdef __cplusplus
+}
+#endif
