@@ -335,30 +335,44 @@ Block 0x3fcd13d0  size: 13632 bytes, Free: Yes   ← 全堆唯一的大空闲块
 
 ---
 
-## KI-008 · `boot-post` 块表里的 8,192 B 常驻块（OPEN，26.9.20 已埋点归因）
+## KI-008 · `boot-post` 块表里的 8,192 B 常驻块（归因完成：**`nimble_host`**；修复 OPEN）
 
 | 项 | 内容 |
 |---|---|
-| 状态 | **OPEN — 归因中**（26.9.20 只加打点，不重构） |
+| 状态 | **归因 CLOSED，修复 OPEN**（26.9.21 记入；26.9.20 埋的点在真机上对上了） |
 | 首次量到 | 26.9.18 / 26.9.19 真机的 `boot-post` 逐块表 |
-| 影响 | **它是「合并杀手」**：后面紧跟一个 100 B 常驻块，把 21,564 B 的空闲块一切两半。只要它在，largest 就上不了 20,480，面板永远转不了绿，蓝牙闸门也永远过不去 |
+| 归属 | **`nimble_host` 任务栈**，`pxStackBase = 0x3fccea8c`，与块表地址**逐字节相同**；HWM **6,084 / 8,192（74%）** |
+| 影响 | **「合并杀手」**：后面紧跟一个 100 B 常驻块，把 21,564 B 的空闲块一切两半。只要它在，largest 就上不了 20,480 |
 | 形态 | `Block 0x3fccd454 size: 8192 bytes, Free: No` → `Block 0x3fccf458 size: 100 bytes` → `Block 0x3fccf4e4 size: 21564 bytes, Free: Yes` |
 
-**猜的是任务栈**：FreeRTOS 的任务栈是「栈 + 紧邻 TCB」两笔分配，8,192 + 100 正是这个形状
-（26.9.18 里 6,144 + 100 的 prep 栈就是这个模样）。`CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE`
-在这套配置里正好是 **8192**，所以第一嫌疑是 `nimble_host` 任务。但**猜不是证据**。
+### 26.9.20 埋点 → 26.9.21 结案
 
-### 26.9.20 处置：任务栈反查
+`CONFIG_FREERTOS_USE_TRACE_FACILITY=y` + `pico_heap_attr()` 反查每个 `pxStackBase` 的真实块
+大小。真机 `gen26.9.20.txt` t=83.2 s 的 11 个任务里，只有两个栈基址与块表**逐地址**相同：
 
-打开 `CONFIG_FREERTOS_USE_TRACE_FACILITY=y`（只读，不改调度），`pico_heap_attr()` 用
-`uxTaskGetSystemState()` 列出所有任务，再用 `heap_caps_get_allocated_size(pxStackBase)`
-反查每个任务栈的**真实块大小**——和块表里的 `size: 8192 bytes, Free: No` 对上就等于点名。
-静态栈（空闲任务是 `.bss` 里的数组）不在任何堆区，先过一道
-`heap_caps_check_integrity_addr()`，否则 `heap_caps_get_allocated_size()` 会 `assert(heap)`
-直接把固件打死。
+| 块地址 | 大小 | 任务 | HWM |
+|---|---:|---|---:|
+| `0x3fcc8b74` | 12,800 | `main` | 4,124 |
+| `0x3fccea8c` | **8,192** | **`nimble_host`** | **6,084（74%）** |
 
-代价：约 2,000 B 体积（trace facility）。**修复（挪走 / 缩掉）留到下一版**——如果它真是
-`nimble_host`，能动的方向只有「使用时才起栈」和「缩栈」两条，都得先有真机数据。
+`0x3fce0c50` 的 8,800 B 仍无主（不在任务栈列表里），三处 4,096 只做到"大小相同"、
+未逐地址核对——**不冒充结论**。
+
+**结论：它不是泄漏、不是碎片残留，是蓝牙协议栈任务栈。**
+
+### 为什么修复还挂着
+
+8,192 是 `CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE`，占用 74%，**缩栈等于拿运行期崩溃换
+1 KB**，必须有 HWM 的长时数据才敢动；"使用时才起栈"要改 `ble_pt_sync()` 的常开语义。
+两条都不是本版范围。
+
+### 26.9.21 的处置：把它从判据里摘出去
+
+既然 8,192 动不了、闸门又在用户路径不可达，**面板绿线就永远点不亮**。26.9.21 S18 按
+审计裁定 ① 删掉绿线（只留红 <15,360 / 黄 ≥15,360），裁定 ③ 把闸门收窄到自检态。
+**这不等于 KI-008 不重要**——它仍然是让 largest 上不去的那块石头，只是不再拿它当
+"用户体检指标"。
+
 
 
 ---
