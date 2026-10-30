@@ -417,11 +417,11 @@ static void draw_mem_panel(uint8_t *fb) {
     ui_draw_round_rect(fb, (EpdRect){panel.x + 1, panel.y + 1, panel.width - 2, panel.height - 2}, 23, UI_GRAY_BLACK);
     ui_text(fb, 64, 246, 27, "内存体检", EPD_DRAW_ALIGN_LEFT, false);
     ui_hairline(fb, 292, 64, 556, UI_GRAY_LIGHT);
-    size_t free_internal, largest_internal, free_psram;
-    ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram);
+    size_t free_internal, largest_internal, free_psram, largest_psram;
+    ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram, &largest_psram);
     const mem_level_t level = mem_health_level(largest_internal);
     const unsigned frag = mem_fragmentation_pct(free_internal, largest_internal);
-    const bool gate_ok = ble_pt_mem_gate(free_internal, largest_internal, free_psram);
+    const bool gate_ok = ble_pt_mem_gate(free_internal, largest_internal, free_psram, largest_psram);
     const struct { const char *label; size_t bytes; } rows[] = {
         {"内部可用内存", free_internal}, {"最大连续块", largest_internal}, {"PSRAM 可用", free_psram},
     };
@@ -1765,19 +1765,23 @@ static void push_button_action(void) {
     // very same ble_pt_mem_gate() inside start_locked act as the backstop - not one line
     // of the gate is deleted, it just changed position.
     if (!ble_pt_running() && ble_pt_locked()) {
-        size_t free_internal, largest_internal, free_psram;
-        ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram);
-        if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram)) {
+        size_t free_internal, largest_internal, free_psram, largest_psram;
+        ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram, &largest_psram);
+        if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram, largest_psram)) {
             // gen24.1（D3 仪表）：与 UI 提示同源记日志——真机日志由此可分辨「按钮
             // 预检拒绝」与 start_locked 的「启动拒绝」（后者也打日志），gen24 真机
-            // 轮就因缺这一行分不清两种拒绝。
+            // 轮就因缺这一行分不清两种拒绝。26.9.24：取证行带上 PSRAM largest——
+            // 两层闸门，两层都留痕。
             // gen24.1 (D3 instrumentation): log with the same figures as the UI
             // hint - hardware logs can now tell a button precheck refusal from a
             // start_locked refusal (which also logs); the gen24 hardware round
-            // could not tell the two apart for want of this line.
-            ESP_LOGW(TAG, "push precheck refused: internal %u B free / %u B largest (gate %u K), psram %u B free",
+            // could not tell the two apart for want of this line. Since 26.9.24
+            // the evidence line carries the PSRAM largest too: two layers, both
+            // leave a trace.
+            ESP_LOGW(TAG, "push precheck refused: internal %u B free / %u B largest (gate %u K), psram %u B free / %u B largest (gate %u K)",
                      (unsigned)free_internal, (unsigned)largest_internal,
-                     (unsigned)(BLE_PT_MIN_LARGEST_INTERNAL / 1024), (unsigned)free_psram);
+                     (unsigned)(BLE_PT_MIN_LARGEST_INTERNAL / 1024), (unsigned)free_psram,
+                     (unsigned)largest_psram, (unsigned)(BLE_PT_MIN_LARGEST_PSRAM / 1024));
             // 26.9.13 P0-d：拒绝时打一份块分布，站点名与 ble-start 分开统计。
             // 26.9.13 P0-d: dump the block layout on refusal, grouped under its own site
             // name so offline statistics never mix it with ble-start.
@@ -1821,7 +1825,9 @@ static void push_button_action(void) {
                 return;
             }
             snprintf(s_method_message, sizeof(s_method_message),
-                     "内存碎片不足（最大块 %uK，需 %uK）——退出当前书籍后重试；若仍失败，请重启设备",
+                     (free_psram < BLE_PT_MIN_FREE_PSRAM || largest_psram < BLE_PT_MIN_LARGEST_PSRAM)
+                         ? "设备临时存储不足——请重启设备后再试"
+                         : "内存碎片不足（最大块 %uK，需 %uK）——退出当前书籍后重试；若仍失败，请重启设备",
                      (unsigned)(largest_internal / 1024),
                      (unsigned)(BLE_PT_MIN_LARGEST_INTERNAL / 1024));
             s_method_inline_enable = false;
@@ -1942,11 +1948,11 @@ static void on_enter(app_ctx_t* ctx) {
     // style directly - the data gen25 needs to pin down the long-run internal-heap
     // layout degradation.
     {
-        size_t free_internal, largest_internal, free_psram;
-        ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram);
+        size_t free_internal, largest_internal, free_psram, largest_psram;
+        ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram, &largest_psram);
         ESP_LOGI(TAG, "on_enter internal free=%u largest=%u psram free=%u largest=%u",
                  (unsigned)free_internal, (unsigned)largest_internal, (unsigned)free_psram,
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                 (unsigned)largest_psram);
         // 26.9.13 P0-d：除了上面两行数字，再落一份**逐块清单**。现场那张照片上的
         // 「31.5 K / 14.0 K / 55%」只够证明面板没算错，不够说明 14 K 之外的那 17 K
         // 碎在谁身上；进页这一刻的块分布才是「关书之后到底还剩什么」的定格。
@@ -2183,9 +2189,9 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         if (app_book_prep_stopped()) {
             s_push_yield_phase = 0;
             if (app_book_request_yield_for_push()) {
-                size_t free_internal, largest_internal, free_psram;
-                ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram);
-                if (ble_pt_mem_gate(free_internal, largest_internal, free_psram)) {
+                size_t free_internal, largest_internal, free_psram, largest_psram;
+                ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram, &largest_psram);
+                if (ble_pt_mem_gate(free_internal, largest_internal, free_psram, largest_psram)) {
                     ESP_LOGW(TAG, "yield ok: arming after unload (internal %u B free / %u B largest)",
                              (unsigned)free_internal, (unsigned)largest_internal);
                     push_arm_now();

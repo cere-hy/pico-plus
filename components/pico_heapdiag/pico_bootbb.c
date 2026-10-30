@@ -11,6 +11,7 @@
  * this translation unit keeps one typedef (ISO C wants a non-empty TU) and nothing else.
  */
 #include "pico_bootbb.h"
+#include "pico_heapdiag.h"
 
 #if CONFIG_PICO_BOOTBB
 
@@ -89,6 +90,38 @@ static bool s_announced;          // 「以下是实时」只打一次 / said on
 static bool s_full_logged;        // 「缓冲满了」只喊一次 / shout once when the ring is full
 static uint32_t s_hb_ms;          // 上次心跳的毫秒 / last heartbeat, ms since t0
 static uint32_t s_note_evicted;   // 关键事件挤掉普通事件的次数 / critical notes that evicted a plain one
+static unsigned s_attr_fired;     // 26.9.24 B1：归因已打几次（限 2）/ B1 attributions fired (cap 2)
+
+// 26.9.24 B1（审计批复「B1 搭车取证」）：26.9.23 真机上 26.9.21a→23 的 largest 缺口
+// −4,096 是一笔 t≈3,900/3,950 ms 的**行为分配**，cut 行只有数字没有姓名。现在在
+// cut 发生的**瞬间**（采样现场，分配者还握着块）问一次「这块是谁的」——
+// pico_heap_attr 遍历任务表反查栈块，与块表地址对上即点名。只认「largest 跌幅
+// ≥4,096 且 t∈[3,000,5,000] ms」，每次开机最多 2 次，健康路径零输出。
+// 注意：attr 行打在 cut 行**之前**（cut 行是 spill 时补的账），判读时按时刻对齐。
+// 26.9.24 B1 (audit ruling "B1 rides along"): on 26.9.23 hardware the largest gap
+// between 21a and 23 was a -4,096 behavioural allocation at t≈3,900/3,950 ms, and the
+// cut lines carry numbers, never names. Now, at the INSTANT a cut happens (sampling
+// context, the allocator still holds the block), ask "whose block is this" once -
+// pico_heap_attr walks the task list and reverse-looks-up stack blocks; matching an
+// address against the block table names the culprit. Fires only when largest falls
+// >= 4,096 B within t∈[3,000,5,000] ms, at most twice per boot, silent when healthy.
+// Note: attr lines precede their cut lines (cuts are accounted at spill time);
+// align by timestamp when reading.
+#define BB_ATTR_MIN_FALL 4096u
+#define BB_ATTR_WINDOW_MS 3000u
+#define BB_ATTR_WINDOW_END_MS 5000u
+#define BB_ATTR_MAX 2u
+
+static void bb_attr_maybe(const bb_point_t *prev, const multi_heap_info_t *info) {
+    if (s_attr_fired >= BB_ATTR_MAX) return;
+    const uint32_t now_ms = (uint32_t)((esp_timer_get_time() - s_t0) / 1000);
+    if (now_ms < BB_ATTR_WINDOW_MS || now_ms > BB_ATTR_WINDOW_END_MS) return;
+    if (prev->largest < (uint32_t)info->largest_free_block + BB_ATTR_MIN_FALL) return;
+    ++s_attr_fired;
+    ESP_LOGW(TAG, "[DELAYED-BOOT] cut %u B at t=%u ms - asking whose block it is (B1)",
+             (unsigned)(prev->largest - (uint32_t)info->largest_free_block), (unsigned)now_ms);
+    pico_heap_attr("cut-who");
+}
 
 // 采一个点。**只有数值变化才落点**：20 s 里通常只有 3～6 次变化，不会写满。
 // 判据：largest 变、总块数变、或 free 变动 ≥ 512 B（512 是「不是抖一下」的量级）。
@@ -111,6 +144,9 @@ static void bb_sample(void) {
                            (free_now + 512u <= prev->free_bytes) ||
                            (free_now >= prev->free_bytes + 512u);
         if (!moved) return;
+        // B1：大刀落下的瞬间点名（见上）。/ B1: name the culprit the instant the
+        // big knife falls (see above).
+        bb_attr_maybe(prev, &info);
     }
 
     if (s_n >= PICO_BOOTBB_POINTS) {

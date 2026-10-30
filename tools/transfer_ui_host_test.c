@@ -438,14 +438,24 @@ static void push_arm_regression(app_ctx_t *ctx) {
 // path the other rows keep working).
 static void push_multistate_regression(app_ctx_t *ctx) {
     // ---- gate 真身：边界逐项（start_locked 用的就是这一个函数）----
+    // 26.9.24：四参两层——内部是控制块基线（16K 实证值），PSRAM 看数据大块（64K）。
     // The real gate, bounds one by one (the very function start_locked calls).
-    assert(ble_pt_mem_gate(90 * 1024, 32 * 1024, 4 * 1024 * 1024));
-    assert(!ble_pt_mem_gate(90 * 1024, 19 * 1024, 4 * 1024 * 1024)); // gen23 真机现场 / the gen23 field case
-    assert(!ble_pt_mem_gate(90 * 1024, 32 * 1024, 128 * 1024));      // PSRAM 不够 / PSRAM short
-    assert(ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM));
-    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL - 1, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM));
-    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL - 1, BLE_PT_MIN_FREE_PSRAM));
-    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM - 1));
+    // Since 26.9.24: four arguments, two layers - internal is the control-block
+    // baseline (16K proven value), PSRAM guards the data bulk (64K).
+    assert(ble_pt_mem_gate(90 * 1024, 32 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024));
+    // gen26.9.23 真机现场：largest=16,384 时控制器二次起栈成功——**必须放行**，
+    // 这是 26.9.24 降闸的实证锚点。/ the gen26.9.23 field case: the controller
+    // re-initialised at largest=16,384 - the gate MUST pass; this is the proven
+    // anchor behind the 26.9.24 lowering.
+    assert(ble_pt_mem_gate(90 * 1024, 16 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024));
+    assert(!ble_pt_mem_gate(90 * 1024, 16 * 1024 - 1, 4 * 1024 * 1024, 4 * 1024 * 1024)); // 低于实证值 / below the proven value
+    assert(!ble_pt_mem_gate(90 * 1024, 32 * 1024, 128 * 1024, 4 * 1024 * 1024));      // PSRAM 总量不够 / PSRAM free short
+    assert(!ble_pt_mem_gate(90 * 1024, 32 * 1024, 4 * 1024 * 1024, 32 * 1024));       // PSRAM 碎到 32K（数据层）/ PSRAM shredded
+    assert(ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM, BLE_PT_MIN_LARGEST_PSRAM));
+    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL - 1, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM, BLE_PT_MIN_LARGEST_PSRAM));
+    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL - 1, BLE_PT_MIN_FREE_PSRAM, BLE_PT_MIN_LARGEST_PSRAM));
+    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM - 1, BLE_PT_MIN_LARGEST_PSRAM));
+    assert(!ble_pt_mem_gate(BLE_PT_MIN_FREE_INTERNAL, BLE_PT_MIN_LARGEST_INTERNAL, BLE_PT_MIN_FREE_PSRAM, BLE_PT_MIN_LARGEST_PSRAM - 1));
 
     // 干净开局：富余堆、无锁、方法页。/ A clean slate: ample heap, no lock, method page.
     test_push_state = PUSH_STATE_IDLE;
@@ -454,6 +464,7 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     test_ble_free_internal = 90 * 1024;
     test_ble_largest_internal = 32 * 1024;
     test_ble_free_psram = 4 * 1024 * 1024;
+    test_ble_largest_psram = 4 * 1024 * 1024;
     test_ble_reset_calls = 0;
     s_method_message[0] = 0;
     on_enter(ctx);
@@ -482,14 +493,16 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     ctx->now_ms += 500;
     assert(on_tick(ctx) == APP_REDRAW_PAGE && !strcmp(s_method_message, "已取消接收"));
 
-    // ---- 姿态 3a：锁死 + 预检不过（gen23 现场：最大块 19K）----
+    // ---- 姿态 3a：锁死 + 预检不过（gen26.9.24 口径：最大块 15K，低于 16K 实证闸）----
     // 提示带数字、不武装、不清锁、零等待（不进 pending、不吞 30s 退避）。
-    // Pose 3a: locked + precheck fails (the gen23 field case: 19K largest) - the
-    // prompt carries the numbers, nothing arms, no lock clearing, zero wait (no
-    // pending, no 30 s back-off to sit through).
+    // （gen23 的 19K 现场在 26.9.24 降闸后应**放行**——见姿态 3a''。）
+    // Pose 3a: locked + precheck fails (the 26.9.24 framing: 15K largest, below the
+    // 16K proven gate) - the prompt carries the numbers, nothing arms, no lock
+    // clearing, zero wait. (gen23's 19K field case now PASSES after the 26.9.24
+    // lowering - see pose 3a''.)
     test_push_state = PUSH_STATE_IDLE;
     test_ble_locked = true;
-    test_ble_largest_internal = 19 * 1024;
+    test_ble_largest_internal = 15 * 1024;
     s_method_message[0] = 0;
     arms = test_push_arm_calls;
     cancels = test_push_cancel_calls;
@@ -498,8 +511,8 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     assert(test_push_arm_calls == arms && test_push_cancel_calls == cancels);
     assert(test_ble_reset_calls == resets); // 预检不过不清锁 / a failed precheck clears nothing
     assert(s_view == TRANSFER_METHODS);
-    assert(strstr(s_method_message, "内存碎片不足") && strstr(s_method_message, "19K") &&
-           strstr(s_method_message, "20K"));
+    assert(strstr(s_method_message, "内存碎片不足") && strstr(s_method_message, "15K") &&
+           strstr(s_method_message, "16K"));
     // 不假死：再点一次同样只出提示；on_tick 不挂。/ No freeze: tapping again only
     // re-prompts, and on_tick never hangs.
     tap(ctx, method_control_rect(2));
@@ -530,7 +543,7 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     // ble_pt_mem_gate() is the backstop. This case pins the behaviour change: putting
     // the condition back to `!ble_pt_running()` turns it red immediately.
     test_ble_locked = false;
-    test_ble_largest_internal = 19 * 1024;
+    test_ble_largest_internal = 15 * 1024;
     s_method_message[0] = 0;
     arms = test_push_arm_calls;
     cancels = test_push_cancel_calls;
@@ -550,8 +563,29 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     arms = test_push_arm_calls;
     tap(ctx, method_control_rect(2));
     assert(test_push_arm_calls == arms);
-    assert(strstr(s_method_message, "内存碎片不足") && strstr(s_method_message, "19K"));
+    assert(strstr(s_method_message, "内存碎片不足") && strstr(s_method_message, "15K"));
     test_ble_locked = false;
+
+    // ---- 姿态 3a-16K：锁死 + 最大块恰为 16,384（gen26.9.23 实证现场）→ **自愈放行**----
+    // 这是 26.9.24 降闸的行为锚点：26.9.23 真机上控制器在 largest=16,384 下二次起栈
+    // 成功并稳定运行，同一数字必须过闸——老 20K 闸把这一现场冤杀成「内存碎片不足」。
+    // Pose 3a-16K: locked + largest exactly 16,384 (the gen26.9.23 proven scene) ->
+    // the self-heal path PASSES. This pins the 26.9.24 lowering: the controller
+    // re-initialised at 16,384 on hardware, so the gate must pass - the old 20K line
+    // wrongly refused this exact scene.
+    test_ble_locked = true;
+    test_ble_largest_internal = 16 * 1024;
+    s_method_message[0] = 0;
+    arms = test_push_arm_calls;
+    resets = test_ble_reset_calls;
+    tap(ctx, method_control_rect(2));
+    assert(test_push_arm_calls == arms + 1);
+    assert(test_ble_reset_calls == resets + 1); // 自愈：预检过 → 清锁重试 / heal: precheck passes -> clear and retry
+    assert(s_view == TRANSFER_PUSH);
+    assert(s_method_message[0] == 0);
+    s_view = TRANSFER_METHODS;
+    test_ble_locked = false;
+    test_ble_largest_internal = 32 * 1024;
 
     // ---- 姿态 3a''：栈 up + 预检不过 → 跳过闸门直接武装（gen24.1 D2）----
     // 栈已在跑时点按钮被 gen24 冤拒（boot1 实证：BLE 自开机 up、碎片窗口内
@@ -791,16 +825,17 @@ static void push_pending_ui_regression(app_ctx_t *ctx) {
 // failed yield or a still-failing gate lands on the restart fallback wording;
 // the finale restores the book and must speak up when that fails.
 static void push_yield_regression(app_ctx_t *ctx) {
-    // 现场：栈 down、**自锁**、有一本书、最大块 19K（低于 20K 闸门）。
+    // 现场：栈 down、**自锁**、有一本书、最大块 15K（低于 16K 闸门，26.9.24 口径）。
     // 26.9.21 裁定③之后让路链只在自锁态可达：未锁的第一次尝试一律放行去 arm
     // （见姿态 3a'），所以这里必须置 locked——这不是为了让用例通过，而是让用例
     // 覆盖**唯一还会拒绝的那条路**。
-    // Field: stack down, LOCKED, a book open, largest block 19K (below the 20K
-    // gate). After ruling 3 the yield chain is only reachable in the locked state -
-    // an unlocked first attempt always arms (pose 3a') - so the lock is part of the
-    // scene, not a convenience: it is the only path that still refuses.
+    // Field: stack down, LOCKED, a book open, largest block 15K (below the 16K
+    // gate, the 26.9.24 framing). After ruling 3 the yield chain is only reachable
+    // in the locked state - an unlocked first attempt always arms (pose 3a') - so
+    // the lock is part of the scene, not a convenience: it is the only path that
+    // still refuses.
     test_ble_locked = true;
-    test_ble_largest_internal = 19 * 1024;
+    test_ble_largest_internal = 15 * 1024;
     test_book_open_held = true;
     test_prep_stopped = true;
     test_yield_ok = true;
@@ -833,7 +868,7 @@ static void push_yield_regression(app_ctx_t *ctx) {
     test_push_armed = false;
     test_yield_active = false;
     test_book_open_held = true;
-    test_ble_largest_internal = 19 * 1024;
+    test_ble_largest_internal = 15 * 1024;
     s_push_yield_phase = 0;
     s_view = TRANSFER_METHODS; // 上一场景已武装进推送页，回到方法页再点 / the previous scene armed into the push page; back to the method page before tapping
     s_method_message[0] = 0;

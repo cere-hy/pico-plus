@@ -1478,12 +1478,14 @@ bool ble_pt_take_passkey(uint32_t *out) {
 // gen24：内存闸门的判定真身在 ble_pt_mem.c（纯函数、宿主测试直接覆盖）；这里只留
 // 读堆的快照 helper。/ gen24: the gate's verdict lives in ble_pt_mem.c (a pure
 // function host tests cover directly); only the heap-reading snapshot stays here.
-void ble_pt_mem_snapshot(size_t *free_internal, size_t *largest_internal, size_t *free_psram) {
+void ble_pt_mem_snapshot(size_t *free_internal, size_t *largest_internal,
+                         size_t *free_psram, size_t *largest_psram) {
     if (free_internal) *free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (largest_internal) {
         *largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     if (free_psram) *free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    if (largest_psram) *largest_psram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
 }
 
 static void on_sync(void) {
@@ -1535,11 +1537,12 @@ static esp_err_t start_locked(void) {
     // 按钮用同一对函数，两边数字永远一致。/ gen24: snapshot and verdict go through the
     // shared ble_pt_mem_snapshot/ble_pt_mem_gate pair; the transfer page's self-heal button
     // uses the same pair so the two sides can never disagree.
-    size_t free_internal, largest_internal, free_psram;
-    ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram);
-    if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram)) {
-        ESP_LOGW(TAG, "not enough memory: internal %u B free / %u B largest, psram %u B free",
-                 (unsigned)free_internal, (unsigned)largest_internal, (unsigned)free_psram);
+    size_t free_internal, largest_internal, free_psram, largest_psram;
+    ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram, &largest_psram);
+    if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram, largest_psram)) {
+        ESP_LOGW(TAG, "not enough memory: internal %u B free / %u B largest, psram %u B free / %u B largest",
+                 (unsigned)free_internal, (unsigned)largest_internal,
+                 (unsigned)free_psram, (unsigned)largest_psram);
         // 26.9.13 P0-d：块分布走公共取证组件（原来这里是本文件私有的 static）。
         // 26.9.13 P0-d: the block layout comes from the shared evidence component
         // (this used to be a private static in this file).
@@ -1547,14 +1550,19 @@ static esp_err_t start_locked(void) {
         // 26.9.12 S3：把「内存不足」换成能指导动作的话。原提示只说了缺多少，用户唯一
         // 能做的却是「重启」——而真机上的实际解法是**先开蓝牙再开书**（开机态最大块
         // 21,504 刚好过闸，进过阅读就掉到 19,456）。提示要直接说这件事。
-        // 26.9.12 S3: replace "out of memory" with something actionable. The old text only
-        // said how much was missing while the only move it implied was a reboot - but on
-        // hardware the actual workaround is **start BLE before opening a book** (the boot
-        // largest block is 21,504 and clears the gate; after reading it drops to 19,456).
-        // Say that instead.
-        snprintf(s_failure, sizeof(s_failure),
-                 "蓝牙需 20K 连续内存，当前 %uK，请退出阅读后再开",
-                 (unsigned)(largest_internal / 1024));
+        // 26.9.24：两层各自一句——内部块不够说「退出阅读」，PSRAM 不够（数据层被
+        // 碎掉）只能重启。/ 26.9.12 S3: replace "out of memory" with something
+        // actionable... Since 26.9.24 each layer gets its own sentence: internal block
+        // short -> "leave the book"; PSRAM short (data layer shredded) -> reboot.
+        if (free_psram < BLE_PT_MIN_FREE_PSRAM || largest_psram < BLE_PT_MIN_LARGEST_PSRAM) {
+            snprintf(s_failure, sizeof(s_failure),
+                     "设备临时存储不足（%uK），请重启后再试",
+                     (unsigned)(largest_psram / 1024));
+        } else {
+            snprintf(s_failure, sizeof(s_failure),
+                     "蓝牙需 16K 连续内存，当前 %uK，请退出阅读后再开",
+                     (unsigned)(largest_internal / 1024));
+        }
         return ESP_ERR_NO_MEM;
     }
 

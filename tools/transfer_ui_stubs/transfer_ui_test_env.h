@@ -318,13 +318,16 @@ static bool test_ble_running; // gen24.1：BLE 栈运行态——预检只该拦
 static size_t test_ble_free_internal = 90 * 1024;
 static size_t test_ble_largest_internal = 32 * 1024;
 static size_t test_ble_free_psram = 4 * 1024 * 1024;
+static size_t test_ble_largest_psram = 4 * 1024 * 1024;
 static int test_ble_reset_calls;
 static inline bool ble_pt_locked(void) { return test_ble_locked; }
 static inline bool ble_pt_running(void) { return test_ble_running; }
-static inline void ble_pt_mem_snapshot(size_t *free_internal, size_t *largest_internal, size_t *free_psram) {
+static inline void ble_pt_mem_snapshot(size_t *free_internal, size_t *largest_internal,
+                                       size_t *free_psram, size_t *largest_psram) {
     if (free_internal) *free_internal = test_ble_free_internal;
     if (largest_internal) *largest_internal = test_ble_largest_internal;
     if (free_psram) *free_psram = test_ble_free_psram;
+    if (largest_psram) *largest_psram = test_ble_largest_psram;
 }
 static inline void ble_pt_reset_failure(void) {
     ++test_ble_reset_calls;
