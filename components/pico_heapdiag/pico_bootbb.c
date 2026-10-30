@@ -315,11 +315,22 @@ static void bb_spill(bool full) {
     // 26.9.16 R2: non-heap events. 26.9.19 S5-b: now incremental - a reinsert at t=100 s
     // used to leave its three sd-stage notes with no reader at all.
     if (from_n < s_notes || (s_note_drops > 0 && !s_announced)) {
-        ESP_LOGW(TAG, "[DELAYED-BOOT] events: +%u this window, %u/%u stored%s%u%s%u",
-                 (unsigned)(s_notes - from_n), (unsigned)s_notes,
-                 (unsigned)PICO_BOOTBB_NOTES, s_note_drops ? ", dropped " : "",
-                 (unsigned)s_note_drops, s_note_evicted ? ", evicted " : "",
-                 (unsigned)s_note_evicted);
+        // 26.9.21 S16/D8：两个可选计数改成分支打印。原写法是
+        // `... stored%s%u%s%u`，条件为假时前缀是空串、`%u` 照样求值，于是每一行都以
+        // `stored00` 收尾——26.9.20 的日志里 9 行全是这个尾巴，读的人会以为 00 是个计数。
+        // 现在没有 dropped/evicted 时句尾就是 `stored`，不做减法就看不出歧义。
+        // 26.9.21 S16/D8: print the optional counters in a branch. The old format string
+        // always evaluated both %u, so a clean run ended every line with "stored00".
+        if (s_note_drops || s_note_evicted) {
+            ESP_LOGW(TAG, "[DELAYED-BOOT] events: +%u this window, %u/%u stored, dropped %u, evicted %u",
+                     (unsigned)(s_notes - from_n), (unsigned)s_notes,
+                     (unsigned)PICO_BOOTBB_NOTES,
+                     (unsigned)s_note_drops, (unsigned)s_note_evicted);
+        } else {
+            ESP_LOGW(TAG, "[DELAYED-BOOT] events: +%u this window, %u/%u stored",
+                     (unsigned)(s_notes - from_n), (unsigned)s_notes,
+                     (unsigned)PICO_BOOTBB_NOTES);
+        }
         for (uint32_t i = from_n; i < s_notes; ++i) {
             const bb_note_t *n = &s_blob->notes[i];
             // 26.9.20 S12/D5：`a` 的位域拆开——低 3 位阶段号、0x08 进入点、0x80 成功。

@@ -21,13 +21,20 @@ SD_C=components/read_pico/read_pico_sd.c
 APP_BOOK=main/apps/app_book.c
 TIME_SERVICE=main/time_service.c
 SDKCONFIG=sdkconfig
+# 26.9.21 起 B23/B24 要动书架容量、面板判级与书目录查询，备份面再扩三处。
+# 26.9.21 widens the set for B23/B24: shelf capacity, panel levels, book-store query.
+APP_TRANSFER=main/apps/app_transfer.c
+BOOK_STORE_C=main/book/book_store.c
+BOOK_STORE_H=main/book/book_store.h
+HEAP_C=components/pico_heapdiag/pico_heapdiag.c
 
 # 26.9.18 起 B6–B11 要动黑匣子与 SD 组件，备份面随之扩大。
 # 26.9.19 起 B13（S8）要动 app_book.c 的任务创建/删除，一并备份。
 # 26.9.18 widened the backup set for B6-B11; 26.9.19 adds app_book.c for B13 (S8).
 # 26.9.20 起 B19（S13）要动 time_service.c 与 sdkconfig，一并备份。
 # 26.9.20 widens the set for B19 (S13): time_service.c and sdkconfig.
-FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C" "$APP_BOOK" "$TIME_SERVICE" "$SDKCONFIG")
+FILES=("$APP_MAIN" "$APP_LOOP" "$KCFG" "$BB_C" "$BB_H" "$SD_C" "$APP_BOOK" "$TIME_SERVICE" "$SDKCONFIG"
+       "$APP_TRANSFER" "$BOOK_STORE_C" "$BOOK_STORE_H" "$HEAP_C")
 
 BACKUPS=()
 for f in "${FILES[@]}"; do
@@ -419,8 +426,85 @@ if [ "$FAILED" -eq 0 ]; then
         tools/check_bootbb_ready.py
 fi
 
+# ---- M83：分片扫描不再让 CPU（B20 / S14b）----------------------------------
+mutate "M83" "$SD_C" \
+    '        taskYIELD();' \
+    '        /* MUTATION M83: no yield between slices */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M83" "no yield: the scan re-becomes one uninterruptible 2 s bus hog" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M84：分片扫描改回 f_getfree（B20）-------------------------------------
+mutate "M84" "$SD_C" \
+    '        const esp_err_t dr = sdmmc_read_sectors(card, buf, (size_t)(fs->fatbase + s), n);' \
+    '        const esp_err_t dr = (f_getfree(SD_MOUNT_POINT, (DWORD *)buf, &fs)) == FR_OK ? ESP_OK : ESP_FAIL; /* MUTATION M84 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M84" "back to f_getfree: the volume lock is held across the whole table again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M85：丢掉 FatFs 回退（B21）--------------------------------------------
+mutate "M85" "$SD_C" \
+    '    if (err != ESP_ERR_NOT_SUPPORTED) return err;
+    return esp_vfs_fat_info(SD_MOUNT_POINT, total_bytes, free_bytes);' \
+    '    return err; /* MUTATION M85: no fallback */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M85" "no FatFs fallback: a non-FAT32 volume reports no space at all" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M86：把 1.2 s 白等加回来（B22 / S14a）---------------------------------
+mutate "M86" "$SD_C" \
+    '    if (card != owner) return;
+    // 降到最低优先级' \
+    '    vTaskDelay(pdMS_TO_TICKS(1200)); /* MUTATION M86 */
+    if (card != owner) return;
+    // 降到最低优先级' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M86" "the 1,200 ms idle wait is back: it let nobody through in 26.9.20" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M87：书架容量改回现场扫表（B23 / S15）---------------------------------
+mutate "M87" "$APP_BOOK" \
+    '    if (!book_store_free_snapshot(root, &free_bytes)) {' \
+    '    if (!(free_bytes = book_store_free_bytes(root), true)) { /* MUTATION M87 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M87" "capacity_text scans on the shelf path: the UI thread queues on the volume lock" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M88：把绿线加回面板（B24 / S18）---------------------------------------
+mutate "M88" "$APP_TRANSFER" \
+    'typedef enum { MEM_LEVEL_RED, MEM_LEVEL_YELLOW } mem_level_t;' \
+    'typedef enum { MEM_LEVEL_RED, MEM_LEVEL_YELLOW, MEM_LEVEL_GREEN } mem_level_t; /* MUTATION M88 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M88" "green tier restored: the unreachable 20,480 line manufactures false alarm" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M89：结论行改回「最大任务栈」（B25 / S17）-----------------------------
+mutate "M89" "$HEAP_C" \
+    '        ESP_LOGW(TAG, "attr %s: block 0x%08x %5u B -> %s", site,
+                 (unsigned)hits[i].base, hits[i].size, hits[i].name);' \
+    '        ESP_LOGW(TAG, "attr %s: biggest task stack = %u", site, hits[i].size); /* MUTATION M89 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M89" "verdict answers the wrong question again: the 8,192 B block stays anonymous" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M90：events 行改回 stored00（B26 / S16）-------------------------------
+mutate "M90" "$BB_C" \
+    '"[DELAYED-BOOT] events: +%u this window, %u/%u stored, dropped %u, evicted %u"' \
+    '"[DELAYED-BOOT] events: +%u this window, %u/%u stored%s%u%s%u" /* MUTATION M90 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M90" "the two unconditional %u are back: every clean line ends in stored00" \
+        tools/check_bootbb_ready.py
+fi
+
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 31 --"
+echo "-- caught: $CAUGHT / 39 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1

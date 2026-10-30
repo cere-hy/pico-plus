@@ -73,9 +73,123 @@ static void publish_info(const read_pico_sd_info_t* info) {
     portEXIT_CRITICAL(&state_lock);
 }
 
+// 26.9.21 S14(b)：分片读 FAT，自己数空闲簇——**不把卷锁借出去 2 秒**。
+//
+// 26.9.19/26.9.20 的账：`f_getfree()` 从 `find_volume()` 拿锁开始，到扫完 8 MB FAT
+// 才 `ff_rel_grant`，全程持锁。`scan_shelf()` 里那句「TF余 X MB」也要调它，于是界面
+// 线程在锁上排队 2 秒——三轮拔插都是 3.667 s，方差 1 ms，就是这个固定持锁窗口。
+//
+// 现在改成一次只借总线读 8 KB（约 2 ms），读完立刻还锁、再让一拍。界面任何时刻最多
+// 等一片，而不是等一整张表。**仍然持同一把卷锁**，所以不会和 FatFs 的读目录抢总线——
+// 只是把一次 2,049 ms 的持有切成 512 次 2 ms。
+// 26.9.21 S14(b): read the FAT in slices and count free clusters ourselves, so the volume
+// lock is never held for the whole 2 s. f_getfree() holds it from find_volume() to the end
+// of an 8 MB scan, and scan_shelf()'s "TF free X MB" hits the same lock - that fixed window
+// is why every reinsert landed on 3.667 s with 1 ms of variance. Now each slice borrows the
+// bus for ~2 ms and returns the lock before yielding. Same lock, 512 short holds instead of
+// one long one, so a directory listing never races the bus.
+#define SD_FAT_SLICE_SECTORS 16   // 8 KB 一片 / 8 KB per slice
+#define SD_FAT_MAX_CLUSTERS   0x0FFFFFFFu  // FAT32 表项掩码 / FAT32 entry mask
+
+static FATFS *s_mounted_fs;   // 挂载时抓到的卷对象（只读字段 + free_clst）/ the mounted volume
+
+static esp_err_t scan_free_clusters(sdmmc_card_t *owner, uint32_t *free_clusters,
+                                    uint32_t *total_clusters) {
+    FATFS *fs = s_mounted_fs;
+    if (fs == NULL || fs->fs_type != FS_FAT32) return ESP_ERR_NOT_SUPPORTED;
+    const uint32_t n_fatent = fs->n_fatent;      // 簇数 + 2
+    if (n_fatent < 8 || fs->csize == 0) return ESP_ERR_INVALID_SIZE;
+    const uint32_t total = n_fatent - 2;
+    const uint32_t entries_per_sector = 512 / 4; // FAT32 表项 4 字节 / 4-byte FAT32 entries
+    const uint32_t fat_sectors = (n_fatent + entries_per_sector - 1) / entries_per_sector;
+
+    // 8 KB DMA 缓冲：内部堆最大的连续块在插卡后约 11.7 KB，够；不够就减半再试。
+    // An 8 KB DMA buffer; the largest internal block after insertion is ~11.7 KB. Halve on failure.
+    uint32_t slice = SD_FAT_SLICE_SECTORS;
+    BYTE *buf = NULL;
+    while (slice >= 4 && buf == NULL) {
+        buf = heap_caps_malloc(slice * 512, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (buf == NULL) slice /= 2;
+    }
+    if (buf == NULL) return ESP_ERR_NO_MEM;
+
+    esp_err_t err = ESP_OK;
+    uint32_t free_count = 0;
+    for (uint32_t s = 0; s < fat_sectors; s += slice) {
+        const uint32_t n = (fat_sectors - s) < slice ? (fat_sectors - s) : slice;
+        // 读卡走 `sdmmc_read_sectors()`——和 FatFs 的 diskio 层同一个调用，但不必把
+        // `diskio.h` 拖进宿主测试。**卷锁照拿**：这一片（8 KB）读的时候，FatFs 的目录
+        // 操作进不来，所以总线上不会有两个事务；锁一还，界面立刻能插队。
+        // Read through sdmmc_read_sectors() - the same call FatFs' diskio layer makes - but
+        // without dragging diskio.h into the host tests. The volume lock is still taken for
+        // this one slice, so the bus never carries two transactions; releasing it lets the
+        // UI cut in immediately.
+#if FF_FS_REENTRANT
+        if (!ff_mutex_take(fs->ldrv)) { err = ESP_ERR_TIMEOUT; break; }
+#endif
+        // 卡句柄先落到局部量：`card` 是全局，`read_pico_sd_sync()` 可以在 UI 线程把它
+        // 置 NULL 再卸载。读之前取一次、读之后比一次，任何一半都不碰野指针。
+        // Take the handle into a local: `card` is global and sync() can NULL it from the UI
+        // thread. Snapshot before the read, re-check after - never touch a dangling pointer.
+        sdmmc_card_t *owner_card = card;
+        if (owner_card != owner) { err = ESP_ERR_INVALID_STATE; break; }
+        const esp_err_t dr = sdmmc_read_sectors(owner_card, buf, (size_t)(fs->fatbase + s), n);
+#if FF_FS_REENTRANT
+        ff_mutex_give(fs->ldrv);
+#endif
+        if (dr != ESP_OK) { err = ESP_FAIL; break; }
+        const uint32_t first = s * entries_per_sector;
+        const uint32_t count = n * entries_per_sector;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t idx = first + k;
+            if (idx < 2 || idx >= n_fatent) continue;   // 簇 0/1 是介质描述 / entries 0/1 are reserved
+            const BYTE *p = buf + k * 4;
+            const uint32_t v = ((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                                ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) & SD_FAT_MAX_CLUSTERS;
+            if (v == 0) ++free_count;
+        }
+        // 这 2 秒里用户完全可能把卡拔了或换一张；后面的几十片没有意义。
+        // The user can pull or swap the card during these 2 s; the remaining slices are moot.
+        if (card != owner) { err = ESP_ERR_INVALID_STATE; break; }
+        taskYIELD();
+    }
+    heap_caps_free(buf);
+    if (err != ESP_OK) return err;
+
+    *free_clusters = free_count;
+    *total_clusters = total;
+    // 把结果写回 FatFs 自己的缓存：此后任何 `f_getfree()`（本文件以外还有别的调用者）
+    // 都直接返回这个数，不必再扫一遍。这一句是整个 S14(b) 的收尾——不作废它，
+    // 我们省下的 2 秒会在下一个调用者手里重新花掉。
+    // Write the result back into FatFs' own cache so every later f_getfree() is O(1).
+#if FF_FS_REENTRANT
+    if (!ff_mutex_take(fs->ldrv)) return ESP_ERR_TIMEOUT;
+#endif
+    fs->free_clst = free_count;
+#if FF_FS_REENTRANT
+    ff_mutex_give(fs->ldrv);
+#endif
+    return ESP_OK;
+}
+
+// 优先走分片扫描；非 FAT32（exFAT 不会挂到这里）或没抓到卷时退回 FatFs 自己的统计。
+// Prefer the sliced scan; fall back to FatFs for non-FAT32 volumes or a missing handle.
+static esp_err_t space_total_free(uint64_t *total_bytes, uint64_t *free_bytes) {
+    uint32_t free_clusters = 0, total_clusters = 0;
+    esp_err_t err = scan_free_clusters(card, &free_clusters, &total_clusters);
+    if (err == ESP_OK) {
+        const uint64_t cluster_bytes = (uint64_t)s_mounted_fs->csize * 512u;
+        *total_bytes = cluster_bytes * total_clusters;
+        *free_bytes = cluster_bytes * free_clusters;
+        return ESP_OK;
+    }
+    if (err != ESP_ERR_NOT_SUPPORTED) return err;
+    return esp_vfs_fat_info(SD_MOUNT_POINT, total_bytes, free_bytes);
+}
+
 static esp_err_t fill_space(read_pico_sd_info_t *info) {
     uint64_t total = 0, available = 0;
-    esp_err_t err = esp_vfs_fat_info(SD_MOUNT_POINT, &total, &available);
+    esp_err_t err = space_total_free(&total, &available);
     // 出错或损坏的计数不等于「卡已满」，也不能发生无符号减法下溢。
     // Failed/corrupt counters never mean a full card, and must not underflow subtraction.
     if (err == ESP_OK && (!total || available > total || total > info->capacity_bytes)) err = ESP_FAIL;
@@ -97,6 +211,11 @@ static void invalidate_mount_space(void) {
     FATFS *fs = root.obj.fs;
     (void)f_closedir(&root);
     if (!fs) return;
+    // 26.9.21 S14(b)：把这个卷对象留下来。分片扫描要它的 fatbase / n_fatent / csize / drv，
+    // 每一样都是挂载时定死的只读字段，不随文件操作变。
+    // 26.9.21 S14(b): keep the volume object. The sliced scan needs fatbase / n_fatent /
+    // csize / drv - all fixed at mount time.
+    s_mounted_fs = fs;
 #if FF_FS_REENTRANT
     if (!ff_mutex_take(fs->ldrv)) return;
 #endif
@@ -213,14 +332,6 @@ done:
 // read like "11.5 s". Subtract the origin at the source, never store an absolute stamp.
 static int64_t s_probe_t0;   // 本次探测起点（µs）/ origin of this probe
 
-// 26.9.20 S9(b)：发布「已挂载」之后，等多久才去扫 FAT 算剩余空间（ms）。
-// 不是「藏起来」，是**让先来的先走**：用户看到有卡之后的第一件事是列目录/画封面，
-// 那几下只读几个扇区；扫盘一跑就是 8 MB，抢在它前面会让界面干等 3.5 s。
-// 26.9.20 S9(b): how long to wait before the FAT scan, in ms. Not hiding the work - the
-// first thing the UI does after "mounted" is list a directory and paint a cover (a few
-// sectors); the scan moves 8 MB and would otherwise make that wait 3.5 s.
-#define SD_SPACE_DELAY_MS 1200
-
 static uint16_t sd_stage_ms(void) {
     const int64_t dt = esp_timer_get_time() - s_probe_t0;
     return (uint16_t)((dt > 0 ? dt : 0) / 1000);
@@ -330,6 +441,9 @@ static esp_err_t close_card(void) {
             return err;
         }
         card = NULL;
+        // 卷对象随卸载失效：留着它只会让下一次扫描读到一个已经不存在的卷。
+        // The volume object dies with the unmount; keeping it would scan a dead volume.
+        s_mounted_fs = NULL;
     }
     return ESP_OK;
 }
@@ -339,10 +453,14 @@ static esp_err_t close_card(void) {
 // 26.9.20 S9(b): the deferred free-space scan. It runs AFTER publish and is guarded by the
 // card's identity, because the user can pull or swap the card during those 3.5 s.
 static void probe_fill_space_deferred(sdmmc_card_t *owner, read_pico_sd_info_t *info) {
-    // 先让「已挂载」这一帧和用户的第一屏（目录、封面）先走：它们只读几个扇区。
-    // Let the "mounted" frame and the user's first listing go first - they touch a few
-    // sectors, not eight megabytes.
-    vTaskDelay(pdMS_TO_TICKS(SD_SPACE_DELAY_MS));
+    // 26.9.21 S14(a)：**不再等**。26.9.20 那 1,200 ms 的初衷是「让首屏先走」，但实测
+    // 首屏（书架）恰恰在等空间值——它自己在 `scan_shelf()` 里调 `f_getfree`，等的是同一把
+    // 锁。这 1.2 s 是纯等待，没有任何人受益（26.9.20 三轮拔插：0.357 挂载 + 1.200 白等 +
+    // 2.049 扫表 + 0.057 读目录 = 3.663）。
+    // 现在扫描本身已经分片（S14b），不再需要靠「等一等」来让路。
+    // 26.9.21 S14(a): no wait any more. The 1,200 ms was meant to let the first screen run
+    // ahead, but the first screen (the shelf) was itself waiting on the same lock through
+    // its own f_getfree call. It was pure idle time. The scan is sliced now.
     if (card != owner) return;
     // 降到最低优先级：这 3.5 s 是纯后台工作，任何时候都该让位给界面。
     // Drop to the lowest priority: this is background work and must yield to the UI.

@@ -5767,6 +5767,26 @@ static bool shelf_backfill_read_books(bool* truncated) {
     return s_count != before;
 }
 
+// 26.9.21 S15：书架只读容量**快照**，绝不在扫描路径上现场扫表。
+// 26.9.20 的真账：`scan_shelf()` 里这句「TF余 X MB」调 `book_store_free_bytes()` →
+// `f_getfree()`，而 FSInfo 刚被挂载流程作废，于是整张 8 MB FAT 要重扫一遍、全程持卷锁。
+// 界面线程排在探测任务后面，书架就被压到 3.667 s——三轮方差 1 ms，因为它由表大小决定。
+// 现在分两件事：介质可用就列目录；空间没算完就写「统计中」，由后台回填后重画。
+// 26.9.21 S15: the shelf reads a capacity SNAPSHOT only. The "TF free X MB" string used to
+// call book_store_free_bytes() -> f_getfree() right after the FSInfo had been invalidated,
+// rescanning 8 MB while holding the volume lock - that is what held the shelf at 3.667 s.
+static void capacity_text(char* out, size_t cap, const book_store_root_t* root) {
+    const char* label = root->is_flash ? "内置余" : "TF余";
+    uint64_t free_bytes = 0;
+    // 26.9.21：字面量「统计中」而不是「0.0 MB」——0.0 MB 会被读成「卡满了」。
+    // Say "counting" rather than "0.0 MB": the latter reads as "the card is full".
+    if (!book_store_free_snapshot(root, &free_bytes)) {
+        snprintf(out, cap, "%s 统计中", label);
+        return;
+    }
+    snprintf(out, cap, "%s %.1f MB", label, free_bytes / 1048576.0);
+}
+
 static void scan_shelf(app_ctx_t* ctx) {
     const uint32_t progress_revision=book_progress_revision();
     shelf_category_init();
@@ -5788,9 +5808,9 @@ static void scan_shelf(app_ctx_t* ctx) {
     s_storage[0] = 0;
     for (int i = 0; i < n; ++i) {
         if (i == 0 || roots[i].is_flash || roots[i - 1].is_flash) {
-            char capacity[64];
-            snprintf(capacity, sizeof(capacity), "%s%s %.1f MB", s_storage[0] ? " · " : "",
-                     roots[i].is_flash ? "内置余" : "TF余", book_store_free_bytes(&roots[i]) / 1048576.0);
+            char capacity[64], one[48];
+            capacity_text(one, sizeof(one), &roots[i]);
+            snprintf(capacity, sizeof(capacity), "%s%s", s_storage[0] ? " · " : "", one);
             strncat(s_storage, capacity, sizeof(s_storage) - strlen(s_storage) - 1);
         }
         if (s_view == SHELF && app_poll_main_navigation(ctx)) break;
@@ -5894,8 +5914,9 @@ static void refresh_capacity(void) {
     book_store_roots(roots, &count);
     for (int i = 0; i < count; ++i) {
         if (i && !roots[i].is_flash && !roots[i - 1].is_flash) continue;
-        char line[64];
-        snprintf(line, sizeof(line), "%s%s %.1f MB", s_storage[0] ? " · " : "", roots[i].is_flash ? "内置余" : "TF余", book_store_free_bytes(&roots[i]) / 1048576.0);
+        char line[64], one[48];
+        capacity_text(one, sizeof(one), &roots[i]);
+        snprintf(line, sizeof(line), "%s%s", s_storage[0] ? " · " : "", one);
         strncat(s_storage, line, sizeof(s_storage) - strlen(s_storage) - 1);
     }
 }
@@ -8946,7 +8967,11 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     }
     app_redraw_t background = reader_background_tick();
     if (background != APP_REDRAW_NONE) return background;
-    if (s_scan_pending && ctx->now_ms - s_poll_ms >= 500) {
+    // 26.9.21：250 ms 而不是 500。挂载本身只要 0.36 s，剩下的全在等这一拍；
+    // 半秒的轮询把「秒出」卡在 0.9 s 的边缘上。`read_pico_sd_get_info()` 只读内存快照
+    // 加一次 CD 引脚采样，代价可以忽略。
+    // 26.9.21: 250 ms instead of 500. The mount takes 0.36 s; the rest was this poll.
+    if (s_scan_pending && ctx->now_ms - s_poll_ms >= 250) {
         s_poll_ms = ctx->now_ms;
         read_pico_sd_info_t info = {0};
         if (read_pico_sd_get_info(&info) == ESP_ERR_NOT_FINISHED) return APP_REDRAW_NONE;

@@ -53,6 +53,67 @@ SDKCONFIG = ROOT / "sdkconfig"
 SDKCONFIG_DEFAULTS = ROOT / "sdkconfig.defaults"
 APP_BOOK = ROOT / "main/apps/app_book.c"
 
+
+def code_only(src):
+    """去掉注释后再查——正向和反向断言都只认代码。
+
+    26.9.21 的教训：B20/B25/B26 第一版对着注释里那句『这里曾经用 f_getfree』判红，
+    门禁自己被自己的说明文字绊倒。**注释不是行为**，两个方向都要剥。
+    Strip comments before both positive and negative assertions.
+    """
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+            j = src.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif c == '"':
+            out.append(c)
+            i += 1
+            while i < n and src[i] != '"':
+                if src[i] == "\\":
+                    out.append(src[i]); i += 1
+                if i < n:
+                    out.append(src[i]); i += 1
+            if i < n:
+                out.append(src[i]); i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+
+def func_body(src, sig, limit=20000):
+    """从签名处取到配对的大括号——门禁只看**这个函数体**，不看全文。
+
+    26.9.20 的教训：三条门禁（B14/B15/B17）第一版都是「全文搜关键词」，
+    变异把函数体换成 return false 照样绿。结构检查必须落到函数体上。
+    Slice the function body by brace matching; searching the whole file is what let
+    three mutations survive in 26.9.20.
+    """
+    src = code_only(src)
+    i = src.find(sig)
+    if i < 0:
+        return ""
+    j = src.find("{", i)
+    if j < 0:
+        return ""
+    depth = 0
+    for k in range(j, min(len(src), j + limit)):
+        if src[k] == "{":
+            depth += 1
+        elif src[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[j:k + 1]
+    return ""
+
+
 fails = []
 
 
@@ -401,6 +462,91 @@ if "CONFIG_FREERTOS_USE_TRACE_FACILITY=y" not in sdkconfig_defaults:
     bad("B19 sdkconfig.defaults does not enable the trace facility: a fresh clone rebuilds "
         "without the attribution")
 
+# ---- B20：分片扫 FAT，不持卷锁扫完（S14b）-----------------------------------
+_scan = func_body(sd_c, "static esp_err_t scan_free_clusters")
+if not _scan:
+    bad("B20 scan_free_clusters() is gone: the space count is back on f_getfree(), which holds "
+        "the volume lock for the whole 8 MB scan")
+else:
+    for need, why in (
+        ("sdmmc_read_sectors", "reads the FAT through the diskio-equivalent call"),
+        ("ff_mutex_take", "borrows the volume lock per slice"),
+        ("ff_mutex_give", "returns the volume lock per slice"),
+        ("taskYIELD", "lets the UI read a directory between slices"),
+        ("free_clst =", "writes the count back so later f_getfree() is O(1)"),
+    ):
+        if need not in _scan:
+            bad("B20 scan_free_clusters() does not %s (%s missing): the slice is not the "
+                "point, releasing the lock between slices is" % (why, need))
+    if "f_getfree" in _scan:
+        bad("B20 scan_free_clusters() calls f_getfree(): that is the 2 s lock hold this whole "
+            "change exists to remove")
+
+# ---- B21：统计入口先分片、回退留 FatFs（S14b）-------------------------------
+_space = func_body(sd_c, "static esp_err_t space_total_free")
+if "scan_free_clusters" not in _space:
+    bad("B21 space_total_free() does not call scan_free_clusters()")
+if "esp_vfs_fat_info" not in _space:
+    bad("B21 space_total_free() dropped the FatFs fallback: a non-FAT32 volume would report "
+        "no space at all instead of falling back")
+
+# ---- B22：1.2 s 白等已删除（S14a）------------------------------------------
+if "SD_SPACE_DELAY_MS" in sd_c:
+    bad("B22 SD_SPACE_DELAY_MS is back: that wait let nobody through - the shelf was queued on "
+        "the same volume lock")
+_deferred = func_body(sd_c, "static void probe_fill_space_deferred")
+if "vTaskDelay" in _deferred:
+    bad("B22 probe_fill_space_deferred() waits before scanning again: the scan is sliced now, "
+        "there is nothing to wait for")
+
+# ---- B23：书架只读空间快照（S15）-------------------------------------------
+_bs = read(ROOT / "main/book/book_store.c")
+_bh = read(ROOT / "main/book/book_store.h")
+if "bool book_store_free_snapshot(" not in _bs or "book_store_free_snapshot" not in _bh:
+    bad("B23 book_store_free_snapshot() is missing: the shelf falls back to f_getfree() and "
+        "holds the volume lock on the UI thread")
+_cap = func_body(app_book, "static void capacity_text")
+if "book_store_free_snapshot" not in _cap:
+    bad("B23 capacity_text() does not use the snapshot")
+if "book_store_free_bytes" in _cap:
+    bad("B23 capacity_text() still calls book_store_free_bytes(): that is f_getfree() on the "
+        "shelf path")
+_shelf = func_body(app_book, "static void scan_shelf(app_ctx_t* ctx)")
+if "book_store_free_bytes" in _shelf:
+    bad("B23 scan_shelf() calls book_store_free_bytes() again: the shelf will queue behind the "
+        "probe's FAT scan exactly as in 26.9.20")
+if "统计中" not in _cap:
+    bad("B23 capacity_text() has no 'counting' state: an unknown count would render as 0.0 MB, "
+        "which reads as a full card")
+
+# ---- B24：面板两档，绿线已删（S18）-----------------------------------------
+_tr = read(ROOT / "main/apps/app_transfer.c")
+if "MEM_LEVEL_GREEN" in _tr:
+    bad("B24 MEM_LEVEL_GREEN is back: the 20,480 green line is unreachable on the user path, "
+        "so it only manufactures false alarm")
+_verdict = func_body(_tr, "static void mem_panel_verdict")
+if "blocks_enough" not in _verdict:
+    bad("B24 mem_panel_verdict() lost the blocks_enough argument: the two former green "
+        "messages have nowhere to go")
+if "for (int i = 0; i < 2; ++i)" not in _tr:
+    bad("B24 the traffic light no longer draws exactly two dots")
+
+# ---- B25：结论行按块反查（S17）---------------------------------------------
+if "biggest task stack" in code_only(_heap_c):
+    bad("B25 the verdict line still says 'biggest task stack': it answers a question nobody "
+        "asked and sends the reader looking at main instead of the 8,192 B block")
+if "block 0x%08x" not in code_only(_heap_c):
+    bad("B25 pico_heap_attr() no longer prints the per-block reverse lookup")
+if "PICO_HEAP_ATTR_MIN_BLOCK" not in code_only(_heap_c):
+    bad("B25 PICO_HEAP_ATTR_MIN_BLOCK is gone: every 1 KB task stack would flood the log")
+
+# ---- B26：events 行的 stored00（S16）---------------------------------------
+if "stored%s%u%s%u" in code_only(bootbb_c):
+    bad("B26 the events format string is back to the two unconditional %%u: a clean run ends "
+        "every line with 'stored00', which reads like a counter")
+if "stored, dropped %u, evicted %u" not in code_only(bootbb_c):
+    bad("B26 the branch that prints dropped/evicted counts is missing")
+
 
 if fails:
     print("check_bootbb_ready: %d failure(s)" % len(fails))
@@ -410,4 +556,6 @@ print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut de
       "B9 three stage notes, B10 unconditional probe start, B11 release mapping, "
       "B12 incremental spill, B13 prep stack in PSRAM, B14 512/64 ring + critical notes, "
       "B15 relative at=, B16 entry vs FAIL, B17 two-step mount publish, B18 open marks, "
-      "B19 8,192 B attribution)")
+      "B19 8,192 B attribution, B20 sliced FAT scan, B21 FatFs fallback, B22 no idle wait, "
+      "B23 shelf reads the snapshot, B24 two-level panel, B25 per-block verdict, "
+      "B26 events line without stored00)")

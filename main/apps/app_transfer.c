@@ -334,24 +334,28 @@ static EpdRect method_control_rect(int id) {
 // Same-source readings (the other half of pre-audit 1): ble_pt_mem_snapshot +
 // ble_pt_mem_gate - the very figures and verdict the phone-push button's
 // precheck and start_locked use, so the panel never speaks a second dialect.
-// 红绿灯（用户裁定定案）：以最大连续块为主判、碎片率为辅显——红 <15K 直接
-// 判红（不看碎片率）；黄 15–20K 时碎片率只作附加说明；绿 ≥20K（即 BLE 闸门的
-// 最大块门槛）。free 趋于 0 时 1−largest/free 会虚低（free=4K、largest=4K
-// →0% 但实际濒危），主判根本不读它，误导显示从结构上出局。
-// The traffic light (the user's ruling, now settled): the largest block
-// decides and fragmentation only annotates - red below 15K outright
-// (fragmentation unread), yellow 15-20K with fragmentation as a note only,
-// green from 20K (the BLE gate's own largest threshold). As free approaches
-// zero 1-largest/free reads artificially low (free=4K with largest=4K says 0%
-// while the heap is dying); the verdict never reads it, so the misleading
-// display is designed out structurally.
+// 红绿灯（26.9.21 审计裁定 ④）：**删掉绿线**，只留红/黄两档。
+//
+// 绿线的来源是 BLE 启动闸门 `BLE_PT_MIN_LARGEST_INTERNAL = 20,480`。26.9.20 的验收
+// 把这条闸门钉死成"死判定"：蓝牙总开关默认开 → 主循环第一拍就把 NimBLE 栈拉起来 →
+// `push gate skipped: stack already up`，闸门在用户路径上根本不可达；而占着 8,192 B 的
+// `nimble_host` 又搬不动（hwm 6,084，占 74%）。于是「开到绿灯」是一个物理上到不了的状态，
+// 面板天天亮黄只会制造虚假的焦虑。
+//
+// 现在：红 <15,360（真的危险）；黄 ≥15,360（能用）。推送能不能开，仍由 `gate_ok` 决定，
+// 那是一条真实能力判断，不是装饰——它只是不再化作第三种颜色。
+// The green line came from the BLE start gate (largest >= 20,480). 26.9.20 proved that gate
+// is dead on the user path: the BLE switch defaults on, so the NimBLE stack is already up on
+// the main loop's first tick ("push gate skipped: stack already up"), and the 8,192 B
+// nimble_host stack cannot move (hwm 6,084 of 8,192). "Reaching green" was unreachable by
+// physics, so the panel only ever showed yellow. Two levels now: red below 15,360, yellow at
+// or above. Whether push can actually start is still answered by gate_ok - a real capability
+// check, just no longer a third colour.
 #define MEM_HEALTH_RED_BELOW (15 * 1024) // 红线：低于此直接判红 / the red line
-typedef enum { MEM_LEVEL_RED, MEM_LEVEL_YELLOW, MEM_LEVEL_GREEN } mem_level_t;
+typedef enum { MEM_LEVEL_RED, MEM_LEVEL_YELLOW } mem_level_t;
 
 static mem_level_t mem_health_level(size_t largest_internal) {
-    if (largest_internal < MEM_HEALTH_RED_BELOW) return MEM_LEVEL_RED;
-    if (largest_internal < BLE_PT_MIN_LARGEST_INTERNAL) return MEM_LEVEL_YELLOW;
-    return MEM_LEVEL_GREEN;
+    return largest_internal < MEM_HEALTH_RED_BELOW ? MEM_LEVEL_RED : MEM_LEVEL_YELLOW;
 }
 
 // 碎片率 = 1 − largest/free（整数百分比）。free 为 0 按 100% 计——最坏解释，
@@ -372,18 +376,19 @@ static unsigned mem_fragmentation_pct(size_t free_internal, size_t largest_inter
 // gate: when the largest block is fine but total/PSRAM misses the gate it must
 // not say "ample" - the mirror image of trusting the largest-only light.
 static void mem_panel_verdict(char *out, size_t cap, mem_level_t level,
-                              unsigned frag_pct, bool gate_ok) {
+                              unsigned frag_pct, bool gate_ok, bool blocks_enough) {
     switch (level) {
     case MEM_LEVEL_RED:
         snprintf(out, cap, "内存不足，请重启设备");
         break;
-    case MEM_LEVEL_YELLOW:
-        snprintf(out, cap, frag_pct >= 50 ? "内存偏紧且碎片较多，建议退出阅读"
-                                          : "内存偏紧，建议退出阅读后再试");
-        break;
     default:
-        snprintf(out, cap, gate_ok ? "内存充足，可以开启推送"
-                                   : "连续块充足，总内存未达推送门槛");
+        // 26.9.21：绿线删掉之后，原来「绿区」那两句并入这里——信息不丢，只是不再多一个颜色。
+        // 三个分支对应三种真实处境：能推送 / 连续块够但总量不够 / 连连续块都不够。
+        // The two former green-zone sentences move here: same information, one colour less.
+        if (gate_ok) snprintf(out, cap, "内存充足，可以开启推送");
+        else if (blocks_enough) snprintf(out, cap, "连续块充足，总内存未达推送门槛");
+        else snprintf(out, cap, frag_pct >= 50 ? "内存偏紧且碎片较多，建议退出阅读"
+                                               : "内存偏紧，建议退出阅读后再试");
         break;
     }
 }
@@ -430,19 +435,19 @@ static void draw_mem_panel(uint8_t *fb) {
     snprintf(value, sizeof(value), "%u%%", frag);
     ui_text(fb, 64, y, 19, "内部碎片率", EPD_DRAW_ALIGN_LEFT, false);
     ui_text(fb, 620, y, 19, value, EPD_DRAW_ALIGN_RIGHT, false);
-    // 红绿灯：三圆点左→右 = 红/黄/绿，实心为当前档。墨水屏无彩色，实心/空心
-    // 即档位语言，判定与「手机推送」按钮预检同源。/ The traffic light: three
-    // dots left to right = red/yellow/green, the solid one marks the level. An
-    // e-ink panel has no colour, so solid vs hollow is the level language - and
-    // the verdict shares the phone-push button's precheck source.
+    // 红绿灯：**两个**圆点，左→右 = 红/黄，实心为当前档。26.9.21 起没有绿点：
+    // 20,480 那条线在用户路径上不可达（见 mem_health_level 上方注释），亮着只会误导读的人。
+    // The traffic light is two dots now (red, yellow): the 20,480 line is unreachable on
+    // the user path, so a green dot would only mislead.
     const int cy = 470;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         EpdRect dot = {80 + i * 24 - 8, cy - 8, 16, 16};
         if ((mem_level_t)i == level) ui_fill_round_rect(fb, dot, 8, UI_GRAY_BLACK);
         else ui_draw_round_rect(fb, dot, 8, 0x88);
     }
     char verdict[96];
-    mem_panel_verdict(verdict, sizeof(verdict), level, frag, gate_ok);
+    mem_panel_verdict(verdict, sizeof(verdict), level, frag, gate_ok,
+                      largest_internal >= BLE_PT_MIN_LARGEST_INTERNAL);
     fit_label(verdict, 20, 460);
     ui_text(fb, 152, cy - 10, 20, verdict, EPD_DRAW_ALIGN_LEFT, false);
     ui_draw_button(fb, mem_panel_close_rect(), "知道了", false);

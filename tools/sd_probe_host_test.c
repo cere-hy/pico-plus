@@ -17,7 +17,7 @@ static bool detect_failure;
 static int mount_calls, unmount_calls, test_fail_above_khz;
 static int task_creations;
 static esp_err_t test_mount_error = ESP_ERR_TIMEOUT;
-static int clock_history[64], delays, space_delays;
+static int clock_history[64], delays;
 static uint64_t test_total=1024*512,test_free=768*512;
 static esp_err_t test_info_error=ESP_OK;
 static unsigned space_calls, invalidations;
@@ -36,12 +36,43 @@ BYTE ff_diskio_get_pdrv_card(const sdmmc_card_t *c){assert(c==&test_card);return
 int f_opendir(FF_DIR *root,const char *path){assert(!strcmp(path,"0:"));root->obj.fs=&test_fat;return FR_OK;}
 int f_closedir(FF_DIR *root){assert(root->obj.fs==&test_fat);return FR_OK;}
 int ff_mutex_take(int drive){assert(drive==0&&!fat_locked);fat_locked=true;return 1;}
-void ff_mutex_give(int drive){assert(drive==0&&fat_locked&&test_fat.free_clst==UINT32_MAX);fat_locked=false;++invalidations;}
+// 26.9.21：分片扫描也借这把锁（每片一次），所以这里不能再断言「交出时一定还是
+// UINT32_MAX」——那只对作废 FSInfo 的一次成立。改断言配对，作废次数另计。
+// 26.9.21: the sliced scan also borrows this lock (once per slice), so the give path can no
+// longer assume free_clst is still UINT32_MAX. Assert pairing; count invalidations separately.
+void ff_mutex_give(int drive){
+    assert(drive==0&&fat_locked);
+    fat_locked=false;
+    if(test_fat.free_clst==UINT32_MAX) ++invalidations;
+}
 esp_err_t test_host_init(void){return ESP_OK;}
 esp_err_t test_host_deinit(void){return ESP_OK;}
 esp_err_t sdmmc_host_init_slot(int slot,const sdmmc_slot_config_t *config){(void)slot;(void)config;return ESP_OK;}
 esp_err_t sdmmc_card_init(const sdmmc_host_t *host,sdmmc_card_t *out){(void)host;*out=test_card;return test_raw_error?ESP_ERR_TIMEOUT:ESP_OK;}
-esp_err_t sdmmc_read_sectors(sdmmc_card_t *c,void *buffer,size_t start,size_t count){(void)c;(void)start;assert(count==1);if(test_raw_error)return ESP_ERR_TIMEOUT;memset(buffer,0x5a,512);if(test_exfat)memcpy((char*)buffer+3,"EXFAT   ",8);return ESP_OK;}
+// 26.9.21 S14(b)：分片扫描会一次要 16 个扇区。默认路径仍按单扇区返回；
+// 置 fake_fat_mode 后按簇表内容供货，专门喂给下面的分片用例。
+// 26.9.21 S14(b): the sliced scan asks for 16 sectors at a time. The default path still
+// serves one sector; fake_fat_mode feeds the slicer from a synthetic FAT.
+#define FAKE_FAT_SECTORS 128
+static uint32_t fake_fat[FAKE_FAT_SECTORS * 128];
+static bool fake_fat_mode;
+static size_t fake_fat_base = 100;
+esp_err_t sdmmc_read_sectors(sdmmc_card_t *c,void *buffer,size_t start,size_t count){
+    (void)c;
+    if (fake_fat_mode) {
+        assert(start >= fake_fat_base);
+        const size_t first = (start - fake_fat_base) * 128;
+        assert(first + count * 128 <= sizeof(fake_fat)/sizeof(fake_fat[0]));
+        memcpy(buffer, &fake_fat[first], count * 512);
+        return ESP_OK;
+    }
+    assert(count==1);
+    (void)start;
+    if(test_raw_error)return ESP_ERR_TIMEOUT;
+    memset(buffer,0x5a,512);
+    if(test_exfat)memcpy((char*)buffer+3,"EXFAT   ",8);
+    return ESP_OK;
+}
 bool read_pico_sd_present(void) { return test_present; }
 esp_err_t read_pico_sd_detect(bool* present) {
     if (detect_failure) return ESP_ERR_TIMEOUT;
@@ -56,18 +87,21 @@ BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
     fn(arg);
     return pdPASS;
 }
-// 250 tick 是降速重试的退避，计入 `delays`（原有断言全都靠它）。
-// 26.9.20 S9(b) 之后还有一次「让首屏先走」的等待：它不是重试，单独计数，
-// 否则每一处 `delays==N` 都会被它顶掉，测试变成「为了过而改数字」。
-// 250 ticks is the clock-retry backoff and feeds `delays`; the 26.9.20 S9(b) wait before
-// the FAT scan is not a retry and gets its own counter.
+// 26.9.21 S14(a)：扫描前那 1,200 ms 的「让首屏先走」已删除——它谁也没让过，
+// 因为首屏（书架）自己在等同一把卷锁。现在 `vTaskDelay` 只该收到降速重试的 250 tick；
+// 谁再往这条路径上加固定等待，这一句会当场把它拦下来。
+// 26.9.21 S14(a): the 1,200 ms wait is gone. Only the 250-tick clock-retry backoff remains;
+// any new fixed wait on this path trips this assertion instead of quietly adding a second.
 void vTaskDelay(int ticks) {
-    if (ticks == 250) { ++delays; return; }
-    assert(ticks == SD_SPACE_DELAY_MS);
-    ++space_delays;
+    assert(ticks == 250);
+    ++delays;
 }
 void vTaskPrioritySet(void* handle, int priority) { (void)handle; assert(priority == 1); }
 void vTaskDelete(void* handle) { (void)handle; }
+// 分片扫描让 CPU：计数即可，测试用它断言「扫完一片确实让过」。
+// Yield counting: the scan asserts it yields once per slice.
+static int yields;
+void taskYIELD(void) { ++yields; }
 esp_err_t esp_vfs_fat_sdmmc_mount(const char* path, const sdmmc_host_t* host,
                                   const sdmmc_slot_config_t* slot,
                                   const esp_vfs_fat_sdmmc_mount_config_t* config,
@@ -193,6 +227,44 @@ int main(void) {
     test_free=0;
     assert(read_pico_sd_refresh_space()==ESP_OK);
     assert(read_pico_sd_get_info(&info)==ESP_OK&&info.space_valid&&info.free_bytes==0);
+    // 26.9.21 S14(b)：分片扫 FAT——不持卷锁扫完整张表，但每片仍把锁借一次。
+    // ① 8 簇里 3 个空闲、每簇 2 KB：一片就读完，free_clst 要写回卷缓存。
+    {
+        memset(fake_fat, 0xFF, sizeof(fake_fat));            // 先全标占用 / all allocated
+        fake_fat[2] = 0; fake_fat[4] = 0; fake_fat[9] = 0;   // 三个空闲 / three free
+        test_fat.fs_type = FS_FAT32;
+        test_fat.n_fatent = 10;                              // 8 簇 + 2
+        test_fat.csize = 4;                                  // 每簇 2 KB
+        test_fat.fatbase = (uint32_t)fake_fat_base;
+        test_fat.free_clst = UINT32_MAX;
+        fake_fat_mode = true;
+        const int yields_small = yields;
+        assert(read_pico_sd_refresh_space() == ESP_OK);
+        assert(read_pico_sd_get_info(&info) == ESP_OK && info.space_valid);
+        assert(info.filesystem_bytes == 8ull * 4 * 512);
+        assert(info.free_bytes == 3ull * 4 * 512);
+        // 扫完要把结果写回卷缓存，否则下一个 f_getfree 又得全表扫一遍。
+        assert(test_fat.free_clst == 3);
+        assert(yields == yields_small + 1);                  // 33 扇区以内 = 一片
+        assert(!fat_locked);                                 // 锁已还 / lock released
+    }
+    // ② 4,096 簇：33 个 FAT 扇区，按 16 扇区一片切成 3 片，让 3 次——这就是「界面
+    //    最多等 8 KB」的全部含义。4,096 簇 × 2 KB = 8 MB 刚好等于真机那张表的量级。
+    {
+        memset(fake_fat, 0xFF, sizeof(fake_fat));
+        for (int i = 2; i < 2 + 1024; ++i) fake_fat[i] = 0;  // 1,024 个空闲
+        test_fat.n_fatent = 2 + 4096;
+        const int yields_big = yields;
+        assert(read_pico_sd_refresh_space() == ESP_OK);
+        assert(read_pico_sd_get_info(&info) == ESP_OK && info.space_valid);
+        assert(info.filesystem_bytes == 4096ull * 4 * 512);
+        assert(info.free_bytes == 1024ull * 4 * 512);
+        assert(test_fat.free_clst == 1024);
+        assert(yields == yields_big + 3);
+        assert(!fat_locked);
+        fake_fat_mode = false;
+        test_fat.fs_type = 0;
+    }
     test_present=false;before_space=space_calls;
     assert(read_pico_sd_refresh_space()==ESP_ERR_NOT_FOUND&&space_calls==before_space);
     assert(read_pico_sd_get_info(&info)==ESP_ERR_NOT_FOUND&&!info.mounted&&!info.space_valid);

@@ -200,6 +200,10 @@ void pico_heap_mark(const char *step) {
 // look-up each task's real block size and the match names the owner. The array lives in
 // PSRAM: the instrument must never become a tenant of pool A.
 #define PICO_HEAP_ATTR_TASKS 24
+// 26.9.21 S17：只报 ≥4 KB 的栈，最多列 8 个——面板上能一眼看完的规模。
+// 26.9.21 S17: list stacks >= 4 KB only, at most 8 of them.
+#define PICO_HEAP_ATTR_MIN_BLOCK 4096
+#define PICO_HEAP_ATTR_HITS 8
 
 void pico_heap_attr(const char *site) {
     if (site == NULL) site = "?";
@@ -214,9 +218,10 @@ void pico_heap_attr(const char *site) {
         return;
     }
     const UBaseType_t n = uxTaskGetSystemState(st, PICO_HEAP_ATTR_TASKS, NULL);
-    const char *biggest_name = "?";
-    unsigned biggest = 0;
-    uintptr_t biggest_base = 0;
+    typedef struct { uintptr_t base; unsigned size; const char *name; } stack_hit_t;
+    stack_hit_t *hits = (stack_hit_t *)heap_caps_malloc(
+        sizeof(stack_hit_t) * PICO_HEAP_ATTR_HITS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    unsigned n_hits = 0;
     for (UBaseType_t i = 0; i < n; ++i) {
         // 空闲任务的栈是静态数组（.bss），不在任何堆区里；`heap_caps_get_allocated_size()`
         // 对这类指针会直接 `assert(heap)` 把固件打死。所以先用公开的
@@ -236,19 +241,44 @@ void pico_heap_attr(const char *site) {
         const unsigned hwm = (unsigned)(st[i].usStackHighWaterMark * sizeof(StackType_t));
         ESP_LOGW(TAG, "attr task %-14s stack=0x%08x alloc=%u hwm=%u",
                  st[i].pcTaskName, (unsigned)(uintptr_t)st[i].pxStackBase, sz, hwm);
-        if (sz > biggest) {
-            biggest = sz;
-            biggest_name = st[i].pcTaskName;
-            biggest_base = (uintptr_t)st[i].pxStackBase;
+        if (sz < PICO_HEAP_ATTR_MIN_BLOCK || hits == NULL) continue;
+        // 插入排序，只留最大的 8 个：块表里值得对地址的就是这几行。
+        // 满了以后先比最小者，小了就直接丢——否则会把第 8 名顶掉。
+        // Insertion sort keeping the 8 biggest; once full, drop anything smaller than
+        // the current 8th instead of overwriting it.
+        if (n_hits == PICO_HEAP_ATTR_HITS && sz <= hits[PICO_HEAP_ATTR_HITS - 1].size) continue;
+        unsigned pos = n_hits < PICO_HEAP_ATTR_HITS ? n_hits : PICO_HEAP_ATTR_HITS - 1;
+        while (pos > 0 && hits[pos - 1].size < sz) {
+            hits[pos] = hits[pos - 1];
+            --pos;
         }
+        hits[pos].base = (uintptr_t)st[i].pxStackBase;
+        hits[pos].size = sz;
+        hits[pos].name = st[i].pcTaskName;
+        if (n_hits < PICO_HEAP_ATTR_HITS) ++n_hits;
     }
+    // 26.9.21 S17/D9：结论行从「最大的任务栈是谁」改成**按块反查**。
+    // 26.9.20 打的是 `biggest task stack = 12800 B (main @0x3fcc8b74)`——这句话本身没错，
+    // 但它回答的不是我们问的问题。真正要问的是「块表里那个 8,192 是谁」，而答案
+    // （nimble_host）当时藏在上面十几行的任务列表里，只能靠人眼对地址。
+    // 现在把 ≥4 KB 的栈按大小降序逐条点名，格式直接对齐块表那行 `Block 0x… size: N bytes`。
+    // 26.9.21 S17/D9: the verdict used to name the biggest task stack, which is not the
+    // question. What we ask is "who owns the 8,192 B block in the table" - the answer was
+    // buried in the task lines above. Emit every stack >= 4 KB in descending size, in the
+    // same shape as the table's `Block 0x... size: N bytes` line.
+    ESP_LOGW(TAG, "attr %s: %u tasks, %u heap-backed stack(s) >= %u B - match each address "
+                  "against the table's 'Block 0x... size: N bytes, Free: No'",
+             site, (unsigned)n, n_hits, (unsigned)PICO_HEAP_ATTR_MIN_BLOCK);
+    for (unsigned i = 0; i < n_hits; ++i) {
+        ESP_LOGW(TAG, "attr %s: block 0x%08x %5u B -> %s", site,
+                 (unsigned)hits[i].base, hits[i].size, hits[i].name);
+    }
+    if (hits == NULL) {
+        ESP_LOGW(TAG, "attr %s: no PSRAM for the block list - read the sizes from the task lines",
+                 site);
+    }
+    heap_caps_free(hits);
     heap_caps_free(st);
-    // 结论行：块表里那个「最大的已分配块」如果等于这里的最大的任务栈，凶手就是它。
-    // Verdict: if the table's biggest allocated block equals the biggest task stack here,
-    // that task is the owner.
-    ESP_LOGW(TAG, "attr %s: %u tasks, biggest task stack = %u B (%s @0x%08x) - compare with "
-                  "the table's 'size: %u bytes, Free: No'",
-             site, (unsigned)n, biggest, biggest_name, (unsigned)biggest_base, biggest);
 #else
     ESP_LOGW(TAG, "attr %s: CONFIG_FREERTOS_USE_TRACE_FACILITY is off, so the task list is "
                   "not walkable - enable it (read-only) to name the 8,192 B block", site);

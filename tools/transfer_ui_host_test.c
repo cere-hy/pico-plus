@@ -873,14 +873,16 @@ static void mem_panel_regression(app_ctx_t *ctx) {
     // gen25 内存体检面板回归：纯函数阈值 → 位置边界 → 开关模态 → 视图卫兵。
     // Gen25 memory-health panel regression: pure thresholds -> position bounds
     // -> open/close modality -> the view guard.
-    // 红绿灯阈值边界（裁定：largest 主判；黄区才看碎片率）。
-    // Traffic-light threshold bounds (the ruling: largest decides; only the
-    // yellow tier reads fragmentation).
+    // 26.9.21：绿线已删（20,480 在用户路径上不可达），只剩红/黄两档。
+    // 边界仍要逐个钉：14,336 / 15,359 是红，15,360 起一律黄——包括原来判绿的那一段。
+    // 26.9.21: the green tier is gone (20,480 is unreachable on the user path).
+    // The boundary is still pinned to the byte: red below 15,360, yellow everywhere above.
     assert(mem_health_level(0) == MEM_LEVEL_RED);
     assert(mem_health_level(15 * 1024 - 1) == MEM_LEVEL_RED);
     assert(mem_health_level(15 * 1024) == MEM_LEVEL_YELLOW);
     assert(mem_health_level(20 * 1024 - 1) == MEM_LEVEL_YELLOW);
-    assert(mem_health_level(BLE_PT_MIN_LARGEST_INTERNAL) == MEM_LEVEL_GREEN);
+    assert(mem_health_level(BLE_PT_MIN_LARGEST_INTERNAL) == MEM_LEVEL_YELLOW);
+    assert(mem_health_level(64 * 1024) == MEM_LEVEL_YELLOW);
     // 碎片率边界：free=0 记 100%（最坏解释、不除零）；largest≥free 记 0%。
     // Fragmentation bounds: free=0 reads 100% (worst case, no division by
     // zero); largest >= free reads 0%.
@@ -889,18 +891,19 @@ static void mem_panel_regression(app_ctx_t *ctx) {
     assert(mem_fragmentation_pct(40 * 1024, 40 * 1024) == 0);
     assert(mem_fragmentation_pct(40 * 1024, 10 * 1024) == 75);
     assert(mem_fragmentation_pct(100, 101) == 0);
-    // 判定文案对表：绿区过闸/绿区未过闸/黄区两档/红区。
-    // Verdict wording: green passing/failing the full gate, both yellow tiers, red.
+    // 判定文案对表（26.9.21：黄区细分成三种真实处境，信息不丢、只少一个颜色）。
+    // ①黄+够推送 ②黄+连续块够但总内存不够 ③黄+连续块也不够（两档碎片率） ④红。
+    // Verdict wording (26.9.21: the yellow tier carries what green used to say).
     char verdict[96];
-    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_GREEN, 0, true);
+    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_YELLOW, 0, true, true);
     assert(!strcmp(verdict, "内存充足，可以开启推送"));
-    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_GREEN, 0, false);
+    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_YELLOW, 0, false, true);
     assert(!strcmp(verdict, "连续块充足，总内存未达推送门槛"));
-    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_YELLOW, 30, true);
+    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_YELLOW, 30, false, false);
     assert(!strcmp(verdict, "内存偏紧，建议退出阅读后再试"));
-    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_YELLOW, 50, true);
+    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_YELLOW, 50, false, false);
     assert(!strcmp(verdict, "内存偏紧且碎片较多，建议退出阅读"));
-    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_RED, 90, false);
+    mem_panel_verdict(verdict, sizeof(verdict), MEM_LEVEL_RED, 90, false, false);
     assert(!strcmp(verdict, "内存不足，请重启设备"));
     // 位置边界（预审点 2②）：面板恰好盖住方法卡三行（224..560），下沿不进
     // 提示条横幅（584 起），【知道了】按钮不越面板。
