@@ -430,10 +430,42 @@ if "space pending" not in sd_c:
         "count from a failed one")
 if "PICO_BOOTBB_NOTE_SD_SPACE" not in sd_c:
     bad("B17 the deferred scan leaves no blackbox note: the 3.5 s would be invisible")
-if not re.search(r"space_error\s*==\s*ESP_ERR_NOT_FINISHED\)\s*return\s+ESP_ERR_NOT_FINISHED",
-                 sd_c):
-    bad("B17 read_pico_sd_refresh_space() can rescan a pending mount on the caller's thread: "
-        "that moves the 3.5 s into the UI task")
+_refresh = func_body(sd_c, "esp_err_t read_pico_sd_refresh_space(void)")
+if not _refresh:
+    bad("B17 cannot find read_pico_sd_refresh_space()")
+else:
+    # 26.9.22 S23(b)：pending 分支从「一行 return」变成一个块（先置催扫位）。
+    # 判据不变且更硬：**这一块里不许出现 fill_space** —— 一旦出现，3.5 s 就被搬到了
+    # 调用者（界面）线程上，这正是 S9(b) 当初要消灭的东西。
+    # 26.9.22 S23(b): the pending branch grew into a block (it raises a request bit first).
+    # The rule is unchanged and stricter: no fill_space() inside that block, or the scan
+    # lands on the caller's (UI) thread - exactly what S9(b) removed.
+    _pm = re.search(r"space_error\s*==\s*ESP_ERR_NOT_FINISHED\)\s*\{", _refresh)
+    if not _pm:
+        bad("B17 read_pico_sd_refresh_space() lost its 'space pending' branch: a pending mount "
+            "would be rescanned on the caller's thread")
+    else:
+        _pb = _refresh[_pm.start():]
+        _depth, _end = 0, len(_pb)
+        for _k, _ch in enumerate(_pb):
+            if _ch == "{":
+                _depth += 1
+            elif _ch == "}":
+                _depth -= 1
+                if _depth == 0:
+                    _end = _k
+                    break
+        _pend = _pb[:_end]
+        if "fill_space" in _pend:
+            bad("B17 the pending branch of refresh_space() scans on the caller's thread: that "
+                "moves the FAT scan into the UI task")
+        if "return ESP_ERR_NOT_FINISHED" not in _pend:
+            bad("B17 the pending branch of refresh_space() no longer reports NOT_FINISHED")
+        # 26.9.22 S23(b)：pending 时唯一该做的事是「催后台」。没有这一句，进文件页也
+        # 要等满 20 s 才有数字，用户会以为卡没插好。
+        if "s_space_urge = true" not in _pend:
+            bad("B17 the pending branch never raises the scan request: opening the file page "
+                "would still wait out the full idle window")
 app_files = read(ROOT / "main/apps/app_files.c")
 if "正在统计空间" not in app_files:
     bad("B17 the file page still tells the user 'space unavailable, re-enter the page' during "
@@ -490,14 +522,54 @@ if "esp_vfs_fat_info" not in _space:
     bad("B21 space_total_free() dropped the FatFs fallback: a non-FAT32 volume would report "
         "no space at all instead of falling back")
 
-# ---- B22：1.2 s 白等已删除（S14a）------------------------------------------
+# ---- B22：扫表搬出挂载流程，先等空闲再动手（S23b）--------------------------
 if "SD_SPACE_DELAY_MS" in sd_c:
     bad("B22 SD_SPACE_DELAY_MS is back: that wait let nobody through - the shelf was queued on "
         "the same volume lock")
 _deferred = func_body(sd_c, "static void probe_fill_space_deferred")
-if "vTaskDelay" in _deferred:
-    bad("B22 probe_fill_space_deferred() waits before scanning again: the scan is sliced now, "
-        "there is nothing to wait for")
+if not _deferred:
+    bad("B22 cannot find probe_fill_space_deferred()")
+else:
+    # 26.9.22 S23(b)：这里**允许**出现等待，但只允许一种——挂载后的空闲窗口。
+    # 判据有四条，缺一条这刀就退化成「又加了一个白等」：
+    #   ① 等待量由 SD_SPACE_IDLE_MS 决定，不是魔法数字；
+    #   ② 等待在 fill_space 之前（先等再扫，不是先扫再等）；
+    #   ③ 等待循环里不碰卡：没有 fill_space / scan_free_clusters / sdmmc_read_sectors；
+    #   ④ 可以被 s_space_urge 提前打断，否则进文件页也得干等 20 s。
+    # 26.9.22 S23(b): waiting is allowed here, but only one kind - the post-mount idle
+    # window. Four conditions, and dropping any one turns this into another blind wait.
+    if "SD_SPACE_IDLE_MS" not in _deferred:
+        bad("B22 the deferred scan no longer uses SD_SPACE_IDLE_MS: the idle window is a bare "
+            "number nobody can trace back to a decision")
+    _wait_at = _deferred.find("vTaskDelay")
+    _scan_at = _deferred.find("fill_space(")
+    if _wait_at < 0 or _scan_at < 0:
+        bad("B22 probe_fill_space_deferred() no longer waits and then scans")
+    elif _wait_at > _scan_at:
+        bad("B22 probe_fill_space_deferred() scans before it waits: the idle window has to come "
+            "first or it protects nothing")
+    _loop = _deferred[:_scan_at]
+    for _bad_call in ("fill_space", "scan_free_clusters", "sdmmc_read_sectors", "f_opendir"):
+        if _bad_call in _loop:
+            bad("B22 the idle loop touches the card (%s): the whole point of waiting is that no "
+                "lock is taken and no sector is read during it" % _bad_call)
+    # 只许扫一次。26.9.22 首轮变异 M86 就钻了这个空子：在等待之后、正式扫描之前又插一次
+    # fill_space，顺序检查（等待在前）照样通过，等于「白等 + 扫两遍」。
+    # Exactly one scan. M86 v1 in 26.9.22 slipped through by inserting a second fill_space
+    # after the wait: the order check still passed, and the wait bought a double scan.
+    if _deferred.count("fill_space(") != 1:
+        bad("B22 probe_fill_space_deferred() calls fill_space() %d times, expected exactly one: "
+            "a second call means the idle window bought nothing" % _deferred.count("fill_space("))
+    if "s_space_urge" not in _loop:
+        bad("B22 the idle loop cannot be cut short: opening the file page would still sit out "
+            "the full 20 s, and the user would read 'counting' as 'card not seated'")
+    # 窗口必须由常量**驱动**而不是「写着写着变成 0」：`while (0)` 也满足上面四条，
+    # 但它等于把这一刀又收回去，而且门禁看不出来。
+    # The window must be driven by the constant, not quietly become zero: `while (0)`
+    # satisfies every rule above while silently undoing the change.
+    if not re.search(r"while\s*\(\s*idle_ms\s*<\s*SD_SPACE_IDLE_MS\s*\)", _loop):
+        bad("B22 the idle loop is no longer bounded by SD_SPACE_IDLE_MS: the mount path may as "
+            "well scan immediately again")
 
 # ---- B23：书架只读空间快照（S15）-------------------------------------------
 _bs = read(ROOT / "main/book/book_store.c")
@@ -562,6 +634,58 @@ if "BLE_PT_MIN_LARGEST_INTERNAL" not in _mem_gate or "free_psram >= BLE_PT_MIN_F
         "the gate - it is still the backstop inside start_locked")
 
 
+# ---- B28：扫描缓冲落在 .bss，不再向内部堆要 8 KB（S23a）--------------------
+# 26.9.21 的 8 KB 是 `heap_caps_malloc(…, INTERNAL|DMA)`：一次插卡切一刀，还回去时
+# 拼不回来，largest 18,432 → 14,336，且随插卡次数累积。修法不是「少要一点」，而是
+# **不要**——静态缓冲不参与堆块划分，这条性质是整刀的全部价值，必须单独守。
+# 26.9.21's 8 KB came from the internal heap: every insertion split it off and the merge
+# back was not guaranteed, so largest fell 18,432 -> 14,336 and kept degrading. The fix is
+# not "ask for less" but "ask for nothing" - static storage never enters the heap.
+_mb = re.search(r"#define\s+SD_FAT_SLICE_BYTES\s+\(SD_FAT_SLICE_SECTORS\s*\*\s*512\)", sd_c)
+_ms = re.search(r"#define\s+SD_FAT_SLICE_SECTORS\s+(\d+)", sd_c)
+if not _mb or not _ms:
+    bad("B28 SD_FAT_SLICE_BYTES / SD_FAT_SLICE_SECTORS are gone or redefined: the slice size "
+        "is now an untraceable number")
+elif int(_ms.group(1)) * 512 != 2048:
+    bad("B28 the FAT slice is %d B, not 2,048: 8 KB would push the low water mark from ~7.2 K "
+        "down to ~1 K, and 512 B per slice would multiply the lock traffic by 8"
+        % (int(_ms.group(1)) * 512))
+if not re.search(r"static\s+uint8_t\s+s_fat_slice_buf\s*\[", sd_c):
+    bad("B28 the scan buffer is no longer a file-scope static array: whatever replaces it "
+        "lives on the stack (4 KB probe task) or in the heap, and both are worse")
+elif "s_fat_slice_buf" not in func_body(sd_c, "static esp_err_t scan_free_clusters"):
+    bad("B28 scan_free_clusters() does not read into s_fat_slice_buf")
+_scan_body = func_body(sd_c, "static esp_err_t scan_free_clusters")
+for _alloc in ("heap_caps_malloc", "heap_caps_free"):
+    if _alloc in _scan_body:
+        bad("B28 scan_free_clusters() still calls %s(): that is the per-insertion split that "
+            "cost 4 KB of the largest block and never came back" % _alloc)
+if "aligned(4)" not in sd_c:
+    bad("B28 the static scan buffer is not 4-byte aligned: SDMMC DMA requires it")
+
+# ---- B29：扫描自证 largest 前后相等（S23a）----------------------------------
+# 归因从「唯一变量」升到「打印了数字」：只有 before 与 after 相等，才能说吃大块的不是
+# 这块缓冲。不等就是归因错了，必须回来重查——所以两行必须来自**两个**采样点。
+# The attribution goes from "only variable changed" to "printed numbers": equal before and
+# after is the only proof the buffer stayed out of the heap. Two samples, not one value
+# printed twice.
+if "fat scan: buf %u B static" not in code_only(sd_c):
+    bad("B29 the 'fat scan: buf ... static' line is gone: the next person cannot tell whether "
+        "the scan still touches the heap")
+if "largest before=%u after=%u" not in code_only(sd_c):
+    bad("B29 the scan line does not print largest before/after: the whole S23(a) attribution "
+        "is back to 'we changed one thing and it got better'")
+if code_only(sd_c).count("largest_internal_block()") < 2:
+    bad("B29 largest is sampled only once: before and after must be two separate reads, or the "
+        "line proves nothing")
+_scan_code = code_only(_scan_body)
+_b_at, _a_at = _scan_code.find("largest_before"), _scan_code.find("largest_after")
+_y_at = _scan_code.find("taskYIELD")
+if not (0 <= _b_at < _y_at < _a_at):
+    bad("B29 the two largest samples are not one before and one after the scan loop: sampling "
+        "both on the same side of the loop would always report 'equal'")
+
+
 if fails:
     print("check_bootbb_ready: %d failure(s)" % len(fails))
     sys.exit(1)
@@ -570,6 +694,8 @@ print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut de
       "B9 three stage notes, B10 unconditional probe start, B11 release mapping, "
       "B12 incremental spill, B13 prep stack in PSRAM, B14 512/64 ring + critical notes, "
       "B15 relative at=, B16 entry vs FAIL, B17 two-step mount publish, B18 open marks, "
-      "B19 8,192 B attribution, B20 sliced FAT scan, B21 FatFs fallback, B22 no idle wait, "
+      "B19 8,192 B attribution, B20 sliced FAT scan, B21 FatFs fallback, "
+      "B22 idle window before the scan, "
       "B23 shelf reads the snapshot, B24 two-level panel, B25 per-block verdict, "
-      "B26 events line without stored00, B27 push gate narrowed to the locked case)")
+      "B26 events line without stored00, B27 push gate narrowed to the locked case, "
+      "B28 scan buffer static in .bss, B29 largest before/after proof)")

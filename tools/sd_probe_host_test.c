@@ -17,7 +17,8 @@ static bool detect_failure;
 static int mount_calls, unmount_calls, test_fail_above_khz;
 static int task_creations;
 static esp_err_t test_mount_error = ESP_ERR_TIMEOUT;
-static int clock_history[64], delays;
+static int clock_history[64], delays, idle_delays;
+static int idle_urge_at;   // 见 vTaskDelay / see vTaskDelay
 static uint64_t test_total=1024*512,test_free=768*512;
 static esp_err_t test_info_error=ESP_OK;
 static unsigned space_calls, invalidations;
@@ -49,10 +50,11 @@ esp_err_t test_host_init(void){return ESP_OK;}
 esp_err_t test_host_deinit(void){return ESP_OK;}
 esp_err_t sdmmc_host_init_slot(int slot,const sdmmc_slot_config_t *config){(void)slot;(void)config;return ESP_OK;}
 esp_err_t sdmmc_card_init(const sdmmc_host_t *host,sdmmc_card_t *out){(void)host;*out=test_card;return test_raw_error?ESP_ERR_TIMEOUT:ESP_OK;}
-// 26.9.21 S14(b)：分片扫描会一次要 16 个扇区。默认路径仍按单扇区返回；
-// 置 fake_fat_mode 后按簇表内容供货，专门喂给下面的分片用例。
-// 26.9.21 S14(b): the sliced scan asks for 16 sectors at a time. The default path still
-// serves one sector; fake_fat_mode feeds the slicer from a synthetic FAT.
+// 26.9.22 S23(a)：分片扫描已改成一次 4 个扇区（2 KB），缓冲落在 .bss。
+// 默认路径仍按单扇区返回；置 fake_fat_mode 后按簇表内容供货，专门喂给下面的分片用例。
+// 26.9.22 S23(a): the sliced scan reads 4 sectors (2 KB) at a time from a static buffer.
+// The default path still serves one sector; fake_fat_mode feeds the slicer from a
+// synthetic FAT.
 #define FAKE_FAT_SECTORS 128
 static uint32_t fake_fat[FAKE_FAT_SECTORS * 128];
 static bool fake_fat_mode;
@@ -88,13 +90,24 @@ BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
     return pdPASS;
 }
 // 26.9.21 S14(a)：扫描前那 1,200 ms 的「让首屏先走」已删除——它谁也没让过，
-// 因为首屏（书架）自己在等同一把卷锁。现在 `vTaskDelay` 只该收到降速重试的 250 tick；
-// 谁再往这条路径上加固定等待，这一句会当场把它拦下来。
-// 26.9.21 S14(a): the 1,200 ms wait is gone. Only the 250-tick clock-retry backoff remains;
-// any new fixed wait on this path trips this assertion instead of quietly adding a second.
+// 因为首屏（书架）自己在等同一把卷锁。
+// 26.9.22 S23(b)：现在有两种节拍，必须分开计数，否则「空闲等待」会把原来那条
+// 「降速重试只许 250 次」的断言冲成一片模糊。
+//   · 250 tick = 时钟降速重试的退避（原样保留，任何新增固定等待都会被它拦下）
+//   · 100 tick = 挂载后的空闲步进；一个周期正好 200 步 = 20 s
+// 26.9.21 S14(a): the 1,200 ms wait is gone. 26.9.22 S23(b): two cadences now exist and
+// must be counted apart, or the idle wait would blur the "only 250-tick backoff" rule.
+//   - 250 ticks: clock-retry back-off (unchanged; any new fixed wait trips it)
+//   - 100 ticks: the post-mount idle step; 200 of them make exactly 20 s
 void vTaskDelay(int ticks) {
-    assert(ticks == 250);
-    ++delays;
+    if (ticks == 250) { ++delays; return; }
+    assert(ticks == 100);
+    ++idle_delays;
+    // 26.9.22 S23(b)：模拟「等到第 N 步时有人进文件页、主动要空间」，后台扫描应当
+    // 立刻放弃剩余空闲、当场开工。0 = 没人催，必须等满 200 步。
+    // 26.9.22 S23(b): simulate "someone opened the file page on step N and asked for the
+    // numbers". The background scan must abandon the remaining idle time and start now.
+    if (idle_urge_at > 0 && idle_delays == idle_urge_at) s_space_urge = true;
 }
 void vTaskPrioritySet(void* handle, int priority) { (void)handle; assert(priority == 1); }
 void vTaskDelete(void* handle) { (void)handle; }
@@ -148,6 +161,9 @@ int main(void) {
     assert(read_pico_sd_start_probe() == ESP_ERR_NOT_FINISHED);
     assert(read_pico_sd_get_info(&info) == ESP_OK);
     assert(info.present && info.mounted && mount_calls == 1);
+    // 26.9.22 S23(b)：挂载发布会后，扫描必须先睡满 20 s（200 × 100 ms）才动手。
+    // 20 s = SD_SPACE_IDLE_MS / SD_SPACE_IDLE_STEP_MS，两处常量一起改才算生效。
+    assert(idle_delays == 200);
 
     detect_failure = true;
     assert(read_pico_sd_get_info(&info) == ESP_OK && info.mounted && info.capacity_bytes);
@@ -227,7 +243,23 @@ int main(void) {
     test_free=0;
     assert(read_pico_sd_refresh_space()==ESP_OK);
     assert(read_pico_sd_get_info(&info)==ESP_OK&&info.space_valid&&info.free_bytes==0);
+    // 26.9.22 S23(b)：空闲等待可被「主动问空间」提前打断。等满时 200 步，被打断时
+    // 第 5 步就开扫，两种走法的结果必须一致——否则「催扫」等于换了一条算法。
+    // 26.9.22 S23(b): the idle wait can be cut short by an explicit request. Waiting the
+    // full 200 steps and being interrupted on step 5 must produce the same numbers.
+    {
+        const int before_idle = idle_delays;
+        idle_urge_at = before_idle + 5;
+        assert(read_pico_sd_remount() == ESP_ERR_NOT_FINISHED);
+        assert(idle_delays == before_idle + 5);              // 没等满 200 步
+        idle_urge_at = 0;
+        assert(read_pico_sd_get_info(&info) == ESP_OK && info.mounted && info.space_valid);
+        assert(info.filesystem_bytes == test_total && info.free_bytes == test_free);
+    }
     // 26.9.21 S14(b)：分片扫 FAT——不持卷锁扫完整张表，但每片仍把锁借一次。
+    // 26.9.22 S23(a)：片子从 8 KB 缩到 2 KB、缓冲从堆搬到 .bss，两条新断言：
+    //   ① 扫描结束后内部最大块必须**一个字没变**（静态缓冲不参与堆块划分）；
+    //   ② 片子变小 → 片数变多，让路次数按 4 扇区一片重算。
     // ① 8 簇里 3 个空闲、每簇 2 KB：一片就读完，free_clst 要写回卷缓存。
     {
         memset(fake_fat, 0xFF, sizeof(fake_fat));            // 先全标占用 / all allocated
@@ -238,6 +270,7 @@ int main(void) {
         test_fat.fatbase = (uint32_t)fake_fat_base;
         test_fat.free_clst = UINT32_MAX;
         fake_fat_mode = true;
+        test_largest_internal = 18432;
         const int yields_small = yields;
         assert(read_pico_sd_refresh_space() == ESP_OK);
         assert(read_pico_sd_get_info(&info) == ESP_OK && info.space_valid);
@@ -245,23 +278,28 @@ int main(void) {
         assert(info.free_bytes == 3ull * 4 * 512);
         // 扫完要把结果写回卷缓存，否则下一个 f_getfree 又得全表扫一遍。
         assert(test_fat.free_clst == 3);
-        assert(yields == yields_small + 1);                  // 33 扇区以内 = 一片
+        assert(yields == yields_small + 1);                  // 1 个 FAT 扇区 = 一片
         assert(!fat_locked);                                 // 锁已还 / lock released
+        // 扫描不吃堆：最大块原样。
+        // The scan never touches the heap: the largest block is untouched.
+        assert(test_largest_internal == 18432);
     }
-    // ② 4,096 簇：33 个 FAT 扇区，按 16 扇区一片切成 3 片，让 3 次——这就是「界面
-    //    最多等 8 KB」的全部含义。4,096 簇 × 2 KB = 8 MB 刚好等于真机那张表的量级。
+    // ② 4,096 簇：33 个 FAT 扇区，按 4 扇区一片切成 9 片，让 9 次——这就是「界面
+    //    最多等 2 KB」的全部含义。4,096 簇 × 2 KB = 8 MB 刚好等于真机那张表的量级。
     {
         memset(fake_fat, 0xFF, sizeof(fake_fat));
         for (int i = 2; i < 2 + 1024; ++i) fake_fat[i] = 0;  // 1,024 个空闲
         test_fat.n_fatent = 2 + 4096;
+        test_largest_internal = 18432;
         const int yields_big = yields;
         assert(read_pico_sd_refresh_space() == ESP_OK);
         assert(read_pico_sd_get_info(&info) == ESP_OK && info.space_valid);
         assert(info.filesystem_bytes == 4096ull * 4 * 512);
         assert(info.free_bytes == 1024ull * 4 * 512);
         assert(test_fat.free_clst == 1024);
-        assert(yields == yields_big + 3);
+        assert(yields == yields_big + 9);                    // 33 / 4 = 9 片
         assert(!fat_locked);
+        assert(test_largest_internal == 18432);              // 9 片扫完，最大块仍不动
         fake_fat_mode = false;
         test_fat.fs_type = 0;
     }

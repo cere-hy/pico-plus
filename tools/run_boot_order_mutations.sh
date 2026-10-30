@@ -380,8 +380,13 @@ if [ "$FAILED" -eq 0 ]; then
 fi
 
 # ---- M78：先算空间再发布（B17 / S9b）---------------------------------------
+# 26.9.22 S23(b) 起 publish 与 deferred 中间多了一行时刻戳，锚点跟着走。
 mutate "M78" "$SD_C" \
     '        publish_info(&info);
+        // 26.9.22 S23(b)：记下发布时刻。扫描日志里的 mount+ 从这一刻算起，而不是从
+        // 「发起探测」算——探测本身的耗时不该混进「空间多久才出来」。
+        // 26.9.22 S23(b): stamp the publish; mount+ is measured from here.
+        s_mount_done_us = esp_timer_get_time();
         probe_fill_space_deferred(owner, &info);' \
     '        probe_fill_space_deferred(owner, &info); /* MUTATION M78 */
         publish_info(&info);' || true
@@ -391,8 +396,13 @@ if [ "$FAILED" -eq 0 ]; then
 fi
 
 # ---- M79：refresh_space 守卫拆掉（B17）-------------------------------------
+# 26.9.22 S23(b)：pending 分支现在是一块（先置催扫位再 return）。变异改成整块拆掉，
+# 门禁的「块里不许 fill_space」和「必须 return NOT_FINISHED」两条都会红。
 mutate "M79" "$SD_C" \
-    '    if (info.space_error == ESP_ERR_NOT_FINISHED) return ESP_ERR_NOT_FINISHED;' \
+    '    if (info.space_error == ESP_ERR_NOT_FINISHED) {
+        s_space_urge = true;
+        return ESP_ERR_NOT_FINISHED;
+    }' \
     '    /* MUTATION M79: the pending guard is gone */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M79" "the UI task may rescan a pending mount: the 3.5 s moves into the UI" \
@@ -455,14 +465,16 @@ if [ "$FAILED" -eq 0 ]; then
 fi
 
 # ---- M86：把 1.2 s 白等加回来（B22 / S14a）---------------------------------
+# 26.9.22 S23(b)：这条的靶子换了。空闲窗口本身是合法的，要防的是「等的时候偷偷读卡」——
+# 在窗口里塞一次 fill_space，等于把 20 s 白等变成「白等 + 扫描」，两条罪状一起犯。
 mutate "M86" "$SD_C" \
     '    if (card != owner) return;
-    // 降到最低优先级' \
-    '    vTaskDelay(pdMS_TO_TICKS(1200)); /* MUTATION M86 */
+    const int64_t t0 = esp_timer_get_time();' \
+    '    (void)fill_space(info); /* MUTATION M86 */
     if (card != owner) return;
-    // 降到最低优先级' || true
+    const int64_t t0 = esp_timer_get_time();' || true
 if [ "$FAILED" -eq 0 ]; then
-    run_mutation "M86" "the 1,200 ms idle wait is back: it let nobody through in 26.9.20" \
+    run_mutation "M86" "the idle window reads the card: 20 s of quiet becomes 20 s of quiet plus a scan" \
         tools/check_bootbb_ready.py
 fi
 
@@ -521,8 +533,73 @@ if [ "$FAILED" -eq 0 ]; then
         tools/check_bootbb_ready.py
 fi
 
+# ---- M93：扫描缓冲退回内部堆 8 KB（B28 / S23a）-----------------------------
+# 26.9.21 的原样：一次插卡切一刀，还回去拼不回来。这一条必须被擒住，否则 S23(a)
+# 整刀等于没落。
+mutate "M93" "$SD_C" \
+    '    BYTE *buf = s_fat_slice_buf;' \
+    '    BYTE *buf = heap_caps_malloc(SD_FAT_SLICE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA); /* MUTATION M93 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M93" "the scan buffer is back on the internal heap: every insertion splits 2 KB off and the largest block degrades again" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M94：片子改回 8 KB（B28 尺寸 / S23a）----------------------------------
+mutate "M94" "$SD_C" \
+    '#define SD_FAT_SLICE_SECTORS 4    // 2 KB 一片 / 2 KB per slice' \
+    '#define SD_FAT_SLICE_SECTORS 16   /* MUTATION M94 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M94" "the slice is 8 KB again: static bytes are precious too, and 8 KB of them starves the low water mark" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M95：取证行退回「只报一个数」（B29 / S23a）----------------------------
+mutate "M95" "$SD_C" \
+    '    ESP_LOGI(TAG, "fat scan: buf %u B static, slice %u, largest before=%u after=%u",' \
+    '    ESP_LOGI(TAG, "fat scan: buf %u B static, slice %u, largest=%u", /* MUTATION M95 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M95" "only one largest sample is printed: 'equal before and after' becomes an assumption instead of evidence" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M96：空闲窗口写成 while(0)（B22 / S23b）-------------------------------
+mutate "M96" "$SD_C" \
+    '    while (idle_ms < SD_SPACE_IDLE_MS) {' \
+    '    while (0) { /* MUTATION M96 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M96" "the idle window is written as while(0): the scan is back on the mount path while every other rule still passes" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M97：删掉「有人催就提前扫」（B22 / S23b）------------------------------
+mutate "M97" "$SD_C" \
+    '        if (s_space_urge) break;' \
+    '        /* MUTATION M97: request bit ignored */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M97" "the idle loop ignores the request bit: opening the file page still waits out 20 s" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M98：不肯置催扫位（B17 / S23b）---------------------------------------
+mutate "M98" "$SD_C" \
+    '        s_space_urge = true;' \
+    '        (void)0; /* MUTATION M98 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M98" "refresh_space() never raises the request: the pending branch looks correct but shortens nothing" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M99：静态缓冲丢掉 4 字节对齐（B28 / S23a）----------------------------
+mutate "M99" "$SD_C" \
+    'static uint8_t s_fat_slice_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4)));' \
+    'static uint8_t s_fat_slice_buf[SD_FAT_SLICE_BYTES]; /* MUTATION M99 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M99" "the static buffer lost its 4-byte alignment: SDMMC DMA on an unaligned address is a hang, not a slow path" \
+        tools/check_bootbb_ready.py
+fi
+
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 41 --"
+echo "-- caught: $CAUGHT / 48 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1
