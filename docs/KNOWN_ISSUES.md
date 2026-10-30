@@ -408,7 +408,7 @@ BLE 启动刚需（`btController` 栈 4,096 + NimBLE 主机池），与 KI-008 �
 
 | 项 | 内容 |
 |---|---|
-| 状态 | **OPEN（S25 已落码，等 26.9.25 真机主判据）** |
+| 状态 | **OPEN（S25 已缓解未根治）** — 26.9.25 真机：预算生效但超大图单次解码仍 >5 s，见下 |
 | 首次量到 | 26.9.24 真机 `gen26.9.24.txt` t=190.3 s，唯一一次 |
 | 现象 | `task_wdt: IDLE0 (CPU 0)` 未喂狗；开书最终成功（413 ms draw）、无崩，属长阻塞 CPU 饥饿，非死锁 |
 | 根因 | backtrace 按 26.9.24 ELF 逐帧落名：`esp_jpeg_decode`（jpeg_decoder.c:113）← `jpeg_gray` ← `prepare_inline_image`（app_book.c:4921）。该调用是单个库函数，**内部无法让出**；`prepare_inline_image` 每图 `vTaskDelay(1)` 与软解/PNG 的行级 `decode_yield` 都救不了它 |
@@ -426,6 +426,20 @@ BLE 启动刚需（`btController` 栈 4,096 + NimBLE 主机池），与 KI-008 �
    `task_wdt: Task watchdog got triggered`；
 2. 插图照常显示，`grayscale decode failed` 无新增；
 3. 传书 2 次仍 `verify ok`、书架 ≈1.1 s（温故）。
+
+### 26.9.25 真机复核：主判据未过——S25 假设证伪（自曝第 4 条，2026-10-30）
+
+`gen26.9.25.txt`：WDT 两次（t=104.2 s 翻页预载 / t=127.1 s 开书），backtrace 仍是
+`esp_jpeg_decode ← jpeg_gray(book_cover.c:278) ← prepare_inline_image` 同一条链。
+S25 的 2 MB 预算**确认生效**（帧地址全部落在 26.9.25 新代码位），但单次解码仍 >5 s。
+根因修正：esp_new_jpeg 的 **Huffman 熵解码 ∝ 输入全图像素，`out_scale` 只缩 IDCT
+输出**——"耗时 ∝ 输出字节"是错的，输出预算对超大输入图（估 12 MP 级）无效；
+JPEG 也无法只解码局部。S25 对中小图仍然有效（大批插图因此更快），但恰对最毒的
+那张大图无效。设备两次 WDT 后继续正常运行，无崩无重启。
+
+用户表态：「那只是个封面，划过去就好了，感觉只是卡了一下」——定级"可接受的卡顿"。
+26.9.26 三个方向（AC-004 接受现状 / S26a 摘 IDLE0 出 wdt / S26b 解码挪出主任务）
+已提请审计裁决，见 `26.9.25-真机判读与26.9.26方向-待审-20261030.md`。
 
 ---
 
