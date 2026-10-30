@@ -55,8 +55,10 @@ trap restore EXIT
 FAILED=0
 CAUGHT=0
 
+MUTATED=0
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
+    MUTATED=0
     OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF' || rc=$?
 import os, pathlib
 p = pathlib.Path(os.environ['FILE'])
@@ -82,6 +84,7 @@ EOF
         FAILED=1
         return 1
     fi
+    MUTATED=1
     return 0
 }
 
@@ -114,7 +117,7 @@ mutate "M46" "$APP_MAIN" \
     '    pico_bootbb_start(); /* MUTATION M46: back before the PHY hand-back */
     usb_storage_phy_init();
     REG_CLR_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M46" "blackbox runs before the PHY hand-back (the 26.9.15 behaviour verbatim)"
 fi
 
@@ -124,7 +127,7 @@ mutate "M47" "$APP_MAIN" \
     pico_bootbb_start();
 #endif' \
     '    pico_bootbb_start(); /* MUTATION M47: unguarded */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M47" "call is no longer behind CONFIG_PICO_BOOTBB, so every build arms it"
 fi
 
@@ -133,7 +136,7 @@ fi
 mutate "M48" "$APP_LOOP" \
     'if (err == ESP_ERR_INVALID_STATE && !*mounted) {' \
     'if (err == ESP_ERR_INVALID_STATE && info.present && !*mounted) { /* MUTATION M48 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M48" "probe gated on info.present again: never starts, never logs (26.9.15)"
 fi
 
@@ -142,7 +145,7 @@ fi
 mutate "M49" "$APP_LOOP" \
     '        ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d release=%s retries=%u",' \
     '        if (0) ESP_LOGW(TAG, "sd: err=%s present=%d mounted=%d invalidated=%d release=%s retries=%u", /* MUTATION M49 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M49" "state changes go silent again: an empty shelf with no explanation"
 fi
 
@@ -150,7 +153,7 @@ fi
 mutate "M50" "$APP_LOOP" \
     '            ESP_LOGW(TAG, "sd: remount %u/%u after err=%s", (unsigned)s_retries,' \
     '            if (0) ESP_LOGW(TAG, "sd: remount %u/%u after err=%s", (unsigned)s_retries, /* MUTATION M50 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M50" "the retry goes silent, so a self-heal and a never-tried look identical"
 fi
 
@@ -164,7 +167,7 @@ mutate "M51" "$KCFG" \
     default y' \
     '    bool "Arm the boot blackbox (26.9.15 B1, ON by default since 26.9.18)"
     default n' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M51" "switch defaults to n: the heap attribution cannot run"
 fi
 
@@ -180,7 +183,7 @@ mutate "M58" "$APP_LOOP" \
     '            pico_bootbb_poll();
             read_pico_transfer_service_poll();' \
     '            read_pico_transfer_service_poll(); /* MUTATION M58: poll deleted */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M58" "main loop never polls the blackbox: nothing ever spills" \
         tools/check_bootbb_ready.py
 fi
@@ -189,7 +192,7 @@ fi
 mutate "M59" "$BB_H" \
     '#define PICO_BOOTBB_PERIOD_US 50000' \
     '#define PICO_BOOTBB_PERIOD_US 200000 /* MUTATION M59 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M59" "back to 200 ms: the 1 ms book-open drop becomes unresolvable" \
         tools/check_bootbb_ready.py
 fi
@@ -198,7 +201,7 @@ fi
 mutate "M60" "$BB_C" \
     '"[DELAYED-BOOT] cut %u: largest' \
     '"[DELAYED-BOOT] step %u: largest' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M60" "per-cut lines renamed away: the ledger needs hand arithmetic again" \
         tools/check_bootbb_ready.py
 fi
@@ -207,7 +210,7 @@ fi
 mutate "M61" "$SD_C" \
     '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, SD_STAGE_ENTER(2), SD_STAGE_MS());' \
     '        /* MUTATION M61: stage 2 note deleted */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M61" "stage 2 gone: the 4 s can no longer be split by the blackbox" \
         tools/check_bootbb_ready.py
 fi
@@ -216,7 +219,7 @@ fi
 mutate "M62" "$APP_LOOP" \
     '            if (perr == ESP_ERR_NOT_FINISHED) {' \
     '            if (perr != ESP_ERR_NOT_FINISHED) { /* MUTATION M62 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M62" "probe start only reports failures again: a dead line, 26.9.17 style" \
         tools/check_bootbb_ready.py
 fi
@@ -228,7 +231,7 @@ mutate "M63" "$APP_LOOP" \
                      : ((s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND)
                             ? "ok" : "fail"),' \
     '                 esp_err_to_name(s_last_release), /* MUTATION M63 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M63" "release= prints the raw code again: a success reads like a failure" \
         tools/check_bootbb_ready.py
 fi
@@ -242,7 +245,7 @@ fi
 mutate "M64" "$APP_LOOP" \
     '            pico_bootbb_poll();' \
     '            if (!touch.touched && ctx.now_ms - last_input_ms >= 10000) pico_bootbb_poll(); /* MUTATION M64 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M64" "poll gated on touch/input again: a touching user starves the spill" \
         tools/check_bootbb_ready.py
 fi
@@ -257,7 +260,7 @@ fi
 mutate "M65" "$BB_C" \
     'const uint32_t from_n = full ? 0u : s_notes_printed;' \
     'const uint32_t from_n = full ? 0u : 0u; /* MUTATION M65 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M65" "notes are re-scanned from 0 every spill: the cursor is gone" \
         tools/check_bootbb_ready.py
 fi
@@ -266,7 +269,7 @@ fi
 mutate "M66" "$BB_C" \
     '"[DELAYED-BOOT] spill: %u/%u points stored, %u printed, notes %u/%u, "' \
     '"[DELAYED-BOOT] spill: done"' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M66" "the spill line loses its counters: 'full' and 'timer died' merge" \
         tools/check_bootbb_ready.py
 fi
@@ -275,7 +278,7 @@ fi
 mutate "M67" "$BB_C" \
     '                 "[DELAYED-BOOT] hb: t=%u ms, sampled %u, stored %u/%u%s, notes %u/%u, "' \
     '                 "tick "' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M67" "no heartbeat: 140 s of silence has three indistinguishable causes" \
         tools/check_bootbb_ready.py
 fi
@@ -284,7 +287,7 @@ fi
 mutate "M68" "$BB_C" \
     'const bool fresh = (s_printed < s_n) || (s_notes_printed < s_notes);' \
     'const bool fresh = (s_printed < s_n); /* MUTATION M68 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M68" "poll watches points only: a note written in a quiet second never ships" \
         tools/check_bootbb_ready.py
 fi
@@ -293,7 +296,7 @@ fi
 mutate "M69" "$BB_C" \
     '    if (from_p < s_n) {' \
     '    if (from_p < s_n && from_p == 0) { /* MUTATION M69 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M69" "summary block is back behind 'first spill only' - D1 verbatim" \
         tools/check_bootbb_ready.py
 fi
@@ -304,7 +307,7 @@ mutate "M70" "$KCFG" \
     default y' \
     '    bool "Put the book_prep task stack in PSRAM (26.9.13 P0-a, shipped in 26.9.19)"
     default n' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M70" "switch defaults back to n: the 6,144 B hole returns to pool A" \
         tools/check_bootbb_ready.py
 fi
@@ -313,7 +316,7 @@ fi
 mutate "M71" "$APP_BOOK" \
     '                                       MALLOC_CAP_SPIRAM)!=pdPASS)s_prep_task=NULL;' \
     '                                       MALLOC_CAP_INTERNAL)!=pdPASS)s_prep_task=NULL; /* MUTATION M71 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M71" "the stack is created with internal caps: S8 silently undone" \
         tools/check_bootbb_ready.py
 fi
@@ -322,7 +325,7 @@ fi
 mutate "M72" "$APP_BOOK" \
     '    vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());' \
     '    vTaskDelete(NULL); /* MUTATION M72 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M72" "self-delete leaks the 6 K PSRAM stack and its TCB, without a word" \
         tools/check_bootbb_ready.py
 fi
@@ -338,7 +341,7 @@ fi
 mutate "M73" "$BB_H" \
     '#define PICO_BOOTBB_POINTS 512' \
     '#define PICO_BOOTBB_POINTS 128 /* MUTATION M73 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M73" "ring back to 128 points: everything after t=172 s is lost again" \
         tools/check_bootbb_ready.py
 fi
@@ -347,7 +350,7 @@ fi
 mutate "M74" "$BB_C" \
     '    return code == PICO_BOOTBB_NOTE_SD_STAGE || code == PICO_BOOTBB_NOTE_SD_SPACE;' \
     '    return false; /* MUTATION M74 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M74" "sd-stage can be dropped again once the ring fills" \
         tools/check_bootbb_ready.py
 fi
@@ -356,7 +359,7 @@ fi
 mutate "M75" "$SD_C" \
     '    const int64_t dt = esp_timer_get_time() - s_probe_t0;' \
     '    const int64_t dt = esp_timer_get_time(); /* MUTATION M75 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M75" "absolute milliseconds again: at= wraps into 11,557 at 142.6 s" \
         tools/check_bootbb_ready.py
 fi
@@ -365,7 +368,7 @@ fi
 mutate "M76" "$SD_C" \
     '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, SD_STAGE_ENTER(2), SD_STAGE_MS());' \
     '        pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, 2u, SD_STAGE_MS()); /* MUTATION M76 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M76" "stage 2 back to 'no result bits': it prints FAIL forever again" \
         tools/check_bootbb_ready.py
 fi
@@ -374,7 +377,7 @@ fi
 mutate "M77" "$BB_C" \
     '                const bool entry = (n->a & 0x08u) != 0;' \
     '                const bool entry = false; /* MUTATION M77 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M77" "the printer ignores the entry bit: 'no result' reads as FAIL again" \
         tools/check_bootbb_ready.py
 fi
@@ -383,14 +386,12 @@ fi
 # 26.9.22 S23(b) 起 publish 与 deferred 中间多了一行时刻戳，锚点跟着走。
 mutate "M78" "$SD_C" \
     '        publish_info(&info);
-        // 26.9.22 S23(b)：记下发布时刻。扫描日志里的 mount+ 从这一刻算起，而不是从
-        // 「发起探测」算——探测本身的耗时不该混进「空间多久才出来」。
-        // 26.9.22 S23(b): stamp the publish; mount+ is measured from here.
-        s_mount_done_us = esp_timer_get_time();
+        // 26.9.23 S24：时刻戳已删——「mount+ 多少 ms」由 bootbb 的 at= 承担。
+        // 26.9.23 S24: the timestamp is gone; the bootbb at= carries the figure.
         probe_fill_space_deferred(owner, &info);' \
     '        probe_fill_space_deferred(owner, &info); /* MUTATION M78 */
         publish_info(&info);' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M78" "the 3.5 s FAT scan is back in front of the mount answer" \
         tools/check_bootbb_ready.py
 fi
@@ -400,11 +401,13 @@ fi
 # 门禁的「块里不许 fill_space」和「必须 return NOT_FINISHED」两条都会红。
 mutate "M79" "$SD_C" \
     '    if (info.space_error == ESP_ERR_NOT_FINISHED) {
-        s_space_urge = true;
+        portENTER_CRITICAL(&state_lock);
+        cached_info.space_urge = true;
+        portEXIT_CRITICAL(&state_lock);
         return ESP_ERR_NOT_FINISHED;
     }' \
     '    /* MUTATION M79: the pending guard is gone */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M79" "the UI task may rescan a pending mount: the 3.5 s moves into the UI" \
         tools/check_bootbb_ready.py
 fi
@@ -413,7 +416,7 @@ fi
 mutate "M80" "$APP_BOOK" \
     '    pico_heap_mark("font");' \
     '    /* MUTATION M80: the font landmark is gone */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M80" "one landmark deleted: the -1,024 B falls between two candidates again" \
         tools/check_bootbb_ready.py
 fi
@@ -422,7 +425,7 @@ fi
 mutate "M81" "$TIME_SERVICE" \
     '    pico_heap_attr("boot-post");' \
     '    /* MUTATION M81: the attribution is gone */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M81" "no task-stack attribution: the 8,192 B merge killer stays anonymous" \
         tools/check_bootbb_ready.py
 fi
@@ -431,7 +434,7 @@ fi
 mutate "M82" "$SDKCONFIG" \
     'CONFIG_FREERTOS_USE_TRACE_FACILITY=y' \
     '# CONFIG_FREERTOS_USE_TRACE_FACILITY is not set /* MUTATION M82 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M82" "trace facility off: uxTaskGetSystemState cannot name anything" \
         tools/check_bootbb_ready.py
 fi
@@ -440,7 +443,7 @@ fi
 mutate "M83" "$SD_C" \
     '        taskYIELD();' \
     '        /* MUTATION M83: no yield between slices */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M83" "no yield: the scan re-becomes one uninterruptible 2 s bus hog" \
         tools/check_bootbb_ready.py
 fi
@@ -449,7 +452,7 @@ fi
 mutate "M84" "$SD_C" \
     '        const esp_err_t dr = sdmmc_read_sectors(owner_card, buf, (size_t)(fs->fatbase + s), n);' \
     '        const esp_err_t dr = (f_getfree(SD_MOUNT_POINT, (DWORD *)buf, &fs)) == FR_OK ? ESP_OK : ESP_FAIL; /* MUTATION M84 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M84" "back to f_getfree: the volume lock is held across the whole table again" \
         tools/check_bootbb_ready.py
 fi
@@ -459,7 +462,7 @@ mutate "M85" "$SD_C" \
     '    if (err != ESP_ERR_NOT_SUPPORTED) return err;
     return esp_vfs_fat_info(SD_MOUNT_POINT, total_bytes, free_bytes);' \
     '    return err; /* MUTATION M85: no fallback */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M85" "no FatFs fallback: a non-FAT32 volume reports no space at all" \
         tools/check_bootbb_ready.py
 fi
@@ -473,7 +476,7 @@ mutate "M86" "$SD_C" \
     '    (void)fill_space(info); /* MUTATION M86 */
     if (card != owner) return;
     const int64_t t0 = esp_timer_get_time();' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M86" "the idle window reads the card: 20 s of quiet becomes 20 s of quiet plus a scan" \
         tools/check_bootbb_ready.py
 fi
@@ -482,7 +485,7 @@ fi
 mutate "M87" "$APP_BOOK" \
     '    if (!book_store_free_snapshot(root, &free_bytes)) {' \
     '    if (!(free_bytes = book_store_free_bytes(root), true)) { /* MUTATION M87 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M87" "capacity_text scans on the shelf path: the UI thread queues on the volume lock" \
         tools/check_bootbb_ready.py
 fi
@@ -491,7 +494,7 @@ fi
 mutate "M88" "$APP_TRANSFER" \
     'typedef enum { MEM_LEVEL_RED, MEM_LEVEL_YELLOW } mem_level_t;' \
     'typedef enum { MEM_LEVEL_RED, MEM_LEVEL_YELLOW, MEM_LEVEL_GREEN } mem_level_t; /* MUTATION M88 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M88" "green tier restored: the unreachable 20,480 line manufactures false alarm" \
         tools/check_bootbb_ready.py
 fi
@@ -501,7 +504,7 @@ mutate "M89" "$HEAP_C" \
     '        ESP_LOGW(TAG, "attr %s: block 0x%08x %5u B -> %s", site,
                  (unsigned)hits[i].base, hits[i].size, hits[i].name);' \
     '        ESP_LOGW(TAG, "attr %s: biggest task stack = %u", site, hits[i].size); /* MUTATION M89 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M89" "verdict answers the wrong question again: the 8,192 B block stays anonymous" \
         tools/check_bootbb_ready.py
 fi
@@ -510,7 +513,7 @@ fi
 mutate "M90" "$BB_C" \
     '"[DELAYED-BOOT] events: +%u this window, %u/%u stored, dropped %u, evicted %u"' \
     '"[DELAYED-BOOT] events: +%u this window, %u/%u stored%s%u%s%u" /* MUTATION M90 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M90" "the two unconditional %u are back: every clean line ends in stored00" \
         tools/check_bootbb_ready.py
 fi
@@ -519,7 +522,7 @@ fi
 mutate "M91" "$APP_TRANSFER" \
     'if (!ble_pt_running() && ble_pt_locked()) {' \
     'if (!ble_pt_running()) { /* MUTATION M91 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M91" "the precheck blocks every first attempt again: on the user path it is unreachable, and when reached it refuses work start_locked would have allowed" \
         tools/check_bootbb_ready.py
 fi
@@ -528,7 +531,7 @@ fi
 mutate "M92" "$APP_TRANSFER" \
     '"push gate released: stack down, not locked - start_locked holds the gate "' \
     '"push gate skipped: stack already up " /* MUTATION M92 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M92" "the two cases share one line again: a released arm reads as a silent bypass" \
         tools/check_bootbb_ready.py
 fi
@@ -537,27 +540,27 @@ fi
 # 26.9.21 的原样：一次插卡切一刀，还回去拼不回来。这一条必须被擒住，否则 S23(a)
 # 整刀等于没落。
 mutate "M93" "$SD_C" \
-    '    BYTE *buf = s_fat_slice_buf;' \
+    '    BYTE *buf = stack_buf;' \
     '    BYTE *buf = heap_caps_malloc(SD_FAT_SLICE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA); /* MUTATION M93 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M93" "the scan buffer is back on the internal heap: every insertion splits 2 KB off and the largest block degrades again" \
         tools/check_bootbb_ready.py
 fi
 
 # ---- M94：片子改回 8 KB（B28 尺寸 / S23a）----------------------------------
 mutate "M94" "$SD_C" \
-    '#define SD_FAT_SLICE_SECTORS 4    // 2 KB 一片 / 2 KB per slice' \
-    '#define SD_FAT_SLICE_SECTORS 16   /* MUTATION M94 */' || true
-if [ "$FAILED" -eq 0 ]; then
-    run_mutation "M94" "the slice is 8 KB again: static bytes are precious too, and 8 KB of them starves the low water mark" \
+    '#define SD_FAT_SLICE_SECTORS 1    // 512 B 一片 / 512 B per slice' \
+    '#define SD_FAT_SLICE_SECTORS 4    /* MUTATION M94 */' || true
+if [ "$MUTATED" -eq 1 ]; then
+    run_mutation "M94" "the slice is 2 KB again: a bigger slice cannot live in the stack frame and crawls back into static storage" \
         tools/check_bootbb_ready.py
 fi
 
 # ---- M95：取证行退回「只报一个数」（B29 / S23a）----------------------------
 mutate "M95" "$SD_C" \
-    '    ESP_LOGI(TAG, "fat scan: buf %u B static, slice %u, largest before=%u after=%u",' \
-    '    ESP_LOGI(TAG, "fat scan: buf %u B static, slice %u, largest=%u", /* MUTATION M95 */' || true
-if [ "$FAILED" -eq 0 ]; then
+    '    ESP_LOGI(TAG, "fat scan: buf %u B stack, slice %u, largest before=%u after=%u",' \
+    '    ESP_LOGI(TAG, "fat scan: buf %u B stack, slice %u, largest=%u", /* MUTATION M95 */' || true
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M95" "only one largest sample is printed: 'equal before and after' becomes an assumption instead of evidence" \
         tools/check_bootbb_ready.py
 fi
@@ -566,40 +569,72 @@ fi
 mutate "M96" "$SD_C" \
     '    while (idle_ms < SD_SPACE_IDLE_MS) {' \
     '    while (0) { /* MUTATION M96 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M96" "the idle window is written as while(0): the scan is back on the mount path while every other rule still passes" \
         tools/check_bootbb_ready.py
 fi
 
 # ---- M97：删掉「有人催就提前扫」（B22 / S23b）------------------------------
 mutate "M97" "$SD_C" \
-    '        if (s_space_urge) break;' \
+    '        if (cached_info.space_urge) break;' \
     '        /* MUTATION M97: request bit ignored */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M97" "the idle loop ignores the request bit: opening the file page still waits out 20 s" \
         tools/check_bootbb_ready.py
 fi
 
 # ---- M98：不肯置催扫位（B17 / S23b）---------------------------------------
 mutate "M98" "$SD_C" \
-    '        s_space_urge = true;' \
+    '        cached_info.space_urge = true;' \
     '        (void)0; /* MUTATION M98 */' || true
-if [ "$FAILED" -eq 0 ]; then
+if [ "$MUTATED" -eq 1 ]; then
     run_mutation "M98" "refresh_space() never raises the request: the pending branch looks correct but shortens nothing" \
         tools/check_bootbb_ready.py
 fi
 
-# ---- M99：静态缓冲丢掉 4 字节对齐（B28 / S23a）----------------------------
+# ---- M99：栈缓冲丢掉 4 字节对齐（B28 / S24）--------------------------------
+# 26.9.23 起靶子是栈缓冲：旧 static 行已删，还打它就是 TARGET MISSING 静默跳过——
+# M84 的教训：变异必须打在真实代码上，否则计数器会虚高。
 mutate "M99" "$SD_C" \
-    'static uint8_t s_fat_slice_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4)));' \
-    'static uint8_t s_fat_slice_buf[SD_FAT_SLICE_BYTES]; /* MUTATION M99 */' || true
-if [ "$FAILED" -eq 0 ]; then
-    run_mutation "M99" "the static buffer lost its 4-byte alignment: SDMMC DMA on an unaligned address is a hang, not a slow path" \
+    '    uint8_t stack_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4)));' \
+    '    uint8_t stack_buf[SD_FAT_SLICE_BYTES]; /* MUTATION M99 */' || true
+if [ "$MUTATED" -eq 1 ]; then
+    run_mutation "M99" "the stack buffer lost its 4-byte alignment: SDMMC DMA on an unaligned address is a hang, not a slow path" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M100：slice 变回 16（B28 / S24）---------------------------------------
+# 512 B 的栈帧装不下 8 KB：更大的片只能走 static 或 heap，两条路都会重排堆布局。
+mutate "M100" "$SD_C" \
+    '#define SD_FAT_SLICE_SECTORS 1    // 512 B 一片 / 512 B per slice' \
+    '#define SD_FAT_SLICE_SECTORS 16   /* MUTATION M100 */' || true
+if [ "$MUTATED" -eq 1 ]; then
+    run_mutation "M100" "the slice is 16 sectors again: 8 KB cannot live in a stack frame, so it crawls back into .bss or the heap and reshuffles the layout" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M101：.bss 缓冲复活（B28 / S24）---------------------------------------
+mutate "M101" "$SD_C" \
+    '    uint8_t stack_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4)));
+    BYTE *buf = stack_buf;' \
+    '    static uint8_t s_fat_slice_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4))); /* MUTATION M101 */
+    BYTE *buf = s_fat_slice_buf;' || true
+if [ "$MUTATED" -eq 1 ]; then
+    run_mutation "M101" "the .bss buffer is back: 26.9.22 proved on hardware that static bytes shift the heap base and cost 6 KB of the largest block" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M102：余量不打印（B30 / S24）------------------------------------------
+mutate "M102" "$SD_C" \
+    'ESP_LOGI(TAG, "space scan: %s in %u ms (idle %u ms), free=%llu MB, probe hwm=%u",' \
+    'ESP_LOGI(TAG, "space scan: %s in %u ms (idle %u ms), free=%llu MB", /* MUTATION M102 */' || true
+if [ "$MUTATED" -eq 1 ]; then
+    run_mutation "M102" "the stack margin is not printed: a below-256 HWM would go unnoticed until the probe task corrupts memory" \
         tools/check_bootbb_ready.py
 fi
 
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 48 --"
+echo "-- caught: $CAUGHT / 51 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1

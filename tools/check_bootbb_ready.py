@@ -463,7 +463,7 @@ else:
             bad("B17 the pending branch of refresh_space() no longer reports NOT_FINISHED")
         # 26.9.22 S23(b)：pending 时唯一该做的事是「催后台」。没有这一句，进文件页也
         # 要等满 20 s 才有数字，用户会以为卡没插好。
-        if "s_space_urge = true" not in _pend:
+        if "cached_info.space_urge = true" not in _pend:
             bad("B17 the pending branch never raises the scan request: opening the file page "
                 "would still wait out the full idle window")
 app_files = read(ROOT / "main/apps/app_files.c")
@@ -560,7 +560,7 @@ else:
     if _deferred.count("fill_space(") != 1:
         bad("B22 probe_fill_space_deferred() calls fill_space() %d times, expected exactly one: "
             "a second call means the idle window bought nothing" % _deferred.count("fill_space("))
-    if "s_space_urge" not in _loop:
+    if "cached_info.space_urge" not in _loop:
         bad("B22 the idle loop cannot be cut short: opening the file page would still sit out "
             "the full 20 s, and the user would read 'counting' as 'card not seated'")
     # 窗口必须由常量**驱动**而不是「写着写着变成 0」：`while (0)` 也满足上面四条，
@@ -634,34 +634,52 @@ if "BLE_PT_MIN_LARGEST_INTERNAL" not in _mem_gate or "free_psram >= BLE_PT_MIN_F
         "the gate - it is still the backstop inside start_locked")
 
 
-# ---- B28：扫描缓冲落在 .bss，不再向内部堆要 8 KB（S23a）--------------------
-# 26.9.21 的 8 KB 是 `heap_caps_malloc(…, INTERNAL|DMA)`：一次插卡切一刀，还回去时
-# 拼不回来，largest 18,432 → 14,336，且随插卡次数累积。修法不是「少要一点」，而是
-# **不要**——静态缓冲不参与堆块划分，这条性质是整刀的全部价值，必须单独守。
-# 26.9.21's 8 KB came from the internal heap: every insertion split it off and the merge
-# back was not guaranteed, so largest fell 18,432 -> 14,336 and kept degrading. The fix is
-# not "ask for less" but "ask for nothing" - static storage never enters the heap.
+# ---- B28：扫描缓冲必须住在栈帧里，.bss 与堆双双零痕迹（S24）--------------------
+# 26.9.22 的 2 KB .bss 用真机证明了一件事：.bss 每大 1 B，堆基址挪 1 B，装箱重排——
+# largest 18,432 → 12,288，红灯全程常亮，map 对账唯一净增就是那 2,057 B。
+# 26.9.22 proved on hardware what one .bss byte costs: the heap base moves, packing
+# reshuffles, largest 18,432 -> 12,288, and the map shows those bytes were the only growth.
 _mb = re.search(r"#define\s+SD_FAT_SLICE_BYTES\s+\(SD_FAT_SLICE_SECTORS\s*\*\s*512\)", sd_c)
 _ms = re.search(r"#define\s+SD_FAT_SLICE_SECTORS\s+(\d+)", sd_c)
 if not _mb or not _ms:
     bad("B28 SD_FAT_SLICE_BYTES / SD_FAT_SLICE_SECTORS are gone or redefined: the slice size "
         "is now an untraceable number")
-elif int(_ms.group(1)) * 512 != 2048:
-    bad("B28 the FAT slice is %d B, not 2,048: 8 KB would push the low water mark from ~7.2 K "
-        "down to ~1 K, and 512 B per slice would multiply the lock traffic by 8"
-        % (int(_ms.group(1)) * 512))
-if not re.search(r"static\s+uint8_t\s+s_fat_slice_buf\s*\[", sd_c):
-    bad("B28 the scan buffer is no longer a file-scope static array: whatever replaces it "
-        "lives on the stack (4 KB probe task) or in the heap, and both are worse")
-elif "s_fat_slice_buf" not in func_body(sd_c, "static esp_err_t scan_free_clusters"):
-    bad("B28 scan_free_clusters() does not read into s_fat_slice_buf")
+elif int(_ms.group(1)) * 512 != 512:
+    bad("B28 the FAT slice is %d B, not 512: a bigger slice needs static or heap storage and "
+        "both reshuffle the heap layout that S24 exists to restore" % (int(_ms.group(1)) * 512))
+if re.search(r"static\s+uint8_t\s+s_fat_slice_buf\s*\[", sd_c):
+    bad("B28 the .bss scan buffer is back: 2,057 static bytes shifted the heap base and cost "
+        "6 KB of the largest block on real hardware (26.9.22 field log)")
 _scan_body = func_body(sd_c, "static esp_err_t scan_free_clusters")
+if "stack_buf" not in _scan_body or "aligned(4)" not in _scan_body:
+    bad("B28 scan_free_clusters() does not read into a 4-byte-aligned stack buffer: DMA needs "
+        "the alignment and the layout needs the buffer to leave no trace anywhere")
 for _alloc in ("heap_caps_malloc", "heap_caps_free"):
     if _alloc in _scan_body:
         bad("B28 scan_free_clusters() still calls %s(): that is the per-insertion split that "
             "cost 4 KB of the largest block and never came back" % _alloc)
-if "aligned(4)" not in sd_c:
-    bad("B28 the static scan buffer is not 4-byte aligned: SDMMC DMA requires it")
+if "static, slice" in code_only(sd_c):
+    bad("B28 the fat scan line still calls the buffer static: it is a stack buffer now")
+
+# ---- B30：栈余量必须打印（S24 生死状的另一半）--------------------------------
+# 512 B 落在 sd_probe（4,096）上，安不安全不靠猜；余量 <256 视为方案自败（审计批复原话）。
+# 512 B lands on sd_probe (4,096); safety is printed, not guessed - below 256 the plan
+# fails by its own terms (audit's exact words).
+if "probe hwm=" not in code_only(sd_c):
+    bad("B30 the space scan line does not print 'probe hwm=': the stack margin is the second "
+        "half of the S24 life-or-death clause and must be visible on every scan")
+if "uxTaskGetStackHighWaterMark" not in sd_c:
+    bad("B30 the high-water mark is never sampled: a printed guess is not a measurement")
+for _regress in ("s_mount_done_us", "s_space_urge", "s_sd_flags"):
+    if _regress in code_only(sd_c):
+        bad("B30 %s is back: a new .bss symbol changes the linker packing even when the byte "
+            "total is unchanged, and the life-or-death clause requires the heap base to be "
+            "byte-identical to 26.9.21" % _regress)
+import pathlib as _pl
+_h = _pl.Path("components/read_pico/include/read_pico_sd.h").read_text(encoding="utf-8")
+if "bool space_urge;" not in _h:
+    bad("B30 the urge bit left cached_info: a separate .bss symbol would reflow the linker "
+        "packing and void the construction guarantee")
 
 # ---- B29：扫描自证 largest 前后相等（S23a）----------------------------------
 # 归因从「唯一变量」升到「打印了数字」：只有 before 与 after 相等，才能说吃大块的不是
@@ -669,9 +687,9 @@ if "aligned(4)" not in sd_c:
 # The attribution goes from "only variable changed" to "printed numbers": equal before and
 # after is the only proof the buffer stayed out of the heap. Two samples, not one value
 # printed twice.
-if "fat scan: buf %u B static" not in code_only(sd_c):
-    bad("B29 the 'fat scan: buf ... static' line is gone: the next person cannot tell whether "
-        "the scan still touches the heap")
+if "fat scan: buf %u B stack" not in code_only(sd_c):
+    bad("B29 the 'fat scan: buf ... stack' line is gone: the next person cannot tell whether "
+        "the scan still touches the heap, nor that the buffer leaves no static trace")
 if "largest before=%u after=%u" not in code_only(sd_c):
     bad("B29 the scan line does not print largest before/after: the whole S23(a) attribution "
         "is back to 'we changed one thing and it got better'")
@@ -698,4 +716,4 @@ print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut de
       "B22 idle window before the scan, "
       "B23 shelf reads the snapshot, B24 two-level panel, B25 per-block verdict, "
       "B26 events line without stored00, B27 push gate narrowed to the locked case, "
-      "B28 scan buffer static in .bss, B29 largest before/after proof)")
+      "B28 stack-only 512 B slice, B29 largest before/after proof, B30 probe hwm printed)")

@@ -52,7 +52,7 @@ esp_err_t sdmmc_host_init_slot(int slot,const sdmmc_slot_config_t *config){(void
 esp_err_t sdmmc_card_init(const sdmmc_host_t *host,sdmmc_card_t *out){(void)host;*out=test_card;return test_raw_error?ESP_ERR_TIMEOUT:ESP_OK;}
 // 26.9.22 S23(a)：分片扫描已改成一次 4 个扇区（2 KB），缓冲落在 .bss。
 // 默认路径仍按单扇区返回；置 fake_fat_mode 后按簇表内容供货，专门喂给下面的分片用例。
-// 26.9.22 S23(a): the sliced scan reads 4 sectors (2 KB) at a time from a static buffer.
+// 26.9.23 S24: the sliced scan reads ONE sector (512 B) at a time from a stack buffer.
 // The default path still serves one sector; fake_fat_mode feeds the slicer from a
 // synthetic FAT.
 #define FAKE_FAT_SECTORS 128
@@ -107,7 +107,7 @@ void vTaskDelay(int ticks) {
     // 立刻放弃剩余空闲、当场开工。0 = 没人催，必须等满 200 步。
     // 26.9.22 S23(b): simulate "someone opened the file page on step N and asked for the
     // numbers". The background scan must abandon the remaining idle time and start now.
-    if (idle_urge_at > 0 && idle_delays == idle_urge_at) s_space_urge = true;
+    if (idle_urge_at > 0 && idle_delays == idle_urge_at) cached_info.space_urge = true;
 }
 void vTaskPrioritySet(void* handle, int priority) { (void)handle; assert(priority == 1); }
 void vTaskDelete(void* handle) { (void)handle; }
@@ -115,6 +115,11 @@ void vTaskDelete(void* handle) { (void)handle; }
 // Yield counting: the scan asserts it yields once per slice.
 static int yields;
 void taskYIELD(void) { ++yields; }
+// 26.9.23 S24：余量必须打印（<256 判方案自败）。桩里返回固定值，真实余量只有真机能给。
+// 26.9.23 S24: the margin must be printed (below 256 the plan fails by its own terms).
+// The stub returns a constant; only real hardware can answer for the real margin.
+static unsigned test_probe_hwm = 1024;
+UBaseType_t uxTaskGetStackHighWaterMark(void* handle) { (void)handle; return test_probe_hwm; }
 esp_err_t esp_vfs_fat_sdmmc_mount(const char* path, const sdmmc_host_t* host,
                                   const sdmmc_slot_config_t* slot,
                                   const esp_vfs_fat_sdmmc_mount_config_t* config,
@@ -284,8 +289,9 @@ int main(void) {
         // The scan never touches the heap: the largest block is untouched.
         assert(test_largest_internal == 18432);
     }
-    // ② 4,096 簇：33 个 FAT 扇区，按 4 扇区一片切成 9 片，让 9 次——这就是「界面
-    //    最多等 2 KB」的全部含义。4,096 簇 × 2 KB = 8 MB 刚好等于真机那张表的量级。
+    // ② 4,096 簇：33 个 FAT 扇区，按 1 扇区一片切成 33 片，让 33 次——这就是「界面
+    //    最多等 512 B」的全部含义。4,096 簇 × 2 KB = 8 MB 刚好等于真机那张表的量级，
+    //    片数是 26.9.22 的 4 倍、26.9.21 的 32 倍：换来的就是堆与 .bss 双零痕迹。
     {
         memset(fake_fat, 0xFF, sizeof(fake_fat));
         for (int i = 2; i < 2 + 1024; ++i) fake_fat[i] = 0;  // 1,024 个空闲
@@ -297,9 +303,9 @@ int main(void) {
         assert(info.filesystem_bytes == 4096ull * 4 * 512);
         assert(info.free_bytes == 1024ull * 4 * 512);
         assert(test_fat.free_clst == 1024);
-        assert(yields == yields_big + 9);                    // 33 / 4 = 9 片
+        assert(yields == yields_big + 33);                   // 33 / 1 = 33 片
         assert(!fat_locked);
-        assert(test_largest_internal == 18432);              // 9 片扫完，最大块仍不动
+        assert(test_largest_internal == 18432);              // 33 片扫完，最大块仍不动
         fake_fat_mode = false;
         test_fat.fs_type = 0;
     }

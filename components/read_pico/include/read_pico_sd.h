@@ -22,6 +22,15 @@ typedef struct {
     bool present;
     bool mounted;
     bool needs_format;
+    // 26.9.23 S24：「有人主动问空间」的请求位住在这里。**不是顺手**——本对象任何新增
+    // 静态字节都会把堆基址顶到下一个 16 边界（真机 26.9.22：+2,064 → largest 塌 6,144），
+    // 而这个字段落在本组 bool 的原有填充里，`cached_info` 保持 56 B、dram0 布局与
+    // 26.9.21 逐字节相同，生死状（largest 回 18,432）才由构造保证。
+    // 26.9.23 S24: the "someone asked for the space scan" bit lives here - not as a
+    // convenience. Any new static byte bumps the heap base to the next 16-byte boundary
+    // (26.9.22 field data: +2,064 cost 6 KB of largest). This field fits the existing
+    // padding of the bool group, keeping cached_info at 56 B and the layout identical.
+    bool space_urge;
     char name[8];
     uint64_t capacity_bytes;
     // capacity 是物理卡大小；已用/可用只按挂载的文件系统统计。

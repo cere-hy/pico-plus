@@ -41,6 +41,16 @@ static bool filesystem_unreadable;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool media_invalidated;
 static read_pico_sd_info_t cached_info;
+// 26.9.23 S24：urge 请求位住在 cached_info.space_urge（头文件 bool 组的原有填充里，
+// 结构体仍 56 B）。**为什么这么绕**：ld 的装箱对符号集敏感，不止对字节数敏感——
+// 实测 uint16 版 s_sd_flags 被 ld 塞进 s_mounted_fs 后的对齐空隙，符号集体积没变，
+// 节总量反而 −16、堆基址 −16。符号集与 26.9.21 **逐字节相同**是唯一构造安全的形态。
+// 26.9.23 S24: the urge bit lives in cached_info.space_urge (inside the header bool
+// group's existing padding; the struct stays 56 B). Why so roundabout: ld packing is
+// sensitive to the symbol SET, not just byte totals - measured: a uint16 flags variable
+// got squeezed into the gap after s_mounted_fs and the section shrank by 16 bytes,
+// moving the heap base. A byte-identical symbol set to 26.9.21 is the only
+// construction-safe form.
 
 // 失效只影响快照，消费者释放句柄前不得卸载卡。/ Invalidation changes snapshots only; consumers must close handles before unmount.
 static void observe_media_locked(bool present) {
@@ -88,30 +98,29 @@ static void publish_info(const read_pico_sd_info_t* info) {
 // is why every reinsert landed on 3.667 s with 1 ms of variance. Now each slice borrows the
 // bus for ~2 ms and returns the lock before yielding. Same lock, 512 short holds instead of
 // one long one, so a directory listing never races the bus.
-#define SD_FAT_SLICE_SECTORS 4    // 2 KB 一片 / 2 KB per slice
+#define SD_FAT_SLICE_SECTORS 1    // 512 B 一片 / 512 B per slice
 #define SD_FAT_SLICE_BYTES   (SD_FAT_SLICE_SECTORS * 512)
 #define SD_FAT_MAX_CLUSTERS  0x0FFFFFFFu  // FAT32 表项掩码 / FAT32 entry mask
 
-// 26.9.22 S23(a)：**缓冲搬到 .bss**，2 KB 静态，不再每次插卡向内部堆要 8 KB。
+// 26.9.23 S24：缓冲**搬上栈**。26.9.22 的 2 KB `.bss` 静态缓冲把自己判了死刑：
+// 真机 t=3,950 ms（蓝牙栈刚起完，与 26.9.21a 同刻同路径）largest 18,432 → 12,288，
+// 面板全程红灯。map 对账：`.bss` 唯一净增就是那 2,057 B。`.bss` 排在堆前面，它每大
+// 1 B 堆基址就挪 1 B，所有块边界重排——装箱是非线性的，2 KB 的位移让那个 18,432 的
+// 空洞丢了 6,144。**教训：静态内存的对账单位不是「加了多少」，是「把谁挤到了哪里」。**
 //
-// 26.9.21 的账：那片 8 KB 是 `heap_caps_malloc(…, INTERNAL|DMA)`，一次插卡切一刀；
-// `heap_caps_free()` 还回去时，如果这期间有人在小块里落了脚，8 KB 就拼不回来——
-// 于是 largest 从 18,432 掉到 14,336，且**随插卡次数累积**，24 次开书常亮红灯。
-// 切锁本身不花钱，花钱的是切锁用的那块缓冲，而且花的是最贵的那种（内部大块）。
-//
-// 静态缓冲不参与堆块划分，所以 largest 在扫描前后必须相等。下面那行 `fat scan:` 就是
-// 把这句话变成可核对的数字：`before` 与 `after` 不等，说明吃大块的不是这块缓冲，
-// 归因要推翻重来。
-// 为什么是 2 KB 而不是 8 KB：静态区等量减少堆总量。8 KB 会把低水位从 7,208 压到
-// ~1 K，等于用一个更大的窟窿换掉小窟窿。2 KB 既离开大块档位，又不压死低水位。
-// 26.9.22 S23(a): move the buffer to .bss as 2 KB of static storage instead of asking the
-// internal heap for 8 KB on every insertion. The 8 KB was split off the heap each time and
-// could not always be merged back, so largest fell 18,432 -> 14,336 and kept degrading with
-// every reinsert. Static storage never enters the heap partition, so largest must be equal
-// before and after the scan - the `fat scan:` line below turns that into checkable numbers.
-// 2 KB rather than 8 KB: static bytes still shrink the heap, and 8 KB would push the low
-// water mark from 7,208 down to ~1 K. 2 KB leaves the large-block class without starving it.
-static uint8_t s_fat_slice_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4)));
+// 栈缓冲用完即逝，堆与 `.bss` 都不留痕：`.bss` 与 26.9.21 逐字节相同 → dram0 布局还原
+// → 同一启动分配序列下（分配器是确定性的）largest 应当回到 18,432。**这是可证伪的
+// 预测，不是结论**：t≈3,950 的 delayed-boot 回不到 18,432，假说就推翻，方案撤销。
+// 代价：片数 ×16（2,048 → 16,384 片），空闲扫描预估 2,300–2,600 ms——不在任何关键
+// 路径上，切片让锁的语义（每片借锁一次、即刻归还）原样保留。
+// 26.9.23 S24: move the buffer onto the stack. The 2 KB .bss buffer of 26.9.22 convicted
+// itself: largest fell 18,432 -> 12,288 at t=3,950 ms (same instant, same path as 26.9.21a)
+// and the map shows those 2,057 bytes were the ONLY .bss growth. Every .bss byte shifts the
+// heap base, and non-linear bin packing turned a 2 KB shift into a 6 KB lost hole. A stack
+// buffer leaves no trace in either the heap or .bss, so the layout - and with it the
+// 18,432 hole - must come back. That is a falsifiable prediction, not a conclusion.
+// Cost: 16x more slices, idle scan ~2,300-2,600 ms estimated - off every critical path,
+// with the lock semantics (borrow once per slice, return immediately) unchanged.
 
 static FATFS *s_mounted_fs;   // 挂载时抓到的卷对象（只读字段 + free_clst）/ the mounted volume
 
@@ -129,10 +138,12 @@ static esp_err_t scan_free_clusters(sdmmc_card_t *owner, uint32_t *free_clusters
     const uint32_t entries_per_sector = 512 / 4; // FAT32 表项 4 字节 / 4-byte FAT32 entries
     const uint32_t fat_sectors = (n_fatent + entries_per_sector - 1) / entries_per_sector;
 
-    // 26.9.22 S23(a)：静态 2 KB，一次插卡不再向堆要一块。`slice` 就是这片的大小。
-    // 26.9.22 S23(a): static 2 KB; an insertion no longer asks the heap for anything.
+    // 26.9.23 S24：512 B 就在这条栈帧里。DMA 要求 4 字节对齐，`aligned(4)` 不能省。
+    // 26.9.23 S24: 512 B living in this very stack frame. DMA needs 4-byte alignment;
+    // the attribute is not optional.
     const uint32_t slice = SD_FAT_SLICE_SECTORS;
-    BYTE *buf = s_fat_slice_buf;
+    uint8_t stack_buf[SD_FAT_SLICE_BYTES] __attribute__((aligned(4)));
+    BYTE *buf = stack_buf;
     const size_t largest_before = largest_internal_block();
 
     esp_err_t err = ESP_OK;
@@ -180,7 +191,7 @@ static esp_err_t scan_free_clusters(sdmmc_card_t *owner, uint32_t *free_clusters
     // 26.9.22 S23(a): pin the attribution to numbers. Equal largest before and after means
     // the static buffer truly stayed out of the heap; anything else invalidates the analysis.
     const size_t largest_after = largest_internal_block();
-    ESP_LOGI(TAG, "fat scan: buf %u B static, slice %u, largest before=%u after=%u",
+    ESP_LOGI(TAG, "fat scan: buf %u B stack, slice %u, largest before=%u after=%u",
              (unsigned)SD_FAT_SLICE_BYTES, (unsigned)slice,
              (unsigned)largest_before, (unsigned)largest_after);
     (void)largest_before;
@@ -492,17 +503,14 @@ static esp_err_t close_card(void) {
 //
 // `s_space_urge` 是「有人主动问」的那条捷径：`read_pico_sd_refresh_space()` 在
 // NOT_FINISHED 时置位，等待中的扫描立刻开始（进文件页就是这个时机）。
-// 26.9.22 S23(b): move the scan out of the mount path. Slicing turned "frozen" into
-// "slower", but the scan still competed for the bus: the fourth reinsert pushed the
-// directory read to 2,283 ms. Slicing answers "who holds the lock", not "who is using the
-// bus". So: mount, publish, then wait for 20 s of quiet before scanning. The mount-to-shelf
-// path now holds no lock and touches no bus at all. `s_space_urge` is the "someone asked"
-// shortcut, set by refresh_space() when the user opens the file page.
+// The mount-to-shelf path holds no lock and touches no bus at all. `cached_info.space_urge`
+// is the "someone asked" shortcut, set by refresh_space() when the user opens the file page.
+// 26.9.23 S24：`s_mount_done_us` 删除——「mount+ 多少 ms」与 bootbb 事件行的
+// `sd-space ok at=… ms` 是同一事实的两份取证，删掉重复那份，换回 8 字节的零痕迹。
+// 26.9.23 S24: s_mount_done_us deleted. "mount+ N ms" and the bootbb event's at= are two
+// copies of the same fact; the duplicate goes, and 8 zero-trace bytes come back.
 #define SD_SPACE_IDLE_MS      20000u
 #define SD_SPACE_IDLE_STEP_MS 100u
-
-static volatile bool s_space_urge;   // 有人主动问空间 → 不必等满空闲
-static int64_t s_mount_done_us;      // 挂载发布时刻 / when the mount was published
 
 // 26.9.20 S9(b)：挂载后补算空间。必须**在 publish 之后**调用，且要被卡的身份检查
 // 守住——等待与扫描加起来 20 秒以上，用户完全可能把卡拔了或又插了一张。
@@ -523,7 +531,7 @@ static void probe_fill_space_deferred(sdmmc_card_t *owner, read_pico_sd_info_t *
         // 卡已经不是当初那张（拔了 / 换了 / 卸载了）→ 这条扫描线作废。
         // A different card is in the slot now; this scan line is moot.
         if (card != owner) return;
-        if (s_space_urge) break;
+        if (cached_info.space_urge) break;
         vTaskDelay(pdMS_TO_TICKS(SD_SPACE_IDLE_STEP_MS));
         idle_ms += SD_SPACE_IDLE_STEP_MS;
     }
@@ -535,16 +543,24 @@ static void probe_fill_space_deferred(sdmmc_card_t *owner, read_pico_sd_info_t *
     // Bind the numbers to locals first: the host log stub drops varargs entirely, so
     // writing them straight into ESP_LOGI trips -Werror=unused-variable.
     const uint32_t scan_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
-    const uint32_t total_ms = (uint32_t)((esp_timer_get_time() - s_mount_done_us) / 1000);
     const unsigned long long free_mb = (unsigned long long)(info->free_bytes / (1024 * 1024));
+    // 26.9.23 S24：512 B 缓冲住在 `sd_probe`（4,096）的栈帧里。安不安全不靠猜——
+    // 高水位直接印出来；**余量 <256 B 视为方案自败**（审计批复原话）。
+    // 26.9.23 S24: the 512 B buffer lives in sd_probe's (4,096) stack frame. Whether that is
+    // safe is printed, not guessed; a margin below 256 B fails the plan by its own terms.
+    const UBaseType_t probe_hwm = uxTaskGetStackHighWaterMark(NULL);
     pico_bootbb_note(PICO_BOOTBB_NOTE_SD_SPACE, err == ESP_OK ? 1u : 0u, SD_STAGE_MS());
-    ESP_LOGI(TAG, "space scan: %s in %u ms (idle %u ms, mount+%u ms), free=%llu MB",
+    // 「mount+ 多少 ms」不再打印：它与 bootbb 事件行的 `sd-space ok at=… ms` 是同一
+    // 事实，重复取证值 8 字节 .bss，不值（26.9.23 S24）。
+    // The "mount+ N ms" figure is dropped: the bootbb event's at= already carries the same
+    // fact, and the duplicate is not worth 8 zero-trace bytes (26.9.23 S24).
+    ESP_LOGI(TAG, "space scan: %s in %u ms (idle %u ms), free=%llu MB, probe hwm=%u",
              esp_err_to_name(err), (unsigned)scan_ms, (unsigned)idle_ms,
-             (unsigned)total_ms, free_mb);
+             free_mb, (unsigned)probe_hwm);
     (void)scan_ms;
     (void)idle_ms;
-    (void)total_ms;
     (void)free_mb;
+    (void)probe_hwm;
     if (card == owner && err == ESP_OK) publish_info(info);
 }
 
@@ -574,10 +590,8 @@ static void probe_task(void* arg) {
             (unsigned)SD_STAGE_MS()
         );
         publish_info(&info);
-        // 26.9.22 S23(b)：记下发布时刻。扫描日志里的 mount+ 从这一刻算起，而不是从
-        // 「发起探测」算——探测本身的耗时不该混进「空间多久才出来」。
-        // 26.9.22 S23(b): stamp the publish; mount+ is measured from here.
-        s_mount_done_us = esp_timer_get_time();
+        // 26.9.23 S24：时刻戳已删——「mount+ 多少 ms」由 bootbb 的 at= 承担。
+        // 26.9.23 S24: the timestamp is gone; the bootbb at= carries the figure.
         probe_fill_space_deferred(owner, &info);
     } else {
         publish_info(&info);
@@ -615,7 +629,9 @@ esp_err_t read_pico_sd_start_probe(void) {
     // 新一次探测：上一次留下的「催扫」请求作废，否则新卡的空闲等待会立刻被跳过。
     // A new probe invalidates the previous request, or the new card's idle wait would be
     // skipped the moment it starts.
-    s_space_urge = false;
+    portENTER_CRITICAL(&state_lock);
+    cached_info.space_urge = false;   // 一次性请求，开扫即清 / one-shot request
+    portEXIT_CRITICAL(&state_lock);
     BaseType_t created = xTaskCreate(
         probe_task, "sd_probe", 4096, NULL, 5, NULL
     );
@@ -671,7 +687,9 @@ esp_err_t read_pico_sd_refresh_space(void) {
     // starts now; the scan stays on the background task, still sliced, still releasing the
     // lock per slice. The caller's thread does nothing.
     if (info.space_error == ESP_ERR_NOT_FINISHED) {
-        s_space_urge = true;
+        portENTER_CRITICAL(&state_lock);
+        cached_info.space_urge = true;
+        portEXIT_CRITICAL(&state_lock);
         return ESP_ERR_NOT_FINISHED;
     }
     if (!begin_operation()) return ESP_ERR_NOT_FINISHED;
