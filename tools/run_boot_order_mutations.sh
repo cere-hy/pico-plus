@@ -437,7 +437,7 @@ fi
 
 # ---- M84：分片扫描改回 f_getfree（B20）-------------------------------------
 mutate "M84" "$SD_C" \
-    '        const esp_err_t dr = sdmmc_read_sectors(card, buf, (size_t)(fs->fatbase + s), n);' \
+    '        const esp_err_t dr = sdmmc_read_sectors(owner_card, buf, (size_t)(fs->fatbase + s), n);' \
     '        const esp_err_t dr = (f_getfree(SD_MOUNT_POINT, (DWORD *)buf, &fs)) == FR_OK ? ESP_OK : ESP_FAIL; /* MUTATION M84 */' || true
 if [ "$FAILED" -eq 0 ]; then
     run_mutation "M84" "back to f_getfree: the volume lock is held across the whole table again" \
@@ -503,8 +503,26 @@ if [ "$FAILED" -eq 0 ]; then
         tools/check_bootbb_ready.py
 fi
 
+# ---- M91：闸门收窄退回「栈 down 就拦」（B27 / 裁定③）----------------------
+mutate "M91" "$APP_TRANSFER" \
+    'if (!ble_pt_running() && ble_pt_locked()) {' \
+    'if (!ble_pt_running()) { /* MUTATION M91 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M91" "the precheck blocks every first attempt again: on the user path it is unreachable, and when reached it refuses work start_locked would have allowed" \
+        tools/check_bootbb_ready.py
+fi
+
+# ---- M92：删掉「栈 down 未锁」那一支的独立打点（B27）-----------------------
+mutate "M92" "$APP_TRANSFER" \
+    '"push gate released: stack down, not locked - start_locked holds the gate "' \
+    '"push gate skipped: stack already up " /* MUTATION M92 */' || true
+if [ "$FAILED" -eq 0 ]; then
+    run_mutation "M92" "the two cases share one line again: a released arm reads as a silent bypass" \
+        tools/check_bootbb_ready.py
+fi
+
 echo "---- mutation sweep done ----"
-echo "-- caught: $CAUGHT / 39 --"
+echo "-- caught: $CAUGHT / 41 --"
 if [ "$FAILED" -ne 0 ]; then
     echo "boot-order mutations: FAILED"
     exit 1

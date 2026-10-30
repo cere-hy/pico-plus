@@ -515,14 +515,20 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     on_enter(ctx);
     assert(s_view == TRANSFER_METHODS);
 
-    // ---- 姿态 3a'：未锁 + 栈 down + 预检不过（gen24.1 D1：两段式文案）----
-    // 与 3a 同一条拒绝路径但未锁：提示带数字，且两段话都落到消息串里——
-    // 先让用户卸书（大概率自愈），再兜底重启。不武装、不清锁、零退避。
-    // Pose 3a': unlocked + stack down + precheck fails - the gen24.1 D1
-    // two-segment prompt. Same refusal path as 3a but unlocked: numbers ride
-    // along and BOTH segments land in the string - first ask the user to leave
-    // the book (likely self-heals), then fall back to a restart. No arm, no
-    // lock clearing, zero back-off.
+    // ---- 姿态 3a'：未锁 + 栈 down + 预检不过 → **放行武装**（26.9.21 裁定③）----
+    // 26.9.20 真机证明这段预检在用户路径上不可达：总开关开着 → 主循环第一拍就把栈拉起；
+    // 总开关关着 → 闸门跑完也被「蓝牙已关闭」覆盖。它唯一还有价值的场合是自锁（姿态 3a）。
+    // 所以裁定③把拦截面收窄成「只在 ble_pt_locked() 时拦」：未锁的第一次尝试一律放行，
+    // 由 start_locked 里的同一个 ble_pt_mem_gate() 兜底。本用例锁住这条**行为改动**——
+    // 若有人把条件改回 `!ble_pt_running()`，这里会立刻红。
+    // Pose 3a': unlocked + stack down + precheck fails -> **arm anyway** (26.9.21
+    // ruling 3). 26.9.20's hardware log proved this precheck unreachable on the user
+    // path (master on brings the stack up on the loop's first tick; master off is
+    // refused by the next gate), so its only remaining value is the locked case
+    // (pose 3a). Ruling 3 therefore narrows the blocking surface to ble_pt_locked();
+    // an unlocked first attempt always arms and start_locked's very same
+    // ble_pt_mem_gate() is the backstop. This case pins the behaviour change: putting
+    // the condition back to `!ble_pt_running()` turns it red immediately.
     test_ble_locked = false;
     test_ble_largest_internal = 19 * 1024;
     s_method_message[0] = 0;
@@ -530,12 +536,22 @@ static void push_multistate_regression(app_ctx_t *ctx) {
     cancels = test_push_cancel_calls;
     resets = test_ble_reset_calls;
     tap(ctx, method_control_rect(2));
-    assert(test_push_arm_calls == arms && test_push_cancel_calls == cancels);
-    assert(test_ble_reset_calls == resets);
-    assert(strstr(s_method_message, "内存碎片不足") && strstr(s_method_message, "19K") &&
-           strstr(s_method_message, "20K"));
-    assert(strstr(s_method_message, "退出当前书籍后重试") && strstr(s_method_message, "请重启设备"));
-    assert(strstr(s_method_message, "——")); // 两段式分界落进消息串 / the split lands in the string
+    assert(test_push_arm_calls == arms + 1 && test_push_cancel_calls == cancels);
+    assert(test_ble_reset_calls == resets + 1); // 自愈清理幂等随行 / the idempotent heal rides along
+    assert(s_view == TRANSFER_PUSH);
+    assert(s_method_message[0] == 0); // 没有假拒绝文案 / no manufactured refusal
+    s_view = TRANSFER_METHODS;        // 回方法页（不収摊）/ back to the method page
+
+    // 反证：同一组数字，只要**锁着**就必须拦（否则收窄会退化成"删闸门"）。
+    // Counter-check: the same numbers must still refuse while LOCKED - otherwise
+    // "narrowing" would have degenerated into "deleting the gate".
+    test_ble_locked = true;
+    s_method_message[0] = 0;
+    arms = test_push_arm_calls;
+    tap(ctx, method_control_rect(2));
+    assert(test_push_arm_calls == arms);
+    assert(strstr(s_method_message, "内存碎片不足") && strstr(s_method_message, "19K"));
+    test_ble_locked = false;
 
     // ---- 姿态 3a''：栈 up + 预检不过 → 跳过闸门直接武装（gen24.1 D2）----
     // 栈已在跑时点按钮被 gen24 冤拒（boot1 实证：BLE 自开机 up、碎片窗口内
@@ -775,8 +791,15 @@ static void push_pending_ui_regression(app_ctx_t *ctx) {
 // failed yield or a still-failing gate lands on the restart fallback wording;
 // the finale restores the book and must speak up when that fails.
 static void push_yield_regression(app_ctx_t *ctx) {
-    // 现场：栈 down、有一本书、最大块 19K（低于 20K 闸门）。
-    // Field: stack down, a book open, largest block 19K (below the 20K gate).
+    // 现场：栈 down、**自锁**、有一本书、最大块 19K（低于 20K 闸门）。
+    // 26.9.21 裁定③之后让路链只在自锁态可达：未锁的第一次尝试一律放行去 arm
+    // （见姿态 3a'），所以这里必须置 locked——这不是为了让用例通过，而是让用例
+    // 覆盖**唯一还会拒绝的那条路**。
+    // Field: stack down, LOCKED, a book open, largest block 19K (below the 20K
+    // gate). After ruling 3 the yield chain is only reachable in the locked state -
+    // an unlocked first attempt always arms (pose 3a') - so the lock is part of the
+    // scene, not a convenience: it is the only path that still refuses.
+    test_ble_locked = true;
     test_ble_largest_internal = 19 * 1024;
     test_book_open_held = true;
     test_prep_stopped = true;

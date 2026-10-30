@@ -1748,7 +1748,23 @@ static void push_button_action(void) {
     // the push needed no stack start at all. Restores the gen23 semantics:
     // stack up -> take the existing arm path; stack down -> precheck first.
     s_push_requested = false;
-    if (!ble_pt_running()) {
+    // 26.9.21 裁定③（闸门收窄，绝不删）：26.9.20 真机证明这段预检在用户路径上**不可达**
+    // —— 总开关开着 → 主循环第一拍就把栈拉起来 → 这里走不到；总开关关着 → 闸门跑完也被
+    // 后面「蓝牙已关闭」那道门覆盖。它唯一还有诊断价值的场合是**上一次启动已经失败过**
+    // （`ble_pt_locked()`）：那时候用户需要的是「为什么起不来」而不是再撞一次同样的墙。
+    // 所以拦截面收窄成：**只有自锁态才在按钮口先拦**；其余情况直接 arm，让 start_locked
+    // 里的同一个 `ble_pt_mem_gate()` 去兜底（闸门一个字都没删，只是换了个站位）。
+    // 判据：首次尝试一律放行；失败后 s_locked 置真，再点才由这里给出内存文案。
+    // 26.9.21 ruling 3 (narrow the gate, never delete it): the 26.9.20 hardware log
+    // proved this precheck unreachable on the user path - master switch on brings the
+    // stack up on the loop's first tick, so this code is skipped; master switch off runs
+    // it but the "BLE is off" gate right after overwrites the verdict. Its only remaining
+    // diagnostic value is the case where a start has ALREADY failed (`ble_pt_locked()`):
+    // then the user needs "why won't it start" rather than another identical crash. So
+    // the blocking surface narrows to "locked only"; every other case arms and lets the
+    // very same ble_pt_mem_gate() inside start_locked act as the backstop - not one line
+    // of the gate is deleted, it just changed position.
+    if (!ble_pt_running() && ble_pt_locked()) {
         size_t free_internal, largest_internal, free_psram;
         ble_pt_mem_snapshot(&free_internal, &largest_internal, &free_psram);
         if (!ble_pt_mem_gate(free_internal, largest_internal, free_psram)) {
@@ -1811,6 +1827,20 @@ static void push_button_action(void) {
             s_method_inline_enable = false;
             return;
         }
+    } else if (!ble_pt_running()) {
+        // 裁定③的另一半：栈 down 且**没锁**（第一次尝试，或上次成功过）→ 不拦，直接 arm。
+        // 必须与下面「栈已在跑」那一支分开打点：两件事在日志上长得像，判读时却完全不同
+        // ——一个是「无需启动所以没闸门」，一个是「要启动但先放行、由 start_locked 兜底」。
+        // 合成一句话，26.9.22 的人就会以为闸门又被绕过了。
+        // The other half of ruling 3: stack down and NOT locked (first attempt, or the
+        // last one succeeded) -> do not block, arm directly. This needs its own line
+        // apart from "stack already up": the two look alike on the wire yet mean
+        // opposite things - "no start needed, so no gate" versus "a start is needed,
+        // released here with start_locked as the backstop". Merging them would make a
+        // later reader believe the gate was bypassed again.
+        ESP_LOGW(TAG, "push gate released: stack down, not locked - start_locked holds the gate "
+                      "(who=app_transfer:push_button_action)");
+        pico_heap_dump("push-release", "app_transfer:push_button_action");
     } else {
         // 26.9.13 P0-d（本轮最要紧的一条取证）：栈已在跑 → 上面整段内存预检**被跳过**。
         // 跳过本身是 gen24.1 的 D2 裁定，不是缺陷；缺陷是它不留痕——26.9.12 的真机日志

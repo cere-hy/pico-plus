@@ -2214,7 +2214,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 #   FreeRTOS trace facility S13 needs. bootloader/partition/otadata byte-identical.
 # 烧前自检：Read_Pico.bin 的 sha256 必须与锚定值逐字一致，杜绝烧错 bin。
 # Pre-flash self-check: Read_Pico.bin's sha256 must match the anchor exactly.
-EXPECTED="fc2badce9409aefb4b2345710b1977cf49e85f492f06a83b6d49e31186219471"
+EXPECTED="e1bda5609278a75f54ad745608bb92701d73894a3295a0a6cd2cd888ad5534d3"
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL=$(sha256sum "$DIR/Read_Pico.bin" | cut -d' ' -f1)
 elif command -v shasum >/dev/null 2>&1; then

@@ -548,6 +548,20 @@ if "stored, dropped %u, evicted %u" not in code_only(bootbb_c):
     bad("B26 the branch that prints dropped/evicted counts is missing")
 
 
+# ---- B27：蓝牙闸门收窄到自锁态（裁定③，绝不删）---------------------------
+_tr_code = code_only(_tr)
+if "!ble_pt_running() && ble_pt_locked()" not in _tr_code:
+    bad("B27 the push precheck is not narrowed to ble_pt_locked(): ruling 3 keeps the gate "
+        "for the locked (already-failed) case only")
+if "push gate released: stack down, not locked" not in _tr_code:
+    bad("B27 there is no distinct line for 'stack down, not locked': on the wire it would be "
+        "indistinguishable from 'stack already up', which reads as another silent bypass")
+_mem_gate = read(ROOT / "components/ble_page_turner/src/ble_pt_mem.c")
+if "BLE_PT_MIN_LARGEST_INTERNAL" not in _mem_gate or "free_psram >= BLE_PT_MIN_FREE_PSRAM" not in _mem_gate:
+    bad("B27 ble_pt_mem_gate() lost a term: ruling 3 says narrow the trigger, never delete "
+        "the gate - it is still the backstop inside start_locked")
+
+
 if fails:
     print("check_bootbb_ready: %d failure(s)" % len(fails))
     sys.exit(1)
@@ -558,4 +572,4 @@ print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut de
       "B15 relative at=, B16 entry vs FAIL, B17 two-step mount publish, B18 open marks, "
       "B19 8,192 B attribution, B20 sliced FAT scan, B21 FatFs fallback, B22 no idle wait, "
       "B23 shelf reads the snapshot, B24 two-level panel, B25 per-block verdict, "
-      "B26 events line without stored00)")
+      "B26 events line without stored00, B27 push gate narrowed to the locked case)")
