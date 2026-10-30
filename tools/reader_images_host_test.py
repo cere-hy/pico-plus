@@ -119,7 +119,7 @@ static esp_err_t book_chapter_image(size_t chapter,const char *path,uint8_t **ou
 static bool book_image_dimensions(const uint8_t *data,size_t len,bool png,unsigned *w,unsigned *h){
  (void)png;assert(data&&len==1);*w=60;*h=20;return true;
 }
-static bool book_image_grayscale(const uint8_t *data,size_t len,bool png,unsigned w,unsigned h,uint8_t *gray){
+static bool book_image_grayscale(const uint8_t *data,size_t len,bool png,unsigned w,unsigned h,uint8_t *gray,unsigned max_out_bytes){(void)max_out_bytes;
  (void)png;assert(data&&len==1&&w&&h&&gray);++decodes;
  if(reading_image==decode_failure)return false;
  memset(gray,128,(size_t)w*h);return true;

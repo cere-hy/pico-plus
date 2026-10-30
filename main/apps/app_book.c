@@ -4918,7 +4918,8 @@ static void prepare_inline_image(void) {
                 free(encoded);
                 continue;
             }
-            if (book_image_grayscale(encoded, size, png, width, height, gray)) {
+            if (book_image_grayscale(encoded, size, png, width, height, gray,
+                                     2u * 1024u * 1024u)) {
                 s_page_images[i] = (reader_image_t){gray, width, height};
                 pixels_left -= pixels;
                 ++decoded;
