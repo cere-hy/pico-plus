@@ -771,3 +771,107 @@ poll_sd（挂载发生） → epoch 观测 + notify_mounted → excerpt_store_ti
 - 本文不产生 bin：31a 仍是 `aea69a2fa141`，26.9.29 仍是 `6976110a595e`。
 - 31a 的两条新缺陷（E-1/E-2）**不在 31a 分支回修**：31a 已封版，回修会破坏超集代验的哈希绑定。
 - 0x101 的 H3 排除**只针对 31a**；26.9.30 线的新包仍要各自按列记，不许继承「已排除」。
+
+---
+
+## 二十、26.9.30 commit 3：读者句柄释放（机制二，2026-10-31）
+
+**一句话**：提交四拍是 rename → rename → remove，读者脚下那条簇链在最后一拍回到 FAT。
+修法只有一条——提交前把书**完整关掉**。「只关句柄、保留阅读态」是假修复，已否。
+耗时两拍：prep 还在跑时本帧只发停机请求，下一帧再关；死线外明确回 ERR(7)。
+
+### 20.1 机制二（为什么 commit 2 单独出包不改善它）
+
+| 步 | 提交侧动作 | 读者侧 |
+|---|---|---|
+| 1 | `rename(push.txt → push.bak)` | `s_book.file` 的 `FILE*` 仍指着同一串簇 |
+| 2 | `rename(.part → push.txt)` | 同上（句柄不随目录项改名而变） |
+| 3 | `remove(push.bak)` | **簇链回到 FAT**，此后 `fread` 读已释放簇 → 乱码页 / 0x101 / 崩 |
+
+`book_txt_open()`（`main/book/book_txt.c:172`）打开后把 `FILE*` 常留在 `s_book.file`，
+每章 `book_txt_load()` 都在这句柄上 `fseek`+`fread`。所以「读者开着 push.txt」与
+「手机推新内容」同时发生，就是机制二的全部条件——不需要任何巧合。
+
+### 20.2 七项占用（`app_book_hold_busy()`，逐项带依据）
+
+| 位 | 判据 | 代码 | 为什么是它 |
+|---|---|---|---|
+| 0 | prep 任务活着 | `app_book.c:774` | 行循环每行读 `s_text`；`free_book()` 只**请求**停机（`prep_task_request_stop`（`:4484`）超时不强删）→ 硬阻 |
+| 1 | 绘制锁有持有者 | `:779` | 有渲染在飞；与 `lock_draw` 的非递归自检同源 → 硬阻 |
+| 2 | 正文翻页/正文帧排期 | `:784` | `free_book()` 释放 text **之前**先清这两个标志，证明它们会置位 |
+| 3 | 水墨翻页在飞 | `:787` | 波形切换占着屏缓冲，中途清场留半帧 |
+| 4 | 页脚刷新排期 | `:790` | 页脚重绘要读当前页文案 |
+| 5 | 框选进行中 | `:793` | 选区 `off_start/off_end` 直接索引 `s_text` |
+| 6 | 阅读面板开着 | `:796` | 词典/详解覆盖层引用当前页与卡上词典 |
+
+**硬阻只有 0/1**（别人正在用 `s_text`，清不掉只能等）；2–6 是软项，书都要换了，
+就地清掉（丢一帧/一次翻页/一个面板都不算代价）。
+
+### 20.3 两拍与死线（为什么不能同步等）
+
+`prep_task_request_stop()` 最长同步等 1 s（`app_book.c:4491`）。在泵里同步等会把主循环
+钉住——与 gen25 接线裁定 #1（页面不许「按下去 1 秒没反应」）同一条纪律。所以：
+
+```
+本帧：take 到请求 → release 开始；命中位 0 → app_book_request_prep_stop()（非阻塞）→ 返回 false
+下帧：泵每帧都进（app_loop.c:1788 无条件调用）→ prep 已自删 s_prep_task=NULL → 关书 → run_commit
+```
+
+- 请求在泵内部 take（`app_transfer.c:1338` 起）：只有泵持有这份跨帧状态。
+- 死线 = `PUSH_YIELD_WAIT_MS`（1500 ms，复用让路链同一个数，不新立第二个）。
+- 越过死线 → `push_sink_commit_abort(PUSH_ERR_BUSY)`（`push_sink.c:1382`）：**不回写请求**
+  （回写 = 无限重投，2 s 上界正是禁它），作废扣下的两个 UI 位，明确回 ERR(7)。
+- 关书动作：`boxsel_boundary_reset` → 面板收 → 四个排期位清 → 试取绘制锁（`pdFALSE` 让出，
+  `portMAX_DELAY` 禁止）→ `save_progress()` → `free_book()` → `s_view = SHELF`。
+  视图必须离开 READING（`s_text` 已空），提交成功后由 `ui_post_open` 打开新书。
+
+### 20.4 段账与符号（build_26930_b，与 commit 2 同树同路径口径）
+
+| 段 | commit 2 | commit 3 | Δ |
+|---|---|---|---|
+| `.dram0.bss` | 136,256 (0x21440) | 136,272 (0x21450) | **+16** |
+| `.dram0.data` | 35,532 | 35,532 | +0 |
+| `.flash.text` | 1,669,196 | 1,670,108 | +912 |
+| `.flash.rodata` | 2,324,608 | 2,324,976 | +368 |
+| bin | 4,129,856 | 4,131,136 | +1,280 |
+
+- **+16 B 的去向**：`s_commit_hold_wait`（1 B）+ `s_commit_hold_deadline`（int64，8 B）+ 对齐 = 16。
+  `app_book.c` 零新增静态量——`holds_path` 复用 `s_path`、`hold_busy` 全用既有状态位。
+- **符号存活**：`app_book_hold_busy` / `app_book_release_hold` / `push_sink_commit_abort` 三个 T。
+  `app_book_holds_path` 首轮实测**不在符号表**（唯一调用者 release_hold 把它内联了）——
+  加 `__attribute__((noinline))`（`app_book.c:763`），理由与 `render_context.h` 那条同族：
+  判据若在二进制里消失，送审的符号核对看到的就是「链上少一环」。
+  这是本批唯一为非功能原因写的属性，代价 3 字节跳转，登记在此备查。
+
+### 20.5 B46 与变异轮
+
+**B46（`tools/check_excerpt.py`）六条**：
+
+1. 泵必须调 `app_book_release_hold(`，且出现在 `push_sink_run_commit(` **之前**（顺序即修复本体）；
+2. 释放路径必须是 `PUSH_TEXT_PATH`（释放别的路径等于没释放）；
+3. 泵必须有 `push_sink_commit_abort(`（死线外不许静默丢请求）；
+4. `app_book_release_hold()` 必须调 `free_book(`；
+5. 且**不得**自己调 `book_close(`（假修复识别）；
+6. `app_book_hold_busy()` 必须报满七位（少一位就是「不报的占用不设防」）。
+
+**先红后绿**：`5876263`（commit 2）工作树上 B46 报 4 条红；本批全绿。
+
+**变异轮（`tools/run_hold_mutations.py`，5/5 killed）**：
+
+| 变异 | 复刻的缺陷 | 打中的判据 |
+|---|---|---|
+| M133 | commit 2 单独出包：四拍搬离 BLE 栈，句柄照旧被抽走 | 条 1 |
+| M134 | 顺序写反：先换文件、后关书 | 条 1（顺序） |
+| M135 | 「只关句柄」假修复（v36 §三.2 那行） | 条 5 |
+| M136 | 不等 prep 停机就释放（行循环读已释放 text） | 条 6 |
+| M137 | 死线外静默丢请求 | 条 3 |
+
+脚本按新制度 `assert` 替换生效：M134 首版锚点选错（把「删除」当「顺序反」），
+输出 `wrong-tooth` 而不是假绿——这正是 26.9.31a 立「替换必须 assert」要防的那类静默。
+
+### 20.6 边界
+
+- **不夹带 commit 4**：`s_part_len` / `part_rewind` / 四处日志 / 欠账重试一行未动。
+- **泵的两拍逻辑无运行时覆盖**（宿主壳不编 `app_transfer.c`）：靠 B46 静态牙 + 5 变异，
+  真机观测点是 31b 的 #6b 与 BLE 侧 ERR(7)。如实记在此，不充作已覆盖。
+- 本批**不出包**：真正的验收在 31b（读者的书要被就地重排而不是关闭）。

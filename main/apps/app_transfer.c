@@ -45,6 +45,7 @@
 #include "e0470_epaper_waveform.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "read_pico_transfer.h"
 #include "read_pico_sd.h"
 #include "ble_page_turner.h"
@@ -262,6 +263,19 @@ static transfer_view_t s_view;
 // down - the sink moves to a background owner and the phone can still push
 // within the grace/window. Manual exits close up as before.
 static bool s_push_handed_off;
+// 26.9.30 commit 3：提交前释放读者句柄的两拍簿记。请求被 take 取走后若这一拍关
+// 不干净（prep 任务还在跑），泵自己记着「待续」和一个死线——这就是 commit 2
+// 注释里说的「重试的所有权在 app 层」。死线外必须明确回 ERR(7) 并放弃：无界
+// 重投正是 2 s 上界要禁的东西。上限沿用让路链的 PUSH_YIELD_WAIT_MS：同一个等
+// prep 停机的语义，不许出现第二个数。
+// Commit 3's two-beat bookkeeping for the reader release. If the frame that took
+// the request cannot close cleanly (prep still running) the pump remembers
+// "pending" plus a deadline - the retry ownership commit 2's comment assigns to
+// the app layer. Past the deadline it gives up with an explicit ERR(7): unbounded
+// re-posting is what the 2 s cap forbids. The ceiling reuses PUSH_YIELD_WAIT_MS
+// (same "wait for prep to stop" semantics - never a second number for it).
+static bool s_commit_hold_wait;
+static int64_t s_commit_hold_deadline;
 // gen25 让路链（接线裁定 #1 异步形态）：0 = 无让路；1 = 已发停机请求、等 prep
 // 退出（12K 栈归还）；UI 在 phase 1 期间显示「正在为推送腾出内存…」，收尾由
 // push_tick 的下一拍完成，绝不在一个按钮回调里同步等满 1000ms。
@@ -1322,6 +1336,30 @@ static void absorb_close_why(void) {
 // contends with the reader's fread for the same volume and carries no "reader
 // released" precondition. Commit 3 adds book_release_hold() right here.
 void transfer_pump_commit(void) {
+    // 请求在这里取（而不是在 app_loop 里），因为「取走→几拍后才提交」需要跨帧
+    // 记住状态；take 的读即清语义不变，超时仍由 push_sink 自己回 ERR(7)。
+    // The request is taken here (not in app_loop) because "taken, then committed a
+    // few frames later" needs cross-frame state; take's read-and-clear semantics
+    // are unchanged and expiry still replies ERR(7) inside push_sink.
+    if (push_sink_take_commit_request()) {
+        s_commit_hold_wait = true;
+        s_commit_hold_deadline = esp_timer_get_time() / 1000 + PUSH_YIELD_WAIT_MS;
+    }
+    if (!s_commit_hold_wait) return;
+    // 首行：先把读者对这条路径的持有放掉（完整关书，不是只关句柄）。
+    // 放不掉就下一帧再来——但只在死线内；越过死线就是「这一拍真提交不了」。
+    // First line: release the reader's hold on this path (a full close, not just
+    // the handle). If it cannot be released, come back next frame - but only
+    // inside the deadline; past it this commit genuinely cannot happen.
+    if (!app_book_release_hold(PUSH_TEXT_PATH)) {
+        if (esp_timer_get_time() / 1000 < s_commit_hold_deadline) return;
+        s_commit_hold_wait = false;
+        push_sink_commit_abort(PUSH_ERR_BUSY);
+        ESP_LOGW(TAG, "push commit dropped: reader hold did not clear in %d ms",
+                 PUSH_YIELD_WAIT_MS);
+        return;
+    }
+    s_commit_hold_wait = false;
     if (!push_sink_run_commit()) {
         // 错误已由 push_sink 内部 reply（ERR(5) 掉卡 / ERR(7) 超时）。这里只留
         // 一行现场证据：旧书仍在，读者不需要做任何事。

@@ -1369,6 +1369,25 @@ bool push_sink_run_commit(void) {
     return ok;
 }
 
+// 26.9.30 commit 3：请求已被 take 取走、但 app 层判断这一拍不能提交（读者的书
+// 关不干净）。**不回写请求**——回写会把一次投递变回无限重投，2 s 上界正是用来
+// 禁止它的；app 层持有自己的有界重试，放大到死线外就调到这里，明确回 ERR(7)。
+// 扣下的两个 UI 位随之作废：失败一个字都不发（与 run_commit 的失败分支同一条）。
+// The request was already taken, but the app layer says this frame cannot commit
+// (the reader's book will not close cleanly). The request is **never** written
+// back - that would turn one post into unbounded re-posting, which the 2 s cap
+// exists to forbid; the app layer owns its bounded retry and lands here once past
+// its deadline, replying ERR(7) explicitly. The two withheld UI bits die with it:
+// a failure sends nothing, same as run_commit's failure branch.
+void push_sink_commit_abort(int err) {
+    if (s_lock == NULL) return;
+    lock();
+    s_ui.commit_carry = 0;
+    unlock();
+    ESP_LOGW(TAG, "commit aborted by the app layer: err=%d", err);
+    reply_err(err);
+}
+
 /* ---- CTRL / DATA 写入处理 / CTRL and DATA write handling ---- */
 
 // BEGIN 的胶水前置闸门：词典（单词卡）、电量、.part 可建。都在喂状态机之前，

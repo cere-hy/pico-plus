@@ -185,6 +185,13 @@ bool push_sink_take_commit_request(void);
 /// already been replied; the caller only has to keep the old book readable.
 bool push_sink_run_commit(void);
 
+/// 请求已取走但这一拍不能提交（commit 3：读者的书关不干净，越过死线后由 app 层
+/// 调用）。**不回写请求**，只作废扣下的两个 UI 位并明确回 err（通常 ERR(BUSY)）。
+/// Taken but not committable this frame (commit 3: the reader's book will not
+/// close cleanly; the app layer calls this past its deadline). The request is
+/// never written back; the withheld UI bits die and `err` is replied explicitly.
+void push_sink_commit_abort(int err);
+
 /* ---- UI 一次性事件 / One-shot UI events ---- */
 
 /// 推送成功：取走开书请求（title 与 type 一并带出）。/ Push succeeded: take the

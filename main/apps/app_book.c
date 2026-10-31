@@ -574,6 +574,9 @@ static void copy_text(char* dst, size_t cap, const char* src);
 static void fit_text(char* text, int px, int width);
 static void free_book(void);
 static void save_progress(void);
+// commit 3 的读者释放要在 lock_draw/unlock_draw 定义之前试取绘制锁（不阻塞）。
+// Commit 3's reader release try-takes the draw lock before those helpers are defined.
+static void unlock_draw(void);
 static void prep_task_request_stop(const char *why); // gen25：让路链要提前停机 / gen25: the yield chain needs to stop prep early
 static void invalidate_prep(void);
 static void prepare_inline_image(void);
@@ -728,6 +731,129 @@ bool app_book_resume_context(char *path, size_t capacity, bool *fullscreen) {
     return true;
 }
 void app_book_request_manage(void) { s_requested_manage = true; }
+
+/* ---- 26.9.30 commit 3：读者句柄释放（机制二）/ releasing the reader's handle ---- */
+// 提交侧的三个动作是 rename(push.txt→push.bak)、rename(part→push.txt)、
+// remove(push.bak)。读者若正读着 push.txt，book_txt_open() 留在 s_book.file 的
+// FILE* 依然指向那一串簇；最后那步 remove 把簇还给 FAT，此后每次 fread 都落在
+// 已释放的簇上——现场表现为乱码页、0x101、或直接崩。这是「机制二」，与提交段的
+// 封送（commit 2）是两件事：封送只保证四拍不跑在 BLE 栈上，不保证读者脚下没句柄。
+// The commit side runs rename(push.txt->push.bak), rename(part->push.txt) then
+// remove(push.bak). A reader sitting on push.txt still holds the FILE* left in
+// s_book.file; the last remove hands those clusters back to FAT, so every later
+// fread reads freed clusters - garbage pages, 0x101, or a crash. That is
+// mechanism #2, and it is separate from commit 2: offloading the four beats keeps
+// them off the BLE stack, not out from under the reader's feet.
+//
+// 「只关句柄、保留阅读态」是假修复：book_close() 会把 s_book memset 成 0，
+// 翻页立刻 fread(NULL) 变成半死阅读器。所以这里走**完整关书**（free_book()），
+// 代价是阅读位置与页缓存一起没——反正随后的提交就是要把这本书换掉。
+// "Close the handle but keep the reader state" is a fake fix: book_close()
+// memsets s_book, so the next turn freads NULL and the reader half-dies. This
+// goes through a full close (free_book()) instead; the reading position and page
+// cache go with it, which is fine - the commit is about to replace this very book.
+
+// noinline 的理由与 render_context.h 那条同族：这是「持有判据」的唯一出处，
+// 内联进 release_hold 之后二进制里就没有这个符号了，送审按符号核对时判据与实现
+// 之间的链会断（看着像没落码）。保留一个独立出口，代价是一条 3 字节的跳转。
+// noinline for the same reason as render_context.h: this is the only home of the
+// "does the reader hold this path" predicate, and inlining it into release_hold
+// would erase the symbol - the review's symbol check would then see a chain with
+// a missing link. One extra 3-byte jump is the price.
+__attribute__((noinline)) bool app_book_holds_path(const char *path) {
+    return path && path[0] && s_text && s_path[0] && strcmp(s_path, path) == 0;
+}
+
+uint32_t app_book_hold_busy(void) {
+    if (!s_text || !s_path[0]) return 0;   // 无书 = 无占用 / no book, nothing held
+    uint32_t busy = 0;
+    // ① prep 任务：它的行循环每行都读 s_text；free_book() 只**请求**停机，超时不强删
+    //    （prep_task_request_stop 的注释：强删会漏内存）。所以「它还在」就是硬阻。
+    //    Bit 0: the prep task's row loop reads s_text every row; free_book() only
+    //    *requests* a stop and never force-deletes, so "still alive" is a hard block.
+    if (s_prep_task) busy |= BOOK_HOLD_PREP;
+    // ② 绘制锁有人持有 = 有渲染在飞（与 lock_draw 的自检同源：非递归互斥量下
+    //    「已有人持有」只有渲染这一种合法来源）。
+    //    Bit 1: the draw lock has a holder = a render is in flight (same source of
+    //    truth as lock_draw's self-check; a non-recursive mutex has one owner).
+    if (s_draw_lock && xSemaphoreGetMutexHolder(s_draw_lock) != NULL) busy |= BOOK_HOLD_DRAW;
+    // ③ 正文翻页/正文帧排期：free_book() 在释放 text 之前先清这两个标志，说明它们
+    //    在书的生命周期内会被置位——置位期间排期队列里握着页偏移。
+    //    Bit 2: free_book() clears both flags before releasing text, which proves
+    //    they can be up during a book's life; while up, the queue holds page offsets.
+    if (s_reader_turn_pending || s_reader_text_frame) busy |= BOOK_HOLD_TURN;
+    // ④ 水墨翻页在飞：波形切换正在用屏缓冲，此时清场会把半帧留在屏上。
+    //    Bit 3: a water-mode turn owns the panel buffer; clearing mid-wave leaves half a frame.
+    if (s_water_turn_pending) busy |= BOOK_HOLD_WATER;
+    // ⑤ 页脚刷新排期：页脚要重绘当前页文案，重绘时读 s_text。
+    //    Bit 4: the footer repaint reads the current page's text.
+    if (s_reader_footer_pending) busy |= BOOK_HOLD_FOOTER;
+    // ⑥ 框选：选区偏移 (off_start/off_end) 直接索引 s_text，清场后失效。
+    //    Bit 5: the selection's byte offsets index s_text directly.
+    if (boxsel_active()) busy |= BOOK_HOLD_BOXSEL;
+    // ⑦ 阅读面板：词典/详解覆盖层引用当前页文本与卡上词典，属于「看得见这本书」。
+    //    Bit 6: the dict/detail overlay references this page and the card's dictionary.
+    if (s_reader_panel != READER_PANEL_NONE) busy |= BOOK_HOLD_PANEL;
+    return busy;
+}
+
+bool app_book_release_hold(const char *path) {
+    if (!app_book_holds_path(path)) return true;   // 不持有 = 已无占用 / not held: nothing to release
+    const uint32_t busy = app_book_hold_busy();
+    // 硬阻只有两位：都是「别的执行体正在用 s_text」，清不掉，只能等它自己走完。
+    // 这里**非阻塞**地请求停机就把本拍让出去——等 1 s 会把主循环钉住，
+    // 与 gen25 接线裁定 #1（页面不能有「按下去 1 秒没反应」）同一条纪律。
+    // Only two bits are hard blocks: other executors are using s_text and cannot be
+    // cleared, only out-waited. The stop is *requested* non-blockingly and this
+    // frame is handed back - waiting the 1 s here would pin the main loop, the same
+    // discipline as gen25 wiring ruling #1.
+    if (busy & BOOK_HOLD_PREP) {
+        app_book_request_prep_stop();   // 只置位 + 唤醒，它自己走完 / flag + notify only
+        ESP_LOGI(TAG, "hold: prep alive, stop requested; retry next frame");
+        return false;
+    }
+    if (busy & BOOK_HOLD_DRAW) {
+        ESP_LOGI(TAG, "hold: draw lock held; retry next frame");
+        return false;
+    }
+    // 软项就地清：书都要换了，丢一帧、丢一次翻页、收一个面板都不算代价。
+    // Soft bits are cleared in place: the book is being replaced, so a dropped
+    // frame, a dropped turn and a closed panel cost nothing.
+    boxsel_boundary_reset();
+    if (s_reader_panel != READER_PANEL_NONE) dict_popup_reset();
+    s_reader_panel = READER_PANEL_NONE;
+    s_reader_slider = -1;
+    s_reader_tap.pending = false;
+    s_reader_turn_pending = s_reader_text_frame = false;
+    s_water_turn_pending = false;
+    s_reader_footer_pending = false;
+    s_clear_confirm = s_batch_confirm = false;
+    s_pressed_control = -1;
+    // 试取而不是死等：位 1 的检查与取锁之间有竞态窗口（prep 可能刚抢到），
+    // 拿不到就把本拍让出去，绝不 portMAX_DELAY 钉住主循环。
+    // Try-take rather than wait: prep may have won the window between bit 1 and
+    // here; giving the frame back beats pinning the loop on portMAX_DELAY.
+    const bool locked = s_draw_lock != NULL;
+    if (locked && xSemaphoreTake(s_draw_lock, 0) != pdTRUE) {
+        ESP_LOGI(TAG, "hold: draw lock lost the race; retry next frame");
+        return false;
+    }
+    save_progress();
+    free_book();   // 完整关书：text/blocks/runs/images/page_images + book_close() 关句柄
+    if (locked) unlock_draw();
+    // 预绘缓冲与编辑封面都引用旧页内容，随书一起释放（book_on_exit 同款）。
+    free(s_next_fb); s_next_fb = NULL;
+    free(s_editor_cover); s_editor_cover = NULL;
+    // 视图必须离开 READING：s_text 已经没了，任何正文绘制都会踩空。
+    // 回书架后由提交成功侧的 ui_post_open 打开新书（中间可能闪一帧书架，可接受）。
+    s_view = SHELF;
+    s_shelf_cache_valid = false;   // push.txt 内容要换，标题/封面/进度重扫
+    s_scan_pending = true;
+    ESP_LOGI(TAG, "hold: reader released on %s (busy=0x%02x)", path,
+             (unsigned)busy);
+    return true;
+}
+
 static void draw_control(uint8_t* fb, EpdRect rect, const char* label, int id) {
     if (id == 112 && s_query[0]) {
         ui_fill_round_rect(fb, rect, UI_BTN_RADIUS, UI_GRAY_BLACK);

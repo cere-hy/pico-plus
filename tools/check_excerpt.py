@@ -509,6 +509,66 @@ def check_b41_commit_offload():
             "from the only place allowed to run them")
 
 
+# B46（26.9.30 commit 3 上线）：读者句柄释放（机制二）。提交侧的 rename/remove 会把
+# 读者脚下那条簇链还给 FAT，所以提交前必须把读者对 push.txt 的持有放掉——而且是
+# **完整关书**，不是只关句柄（book_close() 会 memset s_book，下一页 fread(NULL)）。
+# B46 (live with 26.9.30 commit 3): releasing the reader's handle (mechanism #2). The
+# commit side returns the reader's clusters to FAT, so the hold on push.txt has to go
+# before it - as a full close, never as handle-only (book_close() memsets s_book).
+APP_BOOK_C = ROOT / "main/apps/app_book.c"
+APP_TRANSFER_C = ROOT / "main/apps/app_transfer.c"
+HOLD_BITS = ("BOOK_HOLD_PREP", "BOOK_HOLD_DRAW", "BOOK_HOLD_TURN", "BOOK_HOLD_WATER",
+             "BOOK_HOLD_FOOTER", "BOOK_HOLD_BOXSEL", "BOOK_HOLD_PANEL")
+
+
+def check_b46_reader_hold():
+    for p in (APP_BOOK_C, APP_TRANSFER_C):
+        if not p.exists():
+            bad("B46 %s is missing: the reader release cannot be judged" % p)
+            return
+    pump = push_func_body(strip_comments(APP_TRANSFER_C.read_text(errors="replace")),
+                          r"void transfer_pump_commit\(")
+    if not pump:
+        bad("B46 transfer_pump_commit() is gone: the commit lost its safe point")
+    else:
+        rel = pump.find("app_book_release_hold(")
+        run = pump.find("push_sink_run_commit(")
+        if rel < 0:
+            bad("B46 the pump never calls app_book_release_hold(): the reader's FILE* survives "
+                "the rename/remove and every later fread reads freed clusters (mechanism #2)")
+        elif run < 0:
+            bad("B46 the pump no longer calls push_sink_run_commit(): every request dies")
+        elif rel > run:
+            bad("B46 the pump releases the reader AFTER run_commit(): releasing the handle once "
+                "the product is already gone is a no-op - the order is the whole fix")
+        elif "PUSH_TEXT_PATH" not in pump[rel:rel + 64]:
+            bad("B46 the pump releases some path other than PUSH_TEXT_PATH: only the book being "
+                "replaced needs releasing")
+        if "push_sink_commit_abort(" not in pump:
+            bad("B46 a held reader that never clears would drop the request silently: the "
+                "deadline branch must reply ERR(BUSY) through push_sink_commit_abort()")
+    src = strip_comments(APP_BOOK_C.read_text(errors="replace"))
+    rel = push_func_body(src, r"bool app_book_release_hold\(")
+    if not rel:
+        bad("B46 app_book_release_hold() is gone: nothing frees the reader's handle")
+    else:
+        if "free_book(" not in rel:
+            bad("B46 app_book_release_hold() never calls free_book(): the handle survives the "
+                "commit")
+        if "book_close(" in rel:
+            bad("B46 app_book_release_hold() calls book_close() itself: that is the fake fix - "
+                "book_close() memsets s_book, so the next turn freads NULL while the page cache "
+                "still points at the old book")
+    busy = push_func_body(src, r"uint32_t app_book_hold_busy\(")
+    if not busy:
+        bad("B46 app_book_hold_busy() is gone: the seven occupancies lost their only home")
+    else:
+        missing = [b for b in HOLD_BITS if b not in busy]
+        if missing:
+            bad("B46 app_book_hold_busy() dropped %s: an occupancy that is not reported cannot "
+                "gate the release" % "/".join(missing))
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -518,6 +578,7 @@ def main():
     check_b37_receipt_class()
     check_b38_path_vocabulary()
     check_b41_commit_offload()
+    check_b46_reader_hold()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -525,7 +586,8 @@ def main():
         return 1
     print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock + "
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
-          "B37 receipt class + B38 path vocabulary + B41 commit hand-off - all PASS")
+          "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
+          "B46 reader hold - all PASS")
     return 0
 
 
