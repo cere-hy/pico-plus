@@ -29,6 +29,12 @@ tolerant() {
 # The ledger tooth runs first: fields complete, row count equals the tolerant calls below,
 # nothing overdue. An overdue row fails the gate instead of quietly ageing.
 python3 tools/check_known_failures.py
+
+# 送验台账：验收对象是**跑六步当时的那个 bin**。这条咬「台账最新一行 == 当前产物」，
+# 也咬「bin 变了还写 CARRIED（沿续）」。没有产物时打印 SKIP 而不是静默跳过。
+# Acceptance ledger: the field run is bound to the exact image. This bites "newest row equals
+# the current artifact" and "CARRIED is illegal once a byte moves"; no artifact prints SKIP.
+python3 tools/check_pkg_validity.py
 bash tools/run_book_host_tests.sh
 python3 tools/test_book_epub.py
 mkdir -p build/book-tests/settings-card
