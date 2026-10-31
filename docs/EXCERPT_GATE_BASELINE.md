@@ -877,3 +877,112 @@ poll_sd（挂载发生） → epoch 观测 + notify_mounted → excerpt_store_ti
 - **泵的两拍逻辑无运行时覆盖**（宿主壳不编 `app_transfer.c`）：靠 B46 静态牙 + 5 变异，
   真机观测点是 31b 的 #6b 与 BLE 侧 ERR(7)。如实记在此，不充作已覆盖。
 - 本批**不出包**：真正的验收在 31b（读者的书要被就地重排而不是关闭）。
+
+---
+
+## 二十一、26.9.30 commit 4：四处静默闭合 + `.part` 账本 + 欠账重试（2026-10-31）
+
+**一句话**：以前一次写失败等于整篇重传；现在先回到本包起点重写一次，再不行就把这 241 B
+存进欠账槽、下次 DATA 之前补上，补不上才终止。前提是「本包起点」这个量存在——
+`s_part_len` 就是它，而且必须在 ARM 成功那一刻就位。
+
+### 21.1 四处静默（P0-2a）
+
+| # | 位置 | 过去 | 现在 |
+|---|---|---|---|
+| ① | `part_put()`（`push_sink.c:546`） | `fwrite` 判了、`fflush` 没判——`f_write` 失败仍返回 true，后续包静默写到错位 | `fflush` 返回值必判，失败即「位置已脏」，交 `part_append` 的 rewind 链处理 |
+| ② | `:1366` | append 失败只 `reply_err`，设备端零留痕 | `append seq=%u errno=%d, %u B lost at offset %u`（四要素：哪一包、什么错、丢多少、丢在哪） |
+| ③ | `:1390` | 检查点 `(void)part_sync()` | `if (!part_sync()) ESP_LOGW("checkpoint sync failed, errno=%d")` |
+| ④ | `:1318` | `part_open_fresh` 失败零日志 | `part open(%s) errno=%d` |
+
+**①必须与②③同批**：单上①会把「以前推得完」变成「推到一半回 ERR」——观感倒退。
+现在①的失败先被 rewind 救一次、再被欠账槽接住，真要上报时才算真失败。
+
+### 21.2 `.part` 账本与欠账槽
+
+**不变式（改写后，时点提前到 ARM 时刻）**：
+
+> `.part` 的可见长度、`s_part_len`、以及「下一包应写到的位置」三者，从 **ARM 成功那一刻**起恒等；
+> 任一时刻允许的偏差只有「文件比账本短」（此时不许 rewind，只能按 `s_part_len` 补齐或终止）。
+
+原表述是「进入欠账态时三者相等」——那是这条的推论，漏掉了 **enter 之前** 的整段。
+
+**起点两处（这是整个机制的地基）**：
+
+| 位置 | 赋值 | 缺了它会怎样 |
+|---|---|---|
+| `try_adopt()`（`:2393`） | `s_part_len = nv.received` | 续传会话首包写失败 → `part_rewind()` 按 0 截断 → NVS 锚定的 10,000 B 整段抹掉，本会话内无人能救（VERIFY 只拦坏文件，救不回续传链） |
+| `PUSH_ACT_READY` 分支（`:1328`） | `s_part_len = 0`（连同欠账槽清零） | 「wb」已把文件截到 0，账本留着旧长度 → 第一次 rewind 把文件延长成 0 填充 |
+
+**rewind 三步**（`part_rewind()`，`:530`）：先放句柄（FS_LOCK=0 禁止同文件双开，`truncate()` 走 VFS 会自己再开一遍）
+→ `truncate(s_part_len)` 判返回值 → 重开 `"ab"`（append 位置由目录项 size 决定，truncate 改的就是它）。
+
+**`part_append()` 返回值语义**（`:558`）：`true` = 数据已保住（在盘上或在欠账槽）；`false` = 没接住。
+调用方（`:1355`）不变——「一次写失败」不再自动等于「整篇重传」。
+
+**`drain_owed()`（`:581`）两个调用点**：DATA 分支入口（`:1355`，先补欠账再收新包）、END 之前（`:2110`）。
+两处返回 false 都走既有分支：`CANCEL + ERR(5)`，不新增错误码。
+
+**为什么 drain 里不 rewind**：会话要结束了，截到「本包起点」没有意义——续传锚是 NVS 记账（每 64 包一次，更旧），
+下次 ARM 的 `try_adopt` 会按它截断。但句柄必须关：`CANCEL` 走 `goto_idle` 只回 `ADV_OFF`、不 `part_discard`，
+句柄会跨会话残留，而 `try_adopt` 的 truncate 要求文件没被打开。
+
+**`part_discard()` 连带清账**（`:614`）：文件删了账本必须一起归零，否则下一个会话按旧长度 truncate，补出 0 填充。
+
+### 21.3 审计附注 1：commit 3 的终态（`commit_live` 一次性推进器）
+
+先回答审计的追问——`s_commit_hold_wait` 的双路径归宿**本轮复核后确认已满足**，不需要新增代码：
+
+| 路径 | 行 | 动作 |
+|---|---|---|
+| abort | `app_transfer.c:1373` | **先**清零 `s_commit_hold_wait`，**再** `push_sink_commit_abort` ——下一帧泵在 `:1348` 直接 return，不可能重入 abort，也不可能继续走 `free_book → run_commit` |
+| 成功 | `:1379` | 进 `run_commit` 之前清零 |
+
+真正缺的是审计点名的第 2、3 条（`run_commit` 无凭据、abort 不幂等），本轮补齐——**一个字段同时解决两条**：
+
+| 位置 | 行为 |
+|---|---|
+| `s_ui.commit_live`（`:281`） | 一次 take 只许一条终态出口 |
+| `take_commit_request`（`:1481`） | 只有 `pending`（未过期）才置位；过期作废的不置位 |
+| `run_commit`（`:1513-1518`） | lock 后首行自证：无凭据 → `unlock + LOGW + return false`（**幽灵提交 = 没有推送却 rename/remove**）；有凭据则**就地消费**，保证一次 take 不可能跑两遍四拍 |
+| `commit_abort`（`:1563-1568`） | 无凭据 = 已有终态，`unlock + LOGW + return`，**不再 reply**——否则手机为一个已结束的提交再记一笔失败，现场也分不清「真忙」与「重复 abort」 |
+
+### 21.4 审计附注 3：拍号日志（两拍可分辨）
+
+| 行 | 内容 |
+|---|---|
+| `app_transfer.c:1360` | `commit beat 1/2: hold starts, 1500 ms deadline` |
+| `:1375` | `push commit dropped after N frames: reader hold did not clear in 1500 ms` |
+| `:1380` | `commit beat 2/2: reader hold cleared after N frame(s), running commit` |
+
+判读规则写进执行计划 §八 第 8 条：只见 `beat 1/2` 后跟 `dropped` = **prep 停不下来**（拍 1 卡住）；
+`beat 2/2` 之后才失败 = 四拍自己的问题。没有这两行，两种失败在现场长得一模一样。
+
+### 21.5 段账与符号（`build_26930_b`）
+
+| 段 | commit 3 | commit 4 | Δ |
+|---|---|---|---|
+| `.dram0.bss` | 136,272 | 136,528 | **+256**（与申报值 256 一分不差） |
+| `.dram0.data` | 35,532 | 35,532 | +0 |
+| `.flash.text` | 1,670,116 | 1,671,144 | +1,028 |
+| `.flash.rodata` | 2,324,976 | 2,325,568 | +592 |
+| bin | 4,131,152 | 4,132,768 | +1,616 |
+
+**+256 的去向**：`s_part_len` 4 + `s_owed[241]` + `s_owed_len` 2 + `s_owed_valid` 1 + `commit_live` 1 = 249，
+按 16 对齐 256。申报 256 → 实测 256，这格是本批唯一「申报与实测对得上一分不差」的账。
+
+**符号**：`part_rewind` / `part_put` / `drain_owed` 三个 `t`（静态函数，未内联）；
+`part_append` **不在符号表**——唯一调用点 `exec_actions_body` 把它内联了。
+这不在强制核对名单上（名单是 `app_book_holds_path` / `hold_busy` / `release_hold` / `commit_abort` 那一族），
+故不加 `noinline`：B 牙判据是源码级的（M121 咬「rewind 里有 truncate」，M121b 咬「truncate 的参数」），
+不依赖符号存在。
+
+### 21.6 缺口（如实记，不充作已覆盖）
+
+- **用例 16e 与 M121b 未落**——按 §七，它们是 commit 5 的内容。**本轮没有机器证明「起点两行在起作用」**，
+  只有代码与不变式。若送审要求先证后交，commit 5 必须先跑 M121b（红）再交本批。
+- **欠账路径无运行时覆盖**：`s_owed` 的三态（未欠 / 欠着 / 补写失败）在宿主测试里造不出来——
+  宿主 fs 没有「瞬时忙」这个错误。真机观测点是执行计划 §八 第 9 条（卡写满 → `errno=28` → 重试一次才上报 → 重推逐字节相同）。
+- **`drain_owed` 在 END 分支的调用点在 handler 层**（`:2110`，不在 `exec_actions_body` 内）：
+  它和 `exec_actions_body` 同处持锁调用链路上（`handle_data` → `exec_actions`），与 `part_append` 同一上下文，
+  不存在并发面。这一句是给读代码的人的，不是给测试的。
