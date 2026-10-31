@@ -446,8 +446,13 @@ bool push_st_tts_text_decode(const uint8_t *in, size_t len, push_tts_text_t *t);
 #define PUSH_SCENE_MAX_FRAMES 5u
 
 /// flags 位。/ Flag bits.
-#define PUSH_SCENE_FLAG_CTX_TRUNCATED  (1u << 0) ///< 上下文因 1024B 上限被截断 / context truncated at the cap
+#define PUSH_SCENE_FLAG_CTX_TRUNCATED  (1u << 0) ///< 上下文被截断（1024B 协议上限或发送侧缓冲）/ context truncated (the 1024 B cap or the sender's buffer)
 #define PUSH_SCENE_FLAG_SENTENCE_FALLBACK (1u << 1) ///< 句界未找到、退回页界 / sentence boundary fell back to the page edge
+/// 26.9.26 M5-A S26-3：整段摘抄解析。APK 见 bit2 时把 word 当「首词锚点」、ctx 当
+/// 「整段待解析文本」，走整段解析而不是单词情景卡。登记与联调凭证见 docs/PROTOCOL.md。
+/// Excerpt analysis: with bit2 the APK treats word as the leading-word anchor and ctx as
+/// the whole passage. Registry and interop credentials live in docs/PROTOCOL.md.
+#define PUSH_SCENE_FLAG_EXCERPT        (1u << 2)
 
 /// 0x1A 单帧载荷（解码结果）。首帧（seq==0）带 word/word_off/flags；后续帧三者为零。
 /// Decoded 0x1A frame. The first frame (seq==0) carries word/word_off/flags;

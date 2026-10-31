@@ -1,6 +1,6 @@
 # 26.9.26 M5-A 门禁清单（冻结 baseline）
 
-**冻结日期**：2026-10-31 ｜ **适用**：S26-2 ~ S26-4 回归基线
+**冻结日期**：2026-10-31（S26-3 增补同日）｜ **适用**：S26-2 ~ S26-4 回归基线
 **冻结理由**：M101 的教训——清单不冻结，靶点照样漂。常量写在用例里会被改走，
 清单没写下来就会被扩得很随意。以下条目改动**必须提交说明**，不得静默增删。
 
@@ -48,9 +48,10 @@
 
 | 牙 | 文件 | 判据 | 验咬记录 |
 |---|---|---|---|
-| B31 | tools/check_boxsel.py | ① 出口函数体必须 `boxsel_reset()` + `APP_REDRAW_PAGE`；② 裸 `boxsel_reset()` 只许出现在 `boxsel_exit()` 内；③ `boxsel_action()` 每个 return 必须带 BOXSEL_EXIT_ 标签 | 上线即咬出 on_key/on_key_long 两处真无标签出口；三例假违规全咬、现场还原 |
+| B31 | tools/check_boxsel.py | ① 出口函数体必须 `boxsel_reset()` + `APP_REDRAW_PAGE`；② 裸 `boxsel_reset()` 只许出现在 `boxsel_exit()` 内；③ `boxsel_action()` 每个 return 必须带 BOXSEL_EXIT_ 标签（S26-3 起允许单层委托，但被委托的助手逐条同审——委托不洗标签） | 上线即咬出 on_key/on_key_long 两处真无标签出口；三例假违规全咬、现场还原；S26-3 补第四例（`boxsel_ai_send` 裸返回 APP_REDRAW_NONE）被咬 |
 | B32' | tools/check_excerpt.py | ① 文件 IO 只准出现在白名单（push_sink.c、excerpt_store.c）；② **点击路径函数体**（boxsel_action/boxsel_touch/on_key/on_key_long）禁 IO 与 tick；③ 反证：on_tick 必须驱动 excerpt_footer_tick | 两例假违规（点击路径 tick、家务片不驱动）全咬、现场还原 |
-| B33 | tools/check_excerpt.py | sdkconfig 放开 bit2(=y) 时，协议登记簿必须登记联调日期 + APK 版本，缺一强制回 n | 牙先于码（S26-3 才写发送逻辑） |
+| B33 | tools/check_excerpt.py | sdkconfig 放开 bit2(=y) 时，**docs/PROTOCOL.md 的 bit2 那一行**必须同时带真实联调日期（YYYY-MM-DD）与 APK 版本（vX.Y.Z），缺一强制回 n；占位词（待联调/待定）一律不认 | 牙先于码（S26-3 才写发送逻辑）；S26-3 收紧为「同一行 + 真值」，正反两向各验一次（y+占位 → 咬；y+真凭证 → 放行） |
+| B34 | tools/check_excerpt.py | ① `PUSH_SCENE_FLAG_EXCERPT` 的每一处都必须在 `#if CONFIG_PICO_EXCERPT_AI_SEND` 里；② 至少有一处 `push_sink_ai_scene_send(` 在该守卫内；③ `boxsel_draw` 与 `boxsel_touch` 都必须调 `excerpt_ai_enabled()`（置灰的**画**与**不消费**同源） | S26-3 上线即验三例假违规全咬、现场还原 |
 
 白色清单以外的任何新增都得同时改清单与提交说明——**双留痕**。
 
@@ -61,3 +62,36 @@
 - 真机冒烟：存一条 → SD 上见文件（行为级兜底）
 - 时序验证：存后立翻 vs 落盘后翻，回执都挂当前页页脚
 - 「半接线」防线：以上两条同时成立才算接线完成
+
+## 五、S26-3 bit2 黄金向量（tools/excerpt_ai_golden_test.c，3 组）
+
+**规则**：期望字节由**人按布局手推**（spec 侧），固件编码器的输出必须逐字节等于它；
+不一致时先怀疑实现。运行：`bash tools/run_excerpt_ai_golden.sh`（ASan/UBSan，`-Werror`）。
+
+| # | 向量 | 手推要点 |
+|---|---|---|
+| 1 | 单帧短文本 | word="读"(E8 AF BB)、ctx="读书破万卷。"(18B)、payload=25=0x19、flags 落在 out[13]=0x04 |
+| 2 | 两帧塞满首帧 | word="ab" → 首帧 ctx 预算 228；payload=234=0xEA，ctx 恰好铺满 [13,241)；帧1 payload=3 |
+| 3 | bit0+bit2 组合 | flags=0x05；首帧 flag 偏移 = 10+word_len；后续帧不带 flags |
+
+冻结断言（编译期）：`PUSH_SCENE_FLAG_EXCERPT == 4`（bit2，值不许漂）、
+`PUSH_ST_AI_SCENE == 0x1A`（零新 opcode）、`PUSH_ST_SCENE_FRAME_MAX == 241`。
+
+## 六、S26-3 形态与宽度预算（书面定案）
+
+**AI 按钮形态：置灰不可点**。`CONFIG_PICO_EXCERPT_AI_SEND=n` 时边框与字一起用
+`UI_GRAY_LIGHT`，命中被 `boxsel_touch` 挡下（不退框选、不发帧）。S26-2 交付的
+「可点 + 页脚『AI 解析未开放』」按形态偏差归档作废。
+
+页脚多警示并存宽度预算（24 px 字号，CJK 全宽 24、ASCII 半宽 12 的保守模型）：
+
+| 档 | 内容 | 模型宽度 | 何时采用 |
+|---|---|---|---|
+| L0 | `未保存 · 回执 · 待落盘 N · ` | 96+102+126 = **324** | 默认 |
+| L1 | `未保存 · 回执 · 待N · ` | 96+102+78 = **276** | L0 超预算 |
+| L2 | `未保存 · 待落盘 N · ` | 96+126 = **222** | L1 仍超 |
+| L3 | `未保存 · 待N · ` | 96+78 = **174** | 回执让位后仍超 |
+
+可用宽度 = 728 − 进度串（最坏 ≈270）− 16 ≈ **442 px**；扣留章节名 6 个全宽字
+（144 px）后前缀预算 ≈ **298 px** —— L0 放不下、L1 刚好，所以降级链不是摆设。
+运行时用 `ui_text_fixed_width_px()` 现算，不信任上表；**未保存与待落盘任何一档都不丢**。

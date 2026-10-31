@@ -1713,22 +1713,68 @@ static uint32_t book_now_unix(void) {
     return (now >= (time_t)1577836800) ? (uint32_t)now : 0u;
 }
 
-/// 页脚前缀：`已存 ✓ · 待落盘 N · `（各段可缺）。既有的 `未保存 · ` 排在它前面。
-/// Footer prefix, e.g. "已存 ✓ · 待落盘 3 · "; an existing "未保存 · " runs ahead of it.
-static void excerpt_footer_prefix(char *dst, size_t cap) {
+/// 页脚前缀：`未保存 · 回执 · 待落盘 N · `（各段可缺），按像素预算逐档降级。
+/// Footer prefix, e.g. "未保存 · receipt · pending 3 · ", degraded step by step against a
+/// pixel budget.
+///
+/// S26-3 细化账「多警示并存先算宽度」：三种警示（未保存 / 瞬时回执 / 待落盘）同屏时，
+/// 全量前缀在 24 px 字号下的模型宽度是 **96 + 102 + 126 = 324 px**（CJK 24 px、ASCII
+/// 半宽）；页脚可用宽度 = 728 − 进度串（最坏 ≈270）− 16 ≈ 442 px，扣掉章节名至少
+/// 6 个全宽字（144 px）后，前缀预算 ≈298 px —— **放不下**。于是定死降级顺序：
+///   L0 `未保存 · 回执 · 待落盘 N · `（324）
+///   L1 `未保存 · 回执 · 待N · `（276，队列号改紧凑写法）
+///   L2 `未保存 · 待落盘 N · `（222，丢瞬时回执）
+///   L3 `未保存 · 待N · `（174）
+/// **未保存与待落盘在任何一档都不丢**——它们是「卡上到底有没有」的唯一屏幕证据；
+/// 回执只对本页负责，先让位。宽度用真实字宽现算，不靠上面的模型猜。
+/// The hard facts (unsaved progress, queued excerpts) survive every level; the transient
+/// receipt yields first. Widths are measured with the real face, not assumed from the model.
+static bool excerpt_footer_fits(int width, int budget_px) {
+    return budget_px <= 0 || width <= budget_px;
+}
+
+static void excerpt_footer_prefix(char *dst, size_t cap, int px, int budget_px) {
     dst[0] = 0;
     if (cap == 0) return;
     const bool hint_valid = s_excerpt_hint[0] && s_excerpt_hint_page == s_page;
     const unsigned pending = excerpt_store_pending();
+    const char *unsaved = s_save_failed ? "未保存 · " : "";
+    const int w_unsaved = ui_text_fixed_width_px(px, unsaved);
+
+    char hint[40] = {0};
+    int w_hint = 0;
     if (hint_valid) {
-        copy_text(dst, cap, s_excerpt_hint);
-        strncat(dst, " · ", cap - strlen(dst) - 1);
+        copy_text(hint, sizeof(hint), s_excerpt_hint);
+        strncat(hint, " · ", sizeof(hint) - strlen(hint) - 1);
+        w_hint = ui_text_fixed_width_px(px, hint);
     }
+    // 32/24：`%u` 最坏 10 位（"待落盘 4294967295 · " = 23B+NUL），编译器按最坏值算。
+    // Sized for a ten-digit %u: the compiler assumes the worst case, and so do we.
+    char warn_full[32] = {0}, warn_short[24] = {0};
+    int w_full = 0, w_short = 0;
     if (pending) {
-        char tail[32]; // 10B 汉字 + 10 位数字 + " · "（5B）= 25B，留 7B 余量 / 10 B of CJK + 10 digits + " · " (5 B) = 25 B, seven spare
-        snprintf(tail, sizeof(tail), "待落盘 %u · ", pending);
-        strncat(dst, tail, cap - strlen(dst) - 1);
+        snprintf(warn_full, sizeof(warn_full), "待落盘 %u · ", pending);
+        snprintf(warn_short, sizeof(warn_short), "待%u · ", pending);
+        w_full = ui_text_fixed_width_px(px, warn_full);
+        w_short = ui_text_fixed_width_px(px, warn_short);
     }
+
+    // 降级只走一条路：先压队列号，再丢回执，最后只留硬信息。
+    // One ladder only: compact the count, then drop the receipt, then keep the hard facts.
+    bool use_hint = hint_valid, use_warn = pending != 0, compact = false;
+    if (use_warn &&
+        !excerpt_footer_fits(w_unsaved + (use_hint ? w_hint : 0) + w_full, budget_px))
+        compact = true;
+    if (use_hint &&
+        !excerpt_footer_fits(w_unsaved + w_hint + (use_warn ? (compact ? w_short : w_full) : 0),
+                             budget_px))
+        use_hint = false;
+    if (use_warn && !compact &&
+        !excerpt_footer_fits(w_unsaved + (use_hint ? w_hint : 0) + w_full, budget_px))
+        compact = true;
+
+    snprintf(dst, cap, "%s%s%s", unsaved, use_hint ? hint : "",
+             use_warn ? (compact ? warn_short : warn_full) : "");
 }
 
 /// 页脚文字带（不含进度条），从 draw_reader 抽出以便异步回执单独重绘这一段。
@@ -1745,12 +1791,16 @@ static void reader_footer_band_paint(uint8_t *fb, size_t page) {
     snprintf(progress, sizeof(progress), "%u/%u · 全书 %u%%",
              (unsigned)reader_visual_index(page) + 1, (unsigned)reader_visual_count(), percent(page));
     char chapter_line[208];
-    char excerpt_prefix[48];
-    excerpt_footer_prefix(excerpt_prefix, sizeof(excerpt_prefix));
-    snprintf(chapter_line, sizeof(chapter_line), "%s%s%s",
-             s_save_failed ? "未保存 · " : "", excerpt_prefix, chapter_name);
-    fit_fixed_text(chapter_line, footer_px,
-                   track.width - ui_text_fixed_width_px(footer_px, progress) - 16);
+    char excerpt_prefix[64];
+    // 宽度预算（S26-3）：先扣掉右侧页码串，再给章节名留 6 个全宽字，剩下的才是前缀额度。
+    // Width budget: subtract the right-aligned progress, reserve six full-width glyphs for
+    // the chapter title, and give the rest to the prefix.
+    const int avail_px = track.width - ui_text_fixed_width_px(footer_px, progress) - 16;
+    const int chapter_min_px = footer_px * 6;
+    const int prefix_budget = avail_px > chapter_min_px ? avail_px - chapter_min_px : avail_px;
+    excerpt_footer_prefix(excerpt_prefix, sizeof(excerpt_prefix), footer_px, prefix_budget);
+    snprintf(chapter_line, sizeof(chapter_line), "%s%s", excerpt_prefix, chapter_name);
+    fit_fixed_text(chapter_line, footer_px, avail_px);
     // 页码和全书进度靠右固定，长章节名仅截短左侧；字号不跟随正文设置。
     // Keep page and book progress right-aligned; trim only long chapter titles and ignore body font settings.
     ui_text_fixed(fb, track.x, track.y + 35, footer_px, chapter_line, EPD_DRAW_ALIGN_LEFT, false);
@@ -8311,6 +8361,11 @@ static app_redraw_t boxsel_enter_cb(app_ctx_t* ctx) { return boxsel_enter(ctx); 
 // the same disease as 26.9.9's "cannot observe pretending nothing happened". The rule here:
 // when it does not fit, say so (truncated=1 plus the true length) - never silently log half.
 #define BOXSEL_ACTION_TEXT_CAP 768
+// 「存摘抄」与「AI解析」共用这一块：两条路径互斥（点一下就退出框选），共用不是省，
+// 是不给「开关一开就多 768 B」留口子。
+// One buffer for both actions: they are mutually exclusive (a tap exits), and sharing it
+// keeps flipping the switch from silently costing another 768 B of .bss.
+static char s_boxsel_text[BOXSEL_ACTION_TEXT_CAP];
 
 // 出口声明制（S26-2，B31 的结构前提）：**每一个离开框选态的出口都必须带标签**，
 // 且只能通过 boxsel_exit() 走——「点了没反应」和「点了但自己走了」必须能在日志里区分。
@@ -8338,39 +8393,198 @@ static app_redraw_t boxsel_exit(boxsel_exit_t why) {
     return APP_REDRAW_PAGE;
 }
 
-// 动作栏二期（S26-2）：**真实业务闭环**。一期只打日志，这一期把「存摘抄」接到
-// excerpt_store。纪律三条：
-// The action bar, phase two (S26-2): a real closed loop. Phase one only logged; this one
-// wires the save button to excerpt_store. Three rules:
-//   1. 点击只做入队，**落盘不在这里发生**（B32'：事件路径只准与队列 API 说话）。
-//      A click only enqueues; the write never happens here (B32-prime).
-//   2. 每个分支都 EXIT：文本再长也不许留框选—— exceeding? No: 超长照常退出并按上限
-//      摘录 + 页脚明说 `[截]`，「例外迟早变漏洞」。
-//      Every branch exits, even for over-long text: it is saved truncated with a footer
-//      note, because an exception to the rule becomes a hole.
-//   3. UI 的每条提示都来自本次调用的返回值，**不猜结果**（没有 EXCERPT_OK 就一个字
-//      不许说已存）。Every hint comes from this call's return value - never a guess.
-static app_redraw_t boxsel_action(int which) {
-    static char text[BOXSEL_ACTION_TEXT_CAP];
+// ---- S26-3：AI 解析上行（0x1A bit2）------------------------------------------
+// 形态定案（书面统一，替换 26.9.26 S26-2 的临时形态）：**置灰不可点**。开关
+// CONFIG_PICO_EXCERPT_AI_SEND 为 n 时，按钮画成浅灰、点了不消费（不退框选、不发帧）；
+// 为 y 时才成为真按钮。S26-2 交付的「可点 + 页脚『AI 解析未开放』」按偏离归档作废——
+// 一个按下去才有反应、反应还是「没有这个功能」的按钮，比不画它更糟。
+// The button form is fixed here: GREYED when the switch is n. The S26-2 stopgap (pressable,
+// then says "not available") is retired - a control whose only response is "no such feature"
+// is worse than no control.
+static bool excerpt_ai_enabled(void) {
+#if CONFIG_PICO_EXCERPT_AI_SEND
+    return true;
+#else
+    return false;
+#endif
+}
 
-    if (which == 2) return boxsel_exit(BOXSEL_EXIT_CANCEL);
-    if (which == 1) {
-        // S26-3 才接线（bit2 默认 n）：眼下如实告知，绝不装作已发。
-        // Wired in S26-3 (bit2 defaults to n): say so plainly rather than pretending it sent.
-        const bool again = box_select_ready(&s_boxsel);
-        ESP_LOGI(TAG, "boxsel: ai not enabled yet page=%u ready=%d", (unsigned)s_boxsel.page, (int)again);
-        excerpt_hint_set("AI 解析未开放");
+/// UTF-8 前缀长度：返回 ≤n 的最大字符边界。/ Longest character boundary <= n.
+/// 发送与落盘共用：半个汉字上了 BLE 就是一条坏帧，写进文件就是一行坏文本。
+static size_t utf8_prefix_len(const char *s, size_t n) {
+    size_t i = 0, last = 0;
+    while (i < n) {
+        const unsigned char c = (unsigned char)s[i];
+        const size_t need = c < 0x80u ? 1u
+                          : (c & 0xE0u) == 0xC0u ? 2u
+                          : (c & 0xF0u) == 0xE0u ? 3u
+                          : (c & 0xF8u) == 0xF0u ? 4u : 1u;
+        if (i + need > n) break;
+        i += need;
+        last = i;
+    }
+    return last;
+}
+
+// 以下三件只在开关为 y 时编译：n 时按钮置灰、发送路径压根不存在，源码里也就不该有
+// 一段没人调用的死代码（`-Wunused-function` 会当场把它顶出来）。
+// The three helpers below compile only with the switch on; with n the send path does not
+// exist at all, so there is no dead code to rot.
+#if CONFIG_PICO_EXCERPT_AI_SEND
+/// 解一个码点（非法序列按 1 字节的 U+FFFD 前进）。/ Decode one code point.
+static size_t utf8_next_cp(const char *s, size_t n, uint32_t *cp) {
+    const unsigned char c = (unsigned char)s[0];
+    size_t need;
+    uint32_t v;
+    if (c < 0x80u) { *cp = c; return 1; }
+    if ((c & 0xE0u) == 0xC0u) { need = 2; v = c & 0x1Fu; }
+    else if ((c & 0xF0u) == 0xE0u) { need = 3; v = c & 0x0Fu; }
+    else if ((c & 0xF8u) == 0xF0u) { need = 4; v = c & 0x07u; }
+    else { *cp = 0xFFFDu; return 1; }
+    if (n < need) { *cp = 0xFFFDu; return 1; }
+    for (size_t i = 1; i < need; ++i) {
+        const unsigned char cc = (unsigned char)s[i];
+        if ((cc & 0xC0u) != 0x80u) { *cp = 0xFFFDu; return 1; }
+        v = (v << 6) | (cc & 0x3Fu);
+    }
+    *cp = v;
+    return need;
+}
+
+/// 词的断点：空白与常见中英标点。/ Word break: whitespace and common CJK/ASCII punctuation.
+static bool word_break_cp(uint32_t cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') return true;
+    if (cp < 0x80u) return strchr(",.!?;:\"'()[]{}<>/\\|`~@#$%^&*-_=+", (int)cp) != NULL;
+    return (cp >= 0x3000u && cp <= 0x303Fu) ||  // CJK 标点与全角空格
+           (cp >= 0xFF01u && cp <= 0xFF20u) ||  // 全角 ！＂＃…＠
+           (cp >= 0x2010u && cp <= 0x2027u) ||  // 引号、破折号、省略号
+           (cp >= 0x300Au && cp <= 0x3011u) ||  // 《》「」『』【】
+           cp == 0x00B7u;
+}
+
+/// 选区首词（0x1A 的 word 字段）：跳过开头的空白/标点，取到下一个断点或 63B 为止，
+/// 按整字符收口。全篇无断点时取前 63B 的整字符前缀——word 不许为空，否则整条发不出。
+/// Leading word for the 0x1A word field: skip leading blanks/punctuation, stop at the next
+/// break or at 63 B, always on a character boundary. word is never empty: the request needs it.
+static void excerpt_first_word(const char *s, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!s || cap < 2) return;
+    const size_t limit = cap - 1u < 63u ? cap - 1u : 63u; // word ≤63B（与 PUSH_SCENE_WORD_MAX 同源）
+    const size_t n = strlen(s);
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = 0;
+        const size_t step = utf8_next_cp(s + i, n - i, &cp);
+        if (!word_break_cp(cp)) break;
+        i += step;
+    }
+    size_t w = 0;
+    while (i < n && w < limit) {
+        uint32_t cp = 0;
+        const size_t step = utf8_next_cp(s + i, n - i, &cp);
+        if (word_break_cp(cp) || w + step > limit) break;
+        i += step;
+        w += step;
+    }
+    if (!w) { // 全篇只有一个超长词（或开头就是断点）：退回最前面的整字前缀
+        w = utf8_prefix_len(s, limit);
+        if (w) memcpy(out, s, w);
+        out[w] = '\0';
+        return;
+    }
+    memcpy(out, s + (i - w), w);
+    out[w] = '\0';
+}
+
+// 「AI解析」：复用 0x1A（零新帧），bit2 = PUSH_SCENE_FLAG_EXCERPT 分流到整段解析。
+// 三条纪律与「存摘抄」同源：点击只发一次、每个分支都 EXIT、提示只来自本次调用的返回值。
+// Send the excerpt as one 0x1A with bit2 set. Same three rules as save: one send per click,
+// every branch exits, and the receipt comes from this call's return value.
+static app_redraw_t boxsel_ai_send(void) {
+    char *const text = s_boxsel_text;
+    const size_t len = box_select_length(&s_boxsel);
+    size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(s_boxsel_text));
+    bool cut = false;
+    if (!n && len && s_text && s_boxsel.off_end <= s_text_len) {
+        // 选区超过 768B 的静态缓冲：按整字符截断，绝不让半个汉字上车。
+        // Over the 768 B buffer: cut on a character boundary, never mid-glyph.
+        const size_t head = utf8_prefix_len(s_text + s_boxsel.off_start,
+                                            len < sizeof(s_boxsel_text) - 1 ? len
+                                                : sizeof(s_boxsel_text) - 1);
+        if (head) {
+            memcpy(text, s_text + s_boxsel.off_start, head);
+            text[head] = '\0';
+            n = head;
+        }
+        cut = true;
+    } else if (n && len > n) {
+        cut = true;
+    }
+    if (!n) {
+        ESP_LOGI(TAG, "boxsel: ai nothing to send page=%u len=%u", (unsigned)s_boxsel.page, (unsigned)len);
+        excerpt_hint_set("无选中文本");
         return boxsel_exit(BOXSEL_EXIT_AI);
     }
 
+    char word[PUSH_SCENE_WORD_MAX];
+    excerpt_first_word(text, word, sizeof(word));
+    const uint8_t flags = (uint8_t)(PUSH_SCENE_FLAG_EXCERPT |
+                                    (cut ? PUSH_SCENE_FLAG_CTX_TRUNCATED : 0u));
+    // word 恒为 ctx 的前缀 → word_off = 0（登记簿 docs/PROTOCOL.md 里写死这条语义）。
+    // word is always a prefix of ctx, hence word_off = 0 (fixed in docs/PROTOCOL.md).
+    const bool ok = push_sink_ai_scene_send(word, text, n, 0, flags);
+    // 回执只报「发了/没发」：四条前置门（AI 开关 / 情景开关 / APK 能力 / 链路订阅）
+    // 里哪条没过，这个 API 不告诉我们——猜一条写上去就是撒谎。
+    // The receipt says sent or not; the API does not tell us which of the four gates failed,
+    // and naming a guessed cause would be a lie.
+    excerpt_hint_set(ok ? "AI 已发" : "未发送");
+    ESP_LOGI(TAG, "boxsel: ai send page=%u len=%u copy=%u cut=%d word=\"%s\" flags=0x%02x ok=%d",
+             (unsigned)s_boxsel.page, (unsigned)len, (unsigned)n, (int)cut, word,
+             (unsigned)flags, (int)ok);
+    return boxsel_exit(BOXSEL_EXIT_AI);
+}
+#endif
+
+static app_redraw_t boxsel_action(int which) {
+    char *const text = s_boxsel_text;
+
+    // 动作栏二期（S26-2）：**真实业务闭环**。一期只打日志，这一期把「存摘抄」接到
+    // excerpt_store。纪律三条：
+    // The action bar, phase two (S26-2): a real closed loop. Phase one only logged; this one
+    // wires the save button to excerpt_store. Three rules:
+    //   1. 点击只做入队，**落盘不在这里发生**（B32'：事件路径只准与队列 API 说话）。
+    //      A click only enqueues; the write never happens here (B32-prime).
+    //   2. 每个分支都 EXIT：文本再长也不许留框选——超长照常退出并按上限摘录 + 页脚明说
+    //      `[截]`，「例外迟早变漏洞」。
+    //      Every branch exits, even for over-long text: it is saved truncated with a footer
+    //      note, because an exception to the rule becomes a hole.
+    //   3. UI 的每条提示都来自本次调用的返回值，**不猜结果**（没有 EXCERPT_OK 就一个字
+    //      不许说已存）。Every hint comes from this call's return value - never a guess.
+    if (which == 2) return boxsel_exit(BOXSEL_EXIT_CANCEL);
+    if (which == 1) {
+#if CONFIG_PICO_EXCERPT_AI_SEND
+        return boxsel_ai_send();
+#else
+        // 正常不可达：置灰态在 boxsel_touch 的命中层就被挡下（不消费点击）。
+        // Unreachable by design: the greyed key is filtered at the hit-test layer.
+        ESP_LOGW(TAG, "boxsel: ai tapped while disabled (unreachable by design)");
+        excerpt_hint_set("AI 解析未开放");
+        return boxsel_exit(BOXSEL_EXIT_AI);
+#endif
+    }
+
     const size_t len = box_select_length(&s_boxsel);
-    size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(text));
+    size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(s_boxsel_text));
     bool truncated = false;
     if (!n && len && s_text && s_boxsel.off_end <= s_text_len) {
-        const size_t head = len < sizeof(text) - 1 ? len : sizeof(text) - 1;
-        memcpy(text, s_text + s_boxsel.off_start, head);
-        text[head] = '\0';
-        n = head;
+        const size_t head = utf8_prefix_len(s_text + s_boxsel.off_start,
+                                            len < sizeof(s_boxsel_text) - 1 ? len
+                                                : sizeof(s_boxsel_text) - 1);
+        if (head) {
+            memcpy(text, s_text + s_boxsel.off_start, head);
+            text[head] = '\0';
+            n = head;
+        }
         truncated = true;
     }
     // 膨胀不再 bail out：取不到文本也照常退出，并把「没内容」如实说出去。
@@ -8410,8 +8624,17 @@ static app_redraw_t boxsel_touch(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
     if (!boxsel_active() || ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
     ctx->user_activity = true;
     if (box_select_ready(&s_boxsel)) {
-        for (int i = 0; i < 3; ++i)
-            if (ui_rect_hit(boxsel_button_rect(i), ev->x0, ev->y0)) return boxsel_action(i);
+        for (int i = 0; i < 3; ++i) {
+            if (!ui_rect_hit(boxsel_button_rect(i), ev->x0, ev->y0)) continue;
+            if (i == 1 && !excerpt_ai_enabled()) {
+                // 置灰键（S26-3 定案）：命中但**不消费**——不退框选、不发帧、不改状态，
+                // 只留一行日志，好让「点了没反应」在日志里是「点了，但那个键本来就按不动」。
+                // Greyed key: a hit is not consumed - no exit, no frame, no state change.
+                ESP_LOGI(TAG, "boxsel: tap ai (greyed, switch off) page=%u", (unsigned)s_page);
+                return APP_REDRAW_NONE;
+            }
+            return boxsel_action(i);
+        }
         // READY 后点选区外 = 取消（E3）。ARM/TAIL 下点空则是「没点中」，不改状态（E-R5）。
         // A tap outside the bar while READY cancels (E3); a miss while ARM/TAIL is simply
         // "not a hit" and changes nothing (E-R5).
@@ -8480,9 +8703,16 @@ static void boxsel_draw(uint8_t* fb) {
     static const char* labels[3] = {"存摘抄", "AI解析", "取消"};
     for (int i = 0; i < 3; ++i) {
         const EpdRect r = boxsel_button_rect(i);
-        ui_draw_round_rect(fb, r, 10, 0x38);
-        ui_text_vc(fb, r.x + r.width / 2, r.y + r.height / 2, 20, labels[i],
-                   EPD_DRAW_ALIGN_CENTER, false);
+        const bool greyed = (i == 1) && !excerpt_ai_enabled();
+        // 置灰 = 边框与字一起浅下去（0x38 实心边框 + 黑字 → 0x90 边框 + 0x90 字）。
+        // Greying dims border and ink together, so the key reads as "there, but not pressable".
+        ui_draw_round_rect(fb, r, 10, greyed ? UI_GRAY_LIGHT : 0x38);
+        if (greyed)
+            ui_text_gray_vc(fb, r.x + r.width / 2, r.y + r.height / 2, 20, labels[i],
+                            EPD_DRAW_ALIGN_CENTER, UI_GRAY_LIGHT);
+        else
+            ui_text_vc(fb, r.x + r.width / 2, r.y + r.height / 2, 20, labels[i],
+                       EPD_DRAW_ALIGN_CENTER, false);
     }
 }
 

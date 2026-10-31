@@ -524,6 +524,31 @@ void ui_text_vc(
     }
 }
 
+// 26.9.26 M5-A S26-3：置灰字。与 ui_text_vc 唯一差别是墨色由调用方给，用来画
+// 「存在但按不动」的控件（框选动作栏的 AI 键）。置灰必须看起来就是置灰——把不可用
+// 的按钮画成和可用按钮一样、只在按下后弹一句「未开放」，那是视觉上的空头承诺。
+// Greyed text (S26-3): identical to ui_text_vc except the caller picks the ink level,
+// for controls that exist but cannot be pressed (the action bar's AI key). A disabled
+// button must LOOK disabled: drawing it like the others and explaining after the press
+// is a promise the pixels never made.
+void ui_text_gray_vc(
+    uint8_t* framebuffer, int x, int center_y, int px, const char* text,
+    enum EpdFontFlags align, uint8_t gray
+) {
+    px = ui_text_effective_px(px);
+    int above = 0;
+    int below = 0;
+    if ((!s_system_ttf || ttf_font_is_builtin()) && ui_font_has_text(text)) {
+        ui_font_measure_line_px(px, text, &above, &below);
+        ui_font_draw_text_px(framebuffer, x, center_y + (above - below) / 2, px, text,
+                             align, gray, UI_INK_WHITE, false);
+    } else {
+        ttf_measure_line_px(px, text, &above, &below);
+        ttf_draw_text_px(framebuffer, x, center_y + (above - below) / 2, px, text,
+                         align, gray, UI_INK_WHITE);
+    }
+}
+
 void ui_blit_bmp(
     uint8_t* framebuffer, int x, int y, const ui_fallback_bmp_t* bmp
 ) {

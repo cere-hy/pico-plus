@@ -166,9 +166,25 @@ def check_exit_declaration():
     if action_body is None:
         bad("B31 boxsel_action() is gone")
         return
+    # 单层委托：允许 return 一个「本身只经 boxsel_exit 返回」的助手。委托不是豁免——
+    # 助手自己的每个 return 照样要在下面逐条核，等于把同一条规则多看一层。
+    # One level of delegation: a helper whose own returns all go through boxsel_exit may be
+    # returned. Delegation is not an exemption - the helper is audited right below.
+    delegates = {"boxsel_ai_send()"}
+    for name in sorted(delegates):
+        helper = body_of(r"static app_redraw_t %s\(" % name[:-2])
+        if helper is None:
+            bad("B31 %s delegates to %s but that helper does not exist"
+                % ("boxsel_action", name))
+            continue
+        for m in re.finditer(r"return\s+([^;]+);", helper):
+            v = m.group(1).strip()
+            if not v.startswith("boxsel_exit("):
+                bad("B31 %s returns %r without a BOXSEL_EXIT_ label: delegation must not launder "
+                    "an unlabelled exit" % (name, v))
     for m in re.finditer(r"return\s+([^;]+);", action_body):
         val = m.group(1).strip()
-        if val.startswith("boxsel_exit("):
+        if val.startswith("boxsel_exit(") or val in delegates:
             continue
         bad("B31 boxsel_action() returns %r without a BOXSEL_EXIT_ label: an unlabelled exit "
             "is how 'the tap was swallowed' comes back" % val)

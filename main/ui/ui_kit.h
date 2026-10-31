@@ -191,6 +191,12 @@ void ui_text_vc(
     uint8_t* framebuffer, int x, int center_y, int px, const char* text,
     enum EpdFontFlags align, bool inverted
 );
+/// 置灰字：垂直居中的同一套排版，墨色由调用方给（画「存在但按不动」的控件）。
+/// Greyed, vertically centered text; the ink level comes from the caller (disabled controls).
+void ui_text_gray_vc(
+    uint8_t* framebuffer, int x, int center_y, int px, const char* text,
+    enum EpdFontFlags align, uint8_t gray
+);
 void ui_blit_bmp(
     uint8_t* framebuffer, int x, int y, const ui_fallback_bmp_t* bmp
 );
