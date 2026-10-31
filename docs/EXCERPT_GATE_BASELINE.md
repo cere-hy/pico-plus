@@ -935,7 +935,7 @@ poll_sd（挂载发生） → epoch 观测 + notify_mounted → excerpt_store_ti
 
 | 路径 | 行 | 动作 |
 |---|---|---|
-| abort | `app_transfer.c:1373` | **先**清零 `s_commit_hold_wait`，**再** `push_sink_commit_abort` ——下一帧泵在 `:1348` 直接 return，不可能重入 abort，也不可能继续走 `free_book → run_commit` |
+| abort | `app_transfer.c:1373` | **先**清零 `s_commit_hold_wait`，**再** `push_sink_commit_abort` ——下一帧泵在 `:1362` 直接 return，不可能重入 abort，也不可能继续走 `free_book → run_commit` |
 | 成功 | `:1379` | 进 `run_commit` 之前清零 |
 
 真正缺的是审计点名的第 2、3 条（`run_commit` 无凭据、abort 不幂等），本轮补齐——**一个字段同时解决两条**：
