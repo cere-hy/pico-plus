@@ -67,6 +67,38 @@
 
 **串行纪律**：与其他变异脚本共用工作区，并发会互相覆盖备份（26.9.24 事故）。
 
+---
+
+## 二·五、push_sink 侧的靶点与用例（26.9.30 待上线，**登记即冻结**）
+
+状态：**未上线**。26.9.29 包冻结期只读，push 任何改动都是 bin 改动。本节先登记编号与判据，
+落码时按此对表，不许"写了再想编号"。
+
+**为什么先登记**：M101 的清单教训——靶点清单漏一条，下一轮就变成"记得的在跑、不记得的没人知道有没有跑过"。
+登记成本一条一行，漏登记成本是一次假绿。
+
+| 靶 | 变异内容 | 咬哪条用例 |
+|---|---|---|
+| M118 | 删掉"捡回"分支（提交拍 0 或开机清理，共两处） | 18 / 19 |
+| M118b | 删掉拍 2 失败后的回滚分支 | 14 |
+| M119 | 删掉提交前的 `book_release_hold()` | 15 |
+| M120 | 欠账包未补写就处理新包（字节序） | 16 |
+| M121 | 删掉 `part_rewind()` 里的 `truncate`（只 fclose 重开） | 16c |
+
+| # | 用例 | 断言要点 |
+|---|---|---|
+| 14 | 拍 2 两次 `rename` 都失败 → 回滚 | `push.txt` 可读、内容是**旧书**；`.bak` 在；回 `ERR` |
+| 15 | 读者开着 text → 提交 | 先 `book_release_hold` 后 `rename`；释放后 `holds==false` |
+| 16 | ①即时重试成功 ②进欠账后被 drain 补上 ③drain 也失败 | ①② `.part` 与原始流**逐字节相等**；③ 回 `ERR`、会话清空 |
+| 16c | `fwrite` 返 `len-3`（部分落地），`truncate` 正常 | 重试前 `truncate` 参数 == 本包起点；最终流无重复字节 |
+| 16d | 短写 + `truncate` 返 `EIO` | 返回 `false` → `CANCEL`；**不许进欠账态** |
+| 17 | `.bak` 残留 + `push.txt` 在 → 提交 | 拍 0 清掉 bak，提交成功 |
+| 18 | `.bak` 在 + `push.txt` 不在 → 提交 | 先 `rename(BAK→TEXT)` 再走拍 1/2，新书完整 |
+| 19 | `.bak` 在 + `push.txt` 不在 → 开机清理 | `push.txt` 回位、内容==旧书；**`remove` 调用次数为 0** |
+| 20 | 直接调 `exec_actions(COMMIT)` | `take_commit_request()==true`，且 `rename/remove/fclose` 次数全为 0 |
+
+对应的静态牙见 §三 B40（`(void)` 禁列 + 成品路径零 remove/truncate，**先剥注释再匹配**）。
+
 ## 三、结构牙
 
 | 牙 | 文件 | 判据 | 验咬记录 |
@@ -80,7 +112,7 @@
 | B38 **（S26-5）** | tools/check_excerpt.py | **路径口径**：① `main/` + `components/`（第三方 `espressif__*` 除外）禁裸 FatFs 调用（`f_open/f_write/f_read/f_sync/f_close/f_mkdir/f_opendir/f_closedir/f_stat/f_unlink/f_rename/f_getfree/f_mount/f_lseek/f_truncate`）与 `#include "ff.h"`；白名单只剩 `components/read_pico/read_pico_sd.c`（SD 驱动层：盘号运行期由 `ff_diskio_get_pdrv_card()` 取、路径 `"%u:"` 拼）；② `excerpt_store.c` 必须 `ex_sync`→`fsync(fileno())`、`fopen "ab"`、`mkdir` 返回值被判；③ `EXCERPT_PATH` 必须以 `/sdcard/` 开头。**挂载点改名时本牙同步** | 上线即验：M115/M116 各被咬一次；另手工验一例（`f_open` 插回业务代码 → 红） |
 | B39 **（S26-5）** | tools/check_release_claim.py | **出包口径**：台账最新一行不是 `PASS`/`CARRIED` 时，出包说明"状态"列不许写「生效」（只许「待验证」）。不给文件 = 打印 SKIP | 上线即验：拿 26.9.28 那份原件跑一次（PENDING + 全量生效 → 红），改后放行 |
 | B37 | tools/check_excerpt.py | **回执等级（S26-4）**：每个 `excerpt_hint_set()` 调用都必须带等级；`已存 ✓ / AI 已发` = INFO，`未发送 / 摘抄已满 / 内存不足 / [截] 已按上限摘录 / **存储失败**（S26-5 四分法②档）/ 无选中文本` = ALERT；设置函数必须实现「ALERT 不被 INFO 顶掉」 | 两例假违规被咬（`摘抄已满` 记成 INFO / `已存 ✓` 丢等级）；S26-5 补「存储失败」入 ALERT 清单 |
-| B40 **（登记，未上线）** | tools/check_excerpt.py（待加） | **写返回不许被吞**：`main/` + `components/`（vendor 除外）内 `(void)` 不许套在 `fwrite` / `fputs` / `fprintf` / `fflush` / `fclose` / `fsync` 上。暂留白名单 `push_sink.c` 五处（:423 :424 :469 :999 :1015），目标 `26.9.30`，改完清零。**为什么不锁 `fsync`**：`fclose` 内部就有 `f_sync`，18 处靠它收口合法；锁 `fsync` 一次误咬 18 点，锁 `(void)` 只咬 5 个真缺陷 | 未上线。上线条件：与 `push_sink` 修复同一提交，不许"牙先红着等修"。预演数据见 `26.9.29-push_txt-调查-20261031.md` §十二 |
+| B40 **（登记，未上线）** | tools/check_excerpt.py（待加） | **写返回不许被吞**：`main/` + `components/`（vendor 除外）内 `(void)` 不许套在 `fwrite` / `fputs` / `fprintf` / `fflush` / `fclose` / `fsync` / **`rename`** 上。暂留白名单 `push_sink.c` 五处（:423 :424 :469 :999 :1015），目标 `26.9.30`，改完清零。**为什么不锁 `fsync`**：`fclose` 内部就有 `f_sync`，18 处靠它收口合法；锁 `fsync` 一次误咬 18 点，锁 `(void)` 只咬 5 个真缺陷。**为什么 `remove` 不在禁列、`rename` 在**：`(void)remove(.part)` 失败可自愈（下次 `try_adopt` 再删），`(void)rename(BAK→TEXT)` 失败是唯一数据停在用户看不见的名字上、不自愈。另加：**成品路径（`PUSH_TEXT_PATH` / `EXCERPT_PATH`）零 `remove` / `truncate`**，`strip_comments()` 后再匹配 | 未上线。上线条件：与 `push_sink` 修复同一提交，不许"牙先红着等修"。预演数据见 `26.9.29-push_txt-调查-20261031.md` §十二；判据修订与靶点/用例登记见 §二·五 与 `26.9.30-push-执行计划-20261031.md` §十二 |
 
 白色清单以外的任何新增都得同时改清单与提交说明——**双留痕**。
 
