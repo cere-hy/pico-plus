@@ -149,9 +149,13 @@
 1. **登记簿有账期**：`tools/KNOWN_FAILURES.md §7` **五套**黑测试（`ui_kit` /
    `book_ui` / `book_layout_draw` / `sd_media_guard` / `home_recent`）逐条登记影响面、
    补偿方、还账触发、还账日期；`tools/check_known_failures.py` 校验字段齐全、
-   **条数等于两个 runner 里的 `# known-fail: KF-x.y` 标记数**、**无过期条目**。
-   到期未还账 = 门禁红，不存在「永久登记」。六例假违规验咬（删行 / 过期 / 空字段 /
-   「永久」/ 非日期 / 空账）全部被咬。
+   **条数等于所有 runner 里的 `# known-fail: KF-x.y` 标记数**、**无过期条目**、
+   **每个放行点被一条标记认领**（第四方向，`tolerant` 调用与内联 `KNOWN-FAIL` 分支
+   两种形态都扫，一条标记只认领一个，反向咬悬空标记）。
+   到期未还账 = 门禁红，不存在「永久登记」。共十例验咬：六例账本方向（删行 / 过期 /
+   空字段 / 「永久」/ 非日期 / 空账）+ 四例第四方向（无标记的 tolerant 调用 /
+   内联分支丢标记（ui_kit 原样）/ 一条标记罩两个放行点 / 悬空标记），外加一例反向
+   不误咬（注释里提 `KNOWN-FAIL` 不算放行点）。
 2. **门禁打印条数**：`run_book_management_tests.sh` 开头打
    `known-failures: N registered (earliest due …)`，两个 runner 末尾各打
    `known-failures: N tolerated this run`。同一屏里对得上（5 = 1 + 4）。
