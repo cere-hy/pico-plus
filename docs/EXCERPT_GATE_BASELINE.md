@@ -97,7 +97,7 @@
 | 19 | `.bak` 在 + `push.txt` 不在 → 开机清理 | `push.txt` 回位、内容==旧书；**`remove` 调用次数为 0** |
 | 20 | 直接调 `exec_actions(COMMIT)` | `take_commit_request()==true`，且 `rename/remove/fclose` 次数全为 0 |
 
-对应的静态牙见 §三 B40（`(void)` 禁列 + 成品路径零 remove/truncate，**先剥注释再匹配**）。
+对应的静态牙见 §三 B40（`(void)` 禁列 + 成品路径零 remove/truncate，**先剥注释再匹配**）与 B41（`exec_actions` 函数体零存储调用）。
 
 ## 三、结构牙
 
@@ -113,8 +113,13 @@
 | B39 **（S26-5）** | tools/check_release_claim.py | **出包口径**：台账最新一行不是 `PASS`/`CARRIED` 时，出包说明"状态"列不许写「生效」（只许「待验证」）。不给文件 = 打印 SKIP | 上线即验：拿 26.9.28 那份原件跑一次（PENDING + 全量生效 → 红），改后放行 |
 | B37 | tools/check_excerpt.py | **回执等级（S26-4）**：每个 `excerpt_hint_set()` 调用都必须带等级；`已存 ✓ / AI 已发` = INFO，`未发送 / 摘抄已满 / 内存不足 / [截] 已按上限摘录 / **存储失败**（S26-5 四分法②档）/ 无选中文本` = ALERT；设置函数必须实现「ALERT 不被 INFO 顶掉」 | 两例假违规被咬（`摘抄已满` 记成 INFO / `已存 ✓` 丢等级）；S26-5 补「存储失败」入 ALERT 清单 |
 | B40 **（登记，未上线）** | tools/check_excerpt.py（待加） | **写返回不许被吞**：`main/` + `components/`（vendor 除外）内 `(void)` 不许套在 `fwrite` / `fputs` / `fprintf` / `fflush` / `fclose` / `fsync` / **`rename`** 上。暂留白名单 `push_sink.c` 五处（:423 :424 :469 :999 :1015），目标 `26.9.30`，改完清零。**为什么不锁 `fsync`**：`fclose` 内部就有 `f_sync`，18 处靠它收口合法；锁 `fsync` 一次误咬 18 点，锁 `(void)` 只咬 5 个真缺陷。**为什么 `remove` 不在禁列、`rename` 在**：`(void)remove(.part)` 失败可自愈（下次 `try_adopt` 再删），`(void)rename(BAK→TEXT)` 失败是唯一数据停在用户看不见的名字上、不自愈。另加：**成品路径（`PUSH_TEXT_PATH` / `EXCERPT_PATH`）零 `remove` / `truncate`**，`strip_comments()` 后再匹配 | 未上线。上线条件：与 `push_sink` 修复同一提交，不许"牙先红着等修"。预演数据见 `26.9.29-push_txt-调查-20261031.md` §十二；判据修订与靶点/用例登记见 §二·五 与 `26.9.30-push-执行计划-20261031.md` §十二 |
+| B41 **（登记，未上线）** | tools/check_excerpt.py（待加） | **提交不在 BLE 任务里**：`exec_actions()` 函数体内零 `rename(` / `remove(` / `truncate(` / `fclose(` / `do_commit`（`strip_comments()` 后按大括号配平取函数体）。四拍搬进 `push_sink_run_commit()` 之后，这个函数本来就该只剩状态机 + 投递。**为什么不咬"COMMIT 分支内"**：切块要处理嵌套 `{}`、提前 `return`、`else if` 链，脆的判据等于没判据；"整个函数体零存储调用"是它的充分条件且好判 | 未上线。上线条件同 B40（与修复同一提交）。与用例 20 分工：B41 静态防"回填 `do_commit`"，20 行为防"执行体被拆散" |
 
 白色清单以外的任何新增都得同时改清单与提交说明——**双留痕**。
+
+> **B41 的登记理由（2026-10-31）**：§八 验收判据 3 写着"静态牙 + 用例 20 双向咬"，但 §六.2 的牙表里
+> 当时没有对应条目——判据声称存在的东西必须真存在，否则下一轮读判据的人会以为已经被咬了。
+> 这是"清单漏一条"（M101 教训）的另一种形态：不是漏靶点，是**漏牙**。
 
 > **B40 的登记理由（2026-10-31，审计 §四 建议级）**：B38 管的是**用哪套词汇**（禁 `f_*`），
 > 管不到**用了正确词汇之后有没有检查返回**。实测本仓 21 处业务写点里 7 个写文件、20 处调用
