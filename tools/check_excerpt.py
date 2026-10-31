@@ -21,6 +21,25 @@
       Switch consistency: the send call must sit inside the config guard, and the greyed
       form must be decided by excerpt_ai_enabled() in BOTH draw and hit-test.
 
+  B35  挂载接线牙（S26-4）：「插卡成功 → 让行 5 s」必须是**边沿触发**。写成
+      `if (ready)` 就是每拍把窗口往后推，队列永远等不到能落盘的那一拍；写成
+      「没人调 notify_mounted」则是让行值永远是 0——两种都是假接线，静态可见。
+      Mount wiring: the yield window arms on the mount EDGE. `if (ready)` re-arms every
+      tick (the queue never flushes) and never calling notify_mounted is the same lie.
+
+  B36  页脚契约牙（S26-4）：持久警示**每页常显**靠的是页脚这条带——它必须真的读
+      队列深度；回执**按页作废**靠的是「设时盖页号、画时比页号」这一对，缺一半
+      回执就会跟着翻页跑到别的页上去。
+      Footer contract: the footer band must read the queue depth (that is what makes
+      "pending N" visible on every page), and the receipt must be stamped and checked
+      against the page number (that is what expires it on a turn).
+
+  B37  回执等级牙（S26-4）：每个回执调用都带等级；坏消息（未发送 / 已满 / 内存不足 /
+      [截]）是 ALERT，好消息（已存 ✓ / AI 已发）是 INFO；设置函数必须真的实现
+      「ALERT 不被 INFO 顶掉」。一个没等级的调用点就是一处「坏消息会被好消息盖掉」。
+      Receipt class: every call carries a class, bad news is ALERT, good news is INFO,
+      and the setter really keeps ALERT over INFO.
+
 用法 / usage: python3 tools/check_excerpt.py   （退出码 0 = 通过 / 0 = pass）
 """
 import pathlib
@@ -221,6 +240,20 @@ def check_b34_switch_consistency():
             i += 1
         return ""
 
+    # 按键线（S26-4 收口账 4）：实体键不触达动作栏——它只走「关框选」那一条，不许
+    # 调 boxsel_action()。否则「触摸按不动的 AI 键」会被三个实体键按动，置灰就白置了。
+    # Key path (S26-4 item four): physical keys never reach the action bar - they only
+    # close the selection. Otherwise a greyed key that touch cannot press could be pressed
+    # by a key, and the grey would be decoration.
+    for fn, name in ((r"static app_redraw_t on_key\(", "on_key"),
+                     (r"static app_redraw_t on_key_long\(", "on_key_long")):
+        kbody = body_of(fn)
+        if not kbody:
+            bad("B34 %s() is gone: the key-path clause lost its anchor" % name)
+        elif "boxsel_action(" in kbody:
+            bad("B34 %s() calls boxsel_action(): a physical key must only close the "
+                "selection, never press an action-bar key" % name)
+
     for fn, name, why in ((r"static void boxsel_draw\(", "boxsel_draw", "draw the key greyed"),
                           (r"static app_redraw_t boxsel_touch\(", "boxsel_touch",
                            "not consume the tap")):
@@ -232,16 +265,124 @@ def check_b34_switch_consistency():
                 "decided by the same switch in draw and hit-test (%s)" % (name, why))
 
 
+def _body_of(src, pattern):
+    """返回匹配到的函数体（不含花括号）。/ Body of the first function matching `pattern`."""
+    m = re.search(pattern + r"[^;{]*\{", src)
+    if not m:
+        return ""
+    depth, i = 0, m.end() - 1
+    while i < len(src):
+        if src[i] == '{':
+            depth += 1
+        elif src[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return src[m.end():i]
+        i += 1
+    return ""
+
+
+def check_b35_mount_wiring():
+    """S26-4：挂载让行必须接在「刚拿到卡」那一拍，而不是每一拍。"""
+    src = strip_comments((ROOT / "main/app/app_loop.c").read_text(errors="replace"))
+    poll = _body_of(src, r"static bool poll_media\(")
+    if not poll:
+        bad("B35 poll_media() is gone: mount observation lost its anchor, so nothing can "
+            "ever arm the excerpt yield window")
+        return
+    # 允许两种写法（单语句 / 带花括号），咬的是「挂在哪个条件上」，不是排版。
+    # Tolerant of both shapes; the tooth is about WHICH condition, not about layout.
+    if not re.search(r"if\s*\(gained\)\s*\{?\s*excerpt_store_notify_mounted\s*\(", poll):
+        bad("B35 poll_media() does not arm the yield window on the mount EDGE: without "
+            "`if (gained) excerpt_store_notify_mounted(...)` the queue flushes straight "
+            "into the shelf scan (or never at all)")
+    # 反证：`if (ready)` 里的 notify 是「每拍重起窗口」——最坏的假接线，队列永不落盘。
+    # Counter-proof: notify inside `if (ready)` re-arms every tick - the worst fake wiring.
+    ready_body = ""
+    m = re.search(r"if\s*\(ready\)\s*\{", poll)
+    if m:
+        depth, i = 0, m.end() - 1
+        while i < len(poll):
+            if poll[i] == '{':
+                depth += 1
+            elif poll[i] == '}':
+                depth -= 1
+                if depth == 0:
+                    ready_body = poll[m.end():i]
+                    break
+            i += 1
+    if "excerpt_store_notify_mounted" in ready_body:
+        bad("B35 the yield window is armed inside `if (ready)`: that restarts the five "
+            "seconds on EVERY tick, so the queue never becomes flushable")
+
+
+def check_b36_footer_contract():
+    """S26-4：常显靠页脚读队列深度，作废靠「设时盖页号、画时比页号」。"""
+    src = strip_comments(APP_BOOK.read_text(errors="replace"))
+    band = _body_of(src, r"static void reader_footer_band_paint\(")
+    if not band:
+        bad("B36 reader_footer_band_paint() is gone: the only strip that is on every page "
+            "lost its anchor, so 'pending N' has nowhere to live")
+        return
+    if "excerpt_footer_prefix(" not in band:
+        bad("B36 reader_footer_band_paint() no longer calls excerpt_footer_prefix(): the "
+            "persistent warning would disappear from ordinary pages")
+    prefix = _body_of(src, r"static void excerpt_footer_prefix\(")
+    if "excerpt_store_pending(" not in prefix:
+        bad("B36 excerpt_footer_prefix() no longer reads excerpt_store_pending(): the only "
+            "truth behind 'pending N' would be replaced by a guess")
+    if not re.search(r"s_excerpt_hint_page\s*==\s*s_page", prefix):
+        bad("B36 the receipt is not page-bound: excerpt_footer_prefix() must compare "
+            "s_excerpt_hint_page against s_page, or a receipt would follow the reader "
+            "onto a page it never belonged to")
+    setter = _body_of(src, r"static void excerpt_hint_set\(")
+    if not re.search(r"s_excerpt_hint_page\s*=\s*s_page", setter):
+        bad("B36 excerpt_hint_set() no longer stamps the page number: the comparison in "
+            "excerpt_footer_prefix() would then be against a stale page")
+
+
+def check_b37_receipt_class():
+    """S26-4：坏消息不被好消息顶掉——前提是每条回执都带等级。"""
+    src = strip_comments(APP_BOOK.read_text(errors="replace"))
+    calls = re.findall(r"excerpt_hint_set\s*\(([^;]*?)\)\s*;", src)
+    if not calls:
+        bad("B37 app_book.c never sets a receipt: the footer channel is dead")
+    for arg in calls:
+        if "," not in arg:
+            bad("B37 an excerpt_hint_set() call carries no class (%r): an unclassified "
+                "receipt is exactly how bad news gets overwritten by good news" % arg.strip()[:48])
+    for text in ("已存 ✓", "AI 已发"):
+        m = re.search(r'excerpt_hint_set\s*\(\s*"%s"\s*,\s*([A-Z_]+)' % re.escape(text), src)
+        if m and m.group(1) != "EXCERPT_HINT_INFO":
+            bad("B37 %r is good news but is filed as %s" % (text, m.group(1)))
+    for text in ("未发送", "摘抄已满", "内存不足", "[截] 已按上限摘录", "无选中文本"):
+        for m in re.finditer(r'excerpt_hint_set\s*\(\s*"%s"\s*,\s*([A-Z_]+)' % re.escape(text), src):
+            if m.group(1) != "EXCERPT_HINT_ALERT":
+                bad("B37 %r demands a decision but is filed as %s" % (text, m.group(1)))
+    setter = _body_of(src, r"static void excerpt_hint_set\(")
+    if "EXCERPT_HINT_ALERT" not in setter or "EXCERPT_HINT_INFO" not in setter:
+        bad("B37 excerpt_hint_set() no longer distinguishes the two classes: the rule "
+            "'alert survives info' has to live in the setter, not in the callers' discipline")
+    elif "return;" not in setter:
+        bad("B37 excerpt_hint_set() never returns early: the alert-survives-info rule is "
+            "written but not enforced")
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
     check_b34_switch_consistency()
+    check_b35_mount_wiring()
+    check_b36_footer_contract()
+    check_b37_receipt_class()
     if failures:
         for f in failures:
             print("FAIL: " + f)
         print("\nexcerpt structure teeth: %d failure(s)" % len(failures))
         return 1
-    print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock - all PASS")
+    print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock + "
+          "B34 switch consistency + B35 mount wiring + B36 footer contract + "
+          "B37 receipt class - all PASS")
     return 0
 
 

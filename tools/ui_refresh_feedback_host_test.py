@@ -64,6 +64,15 @@ static bool s_shelf_page_pending,s_shelf_feedback_pending,s_reader_cleanup,s_rea
 // Gen24.4: the push finale's one-shot full-refresh flag (consumed by app_book.c's present).
 static bool s_open_full_once;
 static bool s_reader_fullscreen,s_water_turn_pending,s_reader_footer_pending,s_reader_turn_pending,s_reader_text_frame;
+// 26.9.27 S26-4：present() 里新增的「页脚已重绘待刷」闩（S26-2 引入）。
+// 切片式 harness 的每条静态量都必须在这里镜像，否则被切出来的函数一引用就编译不过——
+// 这正是这个 harness 自 S26-2 起静默红灯的原因。s_excerpt_footer_pending 的语义由
+// excerpt 宿测与 B36 牙覆盖，这里只要它存在且可读写。
+// S26-4: the footer-repainted latch present() gained in S26-2. Every static a sliced
+// harness pulls in has to be mirrored here; that mirror is exactly what went stale and
+// turned this harness red without anyone noticing. Its semantics are covered by the
+// excerpt host tests and tooth B36; here it only has to exist and be assignable.
+static bool s_excerpt_footer_pending;
 static enum EpdDrawMode s_mode;
 static EpdRect s_area,s_du_area;
 static unsigned s_du_count;

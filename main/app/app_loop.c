@@ -68,6 +68,7 @@
 #include "ui_avatar.h"
 #include "book/book_cover_jobs.h"
 #include "book/book_lock_collage.h"
+#include "book/excerpt_store.h"
 #include "ttf_font.h"
 #include "app_font_context.h"
 #include "ui_kit.h"
@@ -614,6 +615,17 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     } else if (lost) {
         *invalidated = true;
     }
+
+    // ---- 26.9.27 S26-4：挂载让行，只在「刚拿到卡」那一拍 ----
+    // 插卡/退 USB 后挂载成功，先让行 5 s 再冲账摘抄（细化账一.4）：书架扫描、封面
+    // 预取都在这一段里跑，抢同一张卡只会让两边都慢。**边沿触发**——写成 `if (ready)`
+    // 就是每一拍都把窗口往后推，队列永远等不到可以落盘的那一拍（假接线，最坏那种）。
+    // 5 s 由家务片状态机计，不起软件定时器（S26-4 钉死项）。
+    // S26-4 mount yield, on the EDGE only: a freshly mounted card gets five seconds before
+    // the excerpt queue touches it, so the shelf scan and cover prefetch go first. Writing
+    // `if (ready)` would push the window forward every tick and the queue would never flush -
+    // the worst kind of fake wiring. The housekeeping state machine counts the five seconds.
+    if (gained) excerpt_store_notify_mounted((uint32_t)ctx->now_ms);
 
     const uint8_t flags = (uint8_t)((info.present ? 1u : 0u) | (info.mounted ? 2u : 0u) |
                                     (*invalidated ? 4u : 0u));

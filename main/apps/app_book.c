@@ -1695,10 +1695,25 @@ static pending_progress_t* pending_find(const char* path) {
 static char s_excerpt_hint[32];       // 单发回执 / one-shot receipt text
 static size_t s_excerpt_hint_page;    // 回执只对这一页有效（翻页即作废）/ valid on this page only
 static bool s_excerpt_footer_pending; // 局部刷页脚的 pending 标志（照 reader_clock_tick 范式）/ footer-only refresh flag
+// 回执等级（S26-4 收口账 5）：坏消息不被好消息顶掉。/ Receipt class: bad news outranks good.
+typedef enum {
+    EXCERPT_HINT_INFO = 0,  // 已存 ✓ / AI 已发 —— 顺耳的那类 / the pleasant kind
+    EXCERPT_HINT_ALERT = 1, // 未发送 / 摘抄已满 / 内存不足 / [截] —— 要用户决定的那类
+} excerpt_hint_class_t;
+static uint8_t s_excerpt_hint_class;  // 槽里那条的等级 / class of the text in the slot
 
-static void excerpt_hint_set(const char *text) {
+static void excerpt_hint_set(const char *text, excerpt_hint_class_t cls) {
+    // 异常优先（S26-4 收口账 5）：同一拍里两条都真时，说坏的那条——它才是用户要处理的
+    // 事。反过来的顶替（`已存 ✓` 盖掉 `未发送`）在 y 口径下是积压场景的常态，不是窄窗口。
+    // Alert-first: when both are true in the same beat, keep the bad one - it is the thing
+    // the user has to act on. The reverse overwrite was routine, not a narrow race.
+    if (s_excerpt_hint[0] && s_excerpt_hint_page == s_page &&
+        s_excerpt_hint_class == (uint8_t)EXCERPT_HINT_ALERT &&
+        cls == EXCERPT_HINT_INFO)
+        return;
     copy_text(s_excerpt_hint, sizeof(s_excerpt_hint), text);
     s_excerpt_hint_page = s_page;
+    s_excerpt_hint_class = (uint8_t)cls;
 }
 
 /// 尽力时间戳（细化账 2/4）：拿不到可信 UTC 就返回 0，由 excerpt_store 退化为当次开机
@@ -1822,7 +1837,7 @@ static bool excerpt_footer_tick(app_ctx_t *ctx) {
         // 「已存 ✓」的唯一来源：f_sync 已经返回 FR_OK（先写后亮）。
         // The one source of "saved": f_sync already returned FR_OK (write first, tick second).
         (void)excerpt_store_take_saved();
-        excerpt_hint_set("已存 ✓");
+        excerpt_hint_set("已存 ✓", EXCERPT_HINT_INFO);
         ESP_LOGI(TAG, "excerpt: flushed, pending=%u", excerpt_store_pending());
     } else if (r == EXCERPT_FLUSH_FAILED) {
         ESP_LOGW(TAG, "excerpt: flush failed, keeping %u queued", excerpt_store_pending());
@@ -8522,7 +8537,7 @@ static app_redraw_t boxsel_ai_send(void) {
     }
     if (!n) {
         ESP_LOGI(TAG, "boxsel: ai nothing to send page=%u len=%u", (unsigned)s_boxsel.page, (unsigned)len);
-        excerpt_hint_set("无选中文本");
+        excerpt_hint_set("无选中文本", EXCERPT_HINT_ALERT);
         return boxsel_exit(BOXSEL_EXIT_AI);
     }
 
@@ -8537,7 +8552,7 @@ static app_redraw_t boxsel_ai_send(void) {
     // 里哪条没过，这个 API 不告诉我们——猜一条写上去就是撒谎。
     // The receipt says sent or not; the API does not tell us which of the four gates failed,
     // and naming a guessed cause would be a lie.
-    excerpt_hint_set(ok ? "AI 已发" : "未发送");
+    excerpt_hint_set(ok ? "AI 已发" : "未发送", ok ? EXCERPT_HINT_INFO : EXCERPT_HINT_ALERT);
     ESP_LOGI(TAG, "boxsel: ai send page=%u len=%u copy=%u cut=%d word=\"%s\" flags=0x%02x ok=%d",
              (unsigned)s_boxsel.page, (unsigned)len, (unsigned)n, (int)cut, word,
              (unsigned)flags, (int)ok);
@@ -8568,7 +8583,7 @@ static app_redraw_t boxsel_action(int which) {
         // 正常不可达：置灰态在 boxsel_touch 的命中层就被挡下（不消费点击）。
         // Unreachable by design: the greyed key is filtered at the hit-test layer.
         ESP_LOGW(TAG, "boxsel: ai tapped while disabled (unreachable by design)");
-        excerpt_hint_set("AI 解析未开放");
+        excerpt_hint_set("AI 解析未开放", EXCERPT_HINT_ALERT);
         return boxsel_exit(BOXSEL_EXIT_AI);
 #endif
     }
@@ -8601,16 +8616,16 @@ static app_redraw_t boxsel_action(int which) {
         case EXCERPT_OK:
             // 点击那一刻不许报喜——回执由 tick 的 f_sync 结果给出（先写后亮）。
             // No cheering at click time: the receipt comes from the tick's f_sync (write first).
-            if (cut_by_line || truncated) excerpt_hint_set("[截] 已按上限摘录");
+            if (cut_by_line || truncated) excerpt_hint_set("[截] 已按上限摘录", EXCERPT_HINT_ALERT);
             break;
         case EXCERPT_FULL:
-            excerpt_hint_set("摘抄已满");
+            excerpt_hint_set("摘抄已满", EXCERPT_HINT_ALERT);
             break;
         case EXCERPT_NO_MEM:
-            excerpt_hint_set("内存不足");
+            excerpt_hint_set("内存不足", EXCERPT_HINT_ALERT);
             break;
         case EXCERPT_EMPTY:
-            excerpt_hint_set("无选中文本");
+            excerpt_hint_set("无选中文本", EXCERPT_HINT_ALERT);
             break;
     }
     ESP_LOGI(TAG, "boxsel: excerpt enqueue -> %d (pending=%u)", (int)st, excerpt_store_pending());

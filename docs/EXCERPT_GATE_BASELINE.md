@@ -1,10 +1,10 @@
 # 26.9.26 M5-A 门禁清单（冻结 baseline）
 
-**冻结日期**：2026-10-31（S26-3 增补同日）｜ **适用**：S26-2 ~ S26-4 回归基线
+**冻结日期**：2026-10-31（S26-3 同日增补；S26-4 收口再增补）｜ **适用**：S26-2 ~ S26-4 回归基线
 **冻结理由**：M101 的教训——清单不冻结，靶点照样漂。常量写在用例里会被改走，
 清单没写下来就会被扩得很随意。以下条目改动**必须提交说明**，不得静默增删。
 
-## 一、S26-1 摘抄落盘 · 宿主用例（tools/excerpt_store_host_test.c，9 组）
+## 一、S26-1 摘抄落盘 · 宿主用例（tools/excerpt_store_host_test.c，11 组）
 
 | # | 用例 | 覆盖纪律 |
 |---|---|---|
@@ -17,6 +17,8 @@
 | 7 | case_one_per_slot | 一个家务片至多落一条 |
 | 8 | case_line_budget | 长书名 + 长正文：单行恒 ≤1,023B，实测 889B |
 | 9 | case_seq_and_fields | `[书名] p=页 #序号 内容` 字段与开机序号递增 +1 |
+| 10 | case_mount_backlog **（S26-4）** | 插卡 + 9 条积压 + 立即回书架：窗口内零字节写入、窗口外一片一条按序冲完、九行不重不漏、拔插重起窗口、空队列插卡不产空转 |
+| 11 | case_two_beats **（S26-4）** | 两拍时序：存后立翻（落盘前不许有勾）/ 落盘后翻（勾一次消费即清、三条积压逐条对应） |
 
 **冻结常量**（用例内静态断言，改实现必须改紫色✓… = 必须显式改这两个地方）：
 `EXCERPT_QUEUE_MAX=10 / TITLE_MAX=160 / TEXT_MAX=700 / LINE_MAX=1024`
@@ -51,14 +53,18 @@
 | B31 | tools/check_boxsel.py | ① 出口函数体必须 `boxsel_reset()` + `APP_REDRAW_PAGE`；② 裸 `boxsel_reset()` 只许出现在 `boxsel_exit()` 内；③ `boxsel_action()` 每个 return 必须带 BOXSEL_EXIT_ 标签（S26-3 起允许单层委托，但被委托的助手逐条同审——委托不洗标签） | 上线即咬出 on_key/on_key_long 两处真无标签出口；三例假违规全咬、现场还原；S26-3 补第四例（`boxsel_ai_send` 裸返回 APP_REDRAW_NONE）被咬 |
 | B32' | tools/check_excerpt.py | ① 文件 IO 只准出现在白名单（push_sink.c、excerpt_store.c）；② **点击路径函数体**（boxsel_action/boxsel_touch/on_key/on_key_long）禁 IO 与 tick；③ 反证：on_tick 必须驱动 excerpt_footer_tick | 两例假违规（点击路径 tick、家务片不驱动）全咬、现场还原 |
 | B33 | tools/check_excerpt.py | sdkconfig 放开 bit2(=y) 时，**docs/PROTOCOL.md 的 bit2 那一行**必须同时带真实联调日期（YYYY-MM-DD）与 APK 版本（vX.Y.Z），缺一强制回 n；占位词（待联调/待定）一律不认 | 牙先于码（S26-3 才写发送逻辑）；S26-3 收紧为「同一行 + 真值」，正反两向各验一次（y+占位 → 咬；y+真凭证 → 放行） |
-| B34 | tools/check_excerpt.py | ① `PUSH_SCENE_FLAG_EXCERPT` 的每一处都必须在 `#if CONFIG_PICO_EXCERPT_AI_SEND` 里；② 至少有一处 `push_sink_ai_scene_send(` 在该守卫内；③ `boxsel_draw` 与 `boxsel_touch` 都必须调 `excerpt_ai_enabled()`（置灰的**画**与**不消费**同源） | S26-3 上线即验三例假违规全咬、现场还原 |
+| B34 | tools/check_excerpt.py | ① `PUSH_SCENE_FLAG_EXCERPT` 的每一处都必须在 `#if CONFIG_PICO_EXCERPT_AI_SEND` 里；② 至少有一处 `push_sink_ai_scene_send(` 在该守卫内；③ `boxsel_draw` 与 `boxsel_touch` 都必须调 `excerpt_ai_enabled()`（置灰的**画**与**不消费**同源）；④ **按键线（S26-4）**：`on_key` / `on_key_long` 不许调 `boxsel_action()`（实体键只许关框选，不许按动作栏键） | S26-3 上线即验三例假违规全咬、现场还原；S26-4 补第四例（on_key 里插 `boxsel_action(0)`）被咬 |
+| B35 | tools/check_excerpt.py | **挂载接线（S26-4）**：`poll_media()` 里让行必须挂在 `if (gained)` 上；且 `if (ready)` 块内不许出现 notify（那是每拍重起窗口，队列永不落盘） | 两例假违规被咬（改挂 ready / 删掉调用）；排版容忍验过一次（带花括号仍 PASS） |
+| B36 | tools/check_excerpt.py | **页脚契约（S26-4）**：① `reader_footer_band_paint()` 必须调 `excerpt_footer_prefix()`（常显的载体）；② 该函数必须读 `excerpt_store_pending()`（常显的真值）；③ 回执必须「设时盖页号、画时比页号」（`excerpt_hint_set` 写 `s_excerpt_hint_page = s_page`，前缀比较 `== s_page`） | 两例假违规被咬（去掉页号比较 / 页脚带不画前缀） |
+| B37 | tools/check_excerpt.py | **回执等级（S26-4）**：每个 `excerpt_hint_set()` 调用都必须带等级；`已存 ✓ / AI 已发` = INFO，`未发送 / 摘抄已满 / 内存不足 / [截] 已按上限摘录 / 无选中文本` = ALERT；设置函数必须实现「ALERT 不被 INFO 顶掉」 | 两例假违规被咬（`摘抄已满` 记成 INFO / `已存 ✓` 丢等级） |
 
 白色清单以外的任何新增都得同时改清单与提交说明——**双留痕**。
 
 ## 四、S26-2 接线清单（宿主测不到，靠牙 + 符号 + 真机）
 
 - 符号核对：产物 ELF 必须含 `excerpt_store_enqueue / pending / take_saved / tick`
-  （`notify_mounted` 属 S26-4，当前未接线，预期缺席）
+  （**S26-4 起 `notify_mounted` 也必须在**——它由 `poll_media()` 的 `gained` 边沿调用，
+  缺席就是让行窗口根本没接上）
 - 真机冒烟：存一条 → SD 上见文件（行为级兜底）
 - 时序验证：存后立翻 vs 落盘后翻，回执都挂当前页页脚
 - 「半接线」防线：以上两条同时成立才算接线完成
@@ -95,3 +101,22 @@
 可用宽度 = 728 − 进度串（最坏 ≈270）− 16 ≈ **442 px**；扣留章节名 6 个全宽字
 （144 px）后前缀预算 ≈ **298 px** —— L0 放不下、L1 刚好，所以降级链不是摆设。
 运行时用 `ui_text_fixed_width_px()` 现算，不信任上表；**未保存与待落盘任何一档都不丢**。
+
+## 七、S26-4 收口（挂载让行 / 回执等级 / 页脚两半）
+
+**7.1 挂载让行接在边沿上。** `main/app/app_loop.c` 的 `poll_media()` 在
+`gained`（`!*mounted && ready`）那一拍调 `excerpt_store_notify_mounted(ctx->now_ms)`，
+窗口 5 s 由家务片状态机计（`EXCERPT_MOUNT_YIELD_MS`），**不起软件定时器**。
+边沿由三处同时看着：B35 静态牙、`tools/app_loop_host_test.c` 的「无卡→插卡→继续在位」
+三样本（计数必须恰好 1，`if (ready)` 写法会数出 2）、`case_mount_backlog` 行为用例。
+
+**7.2 回执等级：坏消息优先。** `excerpt_hint_set(text, cls)` 两参数，
+`EXCERPT_HINT_ALERT` 不会被 `EXCERPT_HINT_INFO` 顶掉（同级可互相顶掉，最新为准）。
+这不是 y 才有的问题：n 口径下「超长摘录 `[截]` + 同一拍冲账成功 `已存 ✓`」已经能撞上。
+
+**7.3 页脚的两半。** 持久警示（`待落盘 N`）靠页脚带读队列深度，天然每页常显；
+回执靠「设时盖页号、画时比页号」按页作废。两半各自有牙（B36）、各自有真机步（见交付
+文档「真机四项」）。
+
+**7.4 仍是红线的两条。** largest 对照「稳态 −128B」预期、`_heap_start` 一字不动
+（−512B 红线不动）。S26-4 只加一个 `uint8_t` 静态量，若 `.bss` 落到 padding 里则为 0。

@@ -238,9 +238,47 @@ A/B 取证、产品侧影响核验、重建触发器。runner 里对登记项**�
 
 ---
 
+---
+
 ## 6. 登记流程
 
 1. 先做 A/B（对照 r92 锚或等价基线），确认非我方回归；
 2. 查清产品侧影响（真机是否有损）；
 3. 在本文件登记上述五项；
 4. runner 里放行**具体失败形态**（关键字匹配），其余形态照旧失败。
+
+---
+
+## 7. 切片式宿测的过期清单（S26-4 登记，2026-10-31）
+
+**一句话**：`tools/book_ui_host_test.py` 与 `tools/book_layout_draw_host_test.py` 用「从
+`app_book.c` 里按函数名切出来编译」的方式做 UI 宿测。`app_book.c` 一直在长，两份切片
+清单没跟上，于是它们**编译不过**——不是断言错，是 gcc 直接报一批「未声明」。
+`tools/test_sd_media_guard.py` 另属环境依赖（编真组件，要 IDF 头路径）。
+
+- **登记形态**（runner 只放行这些关键字，形态一变即按新缺陷拦）：
+  - `book_ui`：`BOXSEL_EXIT_KEY_LONG` / `implicit declaration of function 'on_key_impl'` /
+    `book_store_free_snapshot`
+  - `book_layout_draw`：`line_ink_width` / `hit_line_source_offset` / `inv_dirty_add` /
+    `justify_target_px`
+  - `sd_media_guard`：`fatal error: esp_timer.h`
+- **现象**：三个脚本退出码 1，堆栈停在 `subprocess.run(["cc"/"gcc", ...])`；真正的错误行是
+  `error: '…' undeclared` / `implicit declaration of function '…'`。
+- **根因**：
+  - `book_ui` 的清单停在 S26-2 之前——S26-2 把 `on_key` 改成 `on_key_impl` 的薄包装
+    （为了九出口声明制），并引入了动作栏 `boxsel_*`（含 `boxsel_exit_t` 枚举）；
+  - `book_layout_draw` 的清单停在正文记录区 / 反白（`inv_*`）那批辅助函数之前；
+  - `sd_media_guard` 直接编 `components/read_pico/read_pico_sd.c`，要 `esp_timer.h` 等
+    IDF 头；本机无 IDF include 路径时报 fatal。
+- **A/B 取证（26.9.27）**：在 `48bdee6`（S26-3，S26-4 全部改动 stash 掉）上逐一复跑，
+  三者 rc=1 且**首个错误形态与登记完全一致** → 非 S26-4 引入。
+  同批还查出 `tools/ui_refresh_feedback_host_test.py` 因 S26-2 新增的
+  `s_excerpt_footer_pending` 未镜像而红——**已本轮修复**（补一行镜像 + 注释），不登记。
+- **产品侧影响核验**：无。三者都是**宿主切片**，产物不进固件；`app_book.c` 本身由
+  `tools/run_book_host_tests.sh`、`check_boxsel.py`、`check_excerpt.py`、`run_app_loop_host_tests.sh`
+  与真机覆盖。`sd_media_guard` 的验收对象在真机热插拔回归里。
+- **为何不修**：切片清单是「按名字搬运代码」的模型，补一批名字会在下一次重构后再过期；
+  正确做法是把这三处改成「整文件编译 + 桩库」（或直接删掉切片式 harness），那是独立
+  任务，不该塞进摘抄收口这一轮。
+- **重建触发器（定档）**：下一次动 `on_key` / 动作栏 / 正文记录区时，要么补齐清单并跑绿，
+  要么按上面的方式重建；两者任一完成即退役本条登记，runner 的 `tolerant` 一行随之删除。

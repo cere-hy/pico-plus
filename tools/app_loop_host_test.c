@@ -236,6 +236,14 @@ int read_pico_sd_get_info(read_pico_sd_info_t*i) {
     return i->mounted ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 int read_pico_sd_start_probe(void) {probes++;return ESP_ERR_NOT_FINISHED;}
+// S26-4：摘抄挂载让行的接线取证。**只看边沿**——插卡那一拍叫一次，之后稳定挂载
+// 一拍都不许再叫（每拍都叫等于每拍把窗口往后推，队列永远等不到能落盘的那一拍）。
+// S26-4: evidence that a mount arms the excerpt yield window. Edge only: once when the
+// card arrives, never again while it stays mounted (re-arming every tick would push the
+// window forward forever and the queue would never flush).
+static int excerpt_mount_calls, excerpt_mount_step;
+static uint32_t excerpt_mount_at;
+void excerpt_store_notify_mounted(uint32_t now_ms) {++excerpt_mount_calls;excerpt_mount_step=step;excerpt_mount_at=now_ms;}
 int read_pico_sd_remount(void) {remounts++;return 0;}
 static void lost(app_ctx_t*c) {(void)c;media_lost++;loss_step=step;}
 static void ready(app_ctx_t*c) {(void)c;media_ready++;}
@@ -323,6 +331,7 @@ static void reset(void) {
     nav_arms=nav_draws=nav_full_arms=nav_area_draws=0;nav_armed=NULL;
     main_source_visible=main_target_visible=true;
     media_test=sd_font=saved_sd_font=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
+    excerpt_mount_calls=excerpt_mount_step=0;excerpt_mount_at=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
     long_keys=0;
     landscape_renders=0;host_rotation=EPD_ROT_INVERTED_PORTRAIT;tap_x0=tap_y0=tap_x=tap_y=-1;
@@ -892,6 +901,26 @@ int main(void) {
     puts("PASS: real loop and power recognizer: DU-only contact, release commits off/staged sleep/restart once, cancel restores full navigation, touch/multitouch errors and entry-held suppression");
     puts("PASS: shutdown dialog gatekeepers: landscape long-press resets the dialog branch to portrait, and cancel repaints through render() to restore landscape");
     puts("PASS: gen21 manual-sleep gatekeeper: armed manual sleep silently disarms (one cancel_why \"manual sleep\") then sleeps; armed auto lock stays blocked with no cancel");
+
+    // S26-4：插卡只叫一次让行。三个样本 = 无卡 / 插卡 / 继续在位；`if (ready)` 这种
+    // 「每拍重起窗口」的写法会在这里数出 2 次，队列也就永远等不到能落盘的那一拍。
+    // S26-4: a mount arms the yield window exactly once. Three samples: absent, inserted,
+    // still there. The `if (ready)` shape (window restarted every tick) would count 2 here
+    // and the queue would never get a flushable tick.
+    reset();media_test=true;time_step=600000;
+    add(0,0,0,0);
+    present_steps[1]=mounted_steps[1]=true;
+    present_steps[2]=mounted_steps[2]=true;
+    add(0,0,0,0);add(0,0,0,0);
+    run();
+    assert(excerpt_mount_calls==1&&excerpt_mount_step==1&&excerpt_mount_at==1200u);
+    // 开机就带着卡：没有「获得」这个边沿，不打扰（开机队列本来就是空的）。
+    reset();media_test=true;time_step=600000;
+    present_steps[0]=mounted_steps[0]=true;present_steps[1]=mounted_steps[1]=true;
+    add(0,0,0,0);add(0,0,0,0);
+    run();
+    assert(excerpt_mount_calls==0);
+    puts("PASS: 26.9.27 S26-4 mount yield: a fresh mount arms the excerpt window exactly once, a card already present at boot does not, and staying mounted never re-arms it");
     puts("app_loop: 56 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
     return 0;
 }

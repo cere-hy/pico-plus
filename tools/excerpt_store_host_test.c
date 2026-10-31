@@ -9,6 +9,8 @@
  *   4. 目录缺失 → 首次冲账靠 f_mkdir 自愈 / missing dir self-heals via mkdir
  *   5. 写/同步失败 → 条目保留、不假亮「已存」/ failures keep the entry, no fake "saved"
  *   6. 挂载让行窗口（5 s 内不落）/ mount yield window
+ *   6b. S26-4 对抗：插卡 + 9 条积压 + 立即回书架 / mount with a nine-deep backlog
+ *   6c. S26-4 两拍时序：存后立翻 / 落盘后翻，回执都不许跑在 f_sync 前 / two beats
  *   7. 单家务片至多落一条 / at most one entry per slot
  *   8. 无内存泄漏（入队/落盘配平）/ no leaks
  *   9. 单行恒 ≤1,024B（长书名 + 长正文）/ the line always fits
@@ -229,6 +231,96 @@ static void case_mount_yield(void) {
     printf("  case_mount_yield ok\n");
 }
 
+// S26-4 对抗用例：**插卡 + 9 条积压 + 立即回书架**。
+// 剪卡期间攒下 9 条，卡插回来那一拍挂载成功 → 让行 5 s。用户不等，按返回回书架；
+// 家务片（on_tick）与视图无关，照跑。窗口内一个字节都不许写（书架扫描正在读卡），
+// 窗口一过按「一片一条」冲完，九行按序、无重复、无丢失。
+// S26-4 adversarial case: card inserted, nine entries backlogged, user leaves for the shelf
+// immediately. Inside the window not one byte is written; afterwards the queue drains one
+// entry per slot, in order, without duplicates or losses.
+static void case_mount_backlog(void) {
+    reset_all();
+    for (unsigned i = 1; i <= 9; ++i) { // 字面 9，不用宏 / literal nine, not the macro
+        char t[32];
+        snprintf(t, sizeof(t), "摘抄%u", i);
+        assert(excerpt_store_enqueue("书", i, 0u, t, NULL) == EXCERPT_OK);
+    }
+    assert(excerpt_store_pending() == 9);
+
+    excerpt_store_notify_mounted(1000u); // 插卡 → 让行到 6000 / mounted at 1000, armed to 6000
+    for (uint32_t t = 1000u; t < 6000u; t += 250u)
+        assert(excerpt_store_tick(t) == EXCERPT_FLUSH_YIELD);
+    assert(test_write_calls == 0); // 窗口内一个字节都没写 / not a byte inside the window
+    assert(test_fs_len == 0);
+    assert(excerpt_store_pending() == 9);
+    assert(!excerpt_store_take_saved()); // 没落盘就不许亮勾 / no receipt yet
+
+    for (unsigned i = 0; i < 9; ++i) {
+        assert(excerpt_store_tick(6000u) == EXCERPT_FLUSH_OK); // 一片一条 / one per slot
+        assert(excerpt_store_pending() == 9u - i - 1u);
+    }
+    assert(excerpt_store_tick(6000u) == EXCERPT_FLUSH_IDLE);
+
+    // 九行都在，且严格按入队顺序（用换行收口的锚串，避开「摘抄1」是「摘抄10」前缀）。
+    // All nine present, strictly in order (anchors end with the newline so 摘抄1 cannot
+    // match 摘抄10).
+    const char *p = test_fs_buf;
+    for (unsigned i = 1; i <= 9; ++i) {
+        char want[32];
+        snprintf(want, sizeof(want), "摘抄%u\n", i);
+        const char *hit = strstr(p, want);
+        assert(hit != NULL);
+        p = hit + strlen(want);
+    }
+    assert(test_psram_live == 0); // 九条全部出队，无泄漏 / all nine left the queue, no leak
+
+    // 拔了又插：窗口重新起算——「第二张卡不算新挂载」是这类窗口最容易写漏的一句。
+    // Pull and reinsert: the window restarts, because a second mount is still a mount.
+    assert(excerpt_store_enqueue("书", 10, 0u, "再插", NULL) == EXCERPT_OK);
+    excerpt_store_notify_mounted(9000u);
+    assert(excerpt_store_tick(9000u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(13999u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(14000u) == EXCERPT_FLUSH_OK);
+
+    // 队列空时插卡：让行窗口不制造「空转」的刷新请求。
+    // Mounting with an empty queue must not manufacture a redraw request.
+    excerpt_store_notify_mounted(20000u);
+    assert(excerpt_store_tick(20000u) == EXCERPT_FLUSH_IDLE);
+    printf("  case_mount_backlog ok\n");
+}
+
+// S26-4：两拍时序。「存后立翻」与「落盘后翻」都不许让回执跑在 f_sync 前面。
+// 页面那一半（回执只在本页显示）是 UI 静态状态，由结构牙 B36 与真机两步兜住。
+// S26-4: the two beats. Neither order may put the receipt ahead of f_sync; the page half of
+// the contract lives in static UI state and is held by tooth B36 plus the on-device steps.
+static void case_two_beats(void) {
+    // 第一拍：点击即入队，用户立刻翻页（页已变），第二拍还没到。
+    reset_all();
+    assert(excerpt_store_enqueue("书", 1, 0u, "甲", NULL) == EXCERPT_OK);
+    assert(!excerpt_store_take_saved());  // 卡上还没有 → 不许有「已存 ✓」
+    assert(excerpt_store_pending() == 1); // 但「待落盘 1」是真的
+    // 第二拍：家务片落盘（f_sync 回 FR_OK），回执这才有资格出现。
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_take_saved());
+    assert(!excerpt_store_take_saved()); // 一次消费即清，不许挂到下一拍
+    assert(excerpt_store_pending() == 0);
+
+    // 反序：先落盘后翻页——回执已在本页亮过，翻页只按页作废；落盘事实不受影响。
+    // 三条积压 + 一片一条：每个「已存 ✓」只对应刚刚写下去的那一条。
+    // Reverse order: the receipt was shown on its page, flipping only expires it by page.
+    // Three queued, one per slot: each "saved" corresponds to exactly the entry just written.
+    reset_all();
+    for (unsigned i = 0; i < 3; ++i) assert(excerpt_store_enqueue("书", i, 0u, "乙", NULL) == EXCERPT_OK);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(excerpt_store_pending() == 3u - i);
+        assert(!excerpt_store_take_saved()); // 落盘之前一次都不许亮
+        assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+        assert(excerpt_store_take_saved());  // 落盘之后每一次都能亮
+    }
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_IDLE); // 空队列不产生第二拍
+    printf("  case_two_beats ok\n");
+}
+
 static void case_one_per_slot(void) {
     reset_all();
     for (unsigned i = 0; i < 3; ++i) assert(excerpt_store_enqueue("书", i, 0u, "内容", NULL) == EXCERPT_OK);
@@ -285,6 +377,8 @@ int main(void) {
     case_missing_dir();
     case_write_failures();
     case_mount_yield();
+    case_mount_backlog();
+    case_two_beats();
     case_one_per_slot();
     case_line_budget();
     case_seq_and_fields();
