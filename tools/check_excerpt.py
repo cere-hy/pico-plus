@@ -34,6 +34,14 @@
       "pending N" visible on every page), and the receipt must be stamped and checked
       against the page number (that is what expires it on a turn).
 
+  B38  路径口径牙（26.9.29）：**业务代码里只准有一套路径词汇**。`main/` 与
+      `components/`（第三方组件除外）不得出现裸 FatFs 调用或 `ff.h`；摘抄尾巴必须
+      是 VFS/POSIX（`mkdir` / `fopen "ab"` / `fwrite` / `fflush` / `fsync` / `fclose`），
+      路径必须以 `/sdcard/` 开头，`mkdir` 的返回值必须被判。
+      One path vocabulary: bare FatFs is banned outside the SD driver component; the
+      excerpt tail must be VFS/POSIX on a `/sdcard/` path, with mkdir's result judged.
+      注：**挂载点改名时本牙同步**（把 SD_MOUNT_POINT 改掉，这里的前缀也要改）。
+
   B37  回执等级牙（S26-4）：每个回执调用都带等级；坏消息（未发送 / 已满 / 内存不足 /
       [截]）是 ALERT，好消息（已存 ✓ / AI 已发）是 INFO；设置函数必须真的实现
       「ALERT 不被 INFO 顶掉」。一个没等级的调用点就是一处「坏消息会被好消息盖掉」。
@@ -51,10 +59,14 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # B32' 白名单（显式清单；新增许可须改清单 + 提交说明双留痕，不在逻辑里硬编码单文件名）。
 # B32' whitelist (explicit list; adding a file requires editing this list AND saying so in
 # the commit message - two trails, never a hardcoded single name buried in the logic).
-IO_WHITELIST = (
-    "components/push_sink/src/push_sink.c",   # 既有先例，原样保留 / existing precedent
-    "main/book/excerpt_store.c",              # S26-1 新落盘模块（家务片上下文）/ new module
-)
+# 26.9.29 起**清空**：本仓已无裸 FatFs 落盘点。旧的 `push_sink.c` 条目一直是错的——
+# 它从头到尾用的是 `fopen/fwrite/fflush/fsync`（VFS），只是注释里在讲 f_write/f_sync 的
+# 语义；把注释当成"先例"入册，正是 v4 文档那句"FATFS 追写先例"的来源。范围更大的
+# 禁令由 B38 接管（含 `ff.h`、`f_read`、`f_opendir` 等 B32' 没列到的入口）。
+# Emptied in 26.9.29: nothing in this repo calls bare FatFs any more. The old push_sink
+# entry was wrong from the start - it has always used the VFS, and only its COMMENTS talk
+# about f_write/f_sync. B38 now covers the wider surface.
+IO_WHITELIST = ()
 
 IO_CALLS = ("f_open", "f_write", "f_sync", "f_mkdir", "f_close")
 # 事件路径不许碰的东西：文件操作 + 落盘驱动（tick 属家务片，不属点击）。
@@ -355,7 +367,7 @@ def check_b37_receipt_class():
         m = re.search(r'excerpt_hint_set\s*\(\s*"%s"\s*,\s*([A-Z_]+)' % re.escape(text), src)
         if m and m.group(1) != "EXCERPT_HINT_INFO":
             bad("B37 %r is good news but is filed as %s" % (text, m.group(1)))
-    for text in ("未发送", "摘抄已满", "内存不足", "[截] 已按上限摘录", "无选中文本"):
+    for text in ("未发送", "摘抄已满", "内存不足", "[截] 已按上限摘录", "无选中文本", "存储失败"):
         for m in re.finditer(r'excerpt_hint_set\s*\(\s*"%s"\s*,\s*([A-Z_]+)' % re.escape(text), src):
             if m.group(1) != "EXCERPT_HINT_ALERT":
                 bad("B37 %r demands a decision but is filed as %s" % (text, m.group(1)))
@@ -368,6 +380,66 @@ def check_b37_receipt_class():
             "written but not enforced")
 
 
+# ---- B38：路径口径 ------------------------------------------------------------
+# 为什么要有这颗牙：26.9.28 的事故里，代码是"对的写法 + 错的词汇"——裸 FatFs 收到 VFS
+# 挂载点路径，恒 FR_NO_PATH；而栈上 FIL 未清零让这条失败变成了重启。任何一条都不在
+# 原有牙的射程内：B32' 只管"文件操作该在哪个文件里"，不管路径长什么样。
+# Why this tooth exists: in 26.9.28 the code was the right shape with the wrong vocabulary.
+# B32' only cared about WHICH file does IO, never about what the path looks like.
+RAW_FATFS_CALLS = (
+    "f_open", "f_write", "f_read", "f_sync", "f_close", "f_mkdir", "f_opendir", "f_closedir",
+    "f_stat", "f_unlink", "f_rename", "f_getfree", "f_mount", "f_lseek", "f_truncate",
+)
+# 白名单只剩一处，且理由必须写在这里：SD 驱动层持有卡句柄，盘号在运行期由
+# `ff_diskio_get_pdrv_card()` 取、路径用 `"%u:"` 拼——不写死盘号，也不混 VFS 路径。
+# One entry only: the SD driver layer owns the card handle and derives the drive number at
+# runtime, so it never hardcodes a drive and never mixes vocabularies.
+RAW_FATFS_WHITELIST = {
+    "components/read_pico/read_pico_sd.c":
+        "SD 驱动层：盘号运行期取，路径 \"%u:\" 拼 / SD driver layer, drive at runtime",
+}
+VENDOR_PREFIXES = ("components/espressif__",)  # 第三方组件，不属本仓代码 / vendor code
+
+
+def check_b38_path_vocabulary():
+    for path in sorted(ROOT.glob("main/**/*.c")) + sorted(ROOT.glob("components/**/*.c")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith("build") or rel.startswith(VENDOR_PREFIXES):
+            continue
+        body = strip_comments(path.read_text(errors="replace"))
+        hits = [c for c in RAW_FATFS_CALLS if re.search(r"\b%s\s*\(" % c, body)]
+        if re.search(r'#\s*include\s*[<"]ff\.h[>"]', body):
+            hits.append('#include "ff.h"')
+        if hits and rel not in RAW_FATFS_WHITELIST:
+            bad("B38 %s uses bare FatFs (%s): pick ONE vocabulary - business code goes "
+                "through the VFS (`/sdcard/...`), only the SD driver layer may talk to FatFs"
+                % (rel, "/".join(hits)))
+    for rel, why in RAW_FATFS_WHITELIST.items():
+        if not (ROOT / rel).exists():
+            bad("B38 whitelisted %s does not exist (%s)" % (rel, why))
+
+    ex = strip_comments((ROOT / "main/book/excerpt_store.c").read_text(errors="replace"))
+    if "#include \"ff.h\"" in ex:
+        bad("B38 excerpt_store.c includes ff.h: the module must stay on the VFS side")
+    if '"/sdcard/' not in (ROOT / "main/book/excerpt_store.h").read_text(errors="replace"):
+        bad("B38 EXCERPT_PATH no longer starts with /sdcard/: the VFS mount point is the only "
+            "path vocabulary this module may speak (rename the mount point, rename this tooth)")
+    # 先写后亮的物理心跳：fsync 必须真的在尾巴上，且 fopen 必须是追加。
+    # 咬的是**生产那条宏**，不是散文里出现的 "fsync" 三个字母：注释和日志里那几处
+    # "fsync (" 曾经把这条判据骗过去一次（M115 存活），所以这里要求整行原样。
+    # This bites the production macro itself, not the word "fsync" in prose: log strings
+    # like "fsync (data is durable)" fooled the loose version once, and M115 survived.
+    if not re.search(r"#define\s+ex_sync\(f\)\s+fsync\(fileno\(f\)\)", ex):
+        bad("B38 the flush tail no longer maps ex_sync() to fsync(fileno()): 'saved' would be "
+            "a guess instead of a fact")
+    if not re.search(r'fopen\(\(p\),\s*"ab"\)', ex):
+        bad("B38 the flush tail no longer opens in append mode: every save would overwrite "
+            "the history")
+    if not re.search(r"if\s*\(\s*ex_mkdir\([^)]*\)\s*!=\s*0", ex):
+        bad("B38 mkdir's return value is not judged: a missing directory would be discovered "
+            "one step later, at open() - and that is exactly where 26.9.28 died")
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -375,6 +447,7 @@ def main():
     check_b35_mount_wiring()
     check_b36_footer_contract()
     check_b37_receipt_class()
+    check_b38_path_vocabulary()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -382,7 +455,7 @@ def main():
         return 1
     print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock + "
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
-          "B37 receipt class - all PASS")
+          "B37 receipt class + B38 path vocabulary - all PASS")
     return 0
 
 

@@ -85,20 +85,18 @@ mutate "M102" "$EX_C" '    if (!line) {' '    if (false) {' || true
 [ "$FAILED" -eq 0 ] && run_mutation "M102" "PSRAM failure no longer refuses the entry"
 
 # ---- M103：冲账不再先 mkdir（目录被删即永久写不进）--------------------------
-mutate "M103" "$EX_C" '    f_mkdir(EXCERPT_DIR);' '    /* mkdir forgotten */' || true
-[ "$FAILED" -eq 0 ] && run_mutation "M103" "flush forgets f_mkdir: a deleted directory never heals"
+mutate "M103" "$EX_C" \
+    '    if (ex_mkdir(EXCERPT_DIR) != 0 && errno != EEXIST) {' \
+    '    if (0) {' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M103" "flush stops creating the directory: a deleted one never heals"
 
-# ---- M104：只看 f_write，不看 f_sync（sync 失败假装成功）--------------------
-mutate "M104" "$EX_C" \
-    '    const FRESULT sy = (wr == FR_OK) ? f_sync(&f) : (FRESULT)wr;' \
-    '    const FRESULT sy = FR_OK;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "M104" "f_sync result ignored: a failed sync looks like a save"
+# ---- M104：只看 fwrite，不看 fsync（sync 失败假装成功）----------------------
+mutate "M104" "$EX_C" '    const int sy = ex_sync(f);' '    const int sy = 0;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M104" "fsync result ignored: a failed sync looks like a save"
 
-# ---- M105：写失败也照弹出队（假成功）---------------------------------------
-mutate "M105" "$EX_C" \
-    '    if (sy != FR_OK || written != (UINT)it->len) {' \
-    '    if (false) {' || true
-[ "$FAILED" -eq 0 ] && run_mutation "M105" "a failed write still pops the queue (fake success)"
+# ---- M105：半行也当成功（弃档被整段跳过）-----------------------------------
+mutate "M105" "$EX_C" '    if (wr != it->len || ex_flush(f) != 0) {' '    if (false) {' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M105" "a half line is treated as a save (the fragment is never terminated)"
 
 # ---- M106：一个家务片抽干整队（书架扫描插不进来）----------------------------
 mutate "M106" "$EX_C" \
@@ -139,16 +137,30 @@ mutate "M111" "$EX_C" \
 mutate "M112" "$EX_C" '    memcpy(dst + n, "[截]", 5);' '    (void)n;' || true
 [ "$FAILED" -eq 0 ] && run_mutation "M112" "truncation marker dropped: a cut excerpt looks complete"
 
-# ---- M113：f_open 不带 APPEND（覆盖历史摘抄）-------------------------------
-mutate "M113" "$EX_C" 'FA_WRITE | FA_OPEN_APPEND' 'FA_WRITE' || true
-[ "$FAILED" -eq 0 ] && run_mutation "M113" "opened without APPEND: every save would overwrite the history"
+# ---- M113：fopen 不带 APPEND（覆盖历史摘抄）--------------------------------
+mutate "M113" "$EX_C" '#define ex_open_append(p) fopen((p), "ab")' \
+                     '#define ex_open_append(p) fopen((p), "wb")' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M113" "opened without append: every save would overwrite the history"
 
 # ---- M114：落盘成功但不置「已存」闩（先写后亮断链）-------------------------
 mutate "M114" "$EX_C" '    s_saved_latch = true;' '    s_saved_latch = false;' || true
 [ "$FAILED" -eq 0 ] && run_mutation "M114" "the saved latch never sets: write-first-then-tick loses its tick"
 
+# ---- M115：尾巴不再 fsync（先写后亮的物理心跳被拿掉）-----------------------
+mutate "M115" "$EX_C" '#define ex_sync(f) fsync(fileno(f))' '#define ex_sync(f) 0' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M115" "fsync removed from the tail: 'saved' becomes a guess (B38 + branch 3)"
+
+# ---- M116：路径改回盘符（同一个错第二次犯）---------------------------------
+mutate "M116" "$EX_H" '#define EXCERPT_PATH "/sdcard/.readpico/excerpts.txt"' \
+                      '#define EXCERPT_PATH "0:/.readpico/excerpts.txt"' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M116" "the path goes back to a drive letter: the 26.9.28 bug, verbatim"
+
+# ---- M117：fclose 失败也留队（数据已持久却重试 = 写重复行）-----------------
+mutate "M117" "$EX_C" '    if (sy != 0 && cl != 0) {' '    if (sy != 0 || cl != 0) {' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M117" "a close failure keeps the entry: a durable line gets written twice"
+
 if [ "$FAILED" -ne 0 ]; then
     echo "excerpt mutations: FAILED (a target drifted or a mutation survived)"
     exit 1
 fi
-echo "excerpt mutations: $CAUGHT/14 killed"
+echo "excerpt mutations: $CAUGHT/17 killed"

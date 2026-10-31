@@ -6,23 +6,40 @@
  *   1. 拒新不丢旧（队列满 + 11 连摘）/ refuse-new with 11 straight excerpts
  *   2. PSRAM 申请失败 = 拒新 + 按钮可正确 EXIT / allocation failure refuses
  *   3. UTF-8 四组边界（中文 3B、emoji 4B、混排、正好卡边界）/ boundary cases
- *   4. 目录缺失 → 首次冲账靠 f_mkdir 自愈 / missing dir self-heals via mkdir
- *   5. 写/同步失败 → 条目保留、不假亮「已存」/ failures keep the entry, no fake "saved"
+ *   4. 目录缺失 → 首次冲账靠 mkdir 自愈 / missing dir self-heals via mkdir
+ *   5. 半行分支：短写 / flush 失败 → 补 `\n` 收口 + 弃 + 计数（26.9.29 四分法第二档）
+ *      Half-line branch: a short write or a failed flush terminates the fragment, drops
+ *      the entry and counts it (branch two of the 26.9.29 four-way rule).
  *   6. 挂载让行窗口（5 s 内不落）/ mount yield window
  *   6b. S26-4 对抗：插卡 + 9 条积压 + 立即回书架 / mount with a nine-deep backlog
- *   6c. S26-4 两拍时序：存后立翻 / 落盘后翻，回执都不许跑在 f_sync 前 / two beats
+ *   6c. S26-4 两拍时序：存后立翻 / 落盘后翻，回执都不许跑在 fsync 前 / two beats
  *   7. 单家务片至多落一条 / at most one entry per slot
  *   8. 无内存泄漏（入队/落盘配平）/ no leaks
  *   9. 单行恒 ≤1,024B（长书名 + 长正文）/ the line always fits
+ *  10. 26.9.29 新增：写入前失败（mkdir / open）→ 零字节 → 留队、不亮勾、**必须留痕**
+ *      New in 26.9.29: a failure before the first byte keeps the entry, never lights the
+ *      tick, and MUST leave a log line (26.9.28 printed nothing at all).
+ *  11. 26.9.29 新增：持久性三档（fsync 失败×close 成功 / fsync+close 都失败 / close 单独失败）
+ *      New in 26.9.29: the three durability branches.
+ *
+ * 桩纪律（26.9.29）：**每个参数要么断言、要么显式声明不关心**。26.9.28 的桩把 path
+ * `(void)` 掉，而 path 正是唯一错的东西；那种「不看不报」的桩测出来的绿没有意义。
+ * Stub discipline: every argument is either asserted or explicitly ignored. The 26.9.28
+ * stub voided `path`, and the path was the only thing that was wrong.
+ *
+ * 追加模式由结构牙 B38 咬住（`"ab"` 在生产的宏里，宿主看不到），这里不重复造一个假证据。
+ * Append mode is held by tooth B38 (the "ab" lives in the production macro, invisible to
+ * the host); this file does not fabricate a second-hand proof of it.
  */
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "excerpt_store.h"
 #include "esp_heap_caps.h"
-#include "ff.h"
 
 // 常量冻结（防靶点漂移：用例若用宏写循环，宏一改用例跟着漂，变异就看不见）。
 // Frozen constants: writing the loop with the macro makes the test drift with the mutation.
@@ -33,40 +50,84 @@ _Static_assert(EXCERPT_LINE_MAX == 1024u, "S26-1 frozen: one line caps at 1,024 
 
 // ---- 桩状态 / stub state ----------------------------------------------------
 bool test_dir_missing = true; // 起始无目录：逼出 mkdir 先手 / start without the dir
-bool test_write_fail;
+bool test_mkdir_fail;
+bool test_open_fail;
+bool test_short_write;
+bool test_flush_fail;
 bool test_sync_fail;
+bool test_close_fail;
 bool test_psram_fail;
-int test_mkdir_calls, test_write_calls, test_psram_live;
+int test_mkdir_calls, test_write_calls, test_flush_calls, test_sync_calls, test_close_calls;
+int test_psram_live;
 int test_log_w, test_log_e;
+int test_bb_notes;   ///< 黑匣子记了几条 / black-box notes recorded
 char test_fs_buf[16384];
 size_t test_fs_len;
 
-int f_mkdir(const char *path) {
-    (void)path;
+static int test_file_tag; ///< 假的 FILE 句柄 / a fake FILE handle
+
+/// 路径口径：**必须**是 VFS 挂载点。裸 FatFs 的 `"0:"` 在这里就该当场炸。
+/// Path vocabulary: it must be the VFS mount point. A bare-FatFs "0:" dies right here.
+static void expect_vfs_path(const char *p) {
+    assert(p != NULL);
+    assert(strncmp(p, "/sdcard/", 8) == 0 &&
+           "摘抄只许走 VFS 挂载点 / excerpts may only go through the VFS mount point");
+}
+
+int ex_mkdir(const char *path) {
+    expect_vfs_path(path);
     ++test_mkdir_calls;
-    test_dir_missing = false;
-    return FR_OK;
+    if (test_mkdir_fail) { errno = EACCES; return -1; }
+    if (test_dir_missing) { test_dir_missing = false; return 0; }
+    errno = EEXIST; // 目录已存在：每片都先 mkdir 的常态 / a re-mkdir is the normal case
+    return -1;
 }
-int f_open(FIL *f, const char *path, int mode) {
-    (void)path;
-    assert((mode & FA_OPEN_APPEND) && "追加写，不许覆盖 / must append, never truncate");
-    if (test_dir_missing) return 1;
-    f->open = 1;
-    return FR_OK;
+
+FILE *ex_open_append(const char *path) {
+    expect_vfs_path(path);
+    if (test_dir_missing) { errno = ENOENT; return NULL; }
+    if (test_open_fail) { errno = EACCES; return NULL; }
+    return (FILE *)&test_file_tag;
 }
-int f_write(FIL *f, const void *buf, UINT want, UINT *written) {
-    assert(f->open);
-    if (test_write_fail) { *written = 0; return 1; }
-    if (test_fs_len + want < sizeof(test_fs_buf)) {
-        memcpy(test_fs_buf + test_fs_len, buf, want);
-        test_fs_len += want;
-    }
-    *written = want;
+
+size_t ex_write(const void *buf, size_t len, FILE *f) {
+    assert(f == (FILE *)&test_file_tag);
     ++test_write_calls;
-    return FR_OK;
+    size_t n = len;
+    if (test_short_write) { n = len > 3u ? 3u : len; errno = ENOSPC; } // 半行 / half a line
+    if (test_fs_len + n < sizeof(test_fs_buf)) {
+        memcpy(test_fs_buf + test_fs_len, buf, n);
+        test_fs_len += n;
+    }
+    return n;
 }
-int f_sync(FIL *f) { (void)f; return test_sync_fail ? 1 : FR_OK; }
-int f_close(FIL *f) { f->open = 0; return FR_OK; }
+
+int ex_putc(int c, FILE *f) {
+    assert(f == (FILE *)&test_file_tag);
+    if (test_fs_len + 1u < sizeof(test_fs_buf)) test_fs_buf[test_fs_len++] = (char)c;
+    return (unsigned char)c;
+}
+
+int ex_flush(FILE *f) {
+    assert(f == (FILE *)&test_file_tag);
+    ++test_flush_calls;
+    if (test_flush_fail) { errno = EIO; return EOF; }
+    return 0;
+}
+
+int ex_sync(FILE *f) {
+    assert(f == (FILE *)&test_file_tag);
+    ++test_sync_calls;
+    if (test_sync_fail) { errno = EIO; return -1; }
+    return 0;
+}
+
+int ex_close(FILE *f) {
+    assert(f == (FILE *)&test_file_tag);
+    ++test_close_calls;
+    if (test_close_fail) { errno = EIO; return EOF; }
+    return 0;
+}
 
 /// 整行 UTF-8 合法性：不许有孤立续字节、不许有被砍断的多字节序列。
 /// Whole-line UTF-8 validity: no orphan continuation bytes, no truncated sequences.
@@ -92,9 +153,12 @@ static bool valid_utf8(const char *s, size_t n) {
 // ---- 用例 / cases ------------------------------------------------------------
 static void reset_all(void) {
     excerpt_store_reset();
-    test_dir_missing = true; test_write_fail = test_sync_fail = test_psram_fail = false;
-    test_mkdir_calls = test_write_calls = 0;
+    test_dir_missing = true;
+    test_mkdir_fail = test_open_fail = test_short_write = false;
+    test_flush_fail = test_sync_fail = test_close_fail = test_psram_fail = false;
+    test_mkdir_calls = test_write_calls = test_flush_calls = test_sync_calls = test_close_calls = 0;
     test_log_w = test_log_e = 0;
+    test_bb_notes = 0;
     test_fs_len = 0;
     memset(test_fs_buf, 0, sizeof(test_fs_buf));
 }
@@ -201,23 +265,44 @@ static void case_missing_dir(void) {
     printf("  case_missing_dir ok\n");
 }
 
-static void case_write_failures(void) {
+// 26.9.29 四分法第二档：卡上已有半行 → 补 `\n` 收口 + 弃 + 计数 + 亮红。
+// Branch two: half a line is on the card. Terminate it, drop the entry, count it, go red.
+static void case_half_line(void) {
     reset_all();
-    assert(excerpt_store_enqueue("书", 1, 0u, "内容", NULL) == EXCERPT_OK);
-    test_write_fail = true;
-    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_FAILED);
-    assert(excerpt_store_pending() == 1);           // 条目保留 / kept
-    assert(!excerpt_store_take_saved());            // 不许亮勾 / no fake tick
-    test_write_fail = false;
-    test_sync_fail = true;
-    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_FAILED);
-    assert(excerpt_store_pending() == 1);           // sync 失败同样保留 / a failed sync keeps it too
-    assert(!excerpt_store_take_saved());
-    test_sync_fail = false;
-    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    const unsigned dropped0 = excerpt_store_dropped();
+
+    // 短写 / a short write
+    assert(excerpt_store_enqueue("书", 1, 0u, "内容甲", NULL) == EXCERPT_OK);
+    test_short_write = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_DROPPED);
+    assert(excerpt_store_pending() == 0);         // 弃：不留在队首 / dropped, not kept
+    assert(!excerpt_store_take_saved());          // 不许亮勾 / never a fake tick
+    assert(excerpt_store_dropped() == dropped0 + 1);
+    assert(test_fs_len > 0);
+    assert(test_fs_buf[test_fs_len - 1] == '\n'); // 残行被换行收口 / the fragment is terminated
+    assert(excerpt_store_dropped() == 1u || dropped0 + 1 == excerpt_store_dropped());
+    test_short_write = false;
+
+    // flush 失败（字节已交给 libc，但没推下去——同样按半行处置）
+    // A failed flush: same branch, because the card may hold a fragment.
+    const size_t mark = test_fs_len;
+    assert(excerpt_store_enqueue("书", 2, 0u, "内容乙", NULL) == EXCERPT_OK);
+    test_flush_fail = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_DROPPED);
     assert(excerpt_store_pending() == 0);
+    assert(excerpt_store_dropped() == dropped0 + 2);
+    assert(test_fs_buf[test_fs_len - 1] == '\n');
+    assert(test_fs_len > mark); // 换行确实写下去了 / the terminator really went out
+    assert(!excerpt_store_take_saved());
+
+    // 弃完之后队列还能继续干活（不是「死一次就瘫」）
+    // After a drop the queue keeps working - one bad flush must not poison the module.
+    test_flush_fail = false;
+    assert(excerpt_store_enqueue("书", 3, 0u, "内容丙", NULL) == EXCERPT_OK);
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
     assert(excerpt_store_take_saved());
-    printf("  case_write_failures ok\n");
+    assert(test_psram_live == 0); // 弃的那两条不许泄漏 / dropped entries are freed too
+    printf("  case_half_line ok\n");
 }
 
 static void case_mount_yield(void) {
@@ -289,9 +374,9 @@ static void case_mount_backlog(void) {
     printf("  case_mount_backlog ok\n");
 }
 
-// S26-4：两拍时序。「存后立翻」与「落盘后翻」都不许让回执跑在 f_sync 前面。
+// S26-4：两拍时序。「存后立翻」与「落盘后翻」都不许让回执跑在 fsync 前面。
 // 页面那一半（回执只在本页显示）是 UI 静态状态，由结构牙 B36 与真机两步兜住。
-// S26-4: the two beats. Neither order may put the receipt ahead of f_sync; the page half of
+// S26-4: the two beats. Neither order may put the receipt ahead of fsync; the page half of
 // the contract lives in static UI state and is held by tooth B36 plus the on-device steps.
 static void case_two_beats(void) {
     // 第一拍：点击即入队，用户立刻翻页（页已变），第二拍还没到。
@@ -299,7 +384,7 @@ static void case_two_beats(void) {
     assert(excerpt_store_enqueue("书", 1, 0u, "甲", NULL) == EXCERPT_OK);
     assert(!excerpt_store_take_saved());  // 卡上还没有 → 不许有「已存 ✓」
     assert(excerpt_store_pending() == 1); // 但「待落盘 1」是真的
-    // 第二拍：家务片落盘（f_sync 回 FR_OK），回执这才有资格出现。
+    // 第二拍：家务片落盘（fsync 回 0），回执这才有资格出现。
     assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
     assert(excerpt_store_take_saved());
     assert(!excerpt_store_take_saved()); // 一次消费即清，不许挂到下一拍
@@ -370,18 +455,93 @@ static void case_seq_and_fields(void) {
     printf("  case_seq_and_fields ok\n");
 }
 
+// 26.9.29 新增（第 12 组）：写入前失败 = 零字节 → 留队；且**必须留痕**。
+// 26.9.28 的现场连「open failed」都没打印出来：失败而不留痕，是这次事故最贵的部分。
+// New (group 12): a failure before the first byte keeps the entry - and must leave a trace.
+static void case_pre_write_failure(void) {
+    reset_all();
+    assert(excerpt_store_enqueue("书", 1, 0u, "内容", NULL) == EXCERPT_OK);
+    test_open_fail = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_FAILED);
+    assert(excerpt_store_pending() == 1);   // 留队 / kept
+    assert(!excerpt_store_take_saved());    // 不亮勾 / no tick
+    assert(test_log_w >= 1);                // 留痕 / a trace
+    test_open_fail = false;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_pending() == 0);
+    assert(excerpt_store_take_saved());
+
+    // mkdir 失败（非 EEXIST）同样零字节 → 留队，且一个字节都不许写
+    reset_all();
+    test_dir_missing = false;               // 让 mkdir 走到失败分支 / force the failure branch
+    assert(excerpt_store_enqueue("书", 2, 0u, "内容", NULL) == EXCERPT_OK);
+    test_mkdir_fail = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_FAILED);
+    assert(excerpt_store_pending() == 1);
+    assert(test_write_calls == 0);          // 零字节写入 / not a byte written
+    assert(test_log_w >= 1);
+    test_mkdir_fail = false;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    printf("  case_pre_write_failure ok\n");
+}
+
+// 26.9.29 新增（第 13 组）：持久性三档。判据只有一条不变式——
+// **留队的唯一条件是卡上可见内容不含本行**。
+// New (group 13): the three durability branches, all derived from one invariant - the entry
+// is kept only while the card's visible content does not contain this line.
+static void case_durability_branches(void) {
+    // ① fsync 失败 + close 也失败 → 行不可见 → 留队（拔卡主场景）
+    reset_all();
+    assert(excerpt_store_enqueue("书", 1, 0u, "甲", NULL) == EXCERPT_OK);
+    test_sync_fail = true;
+    test_close_fail = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_FAILED);
+    assert(excerpt_store_pending() == 1);
+    assert(!excerpt_store_take_saved());
+    test_sync_fail = false;
+    test_close_fail = false;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_take_saved());
+
+    // ② fsync 失败但 close 内部的 f_sync 成功 → 行已持久 → 算成功（留队就会写重复）
+    reset_all();
+    assert(excerpt_store_enqueue("书", 2, 0u, "乙", NULL) == EXCERPT_OK);
+    test_sync_fail = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_pending() == 0);
+    assert(excerpt_store_take_saved());
+    assert(test_log_w >= 1);                 // 异常必须留痕 / the anomaly is logged
+    test_sync_fail = false;
+
+    // ③ close 单独失败（fsync 已过）→ 数据已持久 → 算成功，只记日志
+    reset_all();
+    assert(excerpt_store_enqueue("书", 3, 0u, "丙", NULL) == EXCERPT_OK);
+    test_close_fail = true;
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_pending() == 0);
+    assert(excerpt_store_take_saved());
+    assert(test_log_w >= 1);
+    test_close_fail = false;
+
+    // 四档里只有前两档会碰「弃」，弃计数不许被这三档污染
+    assert(test_psram_live == 0);
+    printf("  case_durability_branches ok\n");
+}
+
 int main(void) {
     case_refuse_new();
     case_no_mem();
     case_utf8_boundaries();
     case_missing_dir();
-    case_write_failures();
+    case_half_line();
     case_mount_yield();
     case_mount_backlog();
     case_two_beats();
     case_one_per_slot();
     case_line_budget();
     case_seq_and_fields();
+    case_pre_write_failure();
+    case_durability_branches();
     // 空文本防御 / defensive refusal on empty text
     reset_all();
     assert(excerpt_store_enqueue("书", 1, 0u, "", NULL) == EXCERPT_EMPTY);
