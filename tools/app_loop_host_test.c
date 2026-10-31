@@ -937,6 +937,14 @@ bool pico_online_busy(void) { return online_busy; }
    page's rendering paths are covered by the transfer_ui regression alone. */
 bool push_sink_armed(void) { return push_armed; }
 void push_sink_poll(void) {}
+// 26.9.30 commit 2：提交泵的两个链接点。宿主默认「没有待提交请求」，泵因此永不
+// 被调到；行为断言（请求被取走后四拍真的跑）留给 commit 5 的用例 20——这里只保证
+// app_loop 的调用点被编进来，不新增断言。
+// Commit-pump link points. The host defaults to "no request pending", so the pump is
+// never entered; behaviour assertions (taken request -> four beats actually run) come
+// with case 20 in commit 5 - this only keeps app_loop's call site compiled.
+bool push_sink_take_commit_request(void) { return false; }
+void transfer_pump_commit(void) {}
 // gen26 AI 释义回流替身（M1 漏同步、两 runner 编译红躺到 gen26.3 补）：
 // take 命中即取空（与真实 UI 槽语义一致），ready 的可受理性由 ai_ready_ok 编程。
 // gen26 AI definition return shims (M1 missed these and two runners stayed

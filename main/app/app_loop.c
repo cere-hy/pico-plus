@@ -44,6 +44,7 @@
 
 #include "app_registry.h"
 #include "app_content_open.h"
+#include "app_transfer_mode.h"
 #include "boot_state.h"
 #include "ble_page_turner.h"
 #include "push_sink.h"
@@ -1775,6 +1776,14 @@ void app_loop_run(const app_loop_config_t* config) {
         // timeout. It runs after ble_pt_poll so the page-turner's yield gate
         // (inside that poll) hands the radio over first.
         push_sink_poll();
+        // 26.9.30 commit 2：提交段封送。请求由 BLE 回调投递（只置一个标志），
+        // 在这里取走并在帧间执行四拍——rename/remove 不上 BLE 回调栈。取不到
+        // 就跳过，不在这里等（等会把主循环钉住，2 s 上界也就失去意义）。
+        // Commit hand-off: posted by the BLE callback (one flag), taken here and
+        // executed between frames - rename/remove never run on that stack. Nothing
+        // to take means skip; waiting here would pin the main loop and make the
+        // 2 s cap meaningless.
+        if (push_sink_take_commit_request()) transfer_pump_commit();
         if (s_quick.open || quick_input_owned) {
             // 覆盖层期间丢弃页内蓝牙输入，关闭后不重放翻页或学习事件。
             // Discard page BLE input while covered, without replaying turns or learning edges after closing.

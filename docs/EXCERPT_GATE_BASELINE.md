@@ -539,3 +539,70 @@ bss 的 +16 与符号和 +12 不等，账在符号表（`nm -S`）：`s_dma_floo
 `s_min_dma_ms` 2（`0x3fcbdeb8`）、`s_min_dma` 4（`0x3fcbdebc`），其中 `s_min_dma` 因 4 B
 对齐在 `s_min_dma_ms` 后吃掉 2 B 填充 → 有效 **+12**；段尾按 16 B 对齐再补 4 → 段值 +16。
 这正是审计那句「段值可能骗人，符号表不会」的第二个实例（第一个是 31a 的 `uint8_t` 落 padding）。
+
+---
+
+## 十八、26.9.30 commit 2：提交段封送 + B41 上线（2026-10-31）
+
+**一句话**：`COMMIT` 在 `exec_actions_body` 里只投递，四拍（rename / remove / truncate / fclose）
+只在主循环的 `push_sink_run_commit()` 里跑。B41 与本修复**同提交**进仓，红点与牙一起消失。
+
+### 18.1 封送的三段链
+
+```
+BLE 回调  exec_actions_body(COMMIT) → ui_post_commit_request(carry)   // 只写槽
+主循环    app_loop:1786  if (push_sink_take_commit_request()) transfer_pump_commit()
+app 层    transfer_pump_commit() → push_sink_run_commit() → do_commit()（四拍）
+```
+
+`OPEN_BOOK` / `WORD_CARD` 同拍携带时必须一起扣下（`commit_carry`），成功后才补发——
+否则打开的是**上一本**（gen15 真机：「弹出的永远是首次写入的内容」）。
+
+### 18.2 take 的两行语义（审计随码要求）
+
+1. **读即清，失败不回写**：清与判在同一临界区；请求一次性，重试所有权在 app 层。
+   回写会把「一次投递」变成「无限重投」，而 2 s 上界存在的意义就是禁止无界重投。
+2. **2 s 的起点是投递时刻**（`s_ui.commit_req_ms`，写于 `push_sink.c:994`，判于 `:1328`）：
+   语义是「协议层受理 → 主循环取走」的墙钟。从取出时刻算等于每帧重置，永远不会到期。
+   超时丢请求 + `reply_err(ERR_BUSY=7)`——`5` 是「无卡」，`7` 是「忙」，现场必须能分开。
+
+### 18.3 B41 判据（`tools/check_excerpt.py:474`）
+
+| 方向 | 判据 |
+|---|---|
+| 负 | `exec_actions()` 与 `exec_actions_body()` **两个**函数体（剥注释 + 大括号配平）零命中 `rename` / `remove` / `truncate` / `fclose` / `do_commit` |
+| 正 ① | `exec_actions_body` 必须含 `ui_post_commit_request(` |
+| 正 ② | `push_sink_run_commit` 存在且调用 `do_commit(` |
+
+**正判据不是装饰**：纯负判据奖励「把 COMMIT 整段删掉」——零命中、牙全绿、功能没了。
+
+**先红后绿**：`a06a261`（commit 1 形态）与 `1156ef7`（本次改动前）各 **3 条红**；工作区 GREEN。
+
+**三刀全 killed**：M130（复刻型，`(void)do_commit()` 塞回 body）/ M131（删投递调用，只有正判据能咬）/
+M132（wrapper 里直接提交，证明「只判 body 会假绿」）。每刀带 `assert 替换生效`——M129 的教训已入制度。
+
+### 18.4 账
+
+| 项 | 前（`67fe886`） | 后 | 差 |
+|---|---|---|---|
+| `.dram0.bss` | `0x21440` | `0x21440` | **+0** |
+| 符号 `s_ui` | 1,472 | 1,480 | **+8**（落进段尾填充） |
+| `.flash.text` | `0x197698` | `0x19784c` | +436 |
+| `.flash.rodata` | `0x237800` | `0x237880` | +128 |
+| bin | 4,129,296 | 4,129,856 | +560 |
+
+**第三个「段值骗人、符号表不骗」的实例**：`s_ui` 的 +8 被原有对齐吸收，段值一个字节没动。
+审计预期 +0~0x10，实测段 0 / 符号 8。链：`0x213a0` → `0x21420` → `0x21430` → **`0x21440`**（67fe886）
+→ **`0x21440`**（本次）。256 B 申报是 commit 2~4 合计，余量在 commit 4。
+
+**符号存活**：`push_sink_run_commit`(T,716) / `push_sink_take_commit_request`(T,148) /
+`transfer_pump_commit`(T,34) 三个都在；`exec_actions_body` 1,427 → 939（−488）。
+`exec_actions` 在 ELF 里**不存在**（static 且被完全内联，改动前后一致）——B41 读源码不读 ELF，
+符号表只证明「新出口被编进固件」。
+
+### 18.5 边界
+
+- **机制二未修**：本次只把四拍搬离 BLE 栈，读者常开句柄仍会被 rename 抽走。
+  **commit 2 单独出包不改善机制二**，必须 commit 3 同批（`book_release_hold`）。
+- 用例 20 留 commit 5（B41 防「搬回」，20 防「拆散」）。
+- 未碰 commit 4：`s_part_len` 起点 / `part_rewind` / 四处日志 / 欠账重试。

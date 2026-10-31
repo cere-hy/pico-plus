@@ -440,6 +440,75 @@ def check_b38_path_vocabulary():
             "one step later, at open() - and that is exactly where 26.9.28 died")
 
 
+# B41（26.9.30 commit 2 上线）：提交段封送。COMMIT 在 BLE 回调里只许投递，四拍
+# 只在主循环的 push_sink_run_commit() 里跑。
+# B41 (live with 26.9.30 commit 2): the commit hand-off. COMMIT on the BLE callback
+# may only post; the four beats belong to push_sink_run_commit() on the main loop.
+PUSH_SINK_C = ROOT / "components/push_sink/src/push_sink.c"
+
+# 禁列 = 「把 .part 变成成品」这一步（rename / remove / truncate）与关句柄。
+# `part_*` 不在此列：接收期写 .part 是允许的，被封送的是提交那一刻。
+# Forbidden = turning .part into the product (rename / remove / truncate) plus
+# closing the handle. `part_*` is deliberately absent: writing the partial while
+# receiving is fine; what gets handed off is the commit instant.
+B41_FORBIDDEN = ("rename", "remove", "truncate", "fclose", "do_commit")
+
+
+def push_func_body(src, pattern):
+    """按大括号配平取函数体（已 strip_comments）。/ Brace-balanced body, comments off."""
+    m = re.search(pattern + r"[^;{]*\{", src)
+    if not m:
+        return ""
+    depth, i = 0, m.end() - 1
+    while i < len(src):
+        if src[i] == '{':
+            depth += 1
+        elif src[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return src[m.end():i]
+        i += 1
+    return ""
+
+
+def check_b41_commit_offload():
+    if not PUSH_SINK_C.exists():
+        bad("B41 %s is missing: the commit path cannot be judged" % PUSH_SINK_C)
+        return
+    src = strip_comments(PUSH_SINK_C.read_text(errors="replace"))
+    bodies = {
+        "exec_actions": push_func_body(src, r"static void exec_actions\("),
+        "exec_actions_body": push_func_body(src, r"static void exec_actions_body\("),
+    }
+    # 两个函数体都判：commit 1 已把 wrapper 拆成「body(act) + 按状态 part_close()」，
+    # 只判 wrapper 时 part_close 不在禁列，判据当场假绿。
+    # Both bodies are judged: commit 1 split the wrapper into body(act) plus a
+    # state-gated part_close(); judging the wrapper alone is green by construction.
+    for name, body in bodies.items():
+        if not body:
+            bad("B41 %s() is gone: the hand-off lost its anchor - a deleted function passes "
+                "a purely negative check silently" % name)
+            continue
+        hits = [c for c in B41_FORBIDDEN if re.search(r"\b%s\s*\(" % c, body)]
+        if hits:
+            bad("B41 %s() still performs storage work (%s): COMMIT may only post - the four "
+                "beats belong to push_sink_run_commit() on the main loop, never to the BLE "
+                "callback stack" % (name, "/".join(hits)))
+    # 正向断言：把整段 COMMIT 删掉也能让上面的负判据通过，所以「投递」本身要钉住。
+    # Positive: deleting the whole COMMIT branch satisfies the negative check, so the
+    # hand-off call itself has to be proven present.
+    body = bodies["exec_actions_body"]
+    if body and "ui_post_commit_request(" not in body:
+        bad("B41 exec_actions_body() no longer posts a commit request: the negative check "
+            "would pass on a deleted branch")
+    run = push_func_body(src, r"bool push_sink_run_commit\(")
+    if not run:
+        bad("B41 push_sink_run_commit() is gone: every request would be taken and dropped")
+    elif not re.search(r"\bdo_commit\s*\(", run):
+        bad("B41 push_sink_run_commit() does not call do_commit(): the four beats vanished "
+            "from the only place allowed to run them")
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -448,6 +517,7 @@ def main():
     check_b36_footer_contract()
     check_b37_receipt_class()
     check_b38_path_vocabulary()
+    check_b41_commit_offload()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -455,7 +525,7 @@ def main():
         return 1
     print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock + "
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
-          "B37 receipt class + B38 path vocabulary - all PASS")
+          "B37 receipt class + B38 path vocabulary + B41 commit hand-off - all PASS")
     return 0
 
 

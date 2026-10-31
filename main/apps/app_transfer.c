@@ -1313,6 +1313,25 @@ static void absorb_close_why(void) {
 }
 
 // 武装页轮询：消费 push_sink 的一次性 UI 事件，500ms 节流刷新倒计时与进度。
+// 26.9.30 commit 2：提交段的执行体。app_loop 取走请求后调到这里——四拍
+// （rename/remove）只在主循环帧间跑，绝不上 BLE 回调栈：那里和读者的 fread
+// 抢同一个卷，而且没有「读者已释放」这个前提。
+// commit 3 会在这行之前加 book_release_hold()：释放读者句柄是四拍成立的前提。
+// The commit executor: app_loop calls it after taking the request, so the four
+// beats run between frames and never on the BLE callback stack - that stack
+// contends with the reader's fread for the same volume and carries no "reader
+// released" precondition. Commit 3 adds book_release_hold() right here.
+void transfer_pump_commit(void) {
+    if (!push_sink_run_commit()) {
+        // 错误已由 push_sink 内部 reply（ERR(5) 掉卡 / ERR(7) 超时）。这里只留
+        // 一行现场证据：旧书仍在，读者不需要做任何事。
+        // The error was already replied inside push_sink (ERR(5) card / ERR(7)
+        // timeout). One field line only: the old book is still there and the
+        // reader has to do nothing.
+        ESP_LOGW(TAG, "push commit failed; the previous text stays readable");
+    }
+}
+
 // The arm page's pump: consume the push sink's one-shot UI events and refresh the
 // countdown and progress at a 500 ms cadence.
 static app_redraw_t push_tick(app_ctx_t *ctx) {

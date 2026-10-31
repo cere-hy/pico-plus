@@ -85,6 +85,17 @@ static const char *TAG = "push_sink";
 // one per packet would flood the ATT channel.
 #define PUSH_PROGRESS_MIN_GAP_MS 400u
 
+// 提交段封送（26.9.30 commit 2）：BLE 回调只投递请求，四拍由主循环在帧间执行。
+// 2 s 上界的起点是**投递时刻**（s_ui.commit_req_ms），不是取出时刻——从取出算起
+// 的上界会随主循环每帧重置，等于没有上界。
+// Commit hand-off: the BLE callback only posts; the four-beat dance runs on the main
+// loop between frames. The 2 s cap is anchored at POST time (s_ui.commit_req_ms),
+// not pickup time - a bound measured from pickup would restart every frame and bound
+// nothing.
+#define PUSH_COMMIT_WAIT_MS 2000u
+#define PUSH_COMMIT_CARRY_OPEN 0x01u // 同拍带的 OPEN_BOOK / carried OPEN_BOOK
+#define PUSH_COMMIT_CARRY_WORD 0x02u // 同拍带的 WORD_CARD / carried WORD_CARD
+
 // NVS 会话检查点节流：每 64 包落一次，断连/END 必落。/ NVS checkpoint cadence:
 // every 64 packets, plus mandatory on disconnect and END.
 #define PUSH_NVS_CHECKPOINT_EVERY 64u
@@ -226,6 +237,16 @@ static struct {
     char committed_title[PUSH_TITLE_MAX];
     uint8_t committed_type;
     bool unread; // gen21：正文已落盘且尚未被打开（首页「有新内容」徽章）/ a body landed and not yet opened (home "new content" badge)
+    // 26.9.30 commit 2：提交段的投递槽。BLE 回调写、主循环读即清，两者都在
+    // s_ui_lock 下；commit_carry 暂存同拍扣下的 OPEN_BOOK / WORD_CARD——
+    // 提交还没发生就开书，打开的是上一本（gen15 真机现象）。
+    // The commit hand-off slot: written by the BLE callback, read-and-cleared by the
+    // main loop, both under s_ui_lock. commit_carry parks the OPEN_BOOK / WORD_CARD
+    // bits withheld in the same beat - opening before the commit lands shows the
+    // PREVIOUS book (the gen15 hardware symptom).
+    bool commit_request;
+    uint32_t commit_req_ms; // 投递时刻，2 s 上界的起点 / post time, the 2 s anchor
+    uint8_t commit_carry;   // PUSH_COMMIT_CARRY_* / carried UI bits
     bool ai_def;        // gen26：一条释义待展示（块 4 卡片框架入口）/ a definition pending display (block 4 card entry)
     char ai_word[PUSH_AI_WORD_MAX];    // 待展示单词 / the word to show
     char ai_def_text[PUSH_AI_DEF_MAX]; // 待展示释义 / the definition to show
@@ -966,6 +987,19 @@ static void ui_post_committed(const char *title, uint8_t type) {
     portEXIT_CRITICAL(&s_ui_lock);
 }
 
+// 26.9.30 commit 2：COMMIT 只投递。这个函数可以在 BLE 回调栈上跑——它不碰任何
+// 文件、不 reply、不读会话；真正的四拍留给 push_sink_run_commit()。
+// COMMIT posts only. Safe on the BLE callback stack: no file I/O, no reply, no
+// session read; the four beats wait for push_sink_run_commit().
+static void ui_post_commit_request(uint8_t carry) {
+    const uint32_t now = ms_now(); // 临界区外取时：ms_now 不该在关中断的窗里跑
+    portENTER_CRITICAL(&s_ui_lock);
+    s_ui.commit_request = true;
+    s_ui.commit_req_ms = now;
+    s_ui.commit_carry = carry;
+    portEXIT_CRITICAL(&s_ui_lock);
+}
+
 // VERIFY：回读 .part 分段算 CRC，与 BEGIN 的 crc32/length 对账后喂 VERIFY 事件。
 // VERIFY: read the partial back in chunks, reconcile against the BEGIN crc32 and
 // length, then feed the VERIFY event.
@@ -1218,28 +1252,26 @@ static void exec_actions_body(uint32_t act) {
     }
     if (act & PUSH_ACT_VERIFY) do_verify();
     if (act & PUSH_ACT_COMMIT) {
-        // gen16：提交失败必须拦住开书。do_verify() 递归进入 exec_actions 时 act 里
-        // COMMIT 与 OPEN_BOOK/WORD_CARD 同位携带——此前 rename 失败（EEXIST）只回了
-        // ERR(5)，OPEN_BOOK 照样把**旧的** push.txt 弹出来（gen15 真机现象：
-        // 「弹出的永远是首次写入的内容」）。提交不掉 = 内容没落盘 = 无书可开。
-        // gen16: a failed commit must not open the book. do_verify() re-enters
-        // exec_actions with COMMIT and OPEN_BOOK/WORD_CARD carried together -
-        // previously a failed rename (EEXIST) only replied ERR(5) while OPEN_BOOK
-        // still popped the OLD push.txt (gen15 on hardware: "it always opens the
-        // first push's content"). No commit = nothing landed = nothing to open.
-        if (!do_commit()) act &= ~(uint32_t)(PUSH_ACT_OPEN_BOOK | PUSH_ACT_WORD_CARD);
-        else if (s_sess.begin.type != PUSH_TYPE_WORD) {
-            ui_post_committed(s_sess.begin.title, s_sess.begin.type);
-            // gen21：正文落盘即置未读（单词卡瞬时消费不置位）。若本拍 OPEN_BOOK
-            // 同拍自动开书，阅读器 open_book_impl 会随即清位——即推即读不亮假牌；
-            // 用户在首页/别处时无人清位，回首页徽章亮起。
-            // gen21: a landed body marks unread (word cards are consumed inline
-            // and never set it). If this same round auto-opens the book,
-            // open_book_impl clears it right away - push-and-read never shows a
-            // false badge; with the user elsewhere nobody clears it, so the home
-            // badge lights up.
-            unread_set(true);
-        }
+        // 26.9.30 commit 2（封送）：提交段从这里搬走了。BLE 回调只投递一个请求，
+        // 主循环（app_loop → transfer_pump_commit → push_sink_run_commit）在帧间
+        // 安全点执行四拍。理由不是洁癖：rename/remove 跑在 BLE 回调栈上，和读者
+        // 的 fread 抢同一个卷，而回调栈上根本没有「读者已释放」这个前提。
+        // gen16 的约束照旧：提交没成就没有书可开——所以同拍携带的 OPEN_BOOK /
+        // WORD_CARD 必须一起扣下，由执行体在成功之后补发。此前 rename 失败时
+        // OPEN_BOOK 照样把**旧的** push.txt 弹出来（gen15 真机现象：「弹出的永远
+        // 是首次写入的内容」）。扣下而不是丢弃：成功路径仍然要开书。
+        // Commit moved out (hand-off): the BLE callback only posts; the main loop
+        // runs the four beats between frames. Not fastidiousness - rename/remove on
+        // the BLE callback stack contends with the reader's fread for the same
+        // volume, and that stack carries no "reader released" precondition.
+        // gen16 still holds: no commit, no book to open - so the carried
+        // OPEN_BOOK / WORD_CARD bits are withheld here and re-posted by the executor
+        // on success. Withheld, not dropped: the success path still opens the book.
+        const uint8_t carry =
+            (uint8_t)(((act & PUSH_ACT_OPEN_BOOK) ? PUSH_COMMIT_CARRY_OPEN : 0u) |
+                      ((act & PUSH_ACT_WORD_CARD) ? PUSH_COMMIT_CARRY_WORD : 0u));
+        ui_post_commit_request(carry);
+        act &= ~(uint32_t)(PUSH_ACT_OPEN_BOOK | PUSH_ACT_WORD_CARD);
     }
     if (act & PUSH_ACT_ERR) {
         // gen14 诊断：session 层拒绝（token/type/total_len/跳号/校验）留痕。
@@ -1275,6 +1307,66 @@ static void exec_actions(uint32_t act) {
     if (s_sess.state != PUSH_STATE_RECEIVING && s_sess.state != PUSH_STATE_PROCESSING) {
         part_close();
     }
+}
+
+/* ---- 26.9.30 commit 2：提交段的封送出口 / the commit hand-off ---- */
+
+bool push_sink_take_commit_request(void) {
+    if (s_lock == NULL) return false; // 未 init：没有人投递过请求
+    bool pending = false;
+    bool expired = false;
+    lock();
+    if (s_ui.commit_request) {
+        // 读即清：失败不回写。app 层若此刻不能提交（commit 3 的读者释放），重试
+        // 的所有权在它手里；把请求塞回这个槽会把「一次投递」变成「无限重投」，
+        // 而 2 s 上界正是用来禁止无界重投的。
+        // Read-and-clear: a failure is never written back. If the app layer cannot
+        // commit right now (commit 3's reader release) it owns the retry - putting
+        // the request back would turn one hand-off into an unbounded re-post, which
+        // is exactly what the 2 s cap forbids.
+        s_ui.commit_request = false;
+        expired = (uint32_t)(ms_now() - s_ui.commit_req_ms) >= PUSH_COMMIT_WAIT_MS;
+        pending = !expired;
+    }
+    unlock();
+    if (expired) {
+        // 超时 = 主循环 2 s 没取走（泵没跑，或被长任务堵住）。回 ERR(7) 而不是
+        // ERR(5)：手机端必须能分开「忙」与「无卡」，否则现场只能靠猜。
+        // Expiry means the main loop did not pick it up within 2 s (pump stalled or
+        // blocked). Reply ERR(7), not ERR(5): the phone must be able to tell "busy"
+        // from "no card", or the field has nothing but guesses.
+        ESP_LOGW(TAG, "commit request expired after %u ms -> ERR(BUSY)",
+                 (unsigned)PUSH_COMMIT_WAIT_MS);
+        reply_err(PUSH_ERR_BUSY);
+    }
+    return pending;
+}
+
+bool push_sink_run_commit(void) {
+    if (s_lock == NULL) return false;
+    char title[PUSH_TITLE_MAX];
+    uint8_t type = 0;
+    lock();
+    // 先拷出来：do_commit() 会清会话簿记，标题与类型不该在它之后再从 s_sess 读。
+    // Copy first: do_commit() clears the session bookkeeping, so the title and type
+    // must not be read from s_sess afterwards.
+    snprintf(title, sizeof(title), "%s", s_sess.begin.title);
+    type = s_sess.begin.type;
+    const uint8_t carry = s_ui.commit_carry;
+    s_ui.commit_carry = 0;
+    const bool ok = do_commit();
+    if (ok) {
+        if (type != PUSH_TYPE_WORD) {
+            ui_post_committed(title, type); // gen19：首页「最近推送」同步
+            unread_set(true);               // gen21：落盘即置未读（单词卡不置位）
+        }
+        // 同拍扣下的两个 UI 位在这里补发——成功才发，失败一个字都不发。
+        // The two withheld UI bits are re-posted here, and only on success.
+        if (carry & PUSH_COMMIT_CARRY_OPEN) ui_post_open(title, type);
+        if (carry & PUSH_COMMIT_CARRY_WORD) ui_post_word(title);
+    }
+    unlock();
+    return ok;
 }
 
 /* ---- CTRL / DATA 写入处理 / CTRL and DATA write handling ---- */

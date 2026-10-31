@@ -168,6 +168,23 @@ bool push_sink_turner_paused(void);
 /// timeout.
 void push_sink_poll(void);
 
+/// 提交段封送（26.9.30）：BLE 回调里的 COMMIT 只投递请求，不碰存储、不 reply。
+/// 主循环每帧调一次取走；**读即清**（失败不回写，重试的所有权在 app 层），
+/// 投递超过 2 s 未被取走则丢弃并回 ERR(BUSY)——上界从投递时刻算起。
+/// The commit hand-off: COMMIT inside the BLE callback only posts - it touches no
+/// storage and replies nothing. The main loop takes it once per frame;
+/// read-and-clear (a failure is never written back - the app layer owns the retry),
+/// and a request older than 2 s is dropped with ERR(BUSY), measured from post time.
+bool push_sink_take_commit_request(void);
+
+/// 执行四拍（`part_close` + rename 舞蹈），成功后补发被扣下的 OPEN_BOOK /
+/// WORD_CARD 与「最近推送」/未读位。只在主循环帧间安全点调用。返回 false 时
+/// 错误已经 reply 过，调用方只需保持旧书可读。
+/// Runs the four beats, then re-posts the withheld OPEN_BOOK / WORD_CARD plus the
+/// "last push" and unread bits. Main-loop safe point only. On false the error has
+/// already been replied; the caller only has to keep the old book readable.
+bool push_sink_run_commit(void);
+
 /* ---- UI 一次性事件 / One-shot UI events ---- */
 
 /// 推送成功：取走开书请求（title 与 type 一并带出）。/ Push succeeded: take the
