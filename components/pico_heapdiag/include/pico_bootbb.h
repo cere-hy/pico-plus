@@ -113,6 +113,18 @@ enum {
     // `b` = original code << 8 | original `a`. Stored only on a NEW LOW, so a healthy run
     // costs nothing - we want an observed shortage, not a shortage that reports itself.
     PICO_BOOTBB_NOTE_SD_DMA = 7,
+    // 26.9.30 commit 5（v36 §四的悬空项，审计 2026-10-31 要求出包前落纸）：推送写包
+    // 的首写失败。`a` = errno 低 8 位，`b` = 本开机累计次数（含被重试或欠账救回的）。
+    // 与 EXCERPT_FAIL 的区别：那条记「已经丢掉的数据」，这条记「第一次没写进去」——
+    // 后者多数被救回来了，但它才是卡在变坏的早期信号：救回来 20 次的卡和 0 次的卡
+    // 是两种卡，而串口只能证明「这一篇推完了」。
+    // 26.9.30 commit 5 (the dangling item of v36 §四): the first write failure of a
+    // push packet. `a` = low byte of errno, `b` = failures so far this boot (rescued
+    // ones included). Unlike EXCERPT_FAIL (data already lost), this counts "did not
+    // go in the first time" - mostly rescued, yet the earliest sign of a dying card:
+    // a card rescued 20 times and one rescued never are different cards, and the
+    // serial log only ever proves "this article finished".
+    PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL = 8,
 };
 
 #if CONFIG_PICO_BOOTBB

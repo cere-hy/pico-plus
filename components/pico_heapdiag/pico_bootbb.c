@@ -219,7 +219,8 @@ static void bb_tick(void *arg) {
 // plain note that has NOT been spilled yet, and the eviction count is reported.
 static bool note_is_critical(uint8_t code) {
     return code == PICO_BOOTBB_NOTE_SD_STAGE || code == PICO_BOOTBB_NOTE_SD_SPACE ||
-           code == PICO_BOOTBB_NOTE_EXCERPT_FAIL; // 弃掉用户数据，必须留得下来 / data loss
+           code == PICO_BOOTBB_NOTE_EXCERPT_FAIL || // 弃掉用户数据，必须留得下来 / data loss
+           code == PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL; // 卡在变坏的早期信号 / an early dying card
 }
 
 static void note_store(uint32_t idx, uint8_t code, uint8_t a, uint16_t b) {
@@ -293,6 +294,7 @@ static const char *note_name(uint8_t code) {
         case PICO_BOOTBB_NOTE_SD_SPACE: return "sd-space";
         case PICO_BOOTBB_NOTE_EXCERPT_FAIL: return "excerpt-fail";
         case PICO_BOOTBB_NOTE_SD_DMA:   return "sd-dma";
+        case PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL: return "push-write-fail";
         default:                        return "?";
     }
 }

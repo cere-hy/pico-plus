@@ -738,6 +738,31 @@ for _p in sorted(list(ROOT.glob("main/**/*.c")) + list(ROOT.glob("components/**/
             "levels nobody asked for" % _p.relative_to(ROOT))
 
 
+# ---- B48：推送首写失败必须有黑匣子码（26.9.30 commit 5，v36 §四的悬空项）----
+# 与 EXCERPT_FAIL 的区别是这条牙存在的理由：那条记「已经丢掉的数据」，这条记
+# 「第一次没写进去」——后者多数被重试或欠账救回来了，但它是卡在变坏的早期信号。
+# 串口只能证明「这一篇推完了」，救回来 20 次的那张卡要能被下一次开机看见。
+_push_part_c = ROOT / "components/push_sink/src/push_part.c"
+if not _push_part_c.exists():
+    bad("B48 %s is missing: the push write path cannot be judged" % _push_part_c)
+else:
+    _pp = code_only(read(_push_part_c))
+    if "PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL" not in _pp:
+        bad("B48 the first-write failure is not noted: a rescued failure leaves no trace in "
+            "the black box, so a dying card looks identical to a healthy one at next boot")
+    elif "s_write_fails++" not in _pp:
+        bad("B48 the note is written without a running count: one line on the serial port is "
+            "exactly what a crash between two boots loses")
+_bbh = read(BOOTBB_H)
+if "PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL" not in _bbh:
+    bad("B48 note code 8 is not in the code table: pico_bootbb.h is the single register")
+if "PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL" not in func_body(_bb_full, "static bool note_is_critical"):
+    bad("B48 push-write-fail is not in the critical list: a full ring would drop the earliest "
+        "sign of a dying card first")
+if "push-write-fail" not in code_only(_bb_full):
+    bad("B48 note_name() has no label for code 8: the black box would print '?'")
+
+
 if fails:
     print("check_bootbb_ready: %d failure(s)" % len(fails))
     sys.exit(1)
@@ -751,4 +776,5 @@ print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut de
       "B23 shelf reads the snapshot, B24 two-level panel, B25 per-block verdict, "
       "B26 events line without stored00, B27 push gate narrowed to the locked case, "
       "B28 stack-only 512 B slice, B29 largest before/after proof, B30 probe hwm printed, "
-      "B44 DMA sub-pool sampled AND spilled, B45 sd-dma derived only with a 1 KB threshold)")
+      "B44 DMA sub-pool sampled AND spilled, B45 sd-dma derived only with a 1 KB threshold, "
+      "B48 push write failures noted with a running count)")

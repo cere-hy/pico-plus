@@ -28,6 +28,7 @@ static char s_path[256] = "/tmp/push_part_test/push.part";
 #define PART_LOGI(fmt, ...) fprintf(stderr, "I part: " fmt "\n", ##__VA_ARGS__)
 #else
 #include "esp_log.h"
+#include "pico_bootbb.h"
 #include "push_sink.h" // PUSH_DIR / PUSH_PART_PATH
 
 static const char *TAG = "push_part";
@@ -54,6 +55,15 @@ static uint32_t s_part_len;
 static uint8_t s_owed[PUSH_DATA_PAYLOAD_MAX]; // 一个槽，241 B / one slot, 241 B
 static uint16_t s_owed_len;
 static bool s_owed_valid;
+#ifndef PUSH_PART_HOST_TEST
+// 本开机累计的首写失败次数（含救回的）。与 EXCERPT_FAIL 不同：那条数的是已经丢掉
+// 的数据，这条数的是「第一次没写进去」——后者多数被救回来了，但它是卡在变坏的
+// 早期信号，而串口只能证明「这一篇推完了」。
+// First-write failures this boot (rescued ones included). Not the same as
+// EXCERPT_FAIL, which counts data already lost: this counts "did not go in the
+// first time", mostly rescued, yet the earliest sign of a dying card.
+static uint16_t s_write_fails;
+#endif
 
 #ifdef PUSH_PART_HOST_TEST
 static size_t s_test_short_by;
@@ -203,6 +213,10 @@ static bool part_append_locked(const uint8_t *data, size_t len) {
     // 一次写失败不再等于整篇重传：先回到本包起点重写一次（救"瞬时忙"）。
     // One failed write no longer means resending the whole article: rewind to this
     // packet's start and retry once (rescues a transiently busy card).
+#ifndef PUSH_PART_HOST_TEST
+    s_write_fails++;
+    pico_bootbb_note(PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL, (uint8_t)(errno & 0xFF), s_write_fails);
+#endif
     PART_LOGW("append failed, errno=%d - rewind to %u and retry", errno, (unsigned)s_part_len);
     if (!part_rewind()) return false; // 回不去 = 保证不了不重复 / cannot prove no duplication
     if (part_put(data, len)) return true;
