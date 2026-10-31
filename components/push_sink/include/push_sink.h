@@ -43,6 +43,13 @@ extern "C" {
 #define PUSH_DIR "/sdcard/.readpico"
 #define PUSH_PART_PATH PUSH_DIR "/push.part"
 #define PUSH_TEXT_PATH PUSH_DIR "/push.txt"
+/// 旧书的暂存名：提交时先 rename 到这里，新书就位成功才删。成品路径永不 remove
+/// （见 26.9.30 不变式），所以"旧书消失"只可能发生在 .bak 上的两种岔路，
+/// 而 .bak 还能被下一次提交或开机捡回。
+/// The previous book parks here during commit; it is removed only after the new
+/// one lands. The product path is never removed, so an old book can only be
+/// missing while it sits in .bak - and .bak is recoverable.
+#define PUSH_BAK_PATH PUSH_DIR "/push.bak"
 
 /// 待武装超时：点了接收但栈迟迟起不来（内存闸门/失败退避）就放弃，
 /// 别让界面干等。/ Pending-arm timeout: give up when the stack never comes up

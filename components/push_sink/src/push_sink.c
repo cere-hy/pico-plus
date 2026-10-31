@@ -1040,6 +1040,80 @@ static void do_verify(void) {
 
 // COMMIT：正文原子改名成 push.txt；单词卡不落盘（title 即单词，UI 直接查词典）。
 // 返回 false = 提交失败（错误已回手机），调用方必须拦住开书动作。
+// ---- 提交舞蹈的前置：把 .bak 收敛掉 ----------------------------------------
+// .bak 只有一个合法存在理由：上一次提交在"旧书已挪开、新书没就位"之间被打断。
+// 两种残留要分开处置，**判据是成品在不在**，不是"哪一步失败"：
+//   text 在  -> bak 是更旧的一份，删掉（旧书正在位，bak 只是垃圾）；
+//   text 不在 -> bak 就是用户唯一的书，rename 回来（这就是"先捡后清"）。
+// 裸的 remove(BAK) 会在第二种情形删掉唯一幸存的书 —— 26.9.30 审计补丁一的原话
+// 按字面执行就是这个结果，所以这里必须按"成品尚在"分支。
+//
+// The only legitimate reason for .bak to exist is an interrupted commit. The
+// decision key is **whether the product exists**, not which step failed:
+// text present -> .bak is the older copy, delete it; text absent -> .bak is the
+// user's only book, rename it back.
+static bool recover_bak_if_needed(void) {
+    struct stat st;
+    if (stat(PUSH_TEXT_PATH, &st) == 0) return true;   // 成品在：bak 是垃圾，交给调用方清
+    if (errno != ENOENT) {
+        // 卷掉了 / IO 错：不猜，原样退出。这一支单独写，是为了不让 spurious
+        // stat 失败被记成"捡回失败"，那会把排错引到错的文件上。
+        ESP_LOGE(TAG, "recover: stat %s errno=%d", PUSH_TEXT_PATH, errno);
+        return false;
+    }
+    if (stat(PUSH_BAK_PATH, &st) != 0) {
+        if (errno == ENOENT) return true;              // 两者都不在：首推，正常
+        ESP_LOGE(TAG, "recover: stat %s errno=%d", PUSH_BAK_PATH, errno);
+        return false;
+    }
+    if (rename(PUSH_BAK_PATH, PUSH_TEXT_PATH) != 0) {
+        ESP_LOGE(TAG, "recover: rename bak->text errno=%d", errno);
+        return false;
+    }
+    ESP_LOGW(TAG, "recover: orphan %s restored to %s", PUSH_BAK_PATH, PUSH_TEXT_PATH);
+    return true;
+}
+
+// 四拍：把 .part 变成 push.txt，旧书全程不删（挪到 .bak，最后才清）。
+// 返回 false = 失败；调用方负责 reply_err，且此时旧书**一定还在**（原位或在 .bak）。
+// Four beats: .part becomes push.txt and the old book is never removed while the
+// new one is not in place. Returns false = failed; the caller replies the error
+// and the old book is guaranteed to still exist (in place, or in .bak).
+static bool commit_dance(void) {
+    // 拍 0：先捡后清，把状态收敛到"text 在 / bak 无"这一个干净前置态。
+    // 所有分支都从这里出发，所以四拍的前置条件是常量，不是调用者保证的。
+    if (!recover_bak_if_needed()) return false;
+    if (remove(PUSH_BAK_PATH) != 0 && errno != ENOENT) {
+        ESP_LOGE(TAG, "commit: clear stale bak errno=%d", errno);
+        return false;
+    }
+    // 拍 1：旧书挪开（不删）。首推时 text 不存在，ENOENT 是正常路径。
+    if (rename(PUSH_TEXT_PATH, PUSH_BAK_PATH) != 0 && errno != ENOENT) {
+        ESP_LOGE(TAG, "commit: park text errno=%d", errno);
+        return false;
+    }
+    // 拍 2：新书就位。这一拍失败是唯一会动到"用户唯一那份书"的分支，
+    // 所以回滚必须判返回值、且日志必须指名 .bak —— 现场只有"推送失败"一句时，
+    // 没人知道书还在。
+    if (rename(PUSH_PART_PATH, PUSH_TEXT_PATH) != 0) {
+        const int e = errno;                           // 回滚会覆盖 errno，先存
+        ESP_LOGE(TAG, "commit: install part errno=%d, rolling back", e);
+        if (rename(PUSH_BAK_PATH, PUSH_TEXT_PATH) != 0) {
+            ESP_LOGE(TAG, "commit: ROLLBACK FAILED errno=%d - old book is at %s, "
+                     "next commit or boot recovers it", errno, PUSH_BAK_PATH);
+        } else {
+            ESP_LOGW(TAG, "commit: rolled back, old book restored");
+        }
+        errno = e;
+        return false;
+    }
+    // 拍 3：清 BAK。失败不致命——下一次提交的拍 0 会再清一次。
+    if (remove(PUSH_BAK_PATH) != 0 && errno != ENOENT) {
+        ESP_LOGW(TAG, "commit: clear bak after install errno=%d (self-heals next commit)", errno);
+    }
+    return true;
+}
+
 // COMMIT: atomically rename the body to push.txt; word cards never land on disk
 // (the title is the word and the UI looks it up directly). Returns false = the
 // commit failed (the error is already replied); the caller must then suppress
@@ -1058,26 +1132,14 @@ static bool do_commit(void) {
             return false;
         }
     } else {
-        // gen16 根因：FatFs 的 f_rename **不覆盖已存在目标**（目标存在即 FR_EXIST
-        // → EEXIST）——POSIX 的「原子替换」语义它没有。首轮推送 push.txt 尚不存在
-        // 一切正常；**第二轮起 rename 必失败** → reply_err(ERR(5)) 被 APK 显示成
-        // 「TF 卡不可用」（文案误导，实际是 EEXIST）。gen15 真机铁证：
-        // `verify ok: sz=30 crc=0x15542824` 紧跟 `commit rename: File exists`。
-        // 修法：改名前先清掉旧目标。同目录 rename 只挪目录项，remove→rename 之间
-        // 的丢失窗口只在掉卡场景出现，可接受。
-        // gen16 root cause: FatFs's f_rename **never overwrites an existing
-        // target** (an existing name yields FR_EXIST -> EEXIST) - the POSIX
-        // "atomic replace" semantics simply are not there. The first push works
-        // (no push.txt yet); **every later one fails the rename** ->
-        // reply_err(ERR(5)), which the APK renders as "TF card unavailable" (a
-        // misleading label: it is really EEXIST). gen15 hardware proof:
-        // `verify ok: sz=30 crc=0x15542824` immediately followed by
-        // `commit rename: File exists`. Fix: clear the target before renaming.
-        // A same-directory rename only moves a directory entry, so the
-        // remove->rename loss window only materialises if the card is yanked.
-        (void)remove(PUSH_TEXT_PATH);
-        ok = rename(PUSH_PART_PATH, PUSH_TEXT_PATH) == 0;
-        if (!ok) ESP_LOGE(TAG, "commit rename: %s", strerror(errno));
+        // 26.9.30 起这里不再 remove 成品：旧书挪到 .bak、新书就位后才清 .bak。
+        // 原写法（gen16 修 EEXIST 时引入）是 `remove(push.txt)` 再 rename，
+        // 改名失败就把旧书弄丢了 —— 26.9.30 调查确认那是"文件消失"的唯一机制。
+        // 历史注释见 git：`commit rename: File exists` 是 gen15 的真机铁证。
+        // Since 26.9.30 the product is never removed here: the old book parks in
+        // .bak and is deleted only after the new one lands. The gen16 fix for
+        // EEXIST (remove-then-rename) is exactly what lost the old book.
+        ok = commit_dance();
     }
     nvs_clear_session();
     if (!ok) {
@@ -1092,7 +1154,7 @@ static bool do_commit(void) {
     return true;
 }
 
-static void exec_actions(uint32_t act) {
+static void exec_actions_body(uint32_t act) {
     if (act & PUSH_ACT_DROP) {
         part_discard();
         nvs_clear_session();
@@ -1195,6 +1257,24 @@ static void exec_actions(uint32_t act) {
     }
     if (act & PUSH_ACT_OPEN_BOOK) ui_post_open(s_sess.begin.title, s_sess.begin.type);
     if (act & PUSH_ACT_WORD_CARD) ui_post_word(s_sess.begin.title);
+}
+
+// 所有 BLE 回调与主循环都经由这里进状态机。收口放在 wrapper 而不是 body 的
+// 每个 return 前：事件出口有 8 个、还会增加，而"之后还会不会写 .part"是状态的
+// 函数——判状态比判事件稳（同族：摘抄四分法判"卡上可见内容"而不是"哪个调用失败"）。
+// All callers enter the state machine through here. The close is in the wrapper
+// rather than before every return in the body: there are eight event exits and
+// counting, while "will .part be written again" is a function of the state.
+static void exec_actions(uint32_t act) {
+    exec_actions_body(act);
+    // 只关不删：.part 与 NVS 簿记都要留给续传（关闭时 f_close 会 f_sync，
+    // 把可见长度推进到已写字节，对续传只有好处）。
+    // Close without removing: both .part and the NVS bookkeeping are what resume
+    // depends on. f_close runs f_sync, which brings the visible length up to the
+    // bytes actually written - strictly helpful for a resume.
+    if (s_sess.state != PUSH_STATE_RECEIVING && s_sess.state != PUSH_STATE_PROCESSING) {
+        part_close();
+    }
 }
 
 /* ---- CTRL / DATA 写入处理 / CTRL and DATA write handling ---- */
@@ -1976,6 +2056,11 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
 // not be torn up for a late card; reconcile on the next arm once it is back.
 static void try_adopt(void) {
     push_nvs_session_t nv;
+    // .bak 捡回先于会话判定：.bak 是上一次提交被打断留下的旧书，与 .part 的
+    // 会话簿记无关。失败不阻断后续——.part 的处置不依赖 .bak 的归宿。
+    // Recover .bak before looking at the session: it belongs to an interrupted
+    // commit, not to the .part bookkeeping. A failure here does not block.
+    if (!recover_bak_if_needed()) ESP_LOGW(TAG, "boot: bak recovery failed, continuing");
     if (!nvs_load_session(&nv)) {
         part_discard(); // 孤儿 .part：没有会话就不留 / an orphan partial: no session, no file
         return;
