@@ -508,6 +508,31 @@ def check_b41_commit_offload():
     elif not re.search(r"\bdo_commit\s*\(", run):
         bad("B41 push_sink_run_commit() does not call do_commit(): the four beats vanished "
             "from the only place allowed to run them")
+    # 抽层补强（26.9.30 commit 5 审计核对项 3，测试侧，不动产品代码）：.part 的
+    # FILE* 全部搬进 push_part.c 之后，上面四个禁名在 push_sink.c 里已不可能出现
+    # ——负判据对「经 push_part API 在回调栈上做提交段工作」失明。改为许可清单：
+    # BLE 回调栈（exec_actions / body）只许调**接收路径**的 push_part_*；提交瞬间
+    # 的操作（push_part_rewind = truncate+重开，push_part_adopt = 账本对齐）与未来
+    # 新增的任何 push_part 入口，一旦出现在回调体里即判红。
+    # Layering hardening (commit 5 audit item 3, test-side): once every FILE* moved
+    # into push_part.c, the four forbidden names can no longer appear in
+    # push_sink.c - the negative check is blind to commit-stage work done through
+    # the push_part API on the callback stack. Switch to an allowlist: the BLE
+    # callback stack may only call the receiving-path push_part_* entries;
+    # commit-instant calls (rewind = truncate + reopen, adopt = ledger alignment)
+    # and any future push_part entry in a callback body is a red.
+    B41_CB_ALLOWED = ("push_part_discard", "push_part_open_fresh",
+                      "push_part_drain", "push_part_append", "push_part_sync",
+                      "push_part_close", "push_part_len")
+    for name, body in bodies.items():
+        if not body:
+            continue
+        calls = sorted(set(re.findall(r"\b(push_part_\w+)\s*\(", body)))
+        strangers = [c for c in calls if c not in B41_CB_ALLOWED]
+        if strangers:
+            bad("B41 %s() reaches push_part entries outside the receiving set (%s): the "
+                "BLE callback stack may touch .part only while receiving - commit-instant "
+                "work belongs to run_commit on the main loop" % (name, "/".join(strangers)))
 
 
 # B47（26.9.30 commit 4 上线，审计 2026-10-31 附注 1）：一次 take 只许一条终态出口。
