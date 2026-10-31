@@ -12,6 +12,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+
+#include "push_part.h"
 
 #include "push_proto.h"
 #include "push_session.h"
@@ -27,13 +30,17 @@
 
 static int s_checks;
 static int s_red;
+// 当前用例号：变异轮要能指名「红落在哪一条」，而不是只知道"某条红了"。
+// The running case id, so a mutation round can name WHICH case went red instead
+// of only knowing that something did.
+static const char *s_case = "-";
 
 #define CHECK(cond)                                                      \
     do {                                                                 \
         ++s_checks;                                                      \
         if (!(cond)) {                                                   \
             ++s_red;                                                     \
-            printf("RED line %d: %s\n", __LINE__, #cond);                \
+            printf("RED [%s] line %d: %s\n", s_case, __LINE__, #cond);    \
         }                                                                \
     } while (0)
 
@@ -395,6 +402,151 @@ static void test_adopt(void) {
     CHECK(feed(PUSH_EVT_RESUME_QUERY) == PUSH_ACT_RESUME);
     CHECK(s_sess.state == PUSH_STATE_CONNECTED && !s_sess.has_part);
     printf("adopt: preload/resume-query->RECEIVING/DATA-after-resume ok\n");
+}
+
+/* ---- 16e/16f/16g：.part 账本与欠账（commit 5 的机器证明）----
+ * 这三条是 commit 4 §21.6 自己记下的缺口：当时「账本起点」与「欠账顺序」只有代码
+ * 与不变式，没有可指的用例。存储层抽到 push_part.c 之后它们才编得进宿主。
+ *
+ * These three are the gap commit 4 recorded for itself: the ledger's origin and
+ * the owed packet's order had code and an invariant but no nameable case. They
+ * only became buildable here after the storage layer moved to push_part.c.
+ */
+
+static long file_len(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : -1;
+}
+
+static bool file_eq(const char *path, size_t off, const uint8_t *want, size_t n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fseek(f, (long)off, SEEK_SET) == 0;
+    // 分块比：一次读进 256 B 的栈缓冲，别拿 n 当读长（10000 B 的前缀会直接溢出）。
+    // Chunked: never use n as the read length - a 10,000 B prefix would overflow.
+    uint8_t buf[256];
+    size_t done = 0;
+    while (ok && done < n) {
+        const size_t chunk = (n - done) < sizeof(buf) ? (n - done) : sizeof(buf);
+        ok = fread(buf, 1, chunk, f) == chunk && memcmp(buf, want + done, chunk) == 0;
+        done += chunk;
+    }
+    fclose(f);
+    return ok;
+}
+
+// 16e：续传起点。M121b 的靶是 push_part_adopt() 里的 `s_part_len = received`。
+// 16e: the resume origin. M121b's target is `s_part_len = received` in adopt.
+static void test_part_origin_adopt(void) {
+    s_case = "16e";
+    const char *dir = "/tmp/push_part_16e";
+    const char *path = "/tmp/push_part_16e/push.part";
+    uint8_t old[10000];
+    uint8_t pkt[241];
+    for (size_t i = 0; i < sizeof(old); i++) old[i] = (uint8_t)(i * 31u + 7u);
+    for (size_t i = 0; i < sizeof(pkt); i++) pkt[i] = (uint8_t)(0xA0u + (i & 0x0Fu));
+
+    push_part_test_reset(dir);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(fwrite(old, 1, sizeof(old), f) == sizeof(old));
+        fclose(f);
+    }
+
+    // 上次收到 10000 B，账本必须同一时刻就到 10000。
+    CHECK(push_part_adopt(10000) == PUSH_PART_ADOPT_OK);
+    CHECK(push_part_len() == 10000);
+    CHECK(file_len(path) == 10000);
+
+    // 续传首包短写 3 B：回退的 truncate 参数必须是 10000，不是 0。
+    // 参数是 0 的话，前 10000 B 会被整段抹掉——这正是 M121b 复刻的现场。
+    push_part_test_short_next_write(3);
+    CHECK(push_part_append(pkt, sizeof(pkt)) == true);
+    CHECK(push_part_test_last_truncate() == 10000);
+    CHECK(file_len(path) == 10241);
+    CHECK(file_eq(path, 0, old, sizeof(old)));
+    CHECK(file_eq(path, 10000, pkt, sizeof(pkt)));
+
+    // 另两态：文件比账本短 = 损坏；卡不在 = 簿记原样留着。
+    CHECK(push_part_adopt(20000) == PUSH_PART_ADOPT_CORRUPT);
+    push_part_test_reset("/tmp/push_part_16e_nc");
+    CHECK(push_part_adopt(100) == PUSH_PART_ADOPT_NO_CARD);
+    printf("16e part origin (adopt): ledger 10000 kept, truncate=10000, prefix intact ok\n");
+}
+
+// 16f：全新会话起点。M121c 的靶是 push_part_open_fresh() 里的 `s_part_len = 0`。
+// 16f: the fresh-session origin. M121c's target is `s_part_len = 0` in open_fresh.
+static void test_part_origin_fresh(void) {
+    s_case = "16f";
+    const char *dir = "/tmp/push_part_16f";
+    const char *path = "/tmp/push_part_16f/push.part";
+    uint8_t old[10000];
+    uint8_t pkt[241];
+    for (size_t i = 0; i < sizeof(old); i++) old[i] = (uint8_t)(i * 17u + 1u);
+    for (size_t i = 0; i < sizeof(pkt); i++) pkt[i] = 0x5Au;
+
+    push_part_test_reset(dir);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(fwrite(old, 1, sizeof(old), f) == sizeof(old));
+        fclose(f);
+    }
+    CHECK(push_part_adopt(10000) == PUSH_PART_ADOPT_OK);
+
+    // 新会话：文件截到 0，账本必须一起归零。若账本残留 10000，下面的回退会把
+    // 文件延长成一段 0 填充（truncate(10000) 在 241 B 的文件上就是延长）。
+    CHECK(push_part_open_fresh() == true);
+    CHECK(push_part_len() == 0);
+    CHECK(file_len(path) == 0);
+
+    push_part_test_short_next_write(3);
+    CHECK(push_part_append(pkt, sizeof(pkt)) == true);
+    CHECK(push_part_test_last_truncate() == 0);
+    CHECK(file_len(path) == 241);
+    CHECK(file_eq(path, 0, pkt, sizeof(pkt)));
+    printf("16f part origin (fresh): ledger 0, truncate=0, no zero-padding ok\n");
+}
+
+// 16g：欠账顺序。M120 的靶是 part_append_locked() 开头的 push_part_drain()。
+// 16g: the owed packet's order. M120's target is push_part_drain() at the top of
+// part_append_locked().
+static void test_part_owed_order(void) {
+    s_case = "16g";
+    const char *dir = "/tmp/push_part_16g";
+    const char *path = "/tmp/push_part_16g/push.part";
+    uint8_t C[241], A[241], B[100], D[241];
+    memset(C, 0xCC, sizeof(C));
+    memset(A, 0xAA, sizeof(A));
+    memset(B, 0xBB, sizeof(B));
+    memset(D, 0xDD, sizeof(D));
+
+    push_part_test_reset(dir);
+    CHECK(push_part_open_fresh() == true);
+    CHECK(push_part_append(C, sizeof(C)) == true);
+    CHECK(file_len(path) == 241);
+
+    // A 连败两次（第一次触发重试，第二次把整包推进欠账槽）：返回值仍是 true，
+    // 数据没丢，只是不在盘上。
+    push_part_test_short_writes(241, 2);
+    CHECK(push_part_append(A, sizeof(A)) == true);
+    CHECK(file_len(path) == 241); // 只有 C
+
+    // 新包 B 到达：欠账必须先落盘，B 只能排在 A 后面。
+    CHECK(push_part_append(B, sizeof(B)) == true);
+    CHECK(file_len(path) == 241 + 241 + 100);
+    CHECK(file_eq(path, 241, A, sizeof(A)));
+    CHECK(file_eq(path, 482, B, sizeof(B)));
+
+    // END 前没有新包替它触发，必须能显式补上（push_part_drain 的第二个调用点）。
+    push_part_test_short_writes(241, 2);
+    CHECK(push_part_append(D, sizeof(D)) == true);
+    CHECK(file_len(path) == 582); // D 还在槽里
+    CHECK(push_part_drain() == true);
+    CHECK(file_len(path) == 582 + 241);
+    CHECK(file_eq(path, 582, D, sizeof(D)));
+    printf("16g part owed order: owed lands before the next packet, explicit drain ok\n");
 }
 
 static void test_teeth(void) {
@@ -1353,6 +1505,9 @@ int main(void) {
     test_word_card();
     test_resume();
     test_adopt();
+    test_part_origin_adopt();
+    test_part_origin_fresh();
+    test_part_owed_order();
     test_teeth();
     printf("push_sink_host_test: %d checks, %d red\n", s_checks, s_red);
     return s_red == 0 ? 0 : 1;

@@ -445,6 +445,7 @@ def check_b38_path_vocabulary():
 # B41 (live with 26.9.30 commit 2): the commit hand-off. COMMIT on the BLE callback
 # may only post; the four beats belong to push_sink_run_commit() on the main loop.
 PUSH_SINK_C = ROOT / "components/push_sink/src/push_sink.c"
+PUSH_PART_C = ROOT / "components/push_sink/src/push_part.c"
 
 # 禁列 = 「把 .part 变成成品」这一步（rename / remove / truncate）与关句柄。
 # `part_*` 不在此列：接收期写 .part 是允许的，被封送的是提交那一刻。
@@ -507,6 +508,113 @@ def check_b41_commit_offload():
     elif not re.search(r"\bdo_commit\s*\(", run):
         bad("B41 push_sink_run_commit() does not call do_commit(): the four beats vanished "
             "from the only place allowed to run them")
+
+
+# B47（26.9.30 commit 4 上线，审计 2026-10-31 附注 1）：一次 take 只许一条终态出口。
+# 缺了它：死线外的 abort 只清 carry、不清「谁还欠这次提交」，而泵每帧都进——要么
+# 每帧重复 abort（第二次 reply 破坏会话），要么读者恰在此间释放、run_commit 照跑，
+# abort 被静默绕过，那正是「幽灵提交」。
+# B47 (live with commit 4, audit note 1): one take, exactly one terminal exit.
+# Without it the abort outside the deadline clears only the carry, not "who still
+# owes this commit" - and the pump runs every frame: either a repeated abort (a
+# second reply wrecks the session) or the reader releases in between and
+# run_commit runs anyway, silently bypassing the abort (a ghost commit).
+def check_b47_commit_ticket():
+    if not PUSH_SINK_C.exists():
+        bad("B47 %s is missing: the commit ticket cannot be judged" % PUSH_SINK_C)
+        return
+    src = strip_comments(PUSH_SINK_C.read_text(errors="replace"))
+    if not re.search(r"\bbool\s+commit_live\s*;", src):
+        bad("B47 s_ui has no commit_live field: nothing marks 'this take still owes a "
+            "terminal exit', so abort cannot be made idempotent")
+        return
+    take = push_func_body(src, r"bool push_sink_take_commit_request\(")
+    if not take or not re.search(r"if\s*\(\s*pending\s*\)\s*s_ui\.commit_live\s*=\s*true\s*;", take):
+        bad("B47 take_commit_request does not open the ticket on a live hand-off: an "
+            "expired post must not arm the gate, and a live one must")
+    run = push_func_body(src, r"bool push_sink_run_commit\(")
+    if not run:
+        bad("B47 push_sink_run_commit() is gone")
+    else:
+        i_ticket = run.find("commit_live")
+        i_do = re.search(r"\bdo_commit\s*\(", run)
+        if i_ticket < 0:
+            bad("B47 run_commit has no ticket check: a stray call would rename/remove with "
+                "no push in flight (ghost commit)")
+        elif i_do and i_ticket > i_do.start():
+            bad("B47 run_commit checks the ticket AFTER do_commit(): the four beats already "
+                "ran - checking late cannot stop a re-entry")
+        elif not re.search(r"s_ui\.commit_live\s*=\s*false\s*;", run):
+            bad("B47 run_commit never consumes the ticket: one take could run twice")
+    abort = push_func_body(src, r"void push_sink_commit_abort\(")
+    if not abort:
+        bad("B47 push_sink_commit_abort() is gone")
+    else:
+        i_gate = abort.find("commit_live")
+        i_reply = re.search(r"\breply_err\s*\(", abort)
+        if i_gate < 0:
+            bad("B47 commit_abort is not idempotent: a second arrival would reply a second "
+                "ERR for a commit that already ended")
+        elif i_reply and i_gate > i_reply.start():
+            bad("B47 commit_abort replies BEFORE checking the ticket: the duplicate reply "
+                "wrecks the session before the gate is ever consulted")
+        elif not re.search(r"s_ui\.commit_live\s*=\s*false\s*;", abort):
+            bad("B47 commit_abort never consumes the ticket: the next frame could abort again")
+    # 等待态先清、再 abort：顺序错则下一帧 now > deadline 仍成立，泵会重入 abort。
+    # The wait flag clears BEFORE the abort call; reversed, the next frame still has
+    # now > deadline and re-enters the abort.
+    if APP_TRANSFER_C.exists():
+        tr = strip_comments(APP_TRANSFER_C.read_text(errors="replace"))
+        body = push_func_body(tr, r"void transfer_pump_commit\(")
+        if not body:
+            bad("B47 transfer_pump_commit() is gone")
+        else:
+            i_clear = body.find("s_commit_hold_wait = false;")
+            i_abort = body.find("push_sink_commit_abort(")
+            if i_clear < 0:
+                bad("B47 the pump never clears s_commit_hold_wait: the wait is an one-shot "
+                    "advancer, not a session property")
+            elif i_abort >= 0 and i_clear > i_abort:
+                bad("B47 the pump calls commit_abort BEFORE clearing s_commit_hold_wait: the "
+                    "next frame re-enters the abort")
+
+
+# B40（26.9.30 commit 4 上线）：四处静默。写失败必须留痕，尤其是「位置已脏」那一处——
+# fwrite 判了、fflush 没判，等于后续包静默写到错位。
+# B40 (live with commit 4): the four silent spots. A write failure must leave a trace,
+# especially "the position is dirty": checking fwrite but not fflush silently shifts
+# every later packet.
+def check_b40_silent_writes():
+    if not PUSH_PART_C.exists():
+        bad("B40 %s is missing: the write path cannot be judged" % PUSH_PART_C)
+        return
+    src = strip_comments(PUSH_PART_C.read_text(errors="replace"))
+    put = push_func_body(src, r"static bool part_put\(")
+    if not put:
+        bad("B40 part_put() is gone: the only place that advances the ledger")
+    elif not re.search(r"if\s*\(\s*fflush\s*\(\s*s_part\s*\)\s*!=\s*0\s*\)\s*(return|\{)", put):
+        bad("B40 part_put() does not check fflush(): f_write can fail while fwrite already "
+            "reported len, and every later packet lands at a shifted offset")
+    if not re.search(r"if\s*\(\s*fwrite\([^;]*\)\s*!=\s*len\s*\)", src):
+        bad("B40 part_put() no longer checks the short write: a partial packet would be "
+            "counted as a whole one")
+    sink = strip_comments(PUSH_SINK_C.read_text(errors="replace")) if PUSH_SINK_C.exists() else ""
+    for needle, what in (
+        ("append seq=%u errno=%d", "the append failure line (seq/errno/lost/offset)"),
+        ("checkpoint sync failed", "the checkpoint sync failure line"),
+        ("part open(%s) errno=%d", "the part-open failure line"),
+    ):
+        if needle not in sink:
+            bad("B40 %s is gone: a failure without a trace is a defect of its own" % what)
+    # `(void)fflush` 白名单：只允许关闭前那一处（fclose 会 sync，判它没有意义）。
+    # Whitelist: only the pre-close one - fclose syncs, so judging it there says nothing.
+    for path, text in ((PUSH_PART_C, src), (PUSH_SINK_C, sink)):
+        if not text:
+            continue
+        n = len(re.findall(r"\(void\)\s*fflush\s*\(", text))
+        if n > (1 if path == PUSH_PART_C else 0):
+            bad("B40 %s has %d swallowed fflush calls (whitelist: 1 pre-close in push_part.c, "
+                "0 elsewhere): a silent write failure is back" % (path.name, n))
 
 
 # B46（26.9.30 commit 3 上线）：读者句柄释放（机制二）。提交侧的 rename/remove 会把
@@ -578,6 +686,8 @@ def main():
     check_b37_receipt_class()
     check_b38_path_vocabulary()
     check_b41_commit_offload()
+    check_b47_commit_ticket()
+    check_b40_silent_writes()
     check_b46_reader_hold()
     if failures:
         for f in failures:
@@ -587,7 +697,7 @@ def main():
     print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock + "
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
-          "B46 reader hold - all PASS")
+          "B46 reader hold + B47 commit ticket + B40 silent writes - all PASS")
     return 0
 
 

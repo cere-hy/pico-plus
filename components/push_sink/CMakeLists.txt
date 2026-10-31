@@ -7,6 +7,7 @@ idf_component_register(
         "src/push_proto.c"
         "src/push_session.c"
         "src/push_sink.c"
+        "src/push_part.c"
         "src/ai_ridealong.c"
         "src/ai_segasm.c"
         "src/push_tts.c"
