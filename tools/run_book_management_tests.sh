@@ -9,6 +9,7 @@ set -euo pipefail
 # 其它任何失败形态照旧让 runner 红——隔离不等于放弃守门。
 # Tolerate ONLY the registered failure shapes (KNOWN_FAILURES.md §7); every other shape
 # still fails the runner - isolation is not abandonment.
+KNOWN_HITS=0
 tolerant() {
     local tag="$1" shape="$2"; shift 2
     local log; log=$(mktemp)
@@ -16,11 +17,18 @@ tolerant() {
         tail -1 "$log"; rm -f "$log"; return 0
     fi
     if grep -qE "$shape" "$log"; then
+        KNOWN_HITS=$((KNOWN_HITS + 1))
         echo "$tag: KNOWN-FAIL (registered in tools/KNOWN_FAILURES.md §7) — not a regression"
         rm -f "$log"; return 0
     fi
     cat "$log"; rm -f "$log"; return 1
 }
+
+# 登记簿先过账本牙：字段齐全、条数与下面 tolerant 的实际放行数相等、无过期条目。
+# 到期未还账即红——「只增不减的登记簿是坟场」，这条让坟场长不出草。
+# The ledger tooth runs first: fields complete, row count equals the tolerant calls below,
+# nothing overdue. An overdue row fails the gate instead of quietly ageing.
+python3 tools/check_known_failures.py
 bash tools/run_book_host_tests.sh
 python3 tools/test_book_epub.py
 mkdir -p build/book-tests/settings-card
@@ -39,6 +47,7 @@ build/book-tests/book-history-backup
 # IDF 头文件路径，属宿主环境依赖。只放行登记形态。
 # Sliced harnesses whose slice lists fell behind app_book.c (registered §7), plus one
 # harness that needs IDF headers. Only the registered shapes are tolerated.
+# known-fail: KF-7.1
 tolerant book_ui 'BOXSEL_EXIT_KEY_LONG|implicit declaration of function .on_key_impl.|book_store_free_snapshot' python3 tools/book_ui_host_test.py
 python3 tools/reader_fullscreen_host_test.py
 python3 tools/reader_controls_host_test.py
@@ -63,6 +72,7 @@ build/book-tests/boot-state
 bash tools/run_text_input_host_tests.sh
 python3 tools/reader_images_host_test.py
 python3 tools/book_layout_single_column_host_test.py
+# known-fail: KF-7.2
 tolerant book_layout_draw 'line_ink_width|hit_line_source_offset|inv_dirty_add|justify_target_px' python3 tools/book_layout_draw_host_test.py
 python3 tools/ui_font_coverage_host_test.py
 python3 tools/ui_hanzi_host_test.py
@@ -75,23 +85,13 @@ python3 tools/ui_hanzi_host_test.py
 # both-sided degradation caught by the gray-domain assert). The quarantine branch retires
 # with it — the test must pass outright; any failure is a new defect.
 python3 tools/title_font_host_test.py
-# known-fail（上游自带过期测试）：仍然运行以保持可见，但只放行登记形态——编译层缺 r93
-# on_enter 新符号。换成别的失败形态（如运行期刷新断言）就是新缺陷，照旧拦。
-# Known fail (upstream ships the stale test itself): still run so it stays visible, but only
-# the registered shape is tolerated — the compile layer missing r93 on_enter symbols. Any
-# other shape (e.g. the runtime refresh assertion) is a new defect and still fails.
-# 登记与证据链见 tools/KNOWN_FAILURES.md。/ See tools/KNOWN_FAILURES.md for the evidence chain.
-home_recent_output="$(python3 tools/test_home_recent.py 2>&1)" && home_recent_status=0 || home_recent_status=$?
-if [[ $home_recent_status -eq 0 ]]; then
-    printf '%s\n' "$home_recent_output"
-elif printf '%s' "$home_recent_output" | grep -qF 's_cover_generation'; then
-    printf '%s\n' "$home_recent_output"
-    echo "test_home_recent: KNOWN-FAIL (upstream stale test, registered in tools/KNOWN_FAILURES.md) — not a regression"
-else
-    printf '%s\n' "$home_recent_output"
-    echo "test_home_recent: FAIL — 失败形态与登记的不一致，按新缺陷处理 / unregistered failure shape, treated as a new defect" >&2
-    exit 1
-fi
+# 上游自带过期测试：仍然运行以保持可见，但只放行登记形态（编译层缺 r93 on_enter
+# 符号，首个报错 `s_cover_generation`）。换成别的失败形态（如运行期刷新断言）就是
+# 新缺陷，照旧拦。账期与补偿方见 §7 KF-7.4。
+# Upstream ships the stale test itself: still run so it stays visible, but only the
+# registered shape is tolerated. Any other shape is a new defect and still fails.
+# known-fail: KF-7.4
+tolerant home_recent 's_cover_generation' python3 tools/test_home_recent.py
 python3 tools/test_book_toc.py
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
     -Itools/book_cover_auto_stubs -Imain/book -Imain/font \
@@ -121,6 +121,7 @@ bash tools/run_display_host_test.sh
 bash tools/run_display_navigation_tests.sh
 bash tools/run_water_turn_host_test.sh
 python3 tools/test_lcd_frame_lifecycle.py
+# known-fail: KF-7.3
 tolerant sd_media_guard 'fatal error: esp_timer.h' python3 tools/test_sd_media_guard.py
 
 python3 tools/test_transfer_netif.py
@@ -152,3 +153,10 @@ python3 tools/image_page_host_test.py
 python3 tools/pmic_gate_host_test.py
 python3 tools/settings_scroll_host_test.py
 python3 tools/ui_refresh_feedback_host_test.py
+
+# 登记条数入眼。注意本 runner **嵌套调用 run_book_host_tests.sh**（它的 1 条会先打印），
+# 所以这里只报「本 runner 自身」的 4 条，行尾带 runner 名以免把 1 和 4 读混。
+# 总数看开头那行：5 registered = 1 (book_host) + 4 (management)。
+# Print this runner's own count. The nested book_host runner prints its 1 first, so the
+# lines carry the runner name to keep 1 and 4 from being misread as a mismatch.
+echo "known-failures: ${KNOWN_HITS} tolerated (run_book_management_tests.sh; registry: tools/KNOWN_FAILURES.md §7)"

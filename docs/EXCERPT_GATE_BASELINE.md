@@ -120,3 +120,43 @@
 
 **7.4 仍是红线的两条。** largest 对照「稳态 −128B」预期、`_heap_start` 一字不动
 （−512B 红线不动）。S26-4 只加一个 `uint8_t` 静态量，若 `.bss` 落到 padding 里则为 0。
+
+## 八、框选变异（tools/run_boxsel_mutations.sh，9 靶点，必须全 killed）
+
+**为什么在这里**：这套变异扫描从 S26-2 起就在跑，但它一直只活在脚本里——**门禁套件
+也要冻结**，新增的门禁和新增的牙同标准：清单进基线、靶点入册、每次交付必跑。否则
+「9/9 killed」只是一个没人能复核的数字。
+
+| # | 靶点（被打掉的判定） | 破坏后的产品症状 | 谁擒 |
+|---|---|---|---|
+| M1 | 去掉单指早退 `if (boxsel_active()) return boxsel_touch(...)` | 框选态下事件漏到翻页 / 点词 | 结构牙 E-S2（`check_boxsel.py`） |
+| M2 | 反向选不交换（`if (0)` 顶掉条件） | 先点后行再点前行，选区错位 | `boxsel_host_test` E-R1 |
+| M3 | 超时边界 `<` 改成 `<=` | 到点不过期 / 提前一格过期 | `boxsel_host_test` 超时边界 |
+| M4 | 删掉容量检查 | 装不下也写半截（截断拷贝） | `boxsel_host_test` |
+| M5 | 句首不跳行首缩进 | 全角空格被选进句子 | `boxsel_host_test` |
+| M6 | 尾点不含句末标点 | 句子在标点前被截断 | `boxsel_host_test` |
+| M7 | 跨页不截断 | 选区越过页尾跑到下一页 | `boxsel_host_test` |
+| M8 | 英文句号不判后跟空白 | `3.14`、`Mr.` 被切成两句 | `boxsel_host_test` |
+| M9 | 反色底退回裸 `line_width` | 两端对齐后右侧少盖半个字（26.9.11 原样） | `book_layout` 宿主测试 |
+
+**运行方式**：`bash tools/run_boxsel_mutations.sh`（自动备份/还原三个源文件）。判据是
+「每一条都必须 caught」，输出 `-- caught: 9 / 9 --` 与 `all mutations caught`。
+**残留意**：脚本用 `trap` 还原 + 每例后立刻恢复，可与其他门禁并行；但**同一源文件上
+的变异必须串行**（26.9.22 曾因并发导致 M43 残留、bin 作废——那条教训现在写进基线）。
+
+## 九、S26-4 结账：账期、门禁条数、归档（2026-10-31）
+
+1. **登记簿有账期**：`tools/KNOWN_FAILURES.md §7` **五套**黑测试（`ui_kit` /
+   `book_ui` / `book_layout_draw` / `sd_media_guard` / `home_recent`）逐条登记影响面、
+   补偿方、还账触发、还账日期；`tools/check_known_failures.py` 校验字段齐全、
+   **条数等于两个 runner 里的 `# known-fail: KF-x.y` 标记数**、**无过期条目**。
+   到期未还账 = 门禁红，不存在「永久登记」。六例假违规验咬（删行 / 过期 / 空字段 /
+   「永久」/ 非日期 / 空账）全部被咬。
+2. **门禁打印条数**：`run_book_management_tests.sh` 开头打
+   `known-failures: N registered (earliest due …)`，两个 runner 末尾各打
+   `known-failures: N tolerated this run`。同一屏里对得上（5 = 1 + 4）。
+3. **检查单显式结账**：`docs/AI_LINK_PREFLIGHT.md` 的 send 非阻塞性拆成三格
+   （静态 ✓ / 真机时延 ✗ / 防御性 init ✗），✗ 必须带「谁在什么时候做」。
+4. **归档**：门禁日志（含上述两条 `known-failures` 行）与三树哈希、`.bss` /
+   `_heap_start` 台账一并存入出包记录，让「绿」保留它当时的含义。
+

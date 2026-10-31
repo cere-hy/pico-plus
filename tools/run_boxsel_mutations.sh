@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: 2026 mindreset
 # SPDX-License-Identifier: Apache-2.0
 #
-# 中文：M5-A 框选变异扫描——打掉四条关键判定，必须条条被擒。
-# English: M5-A mutation sweep - break four load-bearing decisions, all must be caught.
+# 中文：M5-A 框选变异扫描——打掉九条关键判定（M1-M9），必须条条被擒。
+#       靶点清单与各自擒拿者冻结在 docs/EXCERPT_GATE_BASELINE.md §八。
+# English: M5-A mutation sweep - break nine load-bearing decisions (M1-M9), all must be caught.
+#       The target list and each one's catcher live in EXCERPT_GATE_BASELINE.md §8.
 set -u
 cd "$(dirname "$0")/.."
 

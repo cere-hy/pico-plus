@@ -39,11 +39,14 @@ build/book-tests/gesture
 # but only the registered shape is tolerated — the first pixel sample after
 # ui_draw_control_frame coming back blank. Any other shape is a new defect and still fails.
 # 登记与证据链见 tools/KNOWN_FAILURES.md。/ See tools/KNOWN_FAILURES.md for the evidence chain.
+# known-fail: KF-7.0
+KNOWN_HITS=0
 ui_kit_output="$(build/book-tests/ui_kit 2>&1)" && ui_kit_status=0 || ui_kit_status=$?
 if [[ $ui_kit_status -eq 0 ]]; then
     printf '%s\n' "$ui_kit_output"
 elif printf '%s' "$ui_kit_output" | grep -qF 'fb[10*W+30]'; then
     printf '%s\n' "$ui_kit_output"
+    KNOWN_HITS=$((KNOWN_HITS + 1))
     echo "ui_kit: KNOWN-FAIL (r93 packed framebuffer contract, registered in tools/KNOWN_FAILURES.md) — not a regression"
 else
     printf '%s\n' "$ui_kit_output"
@@ -52,3 +55,7 @@ else
 fi
 gcc "${flags[@]}" -Itools/html_text_stubs tools/html_text_host_test.c main/book/html_text.c -o build/book-tests/html
 build/book-tests/html
+
+# 登记条数入眼（与 run_book_management_tests.sh 末尾同一口径）。
+# Print the tolerated count, same convention as the management runner.
+echo "known-failures: ${KNOWN_HITS} tolerated (run_book_host_tests.sh; registry: tools/KNOWN_FAILURES.md §7)"
