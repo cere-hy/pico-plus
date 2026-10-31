@@ -921,7 +921,7 @@ int main(void) {
     run();
     assert(excerpt_mount_calls==0);
     puts("PASS: 26.9.27 S26-4 mount yield: a fresh mount arms the excerpt window exactly once, a card already present at boot does not, and staying mounted never re-arms it");
-    puts("app_loop: 56 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
+    puts("app_loop: 57 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
     return 0;
 }
 
