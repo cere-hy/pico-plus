@@ -229,11 +229,17 @@ int ttf_font_open_builtin(void) {assert(media_lost>0);builtin_opens++;sd_font=fo
 // returned NOT_FOUND, so the fact that a removal is NOT_FOUND rather than
 // INVALID_STATE was never exercised here, and nothing stopped the `!*invalidated`
 // deadlock from landing.
+// 26.9.31a P0-1(e)：硬错误（超时等）走看门狗；INVALID_STATE 仍走兜底探测，
+// 两条路必须分开测——把它们混成一个码，「看门狗在不在」就测不出来。
+// 26.9.31a: hard errors (timeouts) exercise the watchdog; INVALID_STATE still goes through
+// the fallback probe. Keep them distinct or the watchdog can never be observed here.
+static bool sd_hard_error;
 int read_pico_sd_get_info(read_pico_sd_info_t*i) {
     i->present = media_test ? present_steps[step] : font_due;
     i->mounted = media_test ? mounted_steps[step] : font_due;
     if (!i->present) return ESP_ERR_NOT_FOUND;
-    return i->mounted ? ESP_OK : ESP_ERR_INVALID_STATE;
+    if (i->mounted) return ESP_OK;
+    return sd_hard_error ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;
 }
 int read_pico_sd_start_probe(void) {probes++;return ESP_ERR_NOT_FINISHED;}
 // S26-4：摘抄挂载让行的接线取证。**只看边沿**——插卡那一拍叫一次，之后稳定挂载
@@ -330,7 +336,7 @@ static void reset(void) {
     main_fast=main_water=false;shelf_exit_arms=0;idle_minutes=0;idle_locks=before_locks=lock_feedback_calls=lock_badges=wake_clean_requests=0;feedback_enabled=false;online_busy=false;
     nav_arms=nav_draws=nav_full_arms=nav_area_draws=0;nav_armed=NULL;
     main_source_visible=main_target_visible=true;
-    media_test=sd_font=saved_sd_font=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
+    media_test=sd_font=saved_sd_font=false;sd_hard_error=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
     excerpt_mount_calls=excerpt_mount_step=0;excerpt_mount_at=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
     long_keys=0;
@@ -569,6 +575,16 @@ int main(void) {
     first.on_media_lost=lost;first.on_media_ready=ready;
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&remounts==1&&probes>=1&&media_ready>=1);
+    // 26.9.31a P0-1(e)：看门狗永不放弃。三次快速重试（8 s 间隔）用完后必须继续重试，
+    // 26.9.29 的「上限 3 次」在这里恰好停在 3 次——之后除了重启，再没有人碰这张卡。
+    // 32 steps × 12 s：前三次 8 s 间隔，之后转 10 s 看门狗节拍。
+    // 26.9.31a P0-1(e): the watchdog never gives up. After the three fast retries (8 s
+    // apart) it keeps going; 26.9.29's "cap 3" stops dead at three and nothing touches the
+    // card again until a reboot. 32 steps x 12 s: three fast, then the 10 s watchdog.
+    reset();media_test=true;sd_hard_error=true;time_step=12000000;
+    for(int i=0;i<32;i++)present_steps[i]=true;
+    add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
+    assert(remounts>=5);
     reset();idle_minutes=1;time_step=60000000;first.on_before_lock=before_lock;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(idle_locks==1&&before_locks==1&&!push_cancel_calls); // Real scheduler flushes before automatic lock. 自动锁屏（manual=false）从不取消武装（gen18 豁免）；武装期自动锁屏另被 idle_blocked 整体阻断，见下方 gen21 守门。

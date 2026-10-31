@@ -221,3 +221,51 @@
 东西」——**声明可以撒谎，哈希不行**。它进的是每次全门禁，不是出包清单：绑错对象这件事，
 越早发现越便宜。
 
+
+---
+
+## 十一、26.9.31a 物理拔卡死锁（S1–S4 / M123–M126，2026-10-31 冻结）
+
+**为什么这一节进基线**：本轮真机把「在看书界面物理拔卡」打成了两件事——屏幕弹回书架（观感
+即闪退），以及**插回后彻底不认卡、必须重启**。后者的判据此前一条都没有：`sd_probe_host_test`
+只模拟「卡没了 → 掉盘 → 重挂」的事件序列，真机给的是「CD 弹跳 + 首发挂载失败 + 封面任务在读」
+的状态交叠。四条用例咬的就是这个交叠，不是任何一个事件。
+
+| 用例 | 造什么 | 断言 | 现场对应 |
+|---|---|---|---|
+| S1(a) | 3 次采样里第 2 次 absent | `sd_present_stable()` 返回 `ESP_ERR_INVALID_STATE`（**无判决**）；稳定时返回 `ESP_OK` | 344796 ms 那次单点 `present=0` |
+| S1(b) | 探测期（`probe_state==1`）一次 absent / 已挂载卡消失 | 前者**不置位** `media_invalidated`；后者必须置位且快照落成「卡不在」 | 91855 ms 那次锁存 |
+| S2 | 锁存为真 + `present` 上升沿（无残留句柄） | 闩被清除、`probe_state=0`、`start_probe()` 必须真的建任务 | 插回后不认卡 |
+| S3 | 20 轮「CD 抖 + 四档全失败」 | 每一轮 `remount()` 都返回 `NOT_FINISHED`；`start_probe()` 不再吐 `INVALID_STATE` | 382146 ms 那条无限重复 |
+| S4 | 锁存期内 `publish_info(mounted=true, error=OK)` | 闩被握手清掉，发布结果**不得**被抹成未挂载 | 环③（挂载成功 vs 宣布无卡） |
+| S5（app_loop） | 卡在位、挂载硬失败（`ESP_ERR_TIMEOUT`）×32 步 / 12 s | 重试次数 ≥5——三次快速重试之后**还在重试** | 「只能重启才恢复」 |
+
+**变异（`tools/run_sd_mutations.sh`，4 靶点，必须全 killed）**
+
+| 编号 | 变异 | 咬它的用例 |
+|---|---|---|
+| M123 | 锁存判据放回 `\|\| probe_state == 1` | S1(b) |
+| M124 | 删掉上升沿清锁存 | S2 |
+| M125 | `SD_CD_SAMPLES` 退化成 1（单采样） | S1(a) |
+| M126 | 看门狗退回「上限 3 次」 | S5（app_loop） |
+
+**修前必红**：M123 与 M125 逐字复刻 26.9.29 的语义，S1/S3 在它们下面各自 Aborted——
+这就是「先红后绿」在本轮咬的活物（第三次：前两次是 B31 咬 `on_key`、M115 骗过牙）。
+
+**驱动事实（读码结论，行号可查，不许「读过了」）**
+
+| 事实 | 出处 |
+|---|---|
+| 单条 SD 命令上限 1,000 ms | `esp_private/sdmmc_common.h:46`（`SDMMC_DEFAULT_CMD_TIMEOUT_MS`）→ `sdmmc_cmd.c:49-52` 取值 |
+| 一次 `read_blocks` 失败可能花 2×1,000 ms（失败后还发一条 CMD13 取状态） | `sdmmc_cmd.c:643`（`sdmmc_read_sectors`）→ `:659` → `:713`（`_dma`）→ `:740`（`sdmmc_send_cmd_send_status`） |
+| 真机实测单次失败 ≈ 117 ms | 现场 344796 ms（判 `NOT_FOUND`）→ 344913 ms（`returned 0x107`） |
+| `sdmmc_host_init()` 幂等 | `esp_driver_sdmmc/legacy/src/sdmmc_host.c:78-83`（`if (s_ctlr) return ESP_OK`） |
+| `sdmmc_host_deinit()` **不**幂等，第二次返回 `INVALID_ARG`（不二次释放） | 同上 `:173-189` + `esp_driver_sd_intf/sd_host.c:19-24`、`:65-71` |
+| deinit 之后必须重新 init 才能 `init_slot` | `sdmmc_host.c:146`（`add_slot` 直接吃 `s_ctlr`） |
+
+**8 次超时账（P1-1 的答复）**：8 × 2,000 ms = 16 s，**装不进「3 s 内判 lost」**；8 × 117 ms ≈ 0.94 s
+才装得进。所以判据只能按墙钟写（`now - t0 ≥ 3 s` 无条件判 lost），重试次数只是快路径，
+不许当时间预算用——两处参数打架的写法本批不落。
+
+**bss 纪律**：31a 目标 +0。看门狗**没有新增静态量**：它复用 `s_retries` / `s_next_retry_us`
+（三次快速重试与看门狗是同一条阶梯的两段），补卸载闩锁只是不再置 `false`。
