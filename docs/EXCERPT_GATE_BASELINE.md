@@ -1,39 +1,57 @@
 # 26.9.26 M5-A 门禁清单（冻结 baseline）
 
-**冻结日期**：2026-10-31（S26-3 同日增补；S26-4 收口再增补）｜ **适用**：S26-2 ~ S26-4 回归基线
+**冻结日期**：2026-10-31（S26-3 同日增补；S26-4 收口再增补；**S26-5 换血后重冻结**）｜ **适用**：S26-2 ~ S26-5 回归基线
 **冻结理由**：M101 的教训——清单不冻结，靶点照样漂。常量写在用例里会被改走，
 清单没写下来就会被扩得很随意。以下条目改动**必须提交说明**，不得静默增删。
 
-## 一、S26-1 摘抄落盘 · 宿主用例（tools/excerpt_store_host_test.c，11 组）
+## 一、S26-1 摘抄落盘 · 宿主用例（tools/excerpt_store_host_test.c，13 组）
 
 | # | 用例 | 覆盖纪律 |
 |---|---|---|
 | 1 | case_refuse_new | 队列满拒新、十条不少、不得假亮勾、被拒条目不落卡（11 连摘） |
 | 2 | case_no_mem | PSRAM 申请失败 = 拒新 + 不得入队 |
 | 3 | case_utf8_boundaries | 中文 3B / emoji 4B / 正好卡上限 / 混排，**整行 UTF-8 合法性** |
-| 4 | case_missing_dir | 目录缺失 → 首次冲账靠 f_mkdir 自愈；目录再被删仍能自愈 |
-| 5 | case_write_failures | f_write 失败、f_sync 失败各自保留队首，成功前不许亮勾 |
+| 4 | case_missing_dir | 目录缺失 → 首次冲账靠 mkdir 自愈；目录再被删仍能自愈 |
+| 5 | case_half_line **（S26-5 换血）** | 短写 / flush 失败 → 残行补 `\n` 收口 + 弃 + 弃计数 +1 + 不亮勾；弃完之后队列照常干活、不泄漏 |
 | 6 | case_mount_yield | 挂载后 5s 让行窗（边界 10,000 / 14,999 / 15,000 ms） |
 | 7 | case_one_per_slot | 一个家务片至多落一条 |
 | 8 | case_line_budget | 长书名 + 长正文：单行恒 ≤1,023B，实测 889B |
 | 9 | case_seq_and_fields | `[书名] p=页 #序号 内容` 字段与开机序号递增 +1 |
 | 10 | case_mount_backlog **（S26-4）** | 插卡 + 9 条积压 + 立即回书架：窗口内零字节写入、窗口外一片一条按序冲完、九行不重不漏、拔插重起窗口、空队列插卡不产空转 |
 | 11 | case_two_beats **（S26-4）** | 两拍时序：存后立翻（落盘前不许有勾）/ 落盘后翻（勾一次消费即清、三条积压逐条对应） |
+| 12 | case_pre_write_failure **（S26-5）** | 写入前失败（open / mkdir 非 EEXIST）= 零字节 → 留队、不亮勾、**必须留 W 日志**（26.9.28 连一行都没有） |
+| 13 | case_durability_branches **（S26-5）** | 持久性三档：fsync+close 都失败 → 留队；fsync 失败但 close 成功 → 算成功；close 单独失败 → 算成功。判据是同一条不变式「留队 ⟺ 卡上可见内容不含本行」 |
 
 **冻结常量**（用例内静态断言，改实现必须改紫色✓… = 必须显式改这两个地方）：
 `EXCERPT_QUEUE_MAX=10 / TITLE_MAX=160 / TEXT_MAX=700 / LINE_MAX=1024`
 
 **运行**：`bash tools/run_excerpt_host_tests.sh`（ASAN+UBSAN，`-Werror`）
 
-## 二、S26-1 变异靶点（tools/run_excerpt_mutations.sh，14 条，必须全 killed）
+**桩纪律（S26-5 新增，永久）**：桩的**每个参数要么断言、要么显式声明不关心**。
+26.9.28 的桩把 `path` `(void)` 掉，而 path 正是唯一错的东西——那种绿没有意义。
+现在 `ex_mkdir` / `ex_open_append` 都断言路径以 `/sdcard/` 开头。
+
+## 一·五、IO 契约用例（tools/excerpt_io_contract/，S26-5 新增，常驻）
+
+桩层测逻辑，这一层测**桩与真系统之间的契约**。用设备同源的 `ff.c` 在 RAM 盘上跑
+（`tools/run_excerpt_io_contract.sh`，找不到 IDF 时打印 SKIP）。
+
+| # | 用例 | 钉住什么 |
+|---|---|---|
+| A | vfs-path-is-foreign | 裸 FatFs 收到 `"/sdcard/..."` 恒 `FR_NO_PATH`；且它把 `/sdcard` 当成卡根下一个**可创建**的目录名 |
+| B | failed-open-frees-fp-buf | `f_open` 早失败时**真的**会 `ff_memfree(fp->buf)`；清零 FIL 走同一路径不产生陌生释放 |
+| C | drive-prefix-works | 清零 FIL + `"0:/..."` 能写通并回读一致 |
+| D | 常量冻结 | `FR_OK/FR_NO_PATH/FR_NO_FILESYSTEM/FR_MKFS_ABORTED` 数值与 `FF_USE_DYN_BUFFER=1` 静态断言 |
+
+## 二、S26-1 变异靶点（tools/run_excerpt_mutations.sh，17 条，必须全 killed）
 
 | 靶 | 变异内容 |
 |---|---|
 | M101 | 队列上限漂移 10→11 |
 | M102 | PSRAM 失败不拒新 |
-| M103 | 冲账不再先 f_mkdir |
-| M104 | 忽略 f_sync 结果 |
-| M105 | 写失败仍弹出队（假成功） |
+| M103 | 冲账不再先 mkdir（目录被删永不愈合） |
+| M104 | 忽略 fsync 结果（失败假装成功） |
+| M105 | 半行也当成功（弃档整段跳过） |
 | M106 | 一个家务片抽干整队 |
 | M107 | 取消挂载让行窗 |
 | M108 | UTF-8 截断不回退（切半个汉字） |
@@ -41,8 +59,11 @@
 | M110 | 书名不按 160B 硬截 |
 | M111 | 开机序号不递增 |
 | M112 | 不打 `[截]` 标记 |
-| M113 | f_open 不带 APPEND（覆盖历史） |
+| M113 | `fopen` 不带 append（覆盖历史） |
 | M114 | 落盘成功不置 saved 闩 |
+| M115 **（S26-5）** | 尾巴不再 `fsync`（先写后亮的物理心跳被拿掉） |
+| M116 **（S26-5）** | 路径改回盘符 `"0:/..."`（26.9.28 那个错，原样重犯） |
+| M117 **（S26-5）** | `fclose` 失败也留队（数据已持久却重试 = 写重复行） |
 
 **串行纪律**：与其他变异脚本共用工作区，并发会互相覆盖备份（26.9.24 事故）。
 
@@ -51,11 +72,13 @@
 | 牙 | 文件 | 判据 | 验咬记录 |
 |---|---|---|---|
 | B31 | tools/check_boxsel.py | ① 出口函数体必须 `boxsel_reset()` + `APP_REDRAW_PAGE`；② 裸 `boxsel_reset()` 只许出现在 `boxsel_exit()` 内；③ `boxsel_action()` 每个 return 必须带 BOXSEL_EXIT_ 标签（S26-3 起允许单层委托，但被委托的助手逐条同审——委托不洗标签） | 上线即咬出 on_key/on_key_long 两处真无标签出口；三例假违规全咬、现场还原；S26-3 补第四例（`boxsel_ai_send` 裸返回 APP_REDRAW_NONE）被咬 |
-| B32' | tools/check_excerpt.py | ① 文件 IO 只准出现在白名单（push_sink.c、excerpt_store.c）；② **点击路径函数体**（boxsel_action/boxsel_touch/on_key/on_key_long）禁 IO 与 tick；③ 反证：on_tick 必须驱动 excerpt_footer_tick | 两例假违规（点击路径 tick、家务片不驱动）全咬、现场还原 |
+| B32' | tools/check_excerpt.py | ① 文件 IO 只准出现在白名单（**S26-5 起清空**——本仓已无裸 FatFs 落盘点；旧 `push_sink.c` 条目本就是错的，它一直用 VFS，只是注释在讲 f_write/f_sync）；② **点击路径函数体**（boxsel_action/boxsel_touch/on_key/on_key_long）禁 IO 与 tick；③ 反证：on_tick 必须驱动 excerpt_footer_tick | 两例假违规（点击路径 tick、家务片不驱动）全咬、现场还原 |
 | B33 | tools/check_excerpt.py | sdkconfig 放开 bit2(=y) 时，**docs/PROTOCOL.md 的 bit2 那一行**必须同时带真实联调日期（YYYY-MM-DD）与 APK 版本（vX.Y.Z），缺一强制回 n；占位词（待联调/待定）一律不认 | 牙先于码（S26-3 才写发送逻辑）；S26-3 收紧为「同一行 + 真值」，正反两向各验一次（y+占位 → 咬；y+真凭证 → 放行） |
 | B34 | tools/check_excerpt.py | ① `PUSH_SCENE_FLAG_EXCERPT` 的每一处都必须在 `#if CONFIG_PICO_EXCERPT_AI_SEND` 里；② 至少有一处 `push_sink_ai_scene_send(` 在该守卫内；③ `boxsel_draw` 与 `boxsel_touch` 都必须调 `excerpt_ai_enabled()`（置灰的**画**与**不消费**同源）；④ **按键线（S26-4）**：`on_key` / `on_key_long` 不许调 `boxsel_action()`（实体键只许关框选，不许按动作栏键） | S26-3 上线即验三例假违规全咬、现场还原；S26-4 补第四例（on_key 里插 `boxsel_action(0)`）被咬 |
 | B35 | tools/check_excerpt.py | **挂载接线（S26-4）**：`poll_media()` 里让行必须挂在 `if (gained)` 上；且 `if (ready)` 块内不许出现 notify（那是每拍重起窗口，队列永不落盘） | 两例假违规被咬（改挂 ready / 删掉调用）；排版容忍验过一次（带花括号仍 PASS） |
 | B36 | tools/check_excerpt.py | **页脚契约（S26-4）**：① `reader_footer_band_paint()` 必须调 `excerpt_footer_prefix()`（常显的载体）；② 该函数必须读 `excerpt_store_pending()`（常显的真值）；③ 回执必须「设时盖页号、画时比页号」（`excerpt_hint_set` 写 `s_excerpt_hint_page = s_page`，前缀比较 `== s_page`） | 两例假违规被咬（去掉页号比较 / 页脚带不画前缀） |
+| B38 **（S26-5）** | tools/check_excerpt.py | **路径口径**：① `main/` + `components/`（第三方 `espressif__*` 除外）禁裸 FatFs 调用（`f_open/f_write/f_read/f_sync/f_close/f_mkdir/f_opendir/f_closedir/f_stat/f_unlink/f_rename/f_getfree/f_mount/f_lseek/f_truncate`）与 `#include "ff.h"`；白名单只剩 `components/read_pico/read_pico_sd.c`（SD 驱动层：盘号运行期由 `ff_diskio_get_pdrv_card()` 取、路径 `"%u:"` 拼）；② `excerpt_store.c` 必须 `ex_sync`→`fsync(fileno())`、`fopen "ab"`、`mkdir` 返回值被判；③ `EXCERPT_PATH` 必须以 `/sdcard/` 开头。**挂载点改名时本牙同步** | 上线即验：M115/M116 各被咬一次；另手工验一例（`f_open` 插回业务代码 → 红） |
+| B39 **（S26-5）** | tools/check_release_claim.py | **出包口径**：台账最新一行不是 `PASS`/`CARRIED` 时，出包说明"状态"列不许写「生效」（只许「待验证」）。不给文件 = 打印 SKIP | 上线即验：拿 26.9.28 那份原件跑一次（PENDING + 全量生效 → 红），改后放行 |
 | B37 | tools/check_excerpt.py | **回执等级（S26-4）**：每个 `excerpt_hint_set()` 调用都必须带等级；`已存 ✓ / AI 已发` = INFO，`未发送 / 摘抄已满 / 内存不足 / [截] 已按上限摘录 / 无选中文本` = ALERT；设置函数必须实现「ALERT 不被 INFO 顶掉」 | 两例假违规被咬（`摘抄已满` 记成 INFO / `已存 ✓` 丢等级） |
 
 白色清单以外的任何新增都得同时改清单与提交说明——**双留痕**。
