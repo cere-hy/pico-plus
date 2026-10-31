@@ -617,6 +617,75 @@ def check_b40_silent_writes():
                 "0 elsewhere): a silent write failure is back" % (path.name, n))
 
 
+# B49（26.9.30 commit 1 上线，commit 5 补牙）：四拍顺序与「禁删成品」。
+# 顺序是修复本体：先删再改名（gen16 为躲 EEXIST 的写法）一旦改名失败，旧书就没了——
+# 26.9.30 调查里"文件消失"的唯一机制。拍 2 失败必须回滚，且回滚要在日志里指名 .bak。
+# B49 (live with commit 1, tooth added in 5): the four-beat order and the product
+# removal ban. Remove-then-rename loses the old book the moment the rename fails.
+def check_b49_commit_dance():
+    if not PUSH_SINK_C.exists():
+        bad("B49 %s is missing" % PUSH_SINK_C)
+        return
+    src = strip_comments(PUSH_SINK_C.read_text(errors="replace"))
+    dance = push_func_body(src, r"static bool commit_dance\(")
+    if not dance:
+        bad("B49 commit_dance() is gone: the four beats have no home")
+        return
+    park = dance.find("rename(PUSH_TEXT_PATH, PUSH_BAK_PATH)")
+    install = dance.find("rename(PUSH_PART_PATH, PUSH_TEXT_PATH)")
+    if park < 0:
+        bad("B49 beat 1 (park text into .bak) is gone: the old book would be removed "
+            "instead of parked")
+    if install < 0:
+        bad("B49 beat 2 (install part as text) is gone: nothing ever becomes the product")
+    if park >= 0 and install >= 0 and park > install:
+        bad("B49 beat 2 runs BEFORE beat 1: the new book lands over the old one and the "
+            "park has nothing left to save")
+    if install >= 0:
+        tail = dance[install:]
+        if "rename(PUSH_BAK_PATH, PUSH_TEXT_PATH)" not in tail:
+            bad("B49 beat 2 has no rollback: a failed install would leave the reader with "
+                "neither the new book nor the old one")
+    if re.search(r"\bremove\s*\(\s*PUSH_TEXT_PATH\s*\)", src):
+        bad("B49 the product is removed somewhere: that is the gen16 EEXIST fix, and it is "
+            "exactly what lost the old book")
+
+
+# B50（同上）：先捡后清，且 BAK 的清理只能在 install 之后。
+# 拍 0 的 recover 必须在第一处 remove(PUSH_BAK) 之前——否则上一次被打断的提交留下的
+# 唯一那份书会被当成垃圾删掉。拍 3 的清理若跑到拍 2 之前，就是"新书还没就位就扔旧的"。
+# B50: recover before clear, and BAK is only cleared after the install. Reversed,
+# the only surviving copy from an interrupted commit is deleted as garbage.
+def check_b50_bak_order():
+    if not PUSH_SINK_C.exists():
+        bad("B50 %s is missing" % PUSH_SINK_C)
+        return
+    src = strip_comments(PUSH_SINK_C.read_text(errors="replace"))
+    dance = push_func_body(src, r"static bool commit_dance\(")
+    if not dance:
+        bad("B50 commit_dance() is gone")
+        return
+    recover = dance.find("recover_bak_if_needed(")
+    first_remove = dance.find("remove(PUSH_BAK_PATH)")
+    install = dance.find("rename(PUSH_PART_PATH, PUSH_TEXT_PATH)")
+    if recover < 0:
+        bad("B50 beat 0 no longer recovers .bak: an interrupted commit's only copy would be "
+            "treated as garbage")
+    elif first_remove >= 0 and recover > first_remove:
+        bad("B50 the stale-bak clear runs BEFORE the recovery: the surviving copy is deleted "
+            "before anyone looks at it")
+    if install >= 0:
+        last_remove = dance.rfind("remove(PUSH_BAK_PATH)")
+        if last_remove >= 0 and last_remove < install:
+            bad("B50 .bak is cleared before the new book lands: the old one is thrown away "
+                "while nothing has replaced it")
+    allowed = {"PUSH_BAK_PATH", "PUSH_PART_PATH"}
+    for m in re.finditer(r"\bremove\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", src):
+        if m.group(1) not in allowed:
+            bad("B50 remove(%s) is outside the whitelist (bak/part only): the product or a "
+                "user file would be deleted" % m.group(1))
+
+
 # B46（26.9.30 commit 3 上线）：读者句柄释放（机制二）。提交侧的 rename/remove 会把
 # 读者脚下那条簇链还给 FAT，所以提交前必须把读者对 push.txt 的持有放掉——而且是
 # **完整关书**，不是只关句柄（book_close() 会 memset s_book，下一页 fread(NULL)）。
@@ -688,6 +757,8 @@ def main():
     check_b41_commit_offload()
     check_b47_commit_ticket()
     check_b40_silent_writes()
+    check_b49_commit_dance()
+    check_b50_bak_order()
     check_b46_reader_hold()
     if failures:
         for f in failures:
@@ -697,7 +768,8 @@ def main():
     print("excerpt structure teeth: B32' module boundary + B33 bit2 credential lock + "
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
-          "B46 reader hold + B47 commit ticket + B40 silent writes - all PASS")
+          "B46 reader hold + B47 commit ticket + B40 silent writes + "
+          "B49 commit dance + B50 bak order - all PASS")
     return 0
 
 
