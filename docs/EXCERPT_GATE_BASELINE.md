@@ -831,17 +831,19 @@ poll_sd（挂载发生） → epoch 观测 + notify_mounted → excerpt_store_ti
 |---|---|---|---|
 | `.dram0.bss` | 136,256 (0x21440) | 136,272 (0x21450) | **+16** |
 | `.dram0.data` | 35,532 | 35,532 | +0 |
-| `.flash.text` | 1,669,196 | 1,670,108 | +912 |
+| `.flash.text` | 1,669,196 | 1,670,116 | +920 |
 | `.flash.rodata` | 2,324,608 | 2,324,976 | +368 |
-| bin | 4,129,856 | 4,131,136 | +1,280 |
+| bin | 4,129,856 | 4,131,152 | +1,296 |
 
 - **+16 B 的去向**：`s_commit_hold_wait`（1 B）+ `s_commit_hold_deadline`（int64，8 B）+ 对齐 = 16。
   `app_book.c` 零新增静态量——`holds_path` 复用 `s_path`、`hold_busy` 全用既有状态位。
-- **符号存活**：`app_book_hold_busy` / `app_book_release_hold` / `push_sink_commit_abort` 三个 T。
-  `app_book_holds_path` 首轮实测**不在符号表**（唯一调用者 release_hold 把它内联了）——
-  加 `__attribute__((noinline))`（`app_book.c:763`），理由与 `render_context.h` 那条同族：
-  判据若在二进制里消失，送审的符号核对看到的就是「链上少一环」。
-  这是本批唯一为非功能原因写的属性，代价 3 字节跳转，登记在此备查。
+- **符号存活（四个，全部 T）**：`4203f61c app_book_holds_path` / `4203f648 app_book_hold_busy` /
+  `4203f6dc app_book_release_hold` / `4209b6d0 push_sink_commit_abort`。
+- **一个非功能改动，如实记**：`app_book_holds_path` 首轮实测**不在符号表**（唯一调用者
+  release_hold 把它内联了，二进制里根本没有这个函数）。加 `__attribute__((noinline))`
+  （`app_book.c:762`），理由与 `render_context.h` 那条同族：判据若在二进制里消失，
+  送审的符号核对看到的就是「链上少一环」，与真没落码分不开。
+  代价实测 +8 B text（1,670,108 → 1,670,116），是整个 noinline 的全部成本。
 
 ### 20.5 B46 与变异轮
 
