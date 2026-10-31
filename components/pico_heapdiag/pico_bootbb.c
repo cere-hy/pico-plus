@@ -70,6 +70,17 @@ static uint32_t s_notes;       // 已存的事件数 / stored notes
 static uint32_t s_note_drops;  // 写满后丢弃的事件数 / notes dropped after overflow
 static uint32_t s_samples;     // 采样次数（含被「没变化」跳过的）/ samples taken, incl. dropped
 static uint32_t s_min_free;    // 堆自己的历史最低水位 / heap's own low-water mark
+// 26.9.31：DMA 子池的两笔账。`s_min_dma` 是采样期内 `MALLOC_CAP_DMA` 最大空闲块的
+// 最低点，`s_min_dma_ms` 是它出现的时刻（单位 100 ms，uint16 覆盖 6,553 s）。
+// 这两笔只回答「启动段 DMA 池最低剩多少」，覆盖不到 20 s 窗外——窗外的账由
+// `s_dma_floor`（派生 note 用）记。
+// 26.9.31: two DMA sub-pool numbers. `s_min_dma` is the low point of the largest free
+// block tagged MALLOC_CAP_DMA during sampling; `s_min_dma_ms` is when (100 ms units,
+// uint16 covers 6,553 s). They answer "how low did the DMA pool get during boot" and
+// cannot see past the 20 s window - `s_dma_floor` covers the rest via derived notes.
+static uint32_t s_min_dma;
+static uint16_t s_min_dma_ms;
+static uint32_t s_dma_floor;   // 已记过的最低点，只在创新低时派生 note / recorded low
 static uint32_t s_printed;     // 已经吐出去几个点 / how many points were spilled
 static int64_t s_t0;           // 起点 / origin
 static esp_timer_handle_t s_timer;
@@ -136,6 +147,25 @@ static void bb_sample(void) {
     s_samples++;
     s_min_free = (uint32_t)info.minimum_free_bytes;
 
+    // 26.9.31（审计裁决 1）：上面这一行看的是内部堆**总量**，而 SD driver 的扇区 DMA
+    // 缓冲区从 `MALLOC_CAP_DMA` 子池里拿。两个 caps 不是一回事：真机上总堆还有 11 KB
+    // 时 driver 已经报 0x101。这里补一笔只读观测（不动任何分配路径）。
+    // `largest_free_block` 而不是 `total_free_bytes`：driver 要的是**一块连续**可 DMA 的
+    // 内存，碎片化对它和对总量是两种失败。
+    // 26.9.31 (audit ruling 1): the line above watches the INTERNAL total, but the SD
+    // driver's sector DMA buffer comes from the MALLOC_CAP_DMA sub-pool. Those are not the
+    // same thing: on the field unit the total still had 11 KB when the driver reported
+    // 0x101. Read-only observation, no allocation path touched. Largest free BLOCK, not
+    // total: the driver needs one contiguous DMA-able chunk, and fragmentation fails it
+    // differently from a short total.
+    {
+        const size_t dma_l = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+        if (s_min_dma == 0 || (uint32_t)dma_l < s_min_dma) {
+            s_min_dma = (uint32_t)dma_l;
+            s_min_dma_ms = (uint16_t)(((esp_timer_get_time() - s_t0) / 100000) & 0xFFFFu);
+        }
+    }
+
     if (s_n > 0) {
         const bb_point_t *prev = &s_blob->pts[s_n - 1];
         const uint32_t free_now = (uint32_t)info.total_free_bytes;
@@ -200,6 +230,32 @@ static void note_store(uint32_t idx, uint8_t code, uint8_t a, uint16_t b) {
     n->b = b;
 }
 
+// 26.9.31：SD 事件点顺手派生一条 DMA 池水位。**只在创新低时记**——健康会话里它
+// 一条都不出现，饥饿一旦开始每一步都留痕。这就是「观测到的故障」与「故障自己报出来的
+// 观测」的区别：driver 的 `0x101` 只在连 512 B 都拿不到时才喊，而它开始喊之前的那段
+// 下坡本来完全看不见。
+// 触发点选 STAGE 与 DONE：前者是挂载三阶段（每轮挂载必有），后者是探测结束（含失败）。
+// 5 轮重挂约 30 次触发，note 环 64 条装得下；健康会话约 20 条/天，更宽松。
+// 26.9.31: derive one DMA pool level at SD event points, and ONLY on a new low - a healthy
+// session produces none, and once a shortage starts every step leaves a mark. That is the
+// difference between an observed fault and a fault that reports itself: the driver only
+// shouts 0x101 when even 512 B is gone, and the slope before that shout was invisible.
+static void bb_dma_note_from(uint8_t code, uint8_t a) {
+    if (code != PICO_BOOTBB_NOTE_SD_STAGE && code != PICO_BOOTBB_NOTE_SD_DONE) return;
+    if (s_blob == NULL) return;
+    const uint32_t cur = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+    if (s_dma_floor != 0 && cur + 1024u > s_dma_floor) return;   // 没跌 1 KB：不记
+    s_dma_floor = cur;
+    if (s_notes >= PICO_BOOTBB_NOTES) {
+        s_note_drops++;
+        return;
+    }
+    const uint32_t q = cur / 256u;
+    note_store(s_notes, PICO_BOOTBB_NOTE_SD_DMA, (uint8_t)(q > 255u ? 255u : q),
+               (uint16_t)(((uint16_t)code << 8) | a));
+    s_notes++;
+}
+
 void pico_bootbb_note(uint8_t code, uint8_t a, uint16_t b) {
     if (s_blob == NULL) return;   // 未武装或已禁用：静默丢弃是对的，没有更早的出口
     if (s_notes >= PICO_BOOTBB_NOTES) {
@@ -212,6 +268,7 @@ void pico_bootbb_note(uint8_t code, uint8_t a, uint16_t b) {
                 if (!note_is_critical(s_blob->notes[i - 1].code)) {
                     s_note_evicted++;
                     note_store(i - 1, code, a, b);
+                    bb_dma_note_from(code, a);
                     return;
                 }
             }
@@ -224,6 +281,7 @@ void pico_bootbb_note(uint8_t code, uint8_t a, uint16_t b) {
     }
     note_store(s_notes, code, a, b);
     s_notes++;
+    bb_dma_note_from(code, a);
 }
 
 static const char *note_name(uint8_t code) {
@@ -234,6 +292,7 @@ static const char *note_name(uint8_t code) {
         case PICO_BOOTBB_NOTE_SD_STAGE: return "sd-stage";
         case PICO_BOOTBB_NOTE_SD_SPACE: return "sd-space";
         case PICO_BOOTBB_NOTE_EXCERPT_FAIL: return "excerpt-fail";
+        case PICO_BOOTBB_NOTE_SD_DMA:   return "sd-dma";
         default:                        return "?";
     }
 }
@@ -336,6 +395,18 @@ static void bb_spill(bool full) {
         ESP_LOGI(TAG, "[DELAYED-BOOT] floor: min_free=%u (heap's own low-water mark, "
                       "immune to a missed sample)",
                  (unsigned)s_min_free);
+        // 26.9.31：DMA 子池的最低点**单独一行**。并进上面那行会让人以为在说同一个堆——
+        // 而 0x101 的教训正是「总堆够、DMA 子池不够」。0 表示一次都没采到，明说。
+        // 26.9.31: the DMA sub-pool low point gets its OWN line. Merging it into the line
+        // above reads as one heap, and the 0x101 lesson is exactly "total fine, DMA pool
+        // not". A zero means no sample landed, and says so.
+        if (s_min_dma > 0) {
+            ESP_LOGW(TAG, "[DELAYED-BOOT] dma floor: largest=%u B at t=%u00 ms "
+                          "(MALLOC_CAP_DMA - where sdmmc's sector buffer comes from)",
+                     (unsigned)s_min_dma, (unsigned)s_min_dma_ms);
+        } else {
+            ESP_LOGW(TAG, "[DELAYED-BOOT] dma floor: MISSING (no sample; do not read as 0)");
+        }
         s_printed = end;
         if (end < s_n) {
             // 本块结束但还有剩：明说一句，否则读者会以为「t=本块末尾」就是全部。
@@ -391,6 +462,18 @@ static void bb_spill(bool full) {
                 ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s %s  at=%u ms",
                          (unsigned)n->t_ms, note_name(n->code),
                          n->a ? "ok" : "FAIL", (unsigned)n->b);
+                continue;
+            }
+            // 26.9.31：派生事件。`a` 是 largest/256（饱和），`b` 是「原事件码 << 8 | 原 a」。
+            // 看到这一行就意味着 DMA 池创了新低——它前面那半行是当时的池底，
+            // 括号里的是「谁把这件事捅出来的」。
+            // 26.9.31: derived event. `a` is largest/256 (saturated); `b` is
+            // "original code << 8 | original a". A line here means the DMA pool set a new
+            // low: the number is that floor, the bracket names the event that revealed it.
+            if (n->code == PICO_BOOTBB_NOTE_SD_DMA) {
+                ESP_LOGW(TAG, "[DELAYED-BOOT] t=%5u ms  %-8s dma_largest=%u B  (%s a=%u)",
+                         (unsigned)n->t_ms, note_name(n->code), (unsigned)n->a * 256u,
+                         note_name((uint8_t)(n->b >> 8)), (unsigned)(n->b & 0xFFu));
                 continue;
             }
             ESP_LOGW(TAG,

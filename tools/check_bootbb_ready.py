@@ -704,6 +704,40 @@ if not (0 <= _b_at < _y_at < _a_at):
         "both on the same side of the loop would always report 'equal'")
 
 
+# ---- B44：DMA 子池必须被观测，且观测必须有出口（26.9.31 裁决 1）------------
+# 0x101 的教训：bootbb 一直只采 MALLOC_CAP_INTERNAL，而 SD driver 的扇区 DMA 缓冲区
+# 来自 MALLOC_CAP_DMA——「总堆还剩 11 KB」说明不了子池还剩几块。26.9.31 真机上
+# `allocate_dma_buf: not enough mem (0x101)` 34 次、其中 9 次在 20 s 采样窗外。
+# 两条一起检查：只采不打等于 26.9.18 的病重演（采到了，没出口）。
+_bb_full = read(BOOTBB_C)
+if "MALLOC_CAP_DMA" not in func_body(_bb_full, "static void bb_sample(void)"):
+    bad("B44 bb_sample() no longer samples MALLOC_CAP_DMA: the driver takes its sector "
+        "buffer from that sub-pool, and the internal-heap total cannot answer for it")
+if "dma floor" not in code_only(_bb_full):
+    bad("B44 the DMA floor is sampled but never printed: a measurement with no outlet is "
+        "exactly the 26.9.18 failure mode")
+
+# ---- B45：sd-dma 只能派生，不许外部直接写（26.9.31）------------------------
+# 派生事件只在「创新低 ≥1 KB」时记，健康会话零条。没有阈值就会被每个 SD 事件写一条，
+# 64 条环在一天的健康会话里就满了——那等于把「观测」变成「污染」。
+if code_only(_bb_full).count("PICO_BOOTBB_NOTE_SD_DMA") < 2:
+    bad("B45 the derived sd-dma event is gone")
+if "1024" not in func_body(_bb_full, "static void bb_dma_note_from"):
+    bad("B45 bb_dma_note_from() lost its 1 KB threshold: every SD event would store a level "
+        "note, and a healthy session would eat the 64-note ring")
+_bb_rel = BOOTBB_C.resolve()
+for _p in sorted(list(ROOT.glob("main/**/*.c")) + list(ROOT.glob("components/**/*.c"))):
+    if _p.resolve() == _bb_rel:
+        continue
+    try:
+        _src = _p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        continue
+    if "PICO_BOOTBB_NOTE_SD_DMA" in code_only(_src):
+        bad("B45 %s writes sd-dma directly: it must stay derived, or the ring fills with "
+            "levels nobody asked for" % _p.relative_to(ROOT))
+
+
 if fails:
     print("check_bootbb_ready: %d failure(s)" % len(fails))
     sys.exit(1)
@@ -716,4 +750,5 @@ print("check_bootbb_ready: PASS (B6 outlet in main loop, B7 50 ms, B8 per-cut de
       "B22 idle window before the scan, "
       "B23 shelf reads the snapshot, B24 two-level panel, B25 per-block verdict, "
       "B26 events line without stored00, B27 push gate narrowed to the locked case, "
-      "B28 stack-only 512 B slice, B29 largest before/after proof, B30 probe hwm printed)")
+      "B28 stack-only 512 B slice, B29 largest before/after proof, B30 probe hwm printed, "
+      "B44 DMA sub-pool sampled AND spilled, B45 sd-dma derived only with a 1 KB threshold)")

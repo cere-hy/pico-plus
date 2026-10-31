@@ -97,6 +97,22 @@ enum {
     // `b` = drops so far this boot. Dropping is the only branch that throws user data away
     // on purpose, so it has to leave a count, not just one line on a serial port.
     PICO_BOOTBB_NOTE_EXCERPT_FAIL = 6,
+    // 26.9.31（审计裁决 1，DMA 盲区）：**派生**事件，调用点不用管。bootbb 采样一直只看
+    // `MALLOC_CAP_INTERNAL`，而 SD driver 要的是 `MALLOC_CAP_DMA`——「总堆还剩 11 KB」
+    // 说明不了 DMA 子池还剩几块。26.9.31 真机上 `allocate_dma_buf: not enough mem (0x101)`
+    // 出现 34 次，其中 9 次在 166 s（20 s 采样窗之外），只能靠事件级出口看见。
+    // 本码由 `pico_bootbb_note()` 在 SD 事件点自动派生：`a` = largest/256（饱和 255），
+    // `b` = 原事件码 << 8 | 原 `a`。只在 DMA 最大空闲块**创新低**时记一条，
+    // 健康路径零占用——要的是「观测到的饥饿」，不是「饥饿自己报出来的观测」。
+    // 26.9.31 (audit ruling 1, the DMA blind spot): a DERIVED event; call sites need not
+    // care. Sampling only ever watched MALLOC_CAP_INTERNAL while the SD driver asks for
+    // MALLOC_CAP_DMA - "11 KB of heap left" says nothing about the DMA sub-pool. On the
+    // 26.9.31 field unit `allocate_dma_buf: not enough mem (0x101)` fired 34 times, 9 of
+    // them at t=166 s (outside the 20 s window), so an event-level exit is the only way to
+    // see it. Derived automatically at SD event points: `a` = largest/256 (saturated),
+    // `b` = original code << 8 | original `a`. Stored only on a NEW LOW, so a healthy run
+    // costs nothing - we want an observed shortage, not a shortage that reports itself.
+    PICO_BOOTBB_NOTE_SD_DMA = 7,
 };
 
 #if CONFIG_PICO_BOOTBB
