@@ -79,9 +79,15 @@
 | B36 | tools/check_excerpt.py | **页脚契约（S26-4）**：① `reader_footer_band_paint()` 必须调 `excerpt_footer_prefix()`（常显的载体）；② 该函数必须读 `excerpt_store_pending()`（常显的真值）；③ 回执必须「设时盖页号、画时比页号」（`excerpt_hint_set` 写 `s_excerpt_hint_page = s_page`，前缀比较 `== s_page`） | 两例假违规被咬（去掉页号比较 / 页脚带不画前缀） |
 | B38 **（S26-5）** | tools/check_excerpt.py | **路径口径**：① `main/` + `components/`（第三方 `espressif__*` 除外）禁裸 FatFs 调用（`f_open/f_write/f_read/f_sync/f_close/f_mkdir/f_opendir/f_closedir/f_stat/f_unlink/f_rename/f_getfree/f_mount/f_lseek/f_truncate`）与 `#include "ff.h"`；白名单只剩 `components/read_pico/read_pico_sd.c`（SD 驱动层：盘号运行期由 `ff_diskio_get_pdrv_card()` 取、路径 `"%u:"` 拼）；② `excerpt_store.c` 必须 `ex_sync`→`fsync(fileno())`、`fopen "ab"`、`mkdir` 返回值被判；③ `EXCERPT_PATH` 必须以 `/sdcard/` 开头。**挂载点改名时本牙同步** | 上线即验：M115/M116 各被咬一次；另手工验一例（`f_open` 插回业务代码 → 红） |
 | B39 **（S26-5）** | tools/check_release_claim.py | **出包口径**：台账最新一行不是 `PASS`/`CARRIED` 时，出包说明"状态"列不许写「生效」（只许「待验证」）。不给文件 = 打印 SKIP | 上线即验：拿 26.9.28 那份原件跑一次（PENDING + 全量生效 → 红），改后放行 |
-| B37 | tools/check_excerpt.py | **回执等级（S26-4）**：每个 `excerpt_hint_set()` 调用都必须带等级；`已存 ✓ / AI 已发` = INFO，`未发送 / 摘抄已满 / 内存不足 / [截] 已按上限摘录 / 无选中文本` = ALERT；设置函数必须实现「ALERT 不被 INFO 顶掉」 | 两例假违规被咬（`摘抄已满` 记成 INFO / `已存 ✓` 丢等级） |
+| B37 | tools/check_excerpt.py | **回执等级（S26-4）**：每个 `excerpt_hint_set()` 调用都必须带等级；`已存 ✓ / AI 已发` = INFO，`未发送 / 摘抄已满 / 内存不足 / [截] 已按上限摘录 / **存储失败**（S26-5 四分法②档）/ 无选中文本` = ALERT；设置函数必须实现「ALERT 不被 INFO 顶掉」 | 两例假违规被咬（`摘抄已满` 记成 INFO / `已存 ✓` 丢等级）；S26-5 补「存储失败」入 ALERT 清单 |
+| B40 **（登记，未上线）** | tools/check_excerpt.py（待加） | **写返回不许被吞**：`main/` + `components/`（vendor 除外）内 `(void)` 不许套在 `fwrite` / `fputs` / `fprintf` / `fflush` / `fclose` / `fsync` 上。暂留白名单 `push_sink.c` 五处（:423 :424 :469 :999 :1015），目标 `26.9.30`，改完清零。**为什么不锁 `fsync`**：`fclose` 内部就有 `f_sync`，18 处靠它收口合法；锁 `fsync` 一次误咬 18 点，锁 `(void)` 只咬 5 个真缺陷 | 未上线。上线条件：与 `push_sink` 修复同一提交，不许"牙先红着等修"。预演数据见 `26.9.29-push_txt-调查-20261031.md` §十二 |
 
 白色清单以外的任何新增都得同时改清单与提交说明——**双留痕**。
+
+> **B40 的登记理由（2026-10-31，审计 §四 建议级）**：B38 管的是**用哪套词汇**（禁 `f_*`），
+> 管不到**用了正确词汇之后有没有检查返回**。实测本仓 21 处业务写点里 7 个写文件、20 处调用
+> 都检查了返回值，唯独 `push_sink.c` 五处 `(void)` —— 说明这条纪律是被自然遵守的、只是没长成牙，
+> 于是唯一不守的那处一直没被发现。缝隙真实存在，但远比"没人守"要窄。
 
 ## 四、S26-2 接线清单（宿主测不到，靠牙 + 符号 + 真机）
 
