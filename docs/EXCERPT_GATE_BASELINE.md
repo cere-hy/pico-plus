@@ -1024,6 +1024,10 @@ BLE/NVS/esp_timer，宿主编不进去，**不变式住在里面就等于住在�
 | adopt 分支 | `try_adopt` 里一串 `return` | `push_part_adopt()` 三态显式（OK / NO_CARD / CORRUPT） |
 | 符号 | 全内联，`part_append` 查不到 | 13 个 `T`（`push_part_*`），两个内部 `t` |
 
+**依赖方向钉死（审计 2026-10-31 补录）**：`push_part` 是存储组件，**`push_sink → push_part`
+单向**，`push_part` 不许反向依赖 `push_sink` / app 层——与 `s_mount_epoch` 的组件→app
+禁令同一条纪律。符号级实证见 §22.6（`push_part.o` 未定义引用零 push_sink/app 符号）。
+
 代价：text **-640 B**（原来同一段被内联进多个调用点，抽层后只留一份）、
 rodata +32、bin **-608 B**。**变小不是优化目标，是内联消失的副产物**——如实记。
 
@@ -1062,6 +1066,15 @@ rodata +32、bin **-608 B**。**变小不是优化目标，是内联消失的副
 | **B47** 提交凭据 | `commit_live` 字段在；take 只在 `pending` 时置位；`run_commit` 的凭据判**早于** `do_commit(`；abort 的凭据判**早于** `reply_err(`；泵内 `s_commit_hold_wait = false` **早于** `commit_abort(` | commit 3 工作树红（无 `commit_live`） |
 | **B49 / B50** 四拍与 BAK | 拍 1 早于拍 2、拍 2 必有回滚、禁 `remove(TEXT)`；recover 早于第一处清 bak、最后一处清 bak 晚于 install、`remove` 参数白名单只有 bak/part | 由 M118/M118b/M119 三刀反向证明 |
 
+**B41 抽层补强（审计核对项 3，测试侧 `3566768`，不动产品代码）**：抽层后四个禁名
+（`rename/remove/truncate/fclose`）在 `push_sink.c` 里已不可能出现——负判据对「经
+`push_part` API 在回调栈做提交段工作」失明。补**许可清单**：BLE 回调栈
+（`exec_actions` / `exec_actions_body`）只许调接收路径的 `push_part_*` 七个
+（`discard/open_fresh/drain/append/sync/close/len`）；`push_part_rewind`（truncate+重开）、
+`push_part_adopt`（账本对齐）及未来任何新入口出现在回调体即红。先红验证：临时塞
+`push_part_rewind()` → `FAIL: B41`（指名函数与陌生入口），回滚后全绿。正向锚
+（`run_commit→do_commit`、`ui_post_commit_request`）不受抽层影响，原样咬住。
+
 ### 22.5 bootbb note 8：v36 §四 的悬空项落纸
 
 | 项 | 值 |
@@ -1088,11 +1101,32 @@ rodata +32、bin **-608 B**。**变小不是优化目标，是内联消失的副
 | `.dram0.data` | 35,532 | 35,532 | +0 |
 | `.flash.text` | 1,671,144 | 1,670,504 | **-640** |
 | `.flash.rodata` | 2,325,568 | 2,325,600 | +32 |
-| bin | 4,132,768 | 4,132,160 | **-608** |
+| bin | 4,132,768 | 4,132,160 / `fc9dcff17ca1` | **-608** |
 
-**`+0` 是第四个「段值骗人」实例**：`s_part_len(4) + s_owed(241) + s_owed_len(2) + s_owed_valid(1) = 248 B`
-从 `push_sink.o` 搬到 `push_part.o`，同时新增 `s_write_fails(2 B)` —— 250 B 落在段尾对齐
-空隙里，段总大小一分不动。**段值 +0 ≠ 零新增符号**，这条从 §13.2 起已记了三次，本批第四次。
+**口径改写（审计核对项 1，2026-10-31）**：本批总结曾把 250 B 写成「新增」——但欠账槽
+241 B **在 commit 4 已入账**（commit 4 段账 +256 的申报明细里就有它），两个申报不能并存。
+以符号表为准改写：commit 4 侧用 `e11a53b` 工作树重建（bin 字节数 4,132,768 与台账一致），
+与 `build_26930_b`（commit 5）做 nm 差集：
+
+- `push_sink.o` **消失**：`s_part(4)` / `s_part_len(4)` / `s_owed(241)` / `s_owed_len(2)` /
+  `s_owed_valid(1)` = **252 B，全部是搬家，不是新增**；
+- `push_part.o` **出现**：上列 5 个原样 + `s_write_fails(2)`；
+- `push_sink.o` 侧**零新增**符号。
+
+净差 = `s_write_fails(2 B)`（note 8 计数器，**本批唯一真新增**）落进段尾对齐空隙，
+`.dram0.bss` 总量 136,528 分文不动——readelf 实测 `[11] .dram0.bss 0x21550`，与 commit 4
+基线双向印证。**「段值 +0 ≠ 零新增符号」本批第四次；这次连「新增」这个定性都由符号表背书。**
+
+**重建复现性（对账副产品，如实记）**：`e11a53b` 工作树重建的 commit 4 bin **字节数
+4,132,768 与台账精确一致**，但哈希 `01161dfcc4aa` ≠ 台账 `dfaefe31a3f9`（盘上无内嵌路径、
+无编译日期字符串、app_desc 版本串一致，根因未定位）。结论：**哈希绑定的是「交付产物」
+这一个文件，不能当源码状态证明用**；源码状态由「字节数 + nm 符号表 + git commit」三角
+绑定。31a 封版产物 `aea69a2fa141` 盘上实测原封未动，超集代验的哈希绑定不受影响。
+
+**依赖方向（符号级实证，§22.1 纪律）**：`push_part.o` 未定义引用只有 libc
+（`fopen/fclose/fflush/fsync/fileno/truncate/remove/stat/mkdir`）、`esp_log` 与
+`pico_bootbb_note`——**零** push_sink/app 层符号；`push_sink.o` 单向引用 11 个
+`push_part_*`。`push_sink → push_part` 单向成立，与 `s_mount_epoch` 的组件→app 禁令同一条纪律。
 
 **符号**：`push_part_*` 13 个 `T`（`adopt`/`append`/`close`/`drain`/`discard`/`is_open`/`len`/
 `open_fresh`/`probe`/`size`/`sync` 等），内部 `part_put` / `part_rewind` 两个 `t`。
