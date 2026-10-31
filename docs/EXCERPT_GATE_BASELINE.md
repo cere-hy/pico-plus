@@ -89,7 +89,7 @@
 |---|---|---|
 | 14 | 拍 2 两次 `rename` 都失败 → 回滚 | `push.txt` 可读、内容是**旧书**；`.bak` 在；回 `ERR` |
 | 15 | 读者开着 text → 提交 | 先 `book_release_hold` 后 `rename`；释放后 `holds==false` |
-| 16 | ①即时重试成功 ②进欠账后被 drain 补上 ③drain 也失败 | ①② `.part` 与原始流**逐字节相等**；③ 回 `ERR`、会话清空 |
+| 16 | ①即时重试成功 ②进欠账后被 drain 补上 ③drain 也失败 | ①② `.part` 与原始流**逐字节相等**；③ 回 `ERR`、句柄已关（`s_part==NULL`），而 `.part` **保留**（CANCEL 不删，留给 `try_adopt` 续传） |
 | 16c | `fwrite` 返 `len-3`（部分落地），`truncate` 正常 | 重试前 `truncate` 参数 == 本包起点；最终流无重复字节 |
 | 16d | 短写 + `truncate` 返 `EIO` | 返回 `false` → `CANCEL`；**不许进欠账态** |
 | 17 | `.bak` 残留 + `push.txt` 在 → 提交 | 拍 0 清掉 bak，提交成功 |
