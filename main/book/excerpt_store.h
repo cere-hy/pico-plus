@@ -2,16 +2,16 @@
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
  *
- * 中文：摘抄落盘（S26-1）。**纯逻辑 + 一个极薄的 FATFS 尾巴**，宿主可全量测试。
- * English: excerpt storage (S26-1). Pure logic plus a very thin FATFS tail, fully host-testable.
+ * 中文：摘抄落盘（S26-1）。**纯逻辑 + 一个极薄的 VFS 尾巴**，宿主可全量测试。
+ * English: excerpt storage (S26-1). Pure logic plus a very thin VFS tail, fully host-testable.
  *
- * 纪律（26.9.26 审计终版，逐条对应答辩书）：
- * Discipline (26.9.26 final audit, matching the design answers one by one):
- *   1. **先写后亮**：UI 只在 f_sync 返回 FR_OK 之后才许亮「已存 ✓」。本模块提供
- *      excerpt_store_pending() 与 excerpt_store_last_ok() 两个只读真值，UI 不许猜。
- *      Write first, tick second: the UI may show "saved" only after f_sync returned
- *      FR_OK. This module exposes two read-only truths - pending() and last_ok() -
- *      so the UI never has to guess.
+ * 纪律（26.9.29 审计终版，逐条对应答辩书）：
+ * Discipline (26.9.29 final audit, matching the design answers one by one):
+ *   1. **先写后亮**：UI 只在 fsync 返回 0 之后才许亮「已存 ✓」。本模块提供
+ *      excerpt_store_pending() 与 excerpt_store_take_saved() 两个只读真值，UI 不许猜。
+ *      Write first, tick second: the UI may show "saved" only after fsync returned 0.
+ *      This module exposes two read-only truths - pending() and take_saved() - so the
+ *      UI never has to guess.
  *   2. **不撒谎**：队列满 = 拒新（EXCERPT_FULL），不丢旧；PSRAM 申请失败 = 拒新
  *      （EXCERPT_NO_MEM）。「待落盘 N」永远是队列深度本身，不是估算。
  *      No lying: a full queue REFUSES the new entry (never drops the oldest); a PSRAM
@@ -22,9 +22,17 @@
  *      housekeeping slot drives excerpt_store_tick(). No task, no timer, no big .bss.
  *   4. **一个家务片至多落一条**：tick() 一次只处理队首一条，书架扫描永远插得进来。
  *      One entry per housekeeping slot, so a shelf scan always interleaves.
- *   5. **重试第一步恒为 f_mkdir**：目录被删后第一次冲账即自愈（细化账一.5）。
- *      Every retry starts with f_mkdir, so a deleted directory self-heals on the
+ *   5. **重试第一步恒为 mkdir**：目录被删后第一次冲账即自愈（细化账一.5）。
+ *      Every retry starts with mkdir, so a deleted directory self-heals on the
  *      first flush (design item one point five).
+ *   6. **路径只有一套词汇（26.9.29）**：本模块一律走 VFS/POSIX（`/sdcard/...`），
+ *      与全仓 42 处 fopen 同源，**不碰裸 FatFs**。26.9.28 的现场事故就是这里把 VFS
+ *      挂载点路径喂给了裸 `f_open`（只认 `"0:"`）——路径错层 + 栈上 `FIL` 未清零，
+ *      点一次摘抄重启一次。这条由结构牙 B38 咬住，不靠记性。
+ *      One path vocabulary only (26.9.29): this module goes through the VFS and never
+ *      touches bare FatFs. The 26.9.28 field crash was exactly a VFS mount-point path
+ *      handed to `f_open`, which only understands "0:" - plus an uninitialised stack
+ *      FIL, whose error cleanup freed a wild pointer. Held by tooth B38.
  */
 #pragma once
 
@@ -64,9 +72,12 @@ typedef enum {
 
 typedef enum {
     EXCERPT_FLUSH_IDLE = 0, ///< 队列空，本片无事 / nothing queued
-    EXCERPT_FLUSH_OK,       ///< 本片落盘成功（f_sync 已回）/ one entry written and synced
+    EXCERPT_FLUSH_OK,       ///< 本片落盘成功（fsync 已回 0）/ one entry written and synced
     EXCERPT_FLUSH_FAILED,   ///< 本片落盘失败，条目仍在队列 / failed; the entry stays queued
     EXCERPT_FLUSH_YIELD,    ///< 挂载让行窗口内，本片不落 / inside the mount yield window
+    EXCERPT_FLUSH_DROPPED,  ///< 卡上已有半行：弃本条并亮红（重试只会复制残行）/ half a line is
+                            ///< already on the card, so the entry is dropped and the footer
+                            ///< goes red - retrying would only duplicate it
 } excerpt_flush_t;
 
 /// 入队一条摘抄。book 可为空（取当前书名失败时按未知处理）；unix_now 为 0 时退化为
@@ -81,12 +92,24 @@ excerpt_status_t excerpt_store_enqueue(const char *book, size_t page, uint32_t u
 /// 队列积压条数——「待落盘 N」的唯一真值。/ Queued entries: the only truth behind "pending N".
 unsigned excerpt_store_pending(void);
 
+/// 累计「弃」条数（只增不减，reset 不清）—— 主动丢数据的分支必须能自证次数。
+/// Cumulative drops (never cleared): the branch that discards user data must be countable.
+unsigned excerpt_store_dropped(void);
+
 /// 上一条是否落盘成功——「已存 ✓」的唯一真值（先写后亮）。消费一次即清。
 /// Whether the last entry landed: the only truth behind "saved". Clears on read.
 bool excerpt_store_take_saved(void);
 
 /// 家务片驱动：至多落一条。now_ms 由调用方给（不起定时器）。
-/// Housekeeping slot: flush at most one entry. now_ms comes from the caller (no timer).
+/// **留队的唯一条件：卡上可见内容不含本行。** 四档失败都是这条不变式的取值——
+///   ① mkdir / fopen 失败：零字节写入 → 留队重试；
+///   ② 短写 / flush 失败：卡上已有半行 → 补一个 `\n` 把残行锁死在本行内 → 弃 + 亮红；
+///   ③ fsync 失败：目录项长度未回写，可见内容不含本行 → 留队（拔卡主场景靠这档冲账）；
+///      但若随后的 fclose 内部 f_sync 成功，这一行**已经持久**，再留队就会写重复——
+///      所以第三档以 fclose 的结果收口；
+///   ④ fclose 单独失败：数据已由 fsync 确认 → 算成功，只记日志（亮「已存 ✓」是诚实的）。
+/// Housekeeping slot: flush at most one entry. The one invariant behind every branch is
+/// "keep the entry only while the card's visible content does not contain this line".
 excerpt_flush_t excerpt_store_tick(uint32_t now_ms);
 
 /// 挂载成功后调用：设定让行窗口（细化账一.4，5s 由家务片状态机计，不起软件定时器）。

@@ -90,6 +90,13 @@ enum {
     // 26.9.20 S9(b): the post-mount free-space scan. `a` = 1 on success, `b` = ms since this
     // probe started. It is the proof that the 3.5 s left the critical path.
     PICO_BOOTBB_NOTE_SD_SPACE = 5,
+    // 26.9.29：摘抄落盘「弃」。`a` = errno 低 8 位，`b` = 本开机累计弃条数。留这一条是
+    // 因为「弃」是唯一一种**主动丢掉用户数据**的分支：它必须在本机自证发生过几次，
+    // 而不是只在串口那一行里出现过一次。
+    // 26.9.29: an excerpt was dropped after a partial write. `a` = low byte of errno,
+    // `b` = drops so far this boot. Dropping is the only branch that throws user data away
+    // on purpose, so it has to leave a count, not just one line on a serial port.
+    PICO_BOOTBB_NOTE_EXCERPT_FAIL = 6,
 };
 
 #if CONFIG_PICO_BOOTBB

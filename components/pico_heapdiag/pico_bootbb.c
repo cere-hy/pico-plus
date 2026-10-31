@@ -188,7 +188,8 @@ static void bb_tick(void *arg) {
 // reinserts left nothing at all. When the ring is full a critical note may now evict a
 // plain note that has NOT been spilled yet, and the eviction count is reported.
 static bool note_is_critical(uint8_t code) {
-    return code == PICO_BOOTBB_NOTE_SD_STAGE || code == PICO_BOOTBB_NOTE_SD_SPACE;
+    return code == PICO_BOOTBB_NOTE_SD_STAGE || code == PICO_BOOTBB_NOTE_SD_SPACE ||
+           code == PICO_BOOTBB_NOTE_EXCERPT_FAIL; // 弃掉用户数据，必须留得下来 / data loss
 }
 
 static void note_store(uint32_t idx, uint8_t code, uint8_t a, uint16_t b) {
@@ -232,6 +233,7 @@ static const char *note_name(uint8_t code) {
         case PICO_BOOTBB_NOTE_SD_DONE:  return "sd-done";
         case PICO_BOOTBB_NOTE_SD_STAGE: return "sd-stage";
         case PICO_BOOTBB_NOTE_SD_SPACE: return "sd-space";
+        case PICO_BOOTBB_NOTE_EXCERPT_FAIL: return "excerpt-fail";
         default:                        return "?";
     }
 }

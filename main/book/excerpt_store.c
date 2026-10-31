@@ -2,28 +2,59 @@
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
  *
- * 中文：摘抄落盘实现（S26-1）。纪律见头文件；这里只说两件实现层面的事：
- * English: excerpt storage (S26-1). Discipline is in the header; two implementation notes:
+ * 中文：摘抄落盘实现（S26-1；26.9.29 尾巴换血）。纪律见头文件；实现层面三件：
+ * English: excerpt storage (S26-1; tail rewritten in 26.9.29). Three implementation notes:
  *   · 队列条目存的是**格式化后的整行**（PSRAM，每条 EXCERPT_LINE_MAX 字节）。队列
  *     深度 10，PSRAM 常量占用 ≈10 KB（台账已记）。
  *     Each queued item is the formatted line (PSRAM, EXCERPT_LINE_MAX bytes each); ten
  *     slots cost about 10 KB of PSRAM (logged in the budget ledger).
- *   · 落盘失败**不重试到底**：一次 tick 只试一次，失败把条目留在队首，下一次家务片
- *     再试（每次都从 f_mkdir 开始）。这样失败既不阻塞 UI，也不会在拔卡时把主循环
- *     钉死在重试里。
- *     A failed flush retries once per tick only: the entry stays at the head and the next
- *     slot tries again (always from f_mkdir). Failures never block the UI or pin the loop.
+ *   · **落盘一律走 VFS/POSIX**（mkdir / fopen "ab" / fwrite / fflush / fsync / fclose），
+ *     与全仓其余 42 处 fopen 同一套路径词汇。26.9.28 的事故恰恰是这里用了**裸 FatFs**
+ *     却喂 VFS 路径：`f_open("/sdcard/...")` 恒 `FR_NO_PATH`，而栈上 `FIL f;` 未清零，
+ *     `FF_USE_DYN_BUFFER=1` 的失败清理对野指针调 free → 断言重启。见 B38。
+ *     All writes go through the VFS. The 26.9.28 crash was bare FatFs fed a VFS path,
+ *     plus an uninitialised stack FIL whose error cleanup freed a wild pointer.
+ *   · 落盘失败**不重试到底**：一次 tick 只试一次，失败按头文件那四档处置；这样失败
+ *     既不阻塞 UI，也不会在拔卡时把主循环钉死在重试里。
+ *     A failed flush retries once per tick only; failures never block the UI or pin the loop.
  */
 #include "excerpt_store.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "ff.h"
+#include "pico_bootbb.h"
 
 static const char *TAG = "excerpt";
+
+// 极薄 IO 尾巴：生产走真 VFS（宏，零间接、零 .bss）；宿主测试把五个口换成可注入的桩。
+// 桩必须**看每一个参数**——26.9.28 的宿主桩把 path `(void)` 掉，唯一错的就是它不看的那个。
+// Thin IO tail: production uses the real VFS through macros; the host tests swap five
+// entries for injectable stubs. The stubs must LOOK at every argument: the 26.9.28 stub
+// voided `path`, and the path was the only thing that was wrong.
+#ifdef EXCERPT_HOST_TEST
+int ex_mkdir(const char *path);
+FILE *ex_open_append(const char *path);
+size_t ex_write(const void *buf, size_t len, FILE *f);
+int ex_putc(int c, FILE *f);
+int ex_flush(FILE *f);
+int ex_sync(FILE *f);
+int ex_close(FILE *f);
+#else
+#define ex_mkdir(p) mkdir((p), 0777)
+#define ex_open_append(p) fopen((p), "ab")
+#define ex_write(b, n, f) fwrite((b), 1, (n), (f))
+#define ex_putc(c, f) fputc((c), (f))
+#define ex_flush(f) fflush(f)
+#define ex_sync(f) fsync(fileno(f))
+#define ex_close(f) fclose(f)
+#endif
+
 
 // 单行上限的静态账：书名 + 前缀 + 正文 + 截断标记 + 换行，必须恒 <1,024。
 // Static budget: title + prefix + text + truncation marker + newline must stay < 1,024.
@@ -43,6 +74,7 @@ static unsigned s_count;                 ///< 积压条数 / queued entries
 static bool s_saved_latch;               ///< 「已存 ✓」待取 / "saved" pending pickup
 static uint32_t s_ready_at_ms;           ///< 让行窗口结束时刻；0 = 立即可落 / yield end; 0 = ready now
 static uint32_t s_boot_seq;              ///< 当次开机序号（unix_now==0 时用）/ per-boot sequence
+static unsigned s_dropped;               ///< 累计「弃」次数（诊断；reset 不清）/ cumulative drops
 
 /// UTF-8 安全截断：回退到字符边界，绝不在 continuation byte 上切断（细化账 7 同源纪律）。
 /// UTF-8-safe truncation: back off to a char boundary so we never cut inside a sequence.
@@ -89,6 +121,8 @@ void excerpt_store_reset(void) {
 }
 
 unsigned excerpt_store_pending(void) { return s_count; }
+
+unsigned excerpt_store_dropped(void) { return s_dropped; }
 
 bool excerpt_store_take_saved(void) {
     const bool v = s_saved_latch;
@@ -143,34 +177,82 @@ excerpt_status_t excerpt_store_enqueue(const char *book, size_t page, uint32_t u
     return EXCERPT_OK;
 }
 
-excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
-    if (s_count == 0) return EXCERPT_FLUSH_IDLE;
-    if (s_ready_at_ms && now_ms < s_ready_at_ms) return EXCERPT_FLUSH_YIELD;
-
-    const excerpt_item_t *it = &s_q[s_head];
-    FIL f;
-    // 细化账一.5：重试第一步恒为 mkdir，目录被删也能自愈。
-    // Item one point five: every retry starts with mkdir, so a deleted dir self-heals.
-    f_mkdir(EXCERPT_DIR);
-    if (f_open(&f, EXCERPT_PATH, FA_WRITE | FA_OPEN_APPEND) != FR_OK) {
-        ESP_LOGW(TAG, "open failed, keeping %u queued", s_count);
-        return EXCERPT_FLUSH_FAILED;
-    }
-    UINT written = 0;
-    const FRESULT wr = f_write(&f, it->line, (UINT)it->len, &written);
-    const FRESULT sy = (wr == FR_OK) ? f_sync(&f) : (FRESULT)wr;
-    f_close(&f);
-
-    if (sy != FR_OK || written != (UINT)it->len) {
-        ESP_LOGW(TAG, "write/sync failed (%d), keeping %u queued", (int)sy, s_count);
-        return EXCERPT_FLUSH_FAILED;
-    }
-
+/// 出队一条（成功或弃，共用）。调用方负责判成败。/ Pop the head slot (success or drop).
+static void pop_head(void) {
     heap_caps_free(s_q[s_head].line);
     s_q[s_head].line = NULL;
     s_q[s_head].len = 0;
     s_head = (s_head + 1u) % EXCERPT_QUEUE_MAX;
     --s_count;
+}
+
+excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
+    if (s_count == 0) return EXCERPT_FLUSH_IDLE;
+    if (s_ready_at_ms && now_ms < s_ready_at_ms) return EXCERPT_FLUSH_YIELD;
+
+    const excerpt_item_t *it = &s_q[s_head];
+
+    // 细化账一.5：重试第一步恒为 mkdir，目录被删也能自愈。EEXIST 是常态，其它错误
+    // 照样往下走一步——让 open 报出真正的 errno；26.9.28 那次连一行错误日志都没有，
+    // 「失败而不留痕」本身就是缺陷。
+    // Item one point five: every retry starts with mkdir. EEXIST is normal; other errors
+    // still fall through to open(), which reports the real errno. In 26.9.28 not a single
+    // error line was printed - failing without a trace is a defect of its own.
+    if (ex_mkdir(EXCERPT_DIR) != 0 && errno != EEXIST) {
+        ESP_LOGW(TAG, "mkdir(%s): errno=%d, keeping %u queued", EXCERPT_DIR, errno, s_count);
+        return EXCERPT_FLUSH_FAILED;
+    }
+    FILE *f = ex_open_append(EXCERPT_PATH);
+    if (!f) {
+        // ① 零字节写入 → 留队重试是免费的。/ Nothing written yet: keeping the head is free.
+        ESP_LOGW(TAG, "open(%s): errno=%d, keeping %u queued", EXCERPT_PATH, errno, s_count);
+        return EXCERPT_FLUSH_FAILED;
+    }
+
+    const size_t wr = ex_write(it->line, it->len, f);
+    if (wr != it->len || ex_flush(f) != 0) {
+        // ② 卡上已经有半行：留队重试 = 追加重复整行。补一个 `\n` 把残行锁死在本行内
+        //    （下一行摘抄因此仍是干净单行），然后**弃**并在页脚亮红。
+        // A half line is already on the card, so a retry would duplicate it. Terminate the
+        // fragment with a newline (the next excerpt therefore still starts on a clean line),
+        // then drop the entry and go red on the footer.
+        const int err = errno;
+        (void)ex_putc('\n', f);
+        (void)ex_flush(f);
+        (void)ex_close(f);
+        ++s_dropped;
+        pico_bootbb_note(PICO_BOOTBB_NOTE_EXCERPT_FAIL, (uint8_t)(err & 0xFF), (uint16_t)s_dropped);
+        ESP_LOGE(TAG, "write %u/%u / flush failed (errno=%d): fragment terminated, entry dropped (%u so far)",
+                 (unsigned)wr, (unsigned)it->len, err, s_dropped);
+        pop_head();
+        return EXCERPT_FLUSH_DROPPED;
+    }
+
+    const int sy = ex_sync(f);
+    const int sy_errno = errno;
+    const int cl = ex_close(f);
+
+    if (sy != 0 && cl != 0) {
+        // ③ 目录项长度未回写，且 fclose 的 f_sync 也没成 → 可见内容不含本行 → 留队。
+        //    拔卡主场景走这一档：卡回来了，同一时间窗口内重试，行不重复。
+        // fsync failed and close's own f_sync failed too: the line is not visible, so the
+        // entry stays queued. This is the pull-the-card branch, and retrying is safe.
+        ESP_LOGW(TAG, "fsync errno=%d, close also failed, keeping %u queued", sy_errno, s_count);
+        return EXCERPT_FLUSH_FAILED;
+    }
+    if (sy != 0) {
+        // ③' fsync 失败但 fclose 内部的 f_sync 成功：这一行其实已经持久。再留队就会写
+        //     重复——按不变式（可见内容已含本行）算成功。
+        // fsync failed but fclose's internal f_sync succeeded: the line IS durable. Keeping
+        // it would duplicate the line, so by the invariant this counts as a save.
+        ESP_LOGW(TAG, "fsync errno=%d but close synced: line is durable", sy_errno);
+    } else if (cl != 0) {
+        // ④ 数据已由 fsync 确认，close 只是收尾失败 → 算成功，只记日志。
+        // The data is already durable; a close failure is only a teardown error.
+        ESP_LOGW(TAG, "close failed after fsync (data is durable), errno=%d", errno);
+    }
+
+    pop_head();
     s_saved_latch = true; // 「已存 ✓」的唯一来源 / the only source of "saved"
     return EXCERPT_FLUSH_OK;
 }

@@ -1834,11 +1834,18 @@ static bool excerpt_footer_tick(app_ctx_t *ctx) {
     if (r == EXCERPT_FLUSH_IDLE) return false; // 无事可做 / nothing queued
 
     if (r == EXCERPT_FLUSH_OK) {
-        // 「已存 ✓」的唯一来源：f_sync 已经返回 FR_OK（先写后亮）。
-        // The one source of "saved": f_sync already returned FR_OK (write first, tick second).
+        // 「已存 ✓」的唯一来源：fsync 已经返回 0（先写后亮）。
+        // The one source of "saved": fsync already returned 0 (write first, tick second).
         (void)excerpt_store_take_saved();
         excerpt_hint_set("已存 ✓", EXCERPT_HINT_INFO);
         ESP_LOGI(TAG, "excerpt: flushed, pending=%u", excerpt_store_pending());
+    } else if (r == EXCERPT_FLUSH_DROPPED) {
+        // 26.9.29：卡上已有半行，这条被弃。**必须亮红**——静默丢用户数据比丢数据更坏。
+        // 26.9.29: half a line is already on the card and this entry was dropped. It must go
+        // red: silently losing a user's excerpt is worse than losing it.
+        excerpt_hint_set("存储失败", EXCERPT_HINT_ALERT);
+        ESP_LOGE(TAG, "excerpt: dropped after a partial write (%u so far), pending=%u",
+                 excerpt_store_dropped(), excerpt_store_pending());
     } else if (r == EXCERPT_FLUSH_FAILED) {
         ESP_LOGW(TAG, "excerpt: flush failed, keeping %u queued", excerpt_store_pending());
     }
