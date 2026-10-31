@@ -276,6 +276,13 @@ static bool s_push_handed_off;
 // (same "wait for prep to stop" semantics - never a second number for it).
 static bool s_commit_hold_wait;
 static int64_t s_commit_hold_deadline;
+// 26.9.30 commit 4（审计附注 3）：拍号。两拍各打一行 INFO，真机出问题时先看
+// 「有没有第二拍」就能把「prep 停不下来」与「四拍自己失败」分开。只增不减，
+// 每次新请求归 1。
+// Beat counter (audit note 3): one INFO line per beat. On hardware the first
+// question is "did beat 2 happen at all?" - that separates "prep never stops"
+// from "the four beats themselves failed". Reset to 1 on every new request.
+static uint8_t s_commit_hold_beat;
 // gen25 让路链（接线裁定 #1 异步形态）：0 = 无让路；1 = 已发停机请求、等 prep
 // 退出（12K 栈归还）；UI 在 phase 1 期间显示「正在为推送腾出内存…」，收尾由
 // push_tick 的下一拍完成，绝不在一个按钮回调里同步等满 1000ms。
@@ -1343,7 +1350,14 @@ void transfer_pump_commit(void) {
     // are unchanged and expiry still replies ERR(7) inside push_sink.
     if (push_sink_take_commit_request()) {
         s_commit_hold_wait = true;
+        s_commit_hold_beat = 1;
         s_commit_hold_deadline = esp_timer_get_time() / 1000 + PUSH_YIELD_WAIT_MS;
+        // 拍 1/2：请求已交到 app 层，开始等读者让路。这一行存在但迟迟没有拍 2，
+        // 现场结论就是「prep 没停下来」，不必翻代码。
+        // Beat 1/2: the request reached the app layer and the wait for the reader
+        // begins. This line with no beat 2 means "prep never stopped" - no code
+        // archaeology needed.
+        ESP_LOGI(TAG, "commit beat 1/2: hold starts, %d ms deadline", PUSH_YIELD_WAIT_MS);
     }
     if (!s_commit_hold_wait) return;
     // 首行：先把读者对这条路径的持有放掉（完整关书，不是只关句柄）。
@@ -1352,14 +1366,19 @@ void transfer_pump_commit(void) {
     // the handle). If it cannot be released, come back next frame - but only
     // inside the deadline; past it this commit genuinely cannot happen.
     if (!app_book_release_hold(PUSH_TEXT_PATH)) {
-        if (esp_timer_get_time() / 1000 < s_commit_hold_deadline) return;
+        if (esp_timer_get_time() / 1000 < s_commit_hold_deadline) {
+            if (s_commit_hold_beat < 0xFFu) s_commit_hold_beat++;
+            return;
+        }
         s_commit_hold_wait = false;
         push_sink_commit_abort(PUSH_ERR_BUSY);
-        ESP_LOGW(TAG, "push commit dropped: reader hold did not clear in %d ms",
-                 PUSH_YIELD_WAIT_MS);
+        ESP_LOGW(TAG, "push commit dropped after %u frames: reader hold did not "
+                      "clear in %d ms", (unsigned)s_commit_hold_beat, PUSH_YIELD_WAIT_MS);
         return;
     }
     s_commit_hold_wait = false;
+    ESP_LOGI(TAG, "commit beat 2/2: reader hold cleared after %u frame(s), running commit",
+             (unsigned)s_commit_hold_beat);
     if (!push_sink_run_commit()) {
         // 错误已由 push_sink 内部 reply（ERR(5) 掉卡 / ERR(7) 超时）。这里只留
         // 一行现场证据：旧书仍在，读者不需要做任何事。

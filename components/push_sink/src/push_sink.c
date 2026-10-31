@@ -197,6 +197,26 @@ static uint32_t s_last_prog_ms;       // PROGRESS 节流时钟 / the PROGRESS th
 static uint32_t s_pkts_since_ckpt;    // 距上次 NVS 检查点的包数 / packets since the last NVS checkpoint
 static uint32_t s_pmu_refresh_ms;     // 上次 PMU 刷新时刻 / last PMU refresh time
 
+// 26.9.30 commit 4：.part 的内存账本与欠账槽 / the partial's in-RAM ledger + owed slot.
+// s_part_len = 已确认写完整包的累计长度 = 下一包起点。**不用 stat 回推**：
+// part_size() 用 stat，而 fflush 只到 f_write、目录项 size 不更新（见 part_sync
+// 上方注释）——fflush 之后 stat 读到的是旧长度，回推不出真实写入位置。
+// 起点必须在 ARM 成功那一刻就位（try_adopt 的 nv.received / 全新会话的 0）：
+// 若只在写成功时前进，续传会话首包一失败，part_rewind() 会截到 0，把 NVS 锚定的
+// 已收字节整段抹掉——"靠最后一道 VERIFY 拦下坏文件"保得住正确性，保不住可用性。
+// s_part_len = the confirmed length after whole packets = the next packet's start.
+// Never derived from stat(): part_size() stats the file, and fflush only reaches
+// f_write while the directory entry keeps its old size (see the note above
+// part_sync), so a stat right after fflush reads a stale length. The start must be
+// in place the moment ARM succeeds (adopt's nv.received, or 0 for a fresh
+// session): advancing it only on success means a failed first packet of a resumed
+// session rewinds to 0 and wipes what NVS had anchored - a final VERIFY keeps a
+// corrupt file out of the shelf but cannot keep that article on the resume chain.
+static uint32_t s_part_len;
+static uint8_t  s_owed[PUSH_DATA_PAYLOAD_MAX]; // 一个槽，241 B / one slot, 241 B
+static uint16_t s_owed_len;
+static bool     s_owed_valid;
+
 static uint8_t s_last_status[PUSH_STATUS_MAX]; // 最近一条 STATUS（读特征的回退通道）
 static size_t s_last_status_len;               // the last STATUS (the read fallback)
 
@@ -247,6 +267,18 @@ static struct {
     bool commit_request;
     uint32_t commit_req_ms; // 投递时刻，2 s 上界的起点 / post time, the 2 s anchor
     uint8_t commit_carry;   // PUSH_COMMIT_CARRY_* / carried UI bits
+    // 26.9.30 commit 4（审计附注 1）：一次 take 只许一条终态出口。
+    // take 成功置位；run_commit 或 abort 任一条路都必须清掉，第二条到达者是 no-op。
+    // 没有它，死线外的 abort 只清 carry 不清「谁还欠这次提交」——泵每帧都进，
+    // 下一帧 now > deadline 仍成立，要么每帧重复 abort（重复 reply 破坏会话），
+    // 要么读者恰在此间释放、顺着 run_commit 走下去，abort 被静默绕过。
+    // One take, exactly one terminal exit. Set by a successful take; cleared by
+    // run_commit OR abort, and a second arrival is a no-op. Without it the abort
+    // outside the deadline cleared only the carry, not "who still owes this
+    // commit" - the pump runs every frame, so now > deadline keeps holding: either
+    // a repeated abort (a second reply wrecks the session) or the reader releases
+    // in between and run_commit runs anyway, silently bypassing the abort.
+    bool commit_live;
     bool ai_def;        // gen26：一条释义待展示（块 4 卡片框架入口）/ a definition pending display (block 4 card entry)
     char ai_word[PUSH_AI_WORD_MAX];    // 待展示单词 / the word to show
     char ai_def_text[PUSH_AI_DEF_MAX]; // 待展示释义 / the definition to show
@@ -475,21 +507,10 @@ static bool part_sync(void) {
     return fsync(fileno(s_part)) == 0;
 }
 
-static bool part_append(const uint8_t *data, size_t len) {
-    if (!part_open_append()) return false;
-    if (len == 0) return true;
-    const size_t n = fwrite(data, 1, len, s_part);
-    // 逐包把 newlib 缓冲推进 FATFS（f_write）。注意这不是 f_sync：目录项 size 未回写，
-    // 真正的落地由 part_sync() 在 NVS 检查点对齐执行 —— 崩溃后 .part 的可见长度
-    // 不会跑到 NVS 记账前面（只会停在更旧的检查点，续传因此安全）。
-    // Push the newlib buffer into FATFS (f_write) per packet. This is NOT f_sync:
-    // the directory entry is still stale. Real durability comes from part_sync()
-    // at the NVS checkpoints, so after a crash the visible length never runs
-    // ahead of the NVS counters (it only falls back to an older checkpoint, which
-    // is what makes resume safe).
-    (void)fflush(s_part);
-    return n == len;
-}
+// 逐包把 newlib 缓冲推进 FATFS 的动作已并入 part_put()（commit 4）：那边判
+// fflush 的返回值，并在失败时走 rewind → 重试 → 欠账。这里只留一句指向。
+// The per-packet fflush now lives in part_put() (commit 4), which checks its
+// return and takes the rewind -> retry -> owed path on failure.
 
 static long part_size(void) {
     struct stat st;
@@ -497,9 +518,102 @@ static long part_size(void) {
     return (long)st.st_size;
 }
 
+// 回退到本包起点（26.9.30 commit 4）。三步缺一不可：
+// ① 先放句柄——FS_LOCK=0 下同一文件不许两次打开（ffconf.h 明文禁止），而
+//    truncate() 走 VFS 会自己再 f_open 一遍；
+// ② truncate 到 s_part_len（沿用 try_adopt 的写法），返回值必判；
+// ③ 重开 "ab"——append 的位置由目录项 size 决定，truncate 改的就是它。
+// Rewind to this packet's start. Three steps, none optional: drop the handle
+// (FS_LOCK=0 forbids two opens of one file and truncate() reopens it), truncate
+// to s_part_len (checking the return), then reopen "ab" (append starts at the
+// directory entry's size, which is what truncate just changed).
+static bool part_rewind(void) {
+    if (s_part) {
+        if (fclose(s_part) != 0) { s_part = NULL; return false; }
+        s_part = NULL;
+    }
+    if (truncate(PUSH_PART_PATH, (off_t)s_part_len) != 0) return false;
+    return part_open_append();
+}
+
+// 写整包。只有整包成功才推进 s_part_len——它是"下一包起点"的唯一真源。
+// fflush 的返回值必须判：f_write 失败时位置已脏，装作成功就是把后续包
+// 静默写到错误偏移上（P0-2a ① 的静默）。
+// Write one whole packet; only a complete one advances s_part_len, the single
+// source of truth for "where the next packet starts". fflush's return must be
+// checked: a failed f_write leaves the position dirty, and pretending otherwise
+// silently shifts every later packet (P0-2a ①).
+static bool part_put(const uint8_t *data, size_t len) {
+    if (s_part == NULL && !part_open_append()) return false;
+    if (fwrite(data, 1, len, s_part) != len) return false;
+    if (fflush(s_part) != 0) return false;
+    s_part_len += (uint32_t)len;
+    return true;
+}
+
+// 返回值语义（调用方只认这一个）：true = 数据已保住（在 .part 或在欠账槽）；
+// false = 没接住（位置回不去，或欠账槽装不下）→ 调用方 CANCEL + ERR。
+// true = the data is safe (on disk or in the owed slot); false = not caught
+// (position unrecoverable, or the slot cannot hold it) -> the caller cancels.
+static bool part_append(const uint8_t *data, size_t len) {
+    if (len == 0) return true;
+    if (len > sizeof(s_owed)) return false; // 协议外，不该发生 / outside the protocol
+    if (part_put(data, len)) return true;
+    // 一次写失败不再等于整篇重传：先回到本包起点重写一次（救"瞬时忙"）。
+    // One failed write no longer means resending the whole article: rewind to
+    // this packet's start and retry once (rescues a transient busy card).
+    ESP_LOGW(TAG, "append failed, errno=%d - rewind to %u and retry",
+             errno, (unsigned)s_part_len);
+    if (!part_rewind()) return false; // 回不去 = 保证不了不重复 / cannot prove no duplication
+    if (part_put(data, len)) return true;
+    if (!part_rewind()) return false;
+    memcpy(s_owed, data, len); // 位置已干净，整包进欠账槽 / position clean, park the packet
+    s_owed_len = (uint16_t)len;
+    s_owed_valid = true;
+    return true;
+}
+
+// 欠账补写。调用点：每个 DATA 包处理前、END 处理前。false = 补不上，会话必须
+// 终止（只有一个槽；下一包还在 BLE 回调栈上，再等就是丢包）。
+// Drain the owed packet before the next DATA and before END. false = still
+// failing, the session must end (one slot only; the next packet lives on the
+// BLE callback stack, and waiting any longer loses it).
+static bool drain_owed(void) {
+    if (!s_owed_valid) return true;
+    if (part_put(s_owed, s_owed_len)) {
+        s_owed_valid = false;
+        ESP_LOGI(TAG, "owed %u B written after the retry", (unsigned)s_owed_len);
+        return true;
+    }
+    ESP_LOGE(TAG, "owed %u B still fails, errno=%d - ending session",
+             (unsigned)s_owed_len, errno);
+    s_owed_valid = false;
+    // 这里**不** rewind，与 part_append 刻意不同：会话要结束了，截到"本包起点"
+    // 没有意义——续传的锚是 NVS 记账（每 64 包一次，比本包起点更旧），下次 ARM
+    // 的 try_adopt 会按它截断。但句柄必须关：CANCEL 走 goto_idle 只回 ADV_OFF、
+    // 不 part_discard，句柄会跨会话残留，而 try_adopt 的 truncate 要求文件没被
+    // 打开（FF_LOCKED 禁令）。
+    // Deliberately no rewind here, unlike part_append: the session is ending, so
+    // cutting to "this packet's start" is pointless - the resume anchor is the NVS
+    // bookkeeping (every 64 packets, older than this packet), and the next ARM's
+    // try_adopt cuts back to it. The handle must close though: CANCEL goes to
+    // goto_idle, which only replies ADV_OFF and never part_discard, so the handle
+    // would survive into the next session - and try_adopt's truncate needs the
+    // file closed (FF_LOCKED).
+    part_close();
+    return false;
+}
+
 static void part_discard(void) {
     part_close();
     (void)remove(PUSH_PART_PATH);
+    // 文件没了，账本必须一起归零：否则下一个会话的 rewind 会按旧长度 truncate，
+    // 把文件延长成一段 0 填充的假数据。
+    // The file is gone, so the ledger goes with it; otherwise the next session's
+    // rewind truncates to a stale length and extends the file with zeros.
+    s_part_len = 0;
+    s_owed_valid = false;
+    s_owed_len = 0;
 }
 
 /* ---- STATUS 通知与应答 / STATUS notify and replies ---- */
@@ -1197,12 +1311,23 @@ static void exec_actions_body(uint32_t act) {
     if (act & PUSH_ACT_READY) {
         if (!part_open_fresh()) {
             // .part 建不起来：取消会话回 ERR(5)，状态机不留半吊子簿记。
-            // The partial cannot be created: cancel the session with ERR(5) so
-            // the machine keeps no half-born bookkeeping.
+            // P0-2a ④：这里过去零日志，卡坏时现场只能看到"推送失败"。
+            // The partial cannot be created: cancel with ERR(5) so the machine
+            // keeps no half-born bookkeeping. P0-2a ④: this used to log nothing,
+            // leaving "push failed" as the only field evidence.
+            ESP_LOGE(TAG, "part open(%s) errno=%d", PUSH_PART_PATH, errno);
             exec_actions(push_session_event(&s_sess, PUSH_EVT_CANCEL, NULL));
             reply_err(PUSH_ERR_NO_CARD);
             return;
         }
+        // 全新会话的起点：账本、欠账槽全部归零。"wb" 已经把文件截到 0，账本
+        // 若还留着上一个会话的长度，第一次 rewind 就会把文件延长成 0 填充。
+        // A fresh session starts from zero: ledger and owed slot cleared. "wb"
+        // already truncated the file, and a ledger left over from the previous
+        // session would make the first rewind extend it with zeros.
+        s_part_len = 0;
+        s_owed_valid = false;
+        s_owed_len = 0;
         s_pkts_since_ckpt = 0;
         nvs_save_session();
         conn_params_apply(PUSH_CONN_ITVL_FAIR, PUSH_CONN_LATENCY_FAST);
@@ -1222,10 +1347,25 @@ static void exec_actions_body(uint32_t act) {
         reply_resume();
     }
     if (act & PUSH_ACT_APPEND) {
+        // 欠账先补：顺序追加一旦乱序就是永久损坏。补不上就终止会话，绝不
+        // 「先把新包写了再说」。
+        // Drain first: append-only storage is permanently corrupt once out of
+        // order, so a stuck owed packet ends the session - never "write the new
+        // one first and sort it out later".
+        if (!drain_owed()) {
+            exec_actions(push_session_event(&s_sess, PUSH_EVT_CANCEL, NULL));
+            reply_err(PUSH_ERR_NO_CARD);
+            return;
+        }
         if (!part_append(s_rx_payload, s_rx_len)) {
             // 写盘失败：簿记已经前进，唯独取消能让 offset 重新诚实。
+            // P0-2a ②：设备端必须留痕——"失败而不留痕"本身就是缺陷。
             // The write failed: the counters already moved, and only a cancel
-            // makes the offset honest again.
+            // makes the offset honest again. P0-2a ②: the device must leave a
+            // trace - a silent failure is a defect of its own.
+            ESP_LOGE(TAG, "append seq=%u errno=%d, %u B lost at offset %u",
+                     (unsigned)s_sess.next_seq, errno, (unsigned)s_rx_len,
+                     (unsigned)s_part_len);
             exec_actions(push_session_event(&s_sess, PUSH_EVT_CANCEL, NULL));
             reply_err(PUSH_ERR_NO_CARD);
             return;
@@ -1240,7 +1380,15 @@ static void exec_actions_body(uint32_t act) {
             // part_sync(). Order is fixed - NVS first, then sync - so after a crash
             // the visible length can only lag behind the counters, never run ahead.
             nvs_save_session();
-            (void)part_sync();
+            if (!part_sync()) {
+                // P0-2a ③：检查点的 fflush+fsync 失败过去被吞。这里只警告不终止：
+                // 文件本身还在，续传锚是 NVS 记账，最坏是退回上一个检查点重收。
+                // P0-2a ③: a failed checkpoint sync used to vanish. Warn, do not
+                // abort: the file is still there and the resume anchor is the NVS
+                // bookkeeping, so the worst case is re-receiving from the previous
+                // checkpoint.
+                ESP_LOGW(TAG, "checkpoint sync failed, errno=%d", errno);
+            }
         }
     }
     if (act & PUSH_ACT_PROGRESS) {
@@ -1327,6 +1475,10 @@ bool push_sink_take_commit_request(void) {
         s_ui.commit_request = false;
         expired = (uint32_t)(ms_now() - s_ui.commit_req_ms) >= PUSH_COMMIT_WAIT_MS;
         pending = !expired;
+        // 只有真正交到 app 层手里的这一次才算「活的提交」；过期作废的不置位。
+        // Only a hand-off that really reaches the app layer counts as live; an
+        // expired post is void and must not open the gate.
+        if (pending) s_ui.commit_live = true;
     }
     unlock();
     if (expired) {
@@ -1347,6 +1499,23 @@ bool push_sink_run_commit(void) {
     char title[PUSH_TITLE_MAX];
     uint8_t type = 0;
     lock();
+    // 26.9.30 commit 4（审计附注 1 第 2 条）：首行自证凭据。
+    // 四拍只许在「这一次 take 仍欠着终态」的会话里跑；没有凭据就 no-op——否则
+    // 任何一条误调（或 abort 之后的补跑）都会在没有任何推送的情况下 rename /
+    // remove，那正是「幽灵提交」的形态。凭据在这里消费（不是留到末尾），
+    // 保证同一次 take 只可能有一次 run_commit。
+    // First line: prove the session is actually in the commit phase. The four
+    // beats may only run while this take still owes a terminal exit; without the
+    // proof it is a no-op - otherwise any stray call (or a re-run after abort)
+    // would rename/remove with no push in flight, which is exactly a ghost
+    // commit. The ticket is consumed here, not at the end, so one take can never
+    // produce two runs.
+    if (!s_ui.commit_live) {
+        unlock();
+        ESP_LOGW(TAG, "run_commit without a live request -> no-op");
+        return false;
+    }
+    s_ui.commit_live = false;
     // 先拷出来：do_commit() 会清会话簿记，标题与类型不该在它之后再从 s_sess 读。
     // Copy first: do_commit() clears the session bookkeeping, so the title and type
     // must not be read from s_sess afterwards.
@@ -1382,6 +1551,21 @@ bool push_sink_run_commit(void) {
 void push_sink_commit_abort(int err) {
     if (s_lock == NULL) return;
     lock();
+    // 26.9.30 commit 4（审计附注 1 第 3 条）：幂等。
+    // 没有活着的请求 = 这次提交已经有终态了（run_commit 或上一次 abort），
+    // 再回一个 ERR 就是第二次破坏会话：手机侧会把一个已完成/已失败的提交
+    // 再记一笔失败，现场也无法分辨「真忙」与「重复 abort」。
+    // Idempotent: no live request means this commit already reached a terminal
+    // exit (run_commit, or an earlier abort). A second ERR would wreck the
+    // session a second time - the phone would log another failure for a commit
+    // that already ended, and the field could not tell "really busy" from a
+    // duplicate abort.
+    if (!s_ui.commit_live) {
+        unlock();
+        ESP_LOGW(TAG, "commit abort ignored: no live request (err=%d)", err);
+        return;
+    }
+    s_ui.commit_live = false;
     s_ui.commit_carry = 0;
     unlock();
     ESP_LOGW(TAG, "commit aborted by the app layer: err=%d", err);
@@ -1919,6 +2103,15 @@ static void on_ctrl_write(const uint8_t *data, size_t len) {
             reply_err(PUSH_ERR_BUSY);
             return;
         }
+        // 最后一包若还欠着，必须在收官之前补上：END 之后不再有 DATA，欠账槽
+        // 里那 241 B 就是这篇的全部缺口。
+        // A packet still owed must land before the closing beat: no DATA follows
+        // END, so those 241 B would be the article's only hole.
+        if (!drain_owed()) {
+            exec_actions(push_session_event(&s_sess, PUSH_EVT_CANCEL, NULL));
+            reply_err(PUSH_ERR_NO_CARD);
+            return;
+        }
         exec_actions(push_session_event(&s_sess, PUSH_EVT_END, NULL));
         return;
     case PUSH_OP_RESUME_QUERY:
@@ -2189,6 +2382,17 @@ static void try_adopt(void) {
         return;
     }
     push_session_adopt(&s_sess, &nv.begin, nv.received, nv.next_seq);
+    // 26.9.30 commit 4：账本与文件长度同时就位。这一行是整个欠账机制的地基——
+    // 缺了它，续传会话的首包一旦写失败，part_rewind() 会按 s_part_len=0 截断，
+    // 把 NVS 锚定的已收字节整段抹掉；VERIFY 只能拦下坏文件，救不回那篇文章
+    // 还在不在续传链上。
+    // The ledger and the file length come up together. This line is the whole
+    // owed mechanism's foundation: without it a resumed session's first failed
+    // packet rewinds to s_part_len=0 and wipes what NVS anchored. VERIFY keeps a
+    // corrupt file off the shelf; it cannot keep the article on the resume chain.
+    s_part_len = nv.received;
+    s_owed_valid = false;
+    s_owed_len = 0;
     ESP_LOGI(TAG, "adopted session %u at %u B, next seq %u",
              (unsigned)nv.begin.session_id, (unsigned)nv.received, (unsigned)nv.next_seq);
 }
