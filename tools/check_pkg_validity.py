@@ -12,7 +12,9 @@
     2. `CARRIED`（沿续）必须是真的沿续：上一行 sha256 相同 + 理由 ≥10 字符。
        **bin 变了还写 CARRIED 就红**——这是「bin 变一字节，六步作废重跑」的机器形态；
     3. 日期 `YYYY-MM-DD` 且不晚于今天（未来日期是手滑，不是计划）；
-    4. 状态只认 PENDING / PASS / CARRIED / VOID 四个词，理由一律必填。
+    4. 状态只认 PENDING / PASS / CARRIED / VOID 四个词，理由一律必填；
+    5. 理由列**不许出现包哈希**（`8位hex…` 形态）。包是自指量：包内容一变哈希就变，
+       记进包内文件立刻过期——包括这张表自己。台账只记 bin 的 sha256。
 
   没有产物时打印 SKIP 放行，但**必须打印**：静默跳过是假绿家族的老朋友。
 
@@ -117,6 +119,13 @@ def main(argv):
         if len(reason) < 10:
             bad.append("%s: reason %r is too short - a row has to say which package it is and "
                        "what was run" % (version, reason))
+        # 包哈希是自指量：写进包内文件（本表就在包里）必然立刻过期。只许记 bin 的 sha256。
+        # A package hash is self-referential inside the package: it goes stale the moment the
+        # package is rebuilt. Only the binary's sha256 belongs here.
+        if re.search(r"\b[0-9a-f]{8}\s*…", reason):
+            bad.append("%s: the reason carries a package hash (%r) - package hashes are "
+                       "self-referential and belong OUTSIDE the package; the ledger records "
+                       "only the bin's sha256" % (version, reason[:48]))
         if state == "CARRIED":
             if prev_sha is None:
                 bad.append("%s: CARRIED on the first row - there is no previous field run to "
