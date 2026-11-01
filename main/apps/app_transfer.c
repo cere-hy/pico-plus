@@ -50,6 +50,10 @@
 #include "read_pico_sd.h"
 #include "ble_page_turner.h"
 #include "pico_heapdiag.h"
+// 26.11.1：两拍提交泵与 PUSH_YIELD_WAIT_MS 都在这里（同一份代码进宿主测试）。
+// The two-beat commit pump and PUSH_YIELD_WAIT_MS live here; the host test builds
+// this same file, never a copy.
+#include "transfer_commit.h"
 #include "push_sink.h"
 #include "read_pico_pmu.h"
 #include "settings.h"
@@ -263,26 +267,14 @@ static transfer_view_t s_view;
 // down - the sink moves to a background owner and the phone can still push
 // within the grace/window. Manual exits close up as before.
 static bool s_push_handed_off;
-// 26.9.30 commit 3：提交前释放读者句柄的两拍簿记。请求被 take 取走后若这一拍关
-// 不干净（prep 任务还在跑），泵自己记着「待续」和一个死线——这就是 commit 2
-// 注释里说的「重试的所有权在 app 层」。死线外必须明确回 ERR(7) 并放弃：无界
-// 重投正是 2 s 上界要禁的东西。上限沿用让路链的 PUSH_YIELD_WAIT_MS：同一个等
-// prep 停机的语义，不许出现第二个数。
-// Commit 3's two-beat bookkeeping for the reader release. If the frame that took
-// the request cannot close cleanly (prep still running) the pump remembers
-// "pending" plus a deadline - the retry ownership commit 2's comment assigns to
-// the app layer. Past the deadline it gives up with an explicit ERR(7): unbounded
-// re-posting is what the 2 s cap forbids. The ceiling reuses PUSH_YIELD_WAIT_MS
-// (same "wait for prep to stop" semantics - never a second number for it).
-static bool s_commit_hold_wait;
-static int64_t s_commit_hold_deadline;
-// 26.9.30 commit 4（审计附注 3）：拍号。两拍各打一行 INFO，真机出问题时先看
-// 「有没有第二拍」就能把「prep 停不下来」与「四拍自己失败」分开。只增不减，
-// 每次新请求归 1。
-// Beat counter (audit note 3): one INFO line per beat. On hardware the first
-// question is "did beat 2 happen at all?" - that separates "prep never stops"
-// from "the four beats themselves failed". Reset to 1 on every new request.
-static uint8_t s_commit_hold_beat;
+// 26.11.1：两拍提交簿记（等待态 / 死线 / 拍号）已搬到 `transfer_commit.c`，
+// 连同它的注释——理由见该文件头（宿主跑真身，替代 7b busy 路径的空桩）。
+// 这里只剩调用点：`transfer_pump_commit()` 是同名薄封装，行为与抽取前一致。
+// The two-beat commit bookkeeping (waiting flag, deadline, beat number) moved to
+// transfer_commit.c along with its comments - see that file's header for why (the
+// host now runs the real thing instead of 7b's empty stub). What stays here is the
+// call site: transfer_pump_commit() is the same-named thin wrapper, unchanged.
+
 // gen25 让路链（接线裁定 #1 异步形态）：0 = 无让路；1 = 已发停机请求、等 prep
 // 退出（12K 栈归还）；UI 在 phase 1 期间显示「正在为推送腾出内存…」，收尾由
 // push_tick 的下一拍完成，绝不在一个按钮回调里同步等满 1000ms。
@@ -292,13 +284,10 @@ static uint8_t s_commit_hold_beat;
 // a button callback never blocks for the full 1000 ms.
 static int s_push_yield_phase;
 static int64_t s_push_yield_deadline;
-// 分拍等待上限：prep 一轮是百毫秒量级，给 1500ms（3 个 500ms tick）覆盖最大书
-// 的最长 prep；到点未停即按失败处理（裁定 #3：不原地重试，等待 = 卡死观感）。
-// Tick-wait ceiling: a prep round runs in the hundreds of milliseconds, so
-// 1500 ms (three 500 ms ticks) covers the longest prep of the biggest book; on
-// expiry it is treated as a failure (ruling #3: never retry in place - waiting
-// reads as a freeze).
-#define PUSH_YIELD_WAIT_MS 1500
+// 分拍等待上限 `PUSH_YIELD_WAIT_MS` 定义在 `transfer_commit.h`：让路链与提交泵
+// 共用同一个数（同一种「等 prep 停下来」的语义），两处各自 define 就是两个数。
+// The tick-wait ceiling lives in transfer_commit.h so the yield chain and the commit
+// pump share one number - two defines would be two numbers for one semantic.
 static void push_arm_now(void); // gen25：让路链收尾在 push_tick 里武装，早于其定义 / gen25: the yield chain arms from push_tick, above push_arm_now's definition
 static read_pico_transfer_network_t s_networks[READ_PICO_TRANSFER_SCAN_MAX], s_selected;
 static size_t s_network_count, s_network_page;
@@ -1343,50 +1332,12 @@ static void absorb_close_why(void) {
 // contends with the reader's fread for the same volume and carries no "reader
 // released" precondition. Commit 3 adds book_release_hold() right here.
 void transfer_pump_commit(void) {
-    // 请求在这里取（而不是在 app_loop 里），因为「取走→几拍后才提交」需要跨帧
-    // 记住状态；take 的读即清语义不变，超时仍由 push_sink 自己回 ERR(7)。
-    // The request is taken here (not in app_loop) because "taken, then committed a
-    // few frames later" needs cross-frame state; take's read-and-clear semantics
-    // are unchanged and expiry still replies ERR(7) inside push_sink.
-    if (push_sink_take_commit_request()) {
-        s_commit_hold_wait = true;
-        s_commit_hold_beat = 1;
-        s_commit_hold_deadline = esp_timer_get_time() / 1000 + PUSH_YIELD_WAIT_MS;
-        // 拍 1/2：请求已交到 app 层，开始等读者让路。这一行存在但迟迟没有拍 2，
-        // 现场结论就是「prep 没停下来」，不必翻代码。
-        // Beat 1/2: the request reached the app layer and the wait for the reader
-        // begins. This line with no beat 2 means "prep never stopped" - no code
-        // archaeology needed.
-        ESP_LOGI(TAG, "commit beat 1/2: hold starts, %d ms deadline", PUSH_YIELD_WAIT_MS);
-    }
-    if (!s_commit_hold_wait) return;
-    // 首行：先把读者对这条路径的持有放掉（完整关书，不是只关句柄）。
-    // 放不掉就下一帧再来——但只在死线内；越过死线就是「这一拍真提交不了」。
-    // First line: release the reader's hold on this path (a full close, not just
-    // the handle). If it cannot be released, come back next frame - but only
-    // inside the deadline; past it this commit genuinely cannot happen.
-    if (!app_book_release_hold(PUSH_TEXT_PATH)) {
-        if (esp_timer_get_time() / 1000 < s_commit_hold_deadline) {
-            if (s_commit_hold_beat < 0xFFu) s_commit_hold_beat++;
-            return;
-        }
-        s_commit_hold_wait = false;
-        push_sink_commit_abort(PUSH_ERR_BUSY);
-        ESP_LOGW(TAG, "push commit dropped after %u frames: reader hold did not "
-                      "clear in %d ms", (unsigned)s_commit_hold_beat, PUSH_YIELD_WAIT_MS);
-        return;
-    }
-    s_commit_hold_wait = false;
-    ESP_LOGI(TAG, "commit beat 2/2: reader hold cleared after %u frame(s), running commit",
-             (unsigned)s_commit_hold_beat);
-    if (!push_sink_run_commit()) {
-        // 错误已由 push_sink 内部 reply（ERR(5) 掉卡 / ERR(7) 超时）。这里只留
-        // 一行现场证据：旧书仍在，读者不需要做任何事。
-        // The error was already replied inside push_sink (ERR(5) card / ERR(7)
-        // timeout). One field line only: the old book is still there and the
-        // reader has to do nothing.
-        ESP_LOGW(TAG, "push commit failed; the previous text stays readable");
-    }
+    // 26.11.1：函数体搬到 `transfer_commit.c`（宿主可编，7b busy 路径靠它跑真身）。
+    // 这里保留同名封装：调用点 `app_loop.c` 与本文件其它引用零改动，行为一字未变。
+    // The body moved to transfer_commit.c (host-buildable; 7b's busy path runs the
+    // real thing there). This keeps the same-named wrapper so app_loop.c's call site
+    // and every other reference here stay put, with behaviour byte-identical.
+    transfer_commit_pump();
 }
 
 // The arm page's pump: consume the push sink's one-shot UI events and refresh the
