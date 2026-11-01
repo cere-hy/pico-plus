@@ -1705,13 +1705,32 @@ static int leaves(void) {
 }
 static EpdRect shelf_manage_rect(void) { return (EpdRect){442, 94, 97, 54}; }
 static EpdRect shelf_import_rect(void) { return (EpdRect){551, 94, 97, 54}; }
-static void draw_shelf_header_button(uint8_t *fb, EpdRect r, bool importing) {
-    bool pressed = s_pressed_control == (importing ? 115 : 114);
+// P0-5（26.11.2）入口甲：摘抄按钮 + 三处命中矩形的编译期互斥。标题预算 230（36..266）、
+// 下拉箭头 293..319、摘抄按钮 333..430、管理按钮 442 起——谁改布局谁改这套断言。
+// P0-5 entrance A: the excerpt button plus compile-time mutual exclusion of the three
+// header hit rectangles. Change the layout, change these asserts.
+static EpdRect shelf_excerpt_rect(void) { return (EpdRect){333, 94, 97, 54}; }
+_Static_assert(36 + 230 + 27 == 293, "P0-5: dropdown arrow must start right after the 230px title budget");
+_Static_assert(333 > 319, "P0-5: excerpt button must clear the dropdown arrow (293..319)");
+_Static_assert(333 + 97 <= 442, "P0-5: excerpt button must not overlap the manage button (442..)");
+/// P1-2（26.11.2）：队列非空时按钮就是全局出口的徽标——「摘抄·待N」，N>9 收敛为 9+。
+/// 缓冲由调用方给（栈上）——本批 bss 目标 0，不许为一行标签长静态量。
+/// P1-2: with a non-empty queue the button doubles as the badge "pending N" (9+
+/// clamped). The buffer is the caller's (on stack) - this batch targets zero .bss.
+static const char *shelf_excerpt_label(char *buf, size_t cap) {
+    const unsigned n = excerpt_store_pending();
+    if (!n) copy_text(buf, cap, "摘抄");
+    else if (n > 9) copy_text(buf, cap, "摘抄·待9+");
+    else snprintf(buf, cap, "摘抄·待%u", n);
+    return buf;
+}
+static void draw_shelf_header_button(uint8_t *fb, EpdRect r, int id, const char *label, int font) {
+    bool pressed = s_pressed_control == id;
     ui_fill_round_rect(fb, r, 18, UI_GRAY_WHITE);
     ui_draw_control_frame(fb, r, 18, 0x70);
     if (pressed) ui_draw_pressed_round_rect(fb, r, 18);
-    ui_text_vc(fb, r.x + r.width / 2, r.y + r.height / 2 + (pressed ? 2 : 0), 20,
-               importing ? "+ 导入" : "管理", EPD_DRAW_ALIGN_CENTER, false);
+    ui_text_vc(fb, r.x + r.width / 2, r.y + r.height / 2 + (pressed ? 2 : 0), font,
+               label, EPD_DRAW_ALIGN_CENTER, false);
 }
 static EpdRect shelf_page_arrow_rect(int direction) {
     return (EpdRect){direction < 0 ? 168 : 444, 1008, 72, 60};
@@ -4876,13 +4895,20 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
     ui_nav_status(fb);
     char category_title[BOOK_STORE_PATH_MAX];
     copy_text(category_title,sizeof(category_title),s_category_selected ? shelf_category_name(s_category_selected) : "书架");
-    fit_text(category_title,52,326);
+    // P0-5（26.11.2）入口甲：书架第三按钮「摘抄」挤进标题行，标题预算 326 → 230。
+    // 三处命中矩形（标题 36..266 / 下拉箭头 293..319 / 摘抄按钮 333..430）由下方
+    // _Static_assert 编译期咬死，谁改一处谁改牙。
+    // P0-5 entrance A: the third header button squeezes the title budget to 230;
+    // the three hit rectangles are locked at compile time below.
+    fit_text(category_title,52,230);
     ui_text(fb, 36, 90, 52, category_title, EPD_DRAW_ALIGN_LEFT, false);
     int title_width=ui_text_fixed_width_px(ui_text_effective_px(52),category_title);
     ui_draw_icon(fb,36+title_width+27,120,26,
                  s_category_menu ? UI_ICON_CHEVRON_UP : UI_ICON_CHEVRON_DOWN,UI_GRAY_BLACK);
-    draw_shelf_header_button(fb, shelf_manage_rect(), false);
-    draw_shelf_header_button(fb, shelf_import_rect(), true);
+    char excerpt_label[24];
+    draw_shelf_header_button(fb, shelf_excerpt_rect(), 118, shelf_excerpt_label(excerpt_label, sizeof(excerpt_label)), 16);
+    draw_shelf_header_button(fb, shelf_manage_rect(), 114, "管理", 20);
+    draw_shelf_header_button(fb, shelf_import_rect(), 115, "+ 导入", 20);
     if (s_message[0] || s_shelf_warning[0])
         ui_text(fb, UI_MARGIN, 991, 17, s_message[0] ? s_message : s_shelf_warning,
                 EPD_DRAW_ALIGN_LEFT, false);
@@ -5835,6 +5861,38 @@ static app_redraw_t open_vocab_view(app_ctx_t* ctx, bool restore_position) {
         size_t target = page < pages ? page : (pages ? pages - 1 : 0);
         (void)load_chapter(ctx, chapter, book_layout_page_start_offset(target), false);
     }
+    invalidate_prep();
+    return APP_REDRAW_PAGE;
+}
+
+/* ---- 摘抄本虚拟书 / The excerpt-book virtual book (26.11.2 P0-5) ----
+ * excerpts.txt → 渲染（排序倒序 / 按月分章 / 坏行计数 / 待落盘节置顶）→ 复用阅读器。
+ * 与生词本同一套做法：open_book_impl() 而不是 open_book()——不写启动恢复记录，
+ * 下次开机不落到摘抄本。删除/编辑是 v2（成品路径四拍 + 半行判据交叉，单独立项）。
+ * Render excerpts.txt and open it with the existing reader, exactly like the
+ * vocabulary book; open_book_impl() keeps the view out of the boot-resume record.
+ */
+static app_redraw_t open_excerpt_view(app_ctx_t* ctx, bool restore_position) {
+    (void)restore_position; // v1 不做删除/编辑，文件不会前移，无需按页跳回 / v1 has no removal
+    size_t count = 0;
+    const char* notice = !excerpt_store_render_view(&count) ? "摘抄本视图生成失败"
+                       : count == 0 ? "还没有摘抄：读书时框选文字，点「存摘抄」"
+                       : NULL;
+    if (notice) {
+        copy_text(s_reader_notice, sizeof(s_reader_notice), notice);
+        s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
+        invalidate_prep();
+        return APP_REDRAW_PAGE;
+    }
+    dict_popup_reset();
+    s_reader_panel = READER_PANEL_NONE;
+    if (!open_book_impl(ctx, excerpt_store_view_path())) {
+        invalidate_prep();
+        return APP_REDRAW_PAGE;
+    }
+    // 路径推出来的书名是 "excerpt_view"，换成中文。
+    // The path-derived title is "excerpt_view"; use a readable one.
+    copy_text(s_book_title, sizeof(s_book_title), "我的摘抄本");
     invalidate_prep();
     return APP_REDRAW_PAGE;
 }
@@ -8184,6 +8242,13 @@ static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
             if (ui_rect_hit(shelf_page_arrow_rect(-1), x, y)) return shelf_turn_page(ctx, -1);
             if (ui_rect_hit(shelf_page_arrow_rect(1), x, y)) return shelf_turn_page(ctx, 1);
         }
+        if (s_view == SHELF && ui_rect_hit(shelf_excerpt_rect(), x, y)) {
+            // P1-2 / P0-5 入口甲：书架头部「摘抄」按钮——队列空是入口，队列非空是
+            // 全局出口的徽标（待落盘 N 在摘抄本顶部一节可见）。
+            // Entrance A: the header button opens the excerpt book; with pending
+            // entries it is the global exit and the pending section shows on top.
+            return open_excerpt_view(ctx, false);
+        }
         if (s_view == SHELF && ui_rect_hit(shelf_import_rect(), x, y)) {
             s_view = IMPORT;
             return APP_REDRAW_PAGE;
@@ -8635,6 +8700,7 @@ static int control_at(app_ctx_t* ctx, uint16_t x, uint16_t y, EpdRect* rect) {
         *rect = ui_bar_rect(i, 3);
         if (ui_rect_hit(*rect, x, y)) return 100 + i;
     }
+    if (s_view == SHELF && ui_rect_hit(shelf_excerpt_rect(), x, y)) { *rect = shelf_excerpt_rect(); return 118; }
     if (s_view == SHELF && ui_rect_hit(shelf_manage_rect(), x, y)) { *rect = shelf_manage_rect(); return 114; }
     if (s_view == SHELF && ui_rect_hit(shelf_import_rect(), x, y)) { *rect = shelf_import_rect(); return 115; }
     if (s_view == SHELF) {
@@ -8665,10 +8731,15 @@ static app_redraw_t paint_control(app_ctx_t* ctx, EpdRect rect) {
     }
     // 小按钮反馈只重画按钮，不重新绘制全部封面；其余装饰沿用原绘制路径。
     // Repaint small header buttons alone rather than every cover; other decorations retain their path.
-    if (s_view == SHELF && !memcmp(&rect, &(EpdRect){442,94,97,54}, sizeof(rect)))
-        draw_shelf_header_button(ctx->fb, rect, false);
+    if (s_view == SHELF && !memcmp(&rect, &(EpdRect){333,94,97,54}, sizeof(rect))) {
+        char excerpt_label[24];
+        draw_shelf_header_button(ctx->fb, rect, 118,
+                                 shelf_excerpt_label(excerpt_label, sizeof(excerpt_label)), 16);
+    }
+    else if (s_view == SHELF && !memcmp(&rect, &(EpdRect){442,94,97,54}, sizeof(rect)))
+        draw_shelf_header_button(ctx->fb, rect, 114, "管理", 20);
     else if (s_view == SHELF && !memcmp(&rect, &(EpdRect){551,94,97,54}, sizeof(rect)))
-        draw_shelf_header_button(ctx->fb, rect, true);
+        draw_shelf_header_button(ctx->fb, rect, 115, "+ 导入", 20);
     else render(ctx, ctx->fb);
     s_mode = MODE_DU;
     s_shelf_feedback_pending = false;
