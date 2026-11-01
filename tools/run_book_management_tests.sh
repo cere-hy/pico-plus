@@ -44,6 +44,13 @@ python3 tools/check_known_failures.py
 # Acceptance ledger: the field run is bound to the exact image. This bites "newest row equals
 # the current artifact" and "CARRIED is illegal once a byte moves"; no artifact prints SKIP.
 python3 tools/check_pkg_validity.py
+# 掉盘往返的结构牙：掉盘关书源、插回先重开且必须排在 load_chapter 之前。
+# 26.11.1 真机「插回卡被踢回书架」= book_close() 后不重开就 load，签名
+# ESP_ERR_INVALID_ARG。行为牙在 book_source_host_test（重开前后各一条），
+# 这条补的是 app 层「有没有那一句」——删掉它所有宿主测试仍全绿。
+# Structural tooth for the offline round trip: closing the source on removal and
+# reopening before load on return. The field bounce-to-shelf had exactly this shape.
+python3 tools/check_offline_reopen.py
 bash tools/run_book_host_tests.sh
 python3 tools/test_book_epub.py
 mkdir -p build/book-tests/settings-card
