@@ -58,6 +58,9 @@ static uint32_t s_page_images_generation;
 static size_t s_page,s_chapter=3,s_image_count;
 static char **s_images;
 static bool hidden,locked;
+/* 31b B′：prepare_inline_image / turn_page 的掉盘闸在本用例恒关（桩）。 */
+static bool s_media_offline;
+static void reader_offline_refuse(void){}
 static int alloc_fail_after=-1,read_failure=-1,decode_failure=-1;
 static unsigned reads,decodes,pixels,notices,invalidations;
 static int reading_image;
