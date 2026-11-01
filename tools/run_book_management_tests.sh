@@ -51,6 +51,14 @@ python3 tools/check_pkg_validity.py
 # Structural tooth for the offline round trip: closing the source on removal and
 # reopening before load on return. The field bounce-to-shelf had exactly this shape.
 python3 tools/check_offline_reopen.py
+# 摘抄反馈的结构牙：入队必须当场在屏幕上说话（顶部气泡，全屏也画），队列深度的
+# 页脚基线必须跨拍比对。26.11.1 真机：无卡连摘 3 条、冲账成功，屏幕一个字没有——
+# 旧 tick 判据 `before == after` 在入队场景恒真（基线采在入队之后），页脚永不重画；
+# 而页脚在全屏阅读不画、离开阅读页就失效。删掉那两句，所有宿主测试仍全绿。
+# Structural tooth for excerpt feedback: the enqueue branch must speak on screen and the
+# footer depth baseline must live across ticks (an enqueue between ticks is invisible to a
+# baseline sampled inside the tick).
+python3 tools/check_excerpt_feedback.py
 bash tools/run_book_host_tests.sh
 python3 tools/test_book_epub.py
 mkdir -p build/book-tests/settings-card
