@@ -59,6 +59,11 @@ python3 tools/check_offline_reopen.py
 # footer depth baseline must live across ticks (an enqueue between ticks is invisible to a
 # baseline sampled inside the tick).
 python3 tools/check_excerpt_feedback.py
+# 26.11.2 P0-4/P0-5/P1-2 的结构牙：enqueue 必须过净化、渲染必须 tmp→rename+软顶、
+# peek 必须零出队、书架三处命中矩形互斥且有编译期断言。带五向负向自检。
+# Structural teeth for 26.11.2: the sanitize fold on enqueue, tmp-then-rename with the
+# render cap, the zero-dequeue peek, and the mutually-exclusive shelf hit rectangles.
+python3 tools/check_excerpt_view.py
 bash tools/run_book_host_tests.sh
 python3 tools/test_book_epub.py
 mkdir -p build/book-tests/settings-card

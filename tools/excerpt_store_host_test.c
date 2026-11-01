@@ -618,6 +618,49 @@ static void case_backoff_ladder(void) {
     printf("  case_backoff_ladder ok\n");
 }
 
+/// P0-4（26.11.2）牙 B43：正文里的 `\r` `\n` `\t` 折叠成单空格后，落盘行里
+/// `\n` 计数为 1（仅结尾）、`\t` 计数恰好 3（三段前缀分隔符）——一行必须是一行，
+/// 解析端从此无歧义。顺带验 peek 只读（P1-2）：不消耗队列、冲账如常。
+/// P0-4 tooth B43: after the fold, the written line holds exactly one `\n` (the final
+/// one) and exactly three `\t` (the prefix separators) - one line is one record. Also
+/// verifies peek (P1-2) is read-only: the queue survives intact.
+static void copy_first_line(char *dst, size_t cap) {
+    const char *nl = strchr(test_fs_buf, '\n');
+    assert(nl && "there must be a landed line");
+    size_t n = (size_t)(nl - test_fs_buf) + 1u;
+    assert(n < cap);
+    memcpy(dst, test_fs_buf, n);
+    dst[n] = '\0';
+}
+static void case_sanitize_and_peek(void) {
+    reset_all();
+    bool cut = false;
+    assert(excerpt_store_enqueue("书", 4, 1700000000u, "a\nb\tc  d\r\n\te", &cut) == EXCERPT_OK);
+    assert(!cut);
+    assert(excerpt_store_pending() == 1);
+    // P1-2：peek 零消耗。/ P1-2: peeking consumes nothing.
+    const char *peeked = excerpt_store_peek_line(0);
+    assert(peeked && strncmp(peeked, "[书]\tp=4\tt=1700000000\t", 22) == 0);
+    assert(excerpt_store_peek_line(1) == NULL);
+    assert(excerpt_store_pending() == 1);
+    // 落盘并检查整行计数。/ Flush and count the characters of the landed line.
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    char line[EXCERPT_LINE_MAX];
+    copy_first_line(line, sizeof(line));
+    unsigned nl = 0, tabs = 0;
+    for (const char *p = line; *p; ++p) {
+        if (*p == '\n') ++nl;
+        if (*p == '\t') ++tabs;
+    }
+    assert(nl == 1 && "B43: exactly one newline, at the end");
+    assert(tabs == 3 && "B43: exactly the three prefix separators");
+    assert(strstr(line, "\ta b c d e\n") && "P0-4: the fold, leading and doubled blanks gone");
+    // 队列仍然干净：不剩第二条、不剩半行。/ The queue is still clean.
+    assert(excerpt_store_pending() == 0);
+    assert(excerpt_store_take_saved());
+    printf("  case_sanitize_and_peek ok\n");
+}
+
 int main(void) {
     case_refuse_new();
     case_no_mem();
@@ -633,6 +676,7 @@ int main(void) {
     case_pre_write_failure();
     case_durability_branches();
     case_backoff_ladder();
+    case_sanitize_and_peek();
     // 空文本防御 / defensive refusal on empty text
     reset_all();
     assert(excerpt_store_enqueue("书", 1, 0u, "", NULL) == EXCERPT_EMPTY);

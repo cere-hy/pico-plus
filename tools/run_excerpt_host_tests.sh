@@ -9,6 +9,20 @@ flags=(-std=c11 -D_DEFAULT_SOURCE -DEXCERPT_HOST_TEST -Wall -Wextra -Werror -g
 gcc "${flags[@]}" tools/excerpt_store_host_test.c main/book/excerpt_store.c -o build/excerpt-tests/excerpt
 build/excerpt-tests/excerpt
 
+# 26.11.2 P0-5：渲染路径（真 stdio + 临时目录注入，路径宏 #ifndef 可注入）。
+# 与上面桩 FS 的写路径测试互不混装：桩测写入逻辑，这一层测卡上文件读回来的样子。
+# 26.11.2 P0-5: the render path (real stdio + injected temp dir via the #ifndef macros).
+# Deliberately separate from the stub-FS tests above: stubs test the writer, this tests
+# what the file on the card looks like when read back.
+gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -Imain/book -Itools/excerpt_stubs \
+    -DEXCERPT_DIR='"build/excerpt-tests/fsview"' \
+    -DEXCERPT_PATH='"build/excerpt-tests/fsview/excerpts.txt"' \
+    -DEXCERPT_VIEW='"build/excerpt-tests/fsview/excerpt_view.txt"' \
+    -DEXCERPT_VIEW_TMP='"build/excerpt-tests/fsview/.excerpt_view.tmp"' \
+    tools/excerpt_view_host_test.c main/book/excerpt_store.c -o build/excerpt-tests/excerpt-view
+build/excerpt-tests/excerpt-view
+
 # S26-3：0x1A bit2 的黄金向量（手推字节 vs 固件编码器）。/ S26-3 golden vectors.
 bash "$(dirname "$0")/run_excerpt_ai_golden.sh"
 
