@@ -1373,8 +1373,17 @@ R12 是这一批里最有信息量的一条：它红的正是 §13.32 新写的 
 > **2026-11-01 追加（P1-1 批）**：同机复测 **223.7 s（+72 s）**，已申报归因——增量的 **全部**
 > 落在 `10/14 书籍管理`（135 s：`keyboard-refresh` 单测 35 s + 8 个 ASAN 单元编译 ≈80 s），
 > 而该步的输入里**没有任何本轮改动的文件**（`grep -c read_pico_sd` = 0）；同脚本连跑两次
-> 135.1 / 132.8 s，稳定。结论：**与本批无因果**，基线不自行改，按「申报待裁」处理——
-> 下一批空载复核一次，仍 >200 s 再按上面的分层条件谈。
+> 135.1 / 132.8 s，稳定。结论：**与本批无因果**，基线不自行改，按「申报待裁」处理。
+>
+> **2026-11-01 裁定 + 空载复核结果（合流批）**：审计同意申报方案，并把**分段计时固化为
+> 门禁标准输出**（`STEP_TIME` 每步一行 + `GATE_TIME_TOTAL`；单步 ≥90 s 标 `SLOW` **不判红**；
+> `exit 1` 走 trap 也报）。同日三跑同一棵树：**223.7 s → 110.1 s → 114.5 s**，
+> `11/15 书籍管理` 单步 **135 s → 64.3 s → 63.1 s**。**「环境态」由此实证**：冷/热缓存差一倍，
+> 与任何一批改动都无因果。**空载复核第一轮已完成**，阈值（单步 >90 s 连续两次空载 →
+> 该步拆分或 ASAN 编译移出主门禁）继续挂着，不动基线。
+>
+> 步数 14 → **15**（合流批新增 `9/15 sd 探测变异`）。基线按「步数变了、总时长不变」记：
+> **114.5 s / 15 步**（2026-11-01 起）。
 
 ---
 
@@ -1640,6 +1649,102 @@ if (gained || lost) { ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); 
 **通例（入册）**：任何「改 → 跑 → 还原」的工具，都要问一句**还原目标是谁**。答「git」的工具，
 在有人未提交时就是破坏性的；答「快照」的工具才是幂等的。这与 §13.27 三坑同族：**工具自身的
 前提条件不写清，它就会在某个普通日子里替你把东西删掉**。
+
+---
+
+### 13.36 合流批：31a 挑入主线的**干跑**（2026-11-01，审计裁定「先合流、后上机」）
+
+**为什么顺序倒过来**：真机轮九成判据是拔卡类（B′ 全套 / E-1 冲账 / #6b / P1-1 / 三拍），
+而当前线**不含 31a**——没有 31a 的线上一拔卡就是五环死锁，那一瞬间的失败会污染整轮数据
+（#6b 会死在死锁而不是 31b 缺陷上）。P1-1 与三拍又都是**按 31a 后的状态机**写的：
+`watch_io` 的 lost 判定与 `sd_present_stable`/锁存/看门狗在同一个文件、同一个状态机上。
+先上机 = 测一个即将被替换的状态机，合流后还得重测一遍。
+
+**干跑，不是纸上推演**：在本分支真做了一次 merge、真解了冲突、真跑门禁、真出 bin。
+送审的是"有这么个东西"，不是"我推演它应该长这样"——§13.4 第 7 例（推断当事实）的直接防范。
+
+#### 一、冲突面（`git merge-tree` 预演与真实 merge 完全一致）
+
+| 文件 | 文本冲突 | 性质 |
+|---|---|---|
+| `components/read_pico/read_pico_sd.c` | **无**（auto-merge） | 31a 改上半段（observe/publish/mount/probe/get_info），31b 加 epoch + watch_io 段——不同行。**但无冲突 ≠ 语义无冲突**，见对位表 |
+| `main/app/app_loop.c` | 1 处 | release 重试的两套语义正面相撞 |
+| `tools/app_loop_host_test.c` | 3 处 | 同一桩函数被两侧各改一次 |
+| `tools/sd_probe_host_test.c` | 1 处 | 两块用例都插在同一个 `puts` 之前 |
+| `docs/EXCERPT_GATE_BASELINE.md` | 4 处（theirs 侧全空） | 31a 的 §十一~§十六 早已并入主线，解冲后与 ours **零 diff** |
+
+#### 二、逐 hunk 对位表
+
+| # | 文件 / 位置 | 31b 侧 | 31a 侧 | 合流解 |
+|---|---|---|---|---|
+| 1 | `read_pico_sd.c` / `mount_card()` 成功分支 | `++s_mount_epoch` + `s_io_*` 清零 | `sdmmc_host_init()` 前置 + 三档改用 `sd_present_stable()` | 并存（不同行）。**语义闭环**：每次挂载都清 I/O 账 → 换卡不误判 |
+| 2 | `read_pico_sd.c` / `observe_media_locked()` | 26.9.29 原版（`probe_state == 1` 也锁存） | 锁存只认「已挂载的卡消失」；上升沿清闩（限 `card == NULL`） | 取 31a。对 P1-1 是**加强**：判死后 `card != NULL`，上升沿清不掉 → 必须走 remount 先卸卷 |
+| 3 | `read_pico_sd.c` / `publish_info()` | —— | 挂载成功即清闩（`mounted && present && error == ESP_OK`） | 取 31a。对 P1-1 也是对的：判死之后能挂上，说明卷回来了 |
+| 4 | `read_pico_sd.c` / `start_probe()` | —— | 锁存但卡在位 → 真探一次，不吐旧错误 | 取 31a。这是 P1-1 判死后的**唯一出口**（`err != NOT_FOUND && != NOT_FINISHED` 进兜底 → 真探 → 清闩） |
+| 5 | `read_pico_sd.c` / `watch_io()` 段 | P1-1 心跳（新增整段） | —— | 原样保留，位次在 `mount_epoch` getter 之后 |
+| 6 | `app_loop.c` / release 重试分支 | 三次用尽 → `s_release_pending = false` + `hold` + 放弃 | 三次用尽 → 继续卸（10 s 节拍，永不放弃） | **拆成两层**：**卸载动作**永不放弃（31a 对：放弃卸载正是环④）；**push 冻结**在跨过 fast 档那一刻留痕 `hold`（31b 对：无限静默冻结正是三拍要防的）；成功照常 `thaw`。`s_release_pending` 不再置 false |
+| 7 | `app_loop.c` / 兜底分支前置条件 | `!*invalidated && s_retries < MAX` | 删 `!*invalidated`，加 10 s×3 → 60 s 看门狗 | 取 31a（`!lost` 两侧都保留） |
+| 8 | `app_loop.c` / 插拔边沿 | `book_cover_jobs_discard()`（B42） | `quiesce(0)`（**上下文行**，未改） | 取 31b。B42 的修法在合流后仍然必要 |
+| 9 | `app_loop_host_test.c` / `get_info` 桩 | `io_dead` → `NOT_FOUND` | `sd_hard_error` → `TIMEOUT` | 两桩并存，**判死优先**；判死返回码改为 `INVALID_STATE`（见修正一） |
+| 10 | `app_loop_host_test.c` / `reset()` | 31b 的一整行集合 | 31a 的一整行（含 `sd_hard_error=false`） | 取并集（`sd_hard_error` + `io_dead` + `epoch_steps` + 三拍计数全在） |
+| 11 | `sd_probe_host_test.c` / 用例块 | P1-1 四向（8-fast / 3s-wall / reset / timeout-only） | S1–S4（去抖 / 锁存判据 / 上升沿 / 发布自洽） | **P1-1 在前、S1–S4 在后**；S1–S4 块首加一次卸卷（见修正二） |
+
+#### 三、两处**实测**修正（都不是推断出来的）
+
+**① 桩码漂移（§13.12a 靶子为假，第 N 例）**
+
+合流时我先"推"出一个结论：P1-1 判死用 `NOT_FOUND`，而 `app_loop` 兜底写的是
+`err != ESP_ERR_NOT_FOUND`，所以判死之后没人再碰这张卡 → 改判死码为 `TIMEOUT`。
+
+改完一跑，`sd_probe` 打印 `gi=259`——**259 是 INVALID_STATE**。真相是：判死之后的下一次
+`get_info()` 会走 `observe_media_locked()`，那里在锁存期把快照整体重写成
+`{present=1, mounted=0, error=INVALID_STATE}`（31a 环③的修法）。**判死码根本不决定看门狗入口**，
+我的推断错了。
+
+真正的偏差在**宿主桩**：桩 `return ESP_ERR_NOT_FOUND`，真件返回 `INVALID_STATE`。差一个码，
+`app_loop` 的兜底分支就被跳过——于是「判死之后还有没有人碰这张卡」这条路径
+**在宿主侧从来没被走到过**。桩已按真件改正，判死码保持原样。
+
+> 这是本项目第 N 次「推断当事实」。它和第 7 例的差别只在**这次改完就跑了一遍**。
+> 通例再写一遍：**改动对不对，跑一次才知道；跑之前的所有结论都只是候选。**
+
+**② `epoch_steps[8]` 装不下 16 拍**
+
+为了让"判死之后看门狗还来不来"落进窗口，P1-1 场景从 4 拍扩到 16 拍（看门狗第一档 8 s）。
+ASAN 当场报 `global-buffer-overflow`——桩数组只有 8 格。**改测试窗口忘了改桩数组**，
+扩到 32 格。
+
+顺带纠正了判据本身：看门狗在 app 侧叫 **`start_probe`**，不叫 `remount`（实测 14:1）。
+`remount` 只在 lost 那一拍，之后每一拍走兜底探测。断言因此写成 `probes >= 2`
+——它咬的是「判死之后还有人碰这张卡」，不是「码是多少」。
+
+#### 四、顺手清掉的一笔老债：`test_sd_media_guard` 的桩层
+
+31a 在 `read_pico_sd.c` 头部加了 `#include "esp_rom_sys.h"`，合流后这条测试**立刻红**。
+查下去才发现它从来没绿过：`run_book_management_tests.sh` 用
+`tolerant sd_media_guard 'fatal error: esp_timer.h'` 吞它——**按头文件名匹配**。
+缺的从来不止一个头：`esp_rom_sys.h` / `esp_timer.h` / `pico_bootbb.h` 三个头，
+`ESP_LOGE` / `ESP_ERR_NOT_SUPPORTED` / `ESP_ERR_INVALID_SIZE` / `taskYIELD` /
+`vTaskPrioritySet` / `heap_caps_get_largest_free_block` / `sdmmc_host_init` /
+`uxTaskGetStackHighWaterMark` 八个符号。补齐后它第一次真的编过、真的跑起来，
+当场抓到一条**按 26.9.29 死锁语义写的断言**（"插回也不认卡"——那正是 31a 逐掉的缺陷本身）。
+
+处置：桩层补齐；那条断言按 31a 语义改正；剩一条（`detect_fail` 时快照该说什么）登记
+**B59**，`tolerant` 的 shape 从「任意编译失败」**收窄到恰好这一条断言**——
+**桩再缺一个就红**。
+
+> 本条与 §13.27 三坑同族，但更狠：那三坑是"工具读错了文本"，这一坑是"**测试压根没跑**，
+> 而它的绿灯是别人写的一行正则给的"。**按错误文本做豁免，等于豁免一切。**
+
+#### 五、门禁：14 → 15 步，分段计时固化
+
+- 新增 `9/15 sd 探测变异`（M123–M126 四刀，与宿主测试同编译单元但不同关注点）。
+- **分段计时成为标准输出**（审计裁定）：每步一行 `STEP_TIME <秒> <步名>`，末尾
+  `GATE_TIME_TOTAL`；单步 ≥90 s 标 `SLOW(>90s,see 13.29a)` 但**不判红**（判红会把环境态
+  误判成本批引入）；`exit 1`（体检批短路）走 trap 也报——那正是最需要看时长的路径。
+- **同树两跑 223.7 s / 110.1 s**，`11/15` 单步 135 s / 60~64 s。审计的"环境态"判断由此实证：
+  冷缓存与热缓存差一倍，与本批无因果。**空载复核第一轮已经完成**，阈值（单步 >90 s
+  连续两次空载）继续挂着。
 
 ---
 
