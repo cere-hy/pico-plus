@@ -1857,6 +1857,13 @@ static pending_progress_t* pending_find(const char* path) {
 static char s_excerpt_hint[32];       // 单发回执 / one-shot receipt text
 static size_t s_excerpt_hint_page;    // 回执只对这一页有效（翻页即作废）/ valid on this page only
 static bool s_excerpt_footer_pending; // 局部刷页脚的 pending 标志（照 reader_clock_tick 范式）/ footer-only refresh flag
+// 26.11.1 真机轮第 2 回执：队列深度变化必须**跨拍**比对。
+// 入队发生在两次 tick 之间，tick 内采的 `before` 永远等于 `after`——队列从 0 涨到 3，
+// 页脚一次都没重画。基线因此存在模块静态里：谁改深度谁就欠一次重绘，跟 tick 的时序无关。
+// The queue-depth baseline must live across ticks. An enqueue happens between ticks, so a
+// `before` sampled inside the tick always equals `after` - the count went 0 -> 3 and the
+// footer never repainted once. Whoever changes the depth now owes one repaint.
+static unsigned s_excerpt_footer_seen;
 // 回执等级（S26-4 收口账 5）：坏消息不被好消息顶掉。/ Receipt class: bad news outranks good.
 typedef enum {
     EXCERPT_HINT_INFO = 0,  // 已存 ✓ / AI 已发 —— 顺耳的那类 / the pleasant kind
@@ -2026,7 +2033,6 @@ static bool excerpt_footer_tick(app_ctx_t *ctx) {
     // "same loop turn". The duplicate call with poll_media is intentional; the callee is
     // idempotent.
     excerpt_store_mount_yield(read_pico_sd_mount_epoch(), ctx->now_ms);
-    const unsigned before = excerpt_store_pending();
     const excerpt_flush_t r = excerpt_store_tick(ctx->now_ms);
     if (r == EXCERPT_FLUSH_IDLE) return false; // 无事可做 / nothing queued
 
@@ -2047,10 +2053,16 @@ static bool excerpt_footer_tick(app_ctx_t *ctx) {
         ESP_LOGW(TAG, "excerpt: flush failed, keeping %u queued", excerpt_store_pending());
     }
     if (s_view != READING || !s_text || s_reader_fullscreen) return false;
-    if (r != EXCERPT_FLUSH_OK && before == excerpt_store_pending()) return false;
+    // 判据从「tick 内前后是否相等」改成「屏幕上的数是不是这个数」。
+    // 旧写法漏的正是入队：深度在两次 tick 之间变了，`before == after` 恒成立，
+    // 2050 行当场 `return false`，页脚永远停在旧数字（真机 3 次入队 / 0 次刷新）。
+    // The test is no longer "did the count change inside this tick" but "is the number on
+    // screen still this number". The old form missed enqueues by construction.
+    if (r != EXCERPT_FLUSH_OK && excerpt_store_pending() == s_excerpt_footer_seen) return false;
     // 只重绘页脚这一条带（照 reader_clock_tick 的范式：fb 局部涂抹 + pending 标志）。
     // Repaint only the footer strip (the reader_clock_tick pattern: patch fb locally, flag pending).
     lock_draw(); reader_footer_band_paint(ctx->fb, s_page); unlock_draw();
+    s_excerpt_footer_seen = excerpt_store_pending();
     s_excerpt_footer_pending = true;
     return true;
 }
@@ -8993,6 +9005,22 @@ static app_redraw_t boxsel_action(int which) {
         case EXCERPT_OK:
             // 点击那一刻不许报喜——回执由 tick 的 f_sync 结果给出（先写后亮）。
             // No cheering at click time: the receipt comes from the tick's f_sync (write first).
+            //
+            // 但「已入队」必须当场说，而且要走**顶部气泡**，不许只靠页脚：
+            // 26.11.1 真机轮第 2 回执——无卡连摘 3 条，屏幕上一个字都没有。页脚那条
+            // 24 px 前缀（离线时是「TF 卡已移除 · 待落盘 N」）是全屏阅读不画、离开
+            // READING 就失效、还得靠人低头去看的唯一载体；一个功能能不能被感知，
+            // 不该押在「用户会不会去看屏幕最下面那一行」。先写后亮约束的是「已存」，
+            // 不是「已入队」——说排队是实话，说存好才是撒谎。
+            // Saying "queued" is not cheering: it is the literal queue depth. The receipt
+            // "saved" still waits for f_sync. The toast exists because the footer is not
+            // drawn in full-screen reading and dies with the view.
+            {
+                char toast[64];
+                snprintf(toast, sizeof(toast), "已入队 · 待落盘 %u", excerpt_store_pending());
+                copy_text(s_reader_notice, sizeof(s_reader_notice), toast);
+                s_reader_notice_until = esp_timer_get_time() / 1000 + 2000;
+            }
             if (cut_by_line || truncated) excerpt_hint_set("[截] 已按上限摘录", EXCERPT_HINT_ALERT);
             break;
         case EXCERPT_FULL:
