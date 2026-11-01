@@ -136,9 +136,11 @@ mutate "M109" "$EX_C" '    if (!text || !*text) return EXCERPT_EMPTY;' '    if (
 [ "$FAILED" -eq 0 ] && run_mutation "M109" "empty text is no longer refused"
 
 # ---- M110：书名不按 160B 硬截（前缀吃穿单行上限）----------------------------
+# 26.11.2 P0-4 重定向：copy_capped 已被 fold_ws 取代，靶点跟着搬——
+# 书名不按 160B 硬截 → fold_ws 的标题 cap 改喂 EXCERPT_LINE_MAX（ASAN 会咬越界）。
 mutate "M110" "$EX_C" \
-    '    const size_t title = copy_capped(line + at, EXCERPT_TITLE_MAX, book ? book : "未知");' \
-    '    const size_t title = copy_capped(line + at, EXCERPT_LINE_MAX, book ? book : "未知");' || true
+    '    at += fold_ws(line + at, EXCERPT_TITLE_MAX, book ? book : "未知", NULL);' \
+    '    at += fold_ws(line + at, EXCERPT_LINE_MAX, book ? book : "未知", NULL);' || true
 [ "$FAILED" -eq 0 ] && run_mutation "M110" "title no longer capped at 160 B: the prefix eats the line budget"
 
 # ---- M111：开机序号不递增----------------------------------------------------
@@ -148,7 +150,8 @@ mutate "M111" "$EX_C" \
 [ "$FAILED" -eq 0 ] && run_mutation "M111" "per-boot sequence stops advancing"
 
 # ---- M112：不打 `[截]` 标记（截断还说没截）---------------------------------
-mutate "M112" "$EX_C" '    memcpy(dst + n, "[截]", 5);' '    (void)n;' || true
+# 26.11.2 P0-4 重定向：标记写点从 copy_capped 搬到 fold_ws 截断路径。
+mutate "M112" "$EX_C" '    memcpy(dst + at, "[截]", 5);' '    (void)at;' || true
 [ "$FAILED" -eq 0 ] && run_mutation "M112" "truncation marker dropped: a cut excerpt looks complete"
 
 # ---- M113：fopen 不带 APPEND（覆盖历史摘抄）--------------------------------
@@ -172,6 +175,11 @@ mutate "M116" "$EX_H" '#define EXCERPT_PATH "/sdcard/.readpico/excerpts.txt"' \
 # ---- M117：fclose 失败也留队（数据已持久却重试 = 写重复行）-----------------
 mutate "M117" "$EX_C" '    if (sy != 0 && cl != 0) {' '    if (sy != 0 || cl != 0) {' || true
 [ "$FAILED" -eq 0 ] && run_mutation "M117" "a close failure keeps the entry: a durable line gets written twice"
+
+# ---- M118：P0-4 净化被拆（正文里的 \n\t 重新上卡，B43 当场咬）--------------
+mutate "M118" "$EX_C" '    const size_t body = fold_ws(line + at, cap, text, &body_truncated);' \
+                     '    const size_t body = (size_t)snprintf(line + at, cap, "%s", text); (void)body_truncated;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "M118" "the fold is gone: newlines and tabs ride onto the card again (B43)"
 
 # 总数不再硬编码：加了靶点却忘了改计数，会让「18/17 killed」这种自相矛盾的绿留在日志里。
 # 数 `^mutate "` 的出现次数，靶点表是唯一真值。
