@@ -2016,6 +2016,33 @@ static void reader_footer_band_paint(uint8_t *fb, size_t page) {
                   progress, EPD_DRAW_ALIGN_RIGHT, false);
 }
 
+/// 顶部气泡的几何（画在 {(ui_w()-248)/2, 160, 248, 48}）：擦除/回执共用一个矩形，
+/// 不许再写死坐标——26.11.1 实测：擦除矩形是竖屏时代硬编码的 {208,150,268,68}，
+/// 横屏下气泡中心随 ui_w() 右移，硬编码擦不到，气泡只能等翻页陪葬。
+/// One geometry for paint/erase/receipt. Portrait (684-248)/2-10 = 208, byte-identical
+/// to the old constant; landscape follows ui_w(), where the constant missed entirely.
+static EpdRect reader_notice_area(void) {
+    return (EpdRect){(ui_w() - 248) / 2 - 10, 150, 268, 68};
+}
+
+/// 回执的唯一可靠载体是**顶部气泡**。26.11.1 实测（toast 回执）：当前产品的全部
+/// 开书入口都落 `s_requested_fullscreen = true`（281 行静态默认 + 各调用方全传 true），
+/// 全屏不画页脚带——挂在页脚的「已存 ✓」= 构造上不可见。气泡在到期时由主 tick
+/// 的擦除分支移除（同一几何），横竖屏都成立。
+/// The toast is the only carrier that is visible by construction: every known open
+/// path lands full-screen, and the full-screen reader never paints the footer band.
+static bool excerpt_notice(app_ctx_t *ctx, const char *text) {
+    if (s_view != READING || !s_text) return false;
+    copy_text(s_reader_notice, sizeof(s_reader_notice), text);
+    s_reader_notice_until = esp_timer_get_time() / 1000 + 2000;
+    // 先整帧重画进气泡，再只推气泡区域——照主 tick 擦除分支的既有范式。
+    // Render with the toast in, then drive only the toast region - the expiry path's pattern.
+    render(ctx, ctx->fb);
+    s_area = reader_notice_area();
+    s_mode = MODE_GL16;
+    return true;
+}
+
 /// 家务片驱动的一次落盘 + 回执。**页脚变化时返回 true**（调用方据此请求一次局部刷新），
 /// 没有变化就什么都不做——不为一帧墨水屏多花一次 DU。
 /// One flush driven by the housekeeping slot, plus the receipt. Returns true when the footer
@@ -2042,6 +2069,9 @@ static bool excerpt_footer_tick(app_ctx_t *ctx) {
         (void)excerpt_store_take_saved();
         excerpt_hint_set("已存 ✓", EXCERPT_HINT_INFO);
         ESP_LOGI(TAG, "excerpt: flushed, pending=%u", excerpt_store_pending());
+        // 回执必须同时上顶部气泡：hint 槽只在页脚带消费，全屏不可达（见 excerpt_notice）。
+        // The receipt must also hit the toast: the hint slot is footer-only, unreachable full-screen.
+        if (excerpt_notice(ctx, "已存 ✓")) return true;
     } else if (r == EXCERPT_FLUSH_DROPPED) {
         // 26.9.29：卡上已有半行，这条被弃。**必须亮红**——静默丢用户数据比丢数据更坏。
         // 26.9.29: half a line is already on the card and this entry was dropped. It must go
@@ -2049,6 +2079,9 @@ static bool excerpt_footer_tick(app_ctx_t *ctx) {
         excerpt_hint_set("存储失败", EXCERPT_HINT_ALERT);
         ESP_LOGE(TAG, "excerpt: dropped after a partial write (%u so far), pending=%u",
                  excerpt_store_dropped(), excerpt_store_pending());
+        // 丢数据比存数据更响：气泡同样要亮，且 2 s 不够就被用户下次操作顶掉。
+        // Losing data must be louder than saving it: the toast fires here too.
+        if (excerpt_notice(ctx, "存储失败")) return true;
     } else if (r == EXCERPT_FLUSH_FAILED) {
         ESP_LOGW(TAG, "excerpt: flush failed, keeping %u queued", excerpt_store_pending());
     }
@@ -9795,8 +9828,10 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         if (s_view == READING) {
             // 区域刷新不会自动重绘帧缓冲；先移除提示，再只更新提示所在区域。
             // Area refreshes do not rerender the framebuffer; erase the toast before updating its region.
+            // 几何与绘制处共用 reader_notice_area()：横屏下气泡中心随 ui_w() 移动，
+            // 旧硬编码 {208,150,268,68} 擦不到（26.11.1 toast 回执第 2 条）。
             render(ctx, ctx->fb);
-            s_area = (EpdRect){208, 150, 268, 68};
+            s_area = reader_notice_area();
             s_mode = MODE_GL16;
             return APP_REDRAW_AREA;
         }
