@@ -128,7 +128,14 @@ bash tools/run_display_navigation_tests.sh
 bash tools/run_water_turn_host_test.sh
 python3 tools/test_lcd_frame_lifecycle.py
 # known-fail: KF-7.3
-tolerant sd_media_guard 'fatal error: esp_timer.h' python3 tools/test_sd_media_guard.py
+# 合流（2026-11-01）把这一条从「任意编译失败」收窄到「恰好一条过期断言」：
+# 桩层已补齐（esp_rom_sys / esp_timer / pico_bootbb / ESP_LOGx / heap_caps / host_init /
+# taskYIELD / uxTaskGetStackHighWaterMark），编译不再被容忍——**桩再缺一个就红**。
+# 剩下这一条咬的是 31a 改过的语义（`detect_fail` 时快照该说什么），按新状态机核对
+# 属独立小批（B59），不在这里顺手改判据。
+# Narrowed from "any compile failure" to exactly one stale assertion: the stub layer is
+# complete now, so a missing symbol is red again. The remaining one bites 31a's semantics.
+tolerant sd_media_guard 'Assertion .*capacity_bytes.*failed' python3 tools/test_sd_media_guard.py
 
 python3 tools/test_transfer_netif.py
 python3 tools/test_pmu_battery.py
