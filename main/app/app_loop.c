@@ -539,6 +539,12 @@ static bool try_load_saved_sd_font(bool allow_probe) {
 // init path, and all three warnings lived inside the SD component, inside the 0-4 s deaf
 // window - so the field saw an empty shelf and no explanation at all.
 #define SD_PROBE_RETRY_MAX 3
+// 31b 第 1 条：三拍封送的等待窗。2 s 是 31b 检查单写死的值，与既有的
+// book_cover_jobs_quiesce/ui_avatar_quiesce 同口径——三个用户用同一个数，
+// 慢的那一个决定整拍时长，不会出现「谁先超时谁先动卷」。
+// The three-beat wait. 2 s is the value the 31b checklist fixed, identical to the
+// existing cover/avatar quiesce so that the slowest user sets the beat.
+#define PUSH_QUIESCE_MS 2000u
 #define SD_PROBE_RETRY_GAP_US (8LL * 1000000)
 
 // 先停文件使用者，再换字体；此处只观察挂载，不卸载也不重新挂载。
@@ -546,6 +552,18 @@ static bool try_load_saved_sd_font(bool allow_probe) {
 static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
                        bool* mounted, bool* invalidated) {
     if (usb_storage_active()) { *mounted = false; *invalidated = false; return false; }
+
+    // 31b：冻结看门狗的事件在这里落地。组件侧只负责「到点强制解冻 + 置一次性事件」，
+    // 黑匣子归 app 写——组件不反向依赖 pico_bootbb（与 §13.8 任务拓扑同一条纪律）。
+    // The watchdog event lands here: the component forces the thaw and raises a
+    // one-shot; the blackbox belongs to the app (no component -> app dependency).
+    unsigned frozen_ms = 0;
+    if (push_sink_take_freeze_timeout(&frozen_ms)) {
+        pico_bootbb_note(PICO_BOOTBB_NOTE_PUSH_FREEZE,
+                         (uint8_t)(frozen_ms & 0xFFu),
+                         (uint16_t)((frozen_ms >> 8) & 0xFFFFu));
+        ESP_LOGE(TAG, "push freeze watchdog fired: forced thaw after %u ms", frozen_ms);
+    }
     read_pico_sd_info_t info = {0};
     esp_err_t err = read_pico_sd_get_info(&info);
 
@@ -578,11 +596,34 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (s_release_pending) {
         const int64_t now = esp_timer_get_time();
         if (now >= s_next_release_us) {
+            // 31b：闩锁重试同样要先过三拍。上一次失败可能就是会话没停，不带闸
+            // 直接重试等于绕过它——而这次重试碰的正是同一个卷。
+            // The latch retry must pass the three-beat too: the previous attempt may
+            // have failed because a session would not stop, and this one touches the
+            // very same volume.
+            if (!push_sink_quiesce(PUSH_QUIESCE_MS)) {
+                if (++s_release_tries >= SD_PROBE_RETRY_MAX) {
+                    // 全败 = 毒卷：卷挂着但逻辑已经失效。此时解冻等于给新会话开一扇
+                    // 通往毒卷的门，所以**合法地**保持冻结并显式标记（看门狗放过它）。
+                    // Exhausted = poisoned volume. Thawing would open the gate onto it,
+                    // so the freeze is held on purpose and marked.
+                    s_release_pending = false;
+                    push_sink_quiesce_hold("release latch exhausted: push never stopped");
+                    ESP_LOGE(TAG, "sd: release gave up, push held frozen (%s)",
+                             esp_err_to_name(s_last_release));
+                } else {
+                    s_next_release_us = now + 1000000;
+                }
+                return false;
+            }
             s_last_release = read_pico_sd_remount();
             if (s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND) {
                 s_release_pending = false;
+                // 三拍终态①：卸卷完成 → 解冻。/ Terminal state 1: released, thaw.
+                push_sink_thaw("unmount done (latch)");
             } else if (++s_release_tries >= SD_PROBE_RETRY_MAX) {
                 s_release_pending = false;
+                push_sink_quiesce_hold("release latch exhausted: unmount failed");
                 ESP_LOGE(TAG, "sd: release gave up (%s)", esp_err_to_name(s_last_release));
             } else {
                 s_next_release_us = now + 1000000;
@@ -741,6 +782,12 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     *mounted = ready;
     if (ready) s_retries = 0;
     if (gained || lost) { ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); book_lock_collage_invalidate(); }
+    // 31b：插回后重新挂载 = 解冻的**主通道**，不是兜底。
+    // 「卸卷完成」只在掉卡场景出现；格式化 / USB 挂载 / 深睡之后卡还在卷还在，
+    // 靠的就是这一条边沿。先解冻再叫页面，免得 on_media_ready 里的扫描被自己的闸挡住。
+    // The remount edge IS the primary thaw path, not a fallback: after format/USB/
+    // sleep the card never left, so "unmount done" never fires.
+    if (gained) push_sink_thaw("remount edge");
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
 
     // ---- R3-c：挂载失败后自愈（有上限、有间隔，不刷屏）----------------------
@@ -775,6 +822,23 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (ttf_font_ready() && !ttf_font_is_builtin()) ttf_font_open_builtin();
     ui_text_set_system_font(false);
 
+    // 31b 第 1 条：三拍的「停用 → 收口」两拍。push 是 SD 之外的第五个用户，
+    // 它必须在 REMOVE 之前停到「状态机空闲 + 零 FILE*」——否则卷被抽走时 .part
+    // 还开着，26.9.16 的 83 条 `sdmmc_read_blocks failed (0x107)` 就是那个形状。
+    // 放在字体切换之后：字体必须切，否则阅读器画不出来，与 push 停不停无关。
+    // The stop/gather beats. push must reach idle+zero-FILE* before REMOVE, or the
+    // volume is pulled out from under an open .part (the 26.9.16 shape).
+    if (!push_sink_quiesce(PUSH_QUIESCE_MS)) {
+        // 没停：不卸卷，保留 invalidated，交给下面的闩锁。冻结保持（仍在三拍区间）。
+        // Not stopped: leave the volume alone; the latch retries. The freeze stays.
+        s_last_release = ESP_ERR_NOT_FINISHED;
+        s_release_known = false;
+        s_release_pending = true;
+        s_release_tries = 0;
+        s_next_release_us = esp_timer_get_time() + 1000000;
+        return true;
+    }
+
     // ---- 26.9.17 T1：句柄关完就卸载 ----------------------------------------
     // 顺序是硬的：先让各页关掉 FILE*/字体/词典句柄，再动 FAT 卷，否则 unregister
     // pdrv 之后还有人在读，就是悬空句柄。
@@ -804,6 +868,12 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
         s_release_pending = true;
         s_release_tries = 0;
         s_next_release_us = esp_timer_get_time() + 1000000;
+    } else {
+        // 三拍终态①：卸卷完成 → 解冻。卡已不在，但入口必须开——否则用户插回卡
+        // 之前这一整段时间 push 都收不了包，而那不是本节要保护的东西。
+        // Terminal state 1: released, thaw. The card is gone, but the gate must
+        // open - a permanent freeze here is not what this section protects.
+        push_sink_thaw("unmount done");
     }
     return true;
 }

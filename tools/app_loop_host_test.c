@@ -162,6 +162,13 @@ static bool main_source_visible, main_target_visible;
 static bool media_test, sd_font, saved_sd_font;
 static bool mounted_steps[32], present_steps[32];
 static int media_lost, media_ready, builtin_opens, font_opens, probes, loss_step, remounts;
+// 31b 第 1 条：三拍封送的可控桩（quiesce 是否成功、调用次数、解冻/毒卷标记次数）。
+// 顺序证据用 remounts_before_quiesce 采样——事后问区分不出「先 quiesce 后 remount」
+// 与「先 remount 后 quiesce」，与 commit 4 的 abort 采样同一条纪律。
+// Three-beat controls. Ordering is sampled at call time, not asked afterwards -
+// afterwards cannot tell before from after (same discipline as commit 4's abort).
+static int quiesce_calls, thaw_calls, hold_calls, remounts_before_quiesce;
+static bool quiesce_ok;
 int E0470_WAVEFORM;
 int E0470_FOLLOW_WAVEFORM;
 enum EpdDrawError update_display_area_diff_with(EpdiyHighlevelState*h,const void*w,int m,EpdRect a) {
@@ -344,6 +351,7 @@ static void reset(void) {
     nav_arms=nav_draws=nav_full_arms=nav_area_draws=0;nav_armed=NULL;
     main_source_visible=main_target_visible=true;
     media_test=sd_font=saved_sd_font=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
+    quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;
     excerpt_mount_calls=excerpt_mount_step=0;excerpt_mount_at=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
     long_keys=0;
@@ -581,7 +589,26 @@ int main(void) {
     present_steps[2]=present_steps[3]=true;mounted_steps[3]=true;
     first.on_media_lost=lost;first.on_media_ready=ready;
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
-    assert(media_lost==1&&remounts==1&&probes>=1&&media_ready>=1);
+    assert(media_lost==1&&remounts==1&&probes>=1&&media_ready>=1&&thaw_calls>=2);
+    // 31b 第 1 条：三拍顺序。quiesce 必须在 remount 之前（采样为 0 次 remount），
+    // 卸载成功后解冻一次。顺序反了就是「先抽走卷、再问别人停没停」。
+    // Three-beat order: quiesce precedes remount (sampled: zero remounts so far),
+    // and a successful unmount thaws once.
+    reset();media_test=true;time_step=600000;
+    present_steps[0]=mounted_steps[0]=true;
+    first.on_media_lost=lost;
+    add(0,0,0,0);add(0,0,0,0);run();
+    assert(media_lost==1&&quiesce_calls==1&&remounts==1&&remounts_before_quiesce==0&&thaw_calls==1);
+    // 31b 第 1 条：quiesce 失败 = 一次 remount 都不许发生。这条断言要是绿得起来，
+    // 说明三拍只是个仪式——卷照样被抽走了。
+    // A failed quiesce means zero remounts. If this passes with remounts != 0, the
+    // three beats are a ritual and the volume leaves anyway.
+    reset();media_test=true;time_step=600000;
+    present_steps[0]=mounted_steps[0]=true;
+    first.on_media_lost=lost;
+    quiesce_ok=false;
+    add(0,0,0,0);add(0,0,0,0);run();
+    assert(media_lost==1&&quiesce_calls>=1&&remounts==0&&thaw_calls==0);
     reset();idle_minutes=1;time_step=60000000;first.on_before_lock=before_lock;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(idle_locks==1&&before_locks==1&&!push_cancel_calls); // Real scheduler flushes before automatic lock. 自动锁屏（manual=false）从不取消武装（gen18 豁免）；武装期自动锁屏另被 idle_blocked 整体阻断，见下方 gen21 守门。
@@ -995,6 +1022,21 @@ bool pico_online_busy(void) { return online_busy; }
    page-turner link, sleep scheduling and dialog logic stay unaffected; the arm
    page's rendering paths are covered by the transfer_ui regression alone. */
 bool push_sink_armed(void) { return push_armed; }
+// 31b 第 1 条：三拍桩。quiesce 成功与否由用例控制——失败那一路必须证明
+// 「一次 remount 都不许发生」，那正是三拍存在的理由。
+// The three-beat stub. The failure case must prove zero remounts: that is the
+// whole point of the three beats.
+bool push_sink_quiesce(unsigned timeout_ms) {
+    (void)timeout_ms;
+    ++quiesce_calls;
+    remounts_before_quiesce = remounts;
+    return quiesce_ok;
+}
+void push_sink_thaw(const char *why) { (void)why; ++thaw_calls; }
+void push_sink_quiesce_hold(const char *why) { (void)why; ++hold_calls; }
+bool push_sink_frozen(void) { return false; }
+unsigned push_sink_live_files(void) { return 0; }
+bool push_sink_take_freeze_timeout(unsigned *frozen_ms) { (void)frozen_ms; return false; }
 void push_sink_poll(void) {}
 // 26.9.30 commit 2 / 26.11.1：提交泵的两个链接点。
 // commit 2 时这里只是空桩（「行为断言留给用例 20」，而用例 20 一直没落）；26.11.1

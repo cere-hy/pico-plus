@@ -199,6 +199,44 @@ static uint32_t s_pmu_refresh_ms;     // 上次 PMU 刷新时刻 / last PMU refr
 static uint8_t s_last_status[PUSH_STATUS_MAX]; // 最近一条 STATUS（读特征的回退通道）
 static size_t s_last_status_len;               // the last STATUS (the read fallback)
 
+/* ---- 31b 第 1 条：三拍封送（freeze / thaw） -------------------------------
+ * 冻结不是「暂停接收」，是「三拍区间内不许任何会话进来」——掉卡时 ARM 的
+ * adopt 会 truncate 一个正在被卸载的卷（扩句 B 的原话）。三个量缺一不可：
+ *
+ *   s_freeze_flags 入口闸 + 毒卷标记 + 一次性事件，压在同一个字节里：
+ *                  FRZ_FROZEN 三处判点读它（on_ctrl_write / on_data_write / try_adopt）
+ *                  FRZ_HOLD   毒卷显式保持：闩锁全败后，看门狗必须放过它（那不是卡死）
+ *                  FRZ_TIMEOUT 看门狗强制解冻的一次性事件，等 app 取走写黑匣子
+ *   s_frozen_ms    冻结时刻；看门狗触发时**改写为已冻结毫秒数**（复用，省 4 B）
+ *   s_verify_depth **判据②的测量值**：do_verify 的 FILE* 是局部变量，函数返回即
+ *                  消失，外部根本无从观测。进出各加减一次，它才从「顺序推断」
+ *                  变成「可查询事实」——这正是 B51 被降格时给的方向。
+ *
+ * 用 s_ui_lock（自旋锁）保护：BLE 回调栈上也要读，互斥锁在那里不能阻塞。
+ * The freeze is not "pause receiving": no session may enter while the three-beat
+ * runs. s_verify_depth is the measurement that turns the verify FILE* from an
+ * ordering inference into a fact an outsider can read.
+ */
+// 三个布尔压成一个标志字节、深度压成 uint8、时长复用 s_frozen_ms：
+// 这不是「省内存美学」，是 31b 的 +32 B 预算（第 2 条已用掉 16 B）。四个量分开写
+// 时段增量为 32 B，合并后 16 B——正好把整批压在预算内，不用回去重议。
+// Three booleans into one flag byte, the depth into a uint8, and the duration
+// reuses s_frozen_ms: the 31b budget is +32 B and item 2 already spent 16. Split
+// apart the section grew by 32 B; merged it grows by 16 and the batch fits.
+#define FRZ_FROZEN  0x01u
+#define FRZ_HOLD    0x02u
+#define FRZ_TIMEOUT 0x04u
+static uint8_t s_freeze_flags;
+static uint32_t s_frozen_ms;   // 冻结时刻；看门狗触发时改写为「已冻结多久」/ start, then the elapsed
+static uint8_t s_verify_depth;
+
+// 看门狗：闩锁最长 9 s（3 × (2 s quiesce + 1 s 间隔)）+ 卸卷余量。
+// 超时只抓「终态枚举漏项 / 流程卡死」，不碰合法的毒卷保持态。
+// Watchdog: the latch can legitimately take 9 s, plus room for the release. It
+// only catches a missing terminal branch or a stuck flow - never the legal
+// poisoned-volume hold.
+#define PUSH_FREEZE_WATCHDOG_MS 20000u
+
 // gen14：notify 空口失败重投。/ gen14: retry when a notify fails on air.
 // ble_gatts_notify_custom 返回 0 只代表 HCI 命令入了队，真正的空口结果在
 // BLE_GAP_EVENT_NOTIFY_TX 的 status；两个失败点过去都只打 LOGD（release 不可见），
@@ -604,6 +642,19 @@ static void reply_err(int code) {
     portEXIT_CRITICAL(&s_ui_lock);
 }
 
+// 三合取③的入口闸：冻结期间任何会话入口都回 BUSY。返回 true = 已挡下。
+// 为什么是 BUSY 而不是 NOT_ARMED：会话可能还在（只是暂时不许进）。BUSY 让手机
+// 退避重试；NOT_ARMED 会让它以为用户取消了，直接放弃这次推送。
+// The entry gate for conjunct 3. BUSY, not NOT_ARMED: the session may still
+// exist, and BUSY makes the phone back off; NOT_ARMED reads as "user cancelled".
+static bool entry_frozen_reply(void) {
+    portENTER_CRITICAL(&s_ui_lock);
+    const bool frozen = (s_freeze_flags & FRZ_FROZEN) != 0;
+    portEXIT_CRITICAL(&s_ui_lock);
+    if (frozen) reply_err(PUSH_ERR_BUSY);
+    return frozen;
+}
+
 static void reply_progress(void) {
     // KB 粒度：>64KB 也不溢出，进度条够用。/ KB granularity: no overflow past
     // 64 KB, enough for a progress bar.
@@ -959,6 +1010,17 @@ static void ui_post_commit_request(uint8_t carry) {
 // VERIFY: read the partial back in chunks, reconcile against the BEGIN crc32 and
 // length, then feed the VERIFY event.
 static void do_verify(void) {
+    // 判据②的测量点：verify 的 FILE* 是局部变量，函数返回即消失，外部无从观测。
+    // 进出各加减一次，它才成为「可查询事实」——B51 被降格时给的方向正是这个。
+    // **单出口**是这个计数的生命线：do_verify 全函数只有末尾一处返回。哪天有人在
+    // 中途加 return，计数就会虚高、quiesce 永远等不到 0，症状又是「push 永久死」。
+    // 静态牙 B55 咬这一条（含一枪「中途 return 不减」的变异）。
+    // The measurement point for conjunct 2. Single-exit is the lifeline: one
+    // mid-function return and the count never returns to zero.
+    portENTER_CRITICAL(&s_ui_lock);
+    ++s_verify_depth;
+    portEXIT_CRITICAL(&s_ui_lock);
+
     // s_part 为空说明簿记与文件脱节：直接判负（VERIFY 失败回 CONNECTED 保留
     // .part，行为安全）。fflush(NULL) 是 UB，绝不能让指针裸奔。
     // A NULL partial means the bookkeeping lost the file: fail the verdict
@@ -1024,6 +1086,16 @@ static void do_verify(void) {
     memset(&evt, 0, sizeof(evt));
     evt.verify_ok = ok;
     exec_actions(push_session_event(&s_sess, PUSH_EVT_VERIFY, &evt));
+
+    // 与开头的 ++ 成对。放在 exec_actions 之后：整段 verify（含判定后的状态机
+    // 迁移）都算「verify 在跑」，比「FILE* 活着」更宽——宽只会让 quiesce 多等
+    // 几毫秒，窄才会放过一个正在读卡的句柄。
+    // Paired with the ++ above. Deliberately after exec_actions: the whole verify
+    // counts, which is wider than "the FILE* is alive" - wider only costs a few
+    // ms of waiting, narrower would let a live reader through.
+    portENTER_CRITICAL(&s_ui_lock);
+    --s_verify_depth;
+    portEXIT_CRITICAL(&s_ui_lock);
 }
 
 // COMMIT：正文原子改名成 push.txt；单词卡不落盘（title 即单词，UI 直接查词典）。
@@ -1730,6 +1802,11 @@ bool push_sink_take_ai_def(char *word, size_t wcap, char *def, size_t dcap) {
 }
 
 static void on_ctrl_write(const uint8_t *data, size_t len) {
+    // 31b 第 1 条：三拍（卸卷/格式化/深睡）期间入口冻结。ARM 的 adopt 会 truncate
+    // 一个正在被卸载的卷，而它是无句柄操作——判据②的计数看不见它，只能靠这道闸。
+    // Three-beat window: the gate is closed. ARM's adopt truncates with no
+    // handle, which conjunct 2 can never see - only this guard can stop it.
+    if (entry_frozen_reply()) return;
     uint8_t op;
     if (!push_ctrl_header_decode(data, len, &op)) {
         // gen14 诊断：把拒帧现场全打出来——真机一测便知是 len 短了、魔数歪了还是
@@ -1974,6 +2051,7 @@ static void on_ctrl_write(const uint8_t *data, size_t len) {
 }
 
 static void on_data_write(const uint8_t *data, size_t len) {
+    if (entry_frozen_reply()) return; // 31b：三拍期间入口冻结 / frozen entry gate
     if (s_sess.state == PUSH_STATE_IDLE) {
         reply_err(PUSH_ERR_NOT_ARMED);
         return;
@@ -2195,6 +2273,10 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
 // nothing is touched: the NVS bookkeeping is the cross-reboot anchor and must
 // not be torn up for a late card; reconcile on the next arm once it is back.
 static void try_adopt(void) {
+    // 31b：冻结期间不 adopt。truncate 无句柄，句柄计数看不见它（扩句 B 的原话）。
+    // No adopt while frozen: the truncate carries no handle, so the file count
+    // can never see it.
+    if (push_sink_frozen()) return;
     push_nvs_session_t nv;
     // .bak 捡回先于会话判定：.bak 是上一次提交被打断留下的旧书，与 .part 的
     // 会话簿记无关。失败不阻断后续——.part 的处置不依赖 .bak 的归宿。
@@ -2293,6 +2375,98 @@ bool push_sink_turner_paused(void) {
 }
 
 /* ---- 公共 API / Public API ---- */
+
+/* ---- 三拍封送 / Three-beat quiesce (31b 第 1 条) ---- */
+
+// 判据②的读数：`.part` 写句柄 + verify 读句柄。两处都必须数——只数 .part 会
+// 漏掉 do_verify 的 fopen("rb")，那正是 B51 当年被判「不可见」的地方。
+// 调用方须持 s_ui_lock。
+// The reading for conjunct 2: both the .part writer and the verify reader. Only
+// counting the writer is exactly the blind spot B51 was demoted for.
+static unsigned live_files_locked(void) {
+    unsigned files = s_verify_depth;
+    if (push_part_is_open()) ++files;
+    return files;
+}
+
+bool push_sink_quiesce(unsigned timeout_ms) {
+    ensure_init();
+    const uint32_t started = ms_now();
+    portENTER_CRITICAL(&s_ui_lock);
+    s_freeze_flags = FRZ_FROZEN; // 新的三拍区间：上一轮的毒卷标记与旧事件一并作废
+    s_frozen_ms = started;
+    portEXIT_CRITICAL(&s_ui_lock);
+
+    // 先把「冻结」写在前面、等待放在后面：入口从这一刻起就关了，等待期间进来的
+    // BLE 写会被三处判点挡下。顺序反过来会留一个「等待中还能开新会话」的洞。
+    // Freeze first, wait second: the gate closes at this instant, so anything the
+    // BLE stack delivers while we wait hits the three guards.
+    for (;;) {
+        lock();
+        const bool idle = (s_sess.state == PUSH_STATE_IDLE) && !s_pending_arm;
+        const int state = (int)s_sess.state;
+        const int pending = (int)s_pending_arm;
+        unlock();
+        portENTER_CRITICAL(&s_ui_lock);
+        const unsigned files = live_files_locked();
+        portEXIT_CRITICAL(&s_ui_lock);
+
+        const uint32_t waited = ms_now() - started;
+        if (idle && files == 0) {
+            ESP_LOGI(TAG, "quiesce ok in %u ms (state=0 files=0)", (unsigned)waited);
+            return true;
+        }
+        if (waited >= timeout_ms) {
+            // 留痕：谁没停、卡在哪。真机验收要看这一行。/ Who refused to stop.
+            ESP_LOGW(TAG, "quiesce timeout after %u ms: state=%d pending_arm=%d files=%u",
+                     (unsigned)waited, state, pending, files);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+void push_sink_thaw(const char *why) {
+    portENTER_CRITICAL(&s_ui_lock);
+    const bool was = (s_freeze_flags & FRZ_FROZEN) != 0;
+    s_freeze_flags = 0; // 解冻同时清掉毒卷标记：下一次三拍从干净状态起算
+    portEXIT_CRITICAL(&s_ui_lock);
+    if (was) ESP_LOGI(TAG, "thaw: %s", why ? why : "?");
+}
+
+void push_sink_quiesce_hold(const char *why) {
+    portENTER_CRITICAL(&s_ui_lock);
+    s_freeze_flags = FRZ_FROZEN | FRZ_HOLD;
+    s_frozen_ms = ms_now(); // 重新起算：这是「有意保持」，不是「卡了 20 s」/ a deliberate hold, not a stuck flow
+    portEXIT_CRITICAL(&s_ui_lock);
+    ESP_LOGW(TAG, "quiesce hold: %s (frozen until a remount edge or a reboot)",
+             why ? why : "?");
+}
+
+bool push_sink_frozen(void) {
+    portENTER_CRITICAL(&s_ui_lock);
+    const bool frozen = (s_freeze_flags & FRZ_FROZEN) != 0;
+    portEXIT_CRITICAL(&s_ui_lock);
+    return frozen;
+}
+
+unsigned push_sink_live_files(void) {
+    portENTER_CRITICAL(&s_ui_lock);
+    const unsigned files = live_files_locked();
+    portEXIT_CRITICAL(&s_ui_lock);
+    return files;
+}
+
+bool push_sink_take_freeze_timeout(unsigned *frozen_ms) {
+    portENTER_CRITICAL(&s_ui_lock);
+    const bool had = (s_freeze_flags & FRZ_TIMEOUT) != 0;
+    if (had) {
+        s_freeze_flags &= (uint8_t)~FRZ_TIMEOUT;
+        if (frozen_ms) *frozen_ms = s_frozen_ms; // 看门狗已把它改写成时长
+    }
+    portEXIT_CRITICAL(&s_ui_lock);
+    return had;
+}
 
 void push_sink_init(void) {
     ensure_init();
@@ -2487,6 +2661,28 @@ void push_sink_progress(uint32_t *received, uint32_t *total) {
 void push_sink_poll(void) {
     ensure_init();
     const uint32_t now = ms_now();
+
+    // 31b：冻结看门狗。三拍区间正常 ≤ 9 s（3 × (2 s quiesce + 1 s 间隔)）+ 卸卷余量；
+    // 超过 20 s 说明终态枚举漏了项，或者流程卡死。31a 五环死锁的教训就是：没有保底，
+    // 症状是「只有重启能出」。毒卷保持态（s_freeze_hold）是**有意**的冻结，放过。
+    // The freeze watchdog. 20 s means a missing terminal branch or a stuck flow.
+    // A poisoned-volume hold is deliberate and is passed over.
+    portENTER_CRITICAL(&s_ui_lock);
+    const bool freeze_expired = (s_freeze_flags & FRZ_FROZEN) != 0 &&
+                                (s_freeze_flags & FRZ_HOLD) == 0 &&
+                                (now - s_frozen_ms >= PUSH_FREEZE_WATCHDOG_MS);
+    uint32_t forced_ms = 0;
+    if (freeze_expired) {
+        forced_ms = now - s_frozen_ms;
+        s_frozen_ms = forced_ms;          // 复用：此刻它存的是时长，供 take 取走
+        s_freeze_flags = FRZ_TIMEOUT;     // 解冻 + 置一次性事件（HOLD 一并清掉）
+    }
+    portEXIT_CRITICAL(&s_ui_lock);
+    if (freeze_expired) {
+        ESP_LOGW(TAG, "freeze watchdog: forced thaw after %u ms (no terminal state reached)",
+                 (unsigned)forced_ms);
+    }
+
     lock();
     // 待武装超时：栈起不来就放弃，UI 收 start_failed。/ Pending-arm timeout: give
     // up when the stack never comes up and let the UI take start_failed.

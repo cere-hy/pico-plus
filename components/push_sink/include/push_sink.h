@@ -160,6 +160,57 @@ void push_sink_on_stack_stop(void);
 /// its reconnect target kept, so leaving arm reconnects automatically.
 bool push_sink_turner_paused(void);
 
+/* ---- 三拍封送 / Three-beat quiesce (31b 第 1 条) ---- */
+
+/// SD 侧要动卷之前调（掉卡卸载 / 格式化 / USB 挂载 / 深睡）。冻结会话入口，
+/// 并等待三合取同时成立：**状态机空闲 ∧ BLE 路径存活 FILE\* 数为 0 ∧ 入口已冻结**。
+///
+/// 返回 true = 可以动卷，**冻结保持**，直到 app 层观测到三拍终态后调
+/// `push_sink_thaw()`；返回 false = 有一方 2 s 内没停，调用方**不得动卷**，
+/// 冻结同样保持（仍在三拍区间内，闩锁会重试；全败则调 `push_sink_quiesce_hold()`）。
+///
+/// 为什么超时不解冻：解冻会让新会话进来的那一刻正好撞上正在进行的卸卷——正是三拍
+/// 要避免的东西。解冻只有两条权威通道，都由 app 层观测后打（SD 只发布事实，
+/// 组件不反向读 SD）：
+///   ① 卸卷完成（三拍终态成功）；
+///   ② 插回后重新挂载（mount 边沿，解冻的**主通道**，不是兜底）。
+///
+/// 超时不留悬：冻结超过 `PUSH_FREEZE_WATCHDOG_MS` 且未到任何终态，poll 会强制
+/// 解冻并通过 `push_sink_take_freeze_timeout()` 交出一条事件（app 写黑匣子）。
+/// Call before touching the volume. Freezes the session entry and waits for the
+/// conjunction: machine idle AND zero live FILE* on the BLE path AND entry frozen.
+/// true = safe to move the volume, and the freeze STAYS until the app sees a
+/// three-beat terminal state and calls push_sink_thaw(). false = someone did not
+/// stop within the timeout; do NOT move the volume, and the freeze stays too.
+bool push_sink_quiesce(unsigned timeout_ms);
+
+/// 解冻（app 层在观测到终态后调用）。幂等；未冻结时静默。
+/// Thaw, called by the app after observing a terminal state. Idempotent.
+void push_sink_thaw(const char *why);
+
+/// 显式标记「保持冻结」：闩锁全败 = 卷挂着但逻辑已失效（毒卷）。此时解冻等于
+/// 给新会话开一扇通往毒卷的门，所以**合法地**保持冻结，并留一条显式标记，
+/// 让看门狗知道这不是卡死。只有插回挂载边沿或重启能出去。
+/// Explicitly hold the freeze: every latch retry failed, the volume is mounted
+/// but logically poisoned. Thawing here would open the gate onto it, so the
+/// freeze is kept on purpose and marked, which tells the watchdog this is not a
+/// stuck flow. Only a remount edge or a restart gets out.
+void push_sink_quiesce_hold(const char *why);
+
+/// 当前是否冻结（诊断 + 宿主牙）。
+bool push_sink_frozen(void);
+
+/// BLE 路径当前存活的 FILE\* 数：`.part` 写句柄（经 push_part 只读 API）+
+/// verify 读句柄深度。这是三合取②的**测量值**，不是推断。
+/// Live FILE* count on the BLE path: the .part writer (via push_part's read-only
+/// API) plus the verify reader depth. This is the measured value for conjunct 2.
+unsigned push_sink_live_files(void);
+
+/// 取走一次看门狗强制解冻事件（app 写黑匣子用）。frozen_ms 为被强制解冻前
+/// 已冻结的毫秒数。
+/// Take the one-shot watchdog event; frozen_ms is how long it had been frozen.
+bool push_sink_take_freeze_timeout(unsigned *frozen_ms);
+
 /* ---- 主循环 / Main loop ---- */
 
 /// 主循环每轮调一次：喂 TICK 驱动窗口/宽限到期，看守充电常开的拔电即退，

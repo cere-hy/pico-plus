@@ -772,6 +772,100 @@ B54_NOTE = "READER_OFFLINE_NOTE"
 B54_TAIL = "READER_OFFLINE_TAIL"
 
 
+PUSH_SINK_C = ROOT / "components/push_sink/src/push_sink.c"
+APP_LOOP_C = ROOT / "main/app/app_loop.c"
+
+
+def check_b55_verify_single_exit():
+    """31b 第 1 条：verify 的 FILE* 计数必须成对，且 do_verify 单出口。
+
+    三合取②把 verify 的读句柄从「顺序推断」变成「可查询事实」，代价是多了一笔
+    必须减的账。这类计数最经典的 bug 是**异常路径漏减**：中途 return 不减 →
+    计数虚高 → quiesce 永远等不到 0 → 症状是「push 永久死，只有重启能出」，
+    与 31a 五环死锁同族。所以这里咬两件事：两端都在、整函数没有 return。
+    """
+    src = strip_comments(PUSH_SINK_C.read_text(errors="replace"))
+    body = _body_of(src, r"static\s+void\s+do_verify\s*\(\s*void\s*\)")
+    if not body:
+        bad("B55 do_verify() is gone: conjunct 2 (live FILE* count) lost its only "
+            "measurement point")
+        return
+    inc = body.find("++s_verify_depth")
+    dec = body.find("--s_verify_depth")
+    if inc < 0 or dec < 0:
+        bad("B55 do_verify() no longer counts s_verify_depth on both ends: quiesce cannot "
+            "see the verify reader, so the conjunction degrades to an inference again")
+        return
+    if dec < inc:
+        bad("B55 do_verify() decrements s_verify_depth before incrementing it: the count "
+            "goes negative and quiesce passes while the reader is still open")
+    # 单出口：void 函数里出现任何 return，就会有一条路径跳过 --。
+    m = re.search(r"\breturn\b", body)
+    if m:
+        line = body[:m.start()].count("\n") + 1
+        bad("B55 do_verify() has a return at body line %d: that path skips the --, the "
+            "count stays high, quiesce waits forever and push dies until reboot" % line)
+
+
+def check_b56_three_beat_wiring():
+    """31b 第 1 条：三拍的接线必须在，且解冻只能由 app 观测边沿驱动。
+
+    组件不反向读 SD（§13.8 任务拓扑）——SD 发布事实、app 观测、app 调解冻。
+    这里咬四件事：三处入口判点、两处解冻边沿、两处 quiesce 调用、看门狗落地。
+    """
+    src = strip_comments(PUSH_SINK_C.read_text(errors="replace"))
+    for fn, pat in (
+        ("on_ctrl_write", r"static\s+void\s+on_ctrl_write\s*\("),
+        ("on_data_write", r"static\s+void\s+on_data_write\s*\("),
+    ):
+        body = _body_of(src, pat)
+        if "entry_frozen_reply" not in body:
+            bad("B56 %s() lost the frozen-entry guard: a session can enter while the "
+                "volume is being unmounted" % fn)
+    adopt = _body_of(src, r"static\s+void\s+try_adopt\s*\(\s*void\s*\)")
+    if "push_sink_frozen" not in adopt:
+        bad("B56 try_adopt() no longer checks the freeze: ARM's truncate carries no "
+            "handle, so conjunct 2 can never see it - only this guard can")
+    # 看门狗要**真的在判**，不能只留符号：`false && ...` 或 `if (0)` 都能让
+    # 符号检查全绿而看门狗永不触发——"存在"不等于"生效"。
+    # The watchdog must actually decide: a `false &&` short-circuit keeps every
+    # symbol in place and the watchdog dead.
+    m = re.search(r"const bool freeze_expired\s*=\s*([^;]+);", src)
+    if not m:
+        bad("B56 the freeze watchdog lost its predicate: a missed terminal branch leaves "
+            "push frozen until reboot (the 31a shape)")
+    else:
+        expr = m.group(1)
+        if ("FRZ_FROZEN" not in expr or "FRZ_HOLD" not in expr
+                or "PUSH_FREEZE_WATCHDOG_MS" not in expr):
+            bad("B56 the watchdog predicate no longer tests frozen/hold/deadline together: "
+                "a poisoned-volume hold would be force-thawed onto a dead volume")
+        elif re.sub(r"\s+", "", expr).startswith(("false&&", "0&&")):
+            bad("B56 the watchdog predicate is short-circuited: the symbols are all there "
+                "and it never fires (presence is not effect)")
+
+    loop = strip_comments(APP_LOOP_C.read_text(errors="replace"))
+    if loop.count("push_sink_quiesce(") < 2:
+        bad("B56 app_loop no longer quiesces before both release paths (main + latch)")
+    if loop.count("push_sink_thaw(") < 3:
+        bad("B56 app_loop lost a thaw edge: unmount-done (main + latch) and remount must "
+            "all thaw, or the freeze outlives the three-beat")
+    if 'push_sink_thaw("remount edge")' not in loop:
+        bad("B56 the remount edge no longer thaws: that is the primary thaw path for "
+            "format/USB/sleep, where the card never leaves")
+    # 两条岔路都要标记：quiesce 全败（会话没停）与卸载失败，症状不同、处置相同。
+    # 只留一处，另一条岔路会静默地把毒卷解冻。
+    if loop.count("push_sink_quiesce_hold(") < 2:
+        bad("B56 the latch no longer marks both poisoned-volume branches (quiesce never "
+            "satisfied / unmount failed): the watchdog would force a thaw onto a dead "
+            "volume")
+    if not re.search(r"pico_bootbb_note\s*\(\s*PICO_BOOTBB_NOTE_PUSH_FREEZE", loop):
+        bad("B56 the watchdog event no longer reaches the blackbox")
+    if re.search(r"if\s*\(\s*0\s*\)\s*pico_bootbb_note", loop):
+        bad("B56 the blackbox call is dead code (`if (0)`): the note is written never and "
+            "the log line says otherwise")
+
+
 def check_b54_offline_reader():
     src = strip_comments(APP_BOOK_C.read_text(errors="replace"))
     body = _body_of(src, r"static\s+bool\s+book_enter_offline\s*\(")
@@ -868,6 +962,8 @@ def main():
     check_b50_bak_order()
     check_b46_reader_hold()
     check_b54_offline_reader()
+    check_b55_verify_single_exit()
+    check_b56_three_beat_wiring()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -877,7 +973,7 @@ def main():
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
-          "B49 commit dance + B50 bak order + B54 offline reader - all PASS")
+          "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat - all PASS")
     return 0
 
 

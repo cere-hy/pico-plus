@@ -125,6 +125,13 @@ enum {
     // a card rescued 20 times and one rescued never are different cards, and the
     // serial log only ever proves "this article finished".
     PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL = 8,
+
+    /// 31b 第 1 条：三拍封送的冻结看门狗强制解冻。`a` = 冻结毫秒数低 8 位，
+    /// `b` = 高 16 位。三拍区间正常 ≤ 9 s，20 s 还没到终态说明终态枚举漏了项或
+    /// 流程卡死——这是「只有重启能出」那一族问题的早期信号（31a 五环死锁的教训）。
+    /// The freeze watchdog's forced thaw. Normally the three-beat ends within 9 s;
+    /// 20 s without a terminal state means a missing branch or a stuck flow.
+    PICO_BOOTBB_NOTE_PUSH_FREEZE = 9,
 };
 
 #if CONFIG_PICO_BOOTBB
