@@ -170,6 +170,9 @@ static int cover_discards;  // B42：插拔边沿作废封面代次的次数 / h
 // afterwards cannot tell before from after (same discipline as commit 4's abort).
 static int quiesce_calls, thaw_calls, hold_calls, remounts_before_quiesce;
 static bool quiesce_ok;
+// 2026-11-01 批复条件③：在第 N 拍「关掉那个永不关的 FILE*」（quiesce 转为成功）。
+// 负值 = 本用例不恢复。/ Resume point for the never-closing-FILE* case.
+static int release_resume_step;
 int E0470_WAVEFORM;
 int E0470_FOLLOW_WAVEFORM;
 enum EpdDrawError update_display_area_diff_with(EpdiyHighlevelState*h,const void*w,int m,EpdRect a) {
@@ -393,6 +396,7 @@ static app_redraw_t coord_gesture(app_ctx_t*c,const ui_gesture_event_t*e) {
 }
 static app_redraw_t tick(app_ctx_t*c) {
     ticks++;tick_consumed[step]=c->consumed;
+    if (release_resume_step == step) quiesce_ok = true;
     if (shake_activity && step == 0) c->user_activity = true;
     if(request_on_tick)c->request_app=&second;
     if(menu_on_tick)c->request_menu=true;
@@ -414,7 +418,7 @@ static void reset(void) {
     nav_arms=nav_draws=nav_full_arms=nav_area_draws=0;nav_armed=NULL;
     main_source_visible=main_target_visible=true;
     media_test=sd_font=saved_sd_font=false;sd_hard_error=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
-    quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;
+    quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;release_resume_step=-1;
     excerpt_mount_calls=excerpt_mount_step=excerpt_yield_rearms=0;excerpt_mount_at=excerpt_yield_epoch=0;
     io_dead=false;io_watch_calls=0;io_dead_after=-1;cover_discards=0;
     for(int ei=0;ei<32;++ei) epoch_steps[ei]=0;
@@ -706,6 +710,39 @@ int main(void) {
     quiesce_ok=false;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&quiesce_calls>=1&&remounts==0&&thaw_calls==0);
+
+    // 2026-11-01 批复条件③：push 的 FILE* 永不关 —— 冻结 + 重试，**绝不放弃卸载**。
+    // 旧写法在第 3 次失败就把 `s_release_pending` 置 false（「放弃」）；31a 环④证明
+    // 那会让 `card` 永非空、之后每次 mount 都以 `stale card` 被拒。两段观测：
+    //   ① 等不到时一次都不许动卷，且跨档留痕**恰好一次**（bootbb 不逐拍刷）；
+    //   ② 句柄一关（下一拍 quiesce 成功），立刻走**带闸**的卸载 → 解冻。
+    // `remounts_before_quiesce == remounts-1` 咬的是「路径没绕闸」：看门狗那条路
+    // 不过 quiesce，旧写法恢复后只能走它，这个采样会露馅。
+    // Ruling 3: a FILE* that never closes means frozen + retry, never "give up".
+    // While it refuses: zero remounts, exactly one hold mark. Once it stops: the next
+    // attempt unmounts through the gate (sampled at call time, not asked afterwards).
+    // 先排空上一场景遗留的闩锁：它是函数内 static，`reset()` 摸不到。这一拍
+    // quiesce 成功 → remount 成功 → pending 归零；随后重新开账，计数才干净。
+    // Drain the previous case's latch first: it is a function-static that `reset()`
+    // cannot reach. One successful beat clears it; then the books are reopened.
+    reset();media_test=true;time_step=12000000;
+    present_steps[0]=mounted_steps[0]=true;
+    first.on_media_lost=lost;
+    add(0,0,0,0);run();
+    reset();media_test=true;time_step=12000000; // 12 s/拍：慢档 10 s 节拍每拍到期
+    present_steps[0]=mounted_steps[0]=true;
+    first.on_media_lost=lost;
+    quiesce_ok=false;
+    release_resume_step=15;
+    for(int i=0;i<17;i++)add(0,0,0,0);
+    run();
+    assert(media_lost==1);
+    assert(remounts==1);                 // 只有恢复那一拍动过卷
+    assert(hold_calls==1);               // 跨档留痕一次，不逐拍刷 bootbb
+    assert(thaw_calls>=1);               // 卸载成功后解冻（HOLD 一并归零）
+    assert(quiesce_calls>=5);            // 三次快速之后慢档继续，没停在第 3 次
+    assert(remounts_before_quiesce==remounts-1); // 最后一次 remount 前刚过闸
+    release_resume_step=-1;
     // 26.9.31a P0-1(e)：看门狗永不放弃。三次快速重试（8 s 间隔）用完后必须继续重试，
     // 26.9.29 的「上限 3 次」在这里恰好停在 3 次——之后除了重启，再没有人碰这张卡。
     // 32 steps × 12 s：前三次 8 s 间隔，之后转 10 s 看门狗节拍。
@@ -1127,7 +1164,7 @@ int main(void) {
     transfer_commit_pump(); transfer_commit_pump();
     assert(!transfer_commit_waiting() && commit_run_calls==0 && commit_abort_calls==0);
     puts("PASS: 26.11.1 case 20 commit pump (real body): happy two beats, retry succeeds next frame, past-deadline abort clears the wait flag before aborting with ERR(BUSY) and never runs the four beats, idle frames do nothing");
-    puts("app_loop: 59 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper, the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes) and the 31b P1-1 I/O-dead path (CD present, I/O gone, same-tick lost, B42 discard on the edge)");
+    puts("app_loop: 60 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper, the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes) and the 31b P1-1 I/O-dead path (CD present, I/O gone, same-tick lost, B42 discard on the edge), plus the release latch that never gives up (a FILE* that never closes keeps it frozen with exactly one hold mark and unmounts through the gate the moment it stops)");
     return 0;
 }
 

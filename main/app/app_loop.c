@@ -611,76 +611,6 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     static uint8_t s_release_tries;
     static int64_t s_next_release_us;
 
-    // 补卸载：上一拍 `close_card()` 没成，1 s 后重来，最多 3 次，仍不成则放弃并留痕。
-    // Retry latch: `close_card()` failed last tick; retry after 1 s, at most 3 times.
-    if (s_release_pending) {
-        const int64_t now = esp_timer_get_time();
-        if (now >= s_next_release_us) {
-            // 31b：闩锁重试同样要先过三拍。上一次失败可能就是会话没停，不带闸
-            // 直接重试等于绕过它——而这次重试碰的正是同一个卷。
-            // The latch retry must pass the three-beat too: the previous attempt may
-            // have failed because a session would not stop, and this one touches the
-            // very same volume.
-            if (!push_sink_quiesce(PUSH_QUIESCE_MS)) {
-                if (++s_release_tries >= SD_PROBE_RETRY_MAX) {
-                    // 全败 = 毒卷：卷挂着但逻辑已经失效。此时解冻等于给新会话开一扇
-                    // 通往毒卷的门，所以**合法地**保持冻结并显式标记（看门狗放过它）。
-                    // Exhausted = poisoned volume. Thawing would open the gate onto it,
-                    // so the freeze is held on purpose and marked.
-                    s_release_pending = false;
-                    push_sink_quiesce_hold("release latch exhausted: push never stopped",
-                                           PUSH_HOLD_WHY_QUIESCE);
-                    ESP_LOGE(TAG, "sd: release gave up, push held frozen (%s)",
-                             esp_err_to_name(s_last_release));
-                } else {
-                    s_next_release_us = now + 1000000;
-                }
-                return false;
-            }
-            s_last_release = read_pico_sd_remount();
-            if (s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND) {
-                s_release_pending = false;
-                // 三拍终态①：卸卷完成 → 解冻。/ Terminal state 1: released, thaw.
-                push_sink_thaw("unmount done (latch)");
-            } else if (s_release_tries < SD_PROBE_RETRY_MAX) {
-                ++s_release_tries;
-                s_next_release_us = now + 1000000;
-            } else {
-                // ---- 合流裁决点 1（31a 永不放弃 × 31b 三拍终态）--------------------
-                // 两边说的是两件事，分开办：
-                //   · **卸载动作**永不放弃（31a）。26.9.29 在这里 `s_release_pending=false`
-                //     之后 `card` 永远非空、`mount_card()` 每次以 `stale card` 拒绝——
-                //     「插回不认卡、只能重启」的第二个入口。卸载失败 = 卷还挂着，
-                //     唯一出路是继续卸，10 s 一拍，永不停。
-                //   · **push 冻结**必须在跨过 fast 档那一刻留痕（31b），否则就是
-                //     「无限静默冻结」——三拍要的是「说得出为什么还冻着」，不是「冻着就行」。
-                //     hold 是**留痕**不是终态：卸载一成功，上面的 `push_sink_thaw()` 照常解冻。
-                // 与 31b 的差别只有一处，且是**放宽**：`s_release_pending` 不再置 false。
-                // 理由：31b 置 false 是「放弃卸载」，31a 已证明放弃卸载才是那个死锁；
-                // 而「无限冻结」的代价由 hold 留痕 + 每 6 次重复一句承担。
-                //
-                // Merged ruling 1: two different things. The **unmount** never gives up
-                // (31a: giving up strands `card` and every later mount is refused with
-                // `stale card`). The **push freeze** gets its mark at the moment it crosses
-                // the fast tier (31b: a freeze that cannot say why is the silent-freeze
-                // failure the three-beat exists to prevent). `hold` is a mark, not a
-                // terminal state; the thaw above still fires on success.
-                if (s_release_tries == SD_PROBE_RETRY_MAX) {
-                    push_sink_quiesce_hold("release latch exhausted: unmount failed",
-                                           PUSH_HOLD_WHY_RELEASE);
-                    ESP_LOGE(TAG, "sd: release gave up fast retries (%s), now retrying every 10 s",
-                             esp_err_to_name(s_last_release));
-                }
-                ++s_release_tries;
-                if ((s_release_tries % 6u) == 0u)
-                    ESP_LOGE(TAG, "sd: release still failing (%s), retrying every 10 s",
-                             esp_err_to_name(s_last_release));
-                s_next_release_us = now + SD_WD_FAST_US;
-            }
-        }
-        return false;
-    }
-
     // ---- 26.9.18 N3：判决先落，再说话 -----------------------------------------
     // 26.9.17 是「先打印、后判定」，于是每次拔卡印两行：先 `invalidated=0`，1 ms 后
     // `invalidated=1`。两行都对，并排放着却像「第一次没标记、第二次才标记」。
@@ -855,8 +785,120 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // 靠的就是这一条边沿。先解冻再叫页面，免得 on_media_ready 里的扫描被自己的闸挡住。
     // The remount edge IS the primary thaw path, not a fallback: after format/USB/
     // sleep the card never left, so "unmount done" never fires.
-    if (gained) push_sink_thaw("remount edge");
+    if (gained) {
+        // 条件②（挂载边沿）：闩锁与 hold 一并结清。thaw 清 FRZ_HOLD，pending 在
+        // 这里清——漏掉任一边，就是「解冻了但下一拍又去卸这张卡」。
+        // Ruling 2 (remount edge): clear both. `thaw` drops FRZ_HOLD; the latch is
+        // cleared here. Leaving either behind means "thawed, but the next tick unmounts
+        // the card again".
+        if (s_release_pending) {
+            s_release_pending = false;
+            s_release_tries = 0;
+            ESP_LOGW(TAG, "sd: remount edge clears the release latch");
+        }
+        push_sink_thaw("remount edge");
+    }
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
+
+    // ---- 补卸载闩锁：必须放在 `gained` 判定**之后** ----------------------------
+    // 放在最前面（31b 原样）会与条件②打架：pending 挂着时这里先 `return false`，
+    // `gained` 永远走不到——用户插回的卷明明挂上了，闩锁却每拍去卸它（旧状态
+    // 污染新会话的活体）。挪到边沿之后：真恢复由 `gained` 清账，真失败才重试。
+    // The latch must run *after* the `gained` edge. Up front it returns false before
+    // `gained` can ever fire, so a volume the user reinserted and mounted got unmounted
+    // once per tick forever. Edge first, retry second.
+    // 补卸载：上一拍 `close_card()` 没成，1 s ×3 快速重试，之后 10 s 一拍**永不放弃**。
+    // 「最多 3 次」条款已于 2026-11-01 由 31a 环④证据废止（放弃卸载 = `card` 永非空
+    // → 下次 mount 以 `stale card` 拒绝 → 插回不认卡）。计划原文保留，此处按勘误加注。
+    // Retry latch: 3 fast retries at 1 s, then one attempt every 10 s, forever. The "at
+    // most 3" clause was retired on 2026-11-01 by 31a's ring-4 evidence: giving up leaves
+    // `card` non-NULL and every later mount is refused with `stale card`.
+    if (s_release_pending) {
+        const int64_t now = esp_timer_get_time();
+        if (now >= s_next_release_us) {
+            // 31b：闩锁重试同样要先过三拍。上一次失败可能就是会话没停，不带闸
+            // 直接重试等于绕过它——而这次重试碰的正是同一个卷。
+            // The latch retry must pass the three-beat too: the previous attempt may
+            // have failed because a session would not stop, and this one touches the
+            // very same volume.
+            if (!push_sink_quiesce(PUSH_QUIESCE_MS)) {
+                // ---- 批复条件③（2026-11-01）：第三方 FILE* 永不关 -------------------
+                // 本态 = 冻结 + 重试直到句柄关闭或重启，**不是放弃**。26.9.29 在这里
+                // `s_release_pending=false`，等于把卸载交给运气：`card` 永远非空，
+                // 之后每次 mount 都以 `stale card` 被拒——31a 环④的第二个入口。
+                // 计数饱和在 255：慢档的「每拍一行」依赖它不回落，uint8_t 溢出会让
+                // 10 s 档悄悄退回 fast 档，日志与节拍一起失真。
+                // Ruling 3: a FILE* that never closes means frozen + retry until it does or
+                // the device reboots - never "give up" (that is what stranded `card`). The
+                // counter saturates so the slow tier cannot silently fall back to fast.
+                const bool fast = s_release_tries < SD_PROBE_RETRY_MAX;
+                const bool first_slow = (s_release_tries == SD_PROBE_RETRY_MAX);
+                if (s_release_tries < 0xFFu) ++s_release_tries;
+                if (fast) {
+                    s_next_release_us = now + 1000000;
+                    ESP_LOGW(TAG, "sd: release waiting for push to stop (%u/%u)",
+                             (unsigned)s_release_tries, (unsigned)SD_PROBE_RETRY_MAX);
+                } else {
+                    if (first_slow) {
+                        // 跨档那一刻留痕一次：bootbb 条目是 critical，不逐拍刷环。
+                        push_sink_quiesce_hold("release latch: push never stopped",
+                                               PUSH_HOLD_WHY_QUIESCE);
+                        ESP_LOGE(TAG,
+                                 "sd: push never stopped (%s), frozen; unmount retries every 10 s",
+                                 esp_err_to_name(s_last_release));
+                    }
+                    // 条件①：每拍一行，带计数。HOLD 之后只剩一次性留痕就是「无限
+                    // 静默冻结」换了形态——10 s 一拍必须说得出「还在等谁」。
+                    ESP_LOGW(TAG, "sd: release still waiting for push (try %u, frozen)",
+                             (unsigned)s_release_tries);
+                    s_next_release_us = now + SD_WD_FAST_US;
+                }
+                return false;
+            }
+            s_last_release = read_pico_sd_remount();
+            if (s_last_release == ESP_OK || s_last_release == ESP_ERR_NOT_FOUND) {
+                s_release_pending = false;
+                // 三拍终态①：卸卷完成 → 解冻。/ Terminal state 1: released, thaw.
+                push_sink_thaw("unmount done (latch)");
+            } else if (s_release_tries < SD_PROBE_RETRY_MAX) {
+                ++s_release_tries;
+                s_next_release_us = now + 1000000;
+            } else {
+                // ---- 合流裁决点 1（31a 永不放弃 × 31b 三拍终态）--------------------
+                // 两边说的是两件事，分开办：
+                //   · **卸载动作**永不放弃（31a）。26.9.29 在这里 `s_release_pending=false`
+                //     之后 `card` 永远非空、`mount_card()` 每次以 `stale card` 拒绝——
+                //     「插回不认卡、只能重启」的第二个入口。卸载失败 = 卷还挂着，
+                //     唯一出路是继续卸，10 s 一拍，永不停。
+                //   · **push 冻结**必须在跨过 fast 档那一刻留痕（31b），否则就是
+                //     「无限静默冻结」——三拍要的是「说得出为什么还冻着」，不是「冻着就行」。
+                //     hold 是**留痕**不是终态：卸载一成功，上面的 `push_sink_thaw()` 照常解冻。
+                // 与 31b 的差别只有一处，且是**放宽**：`s_release_pending` 不再置 false。
+                // 理由：31b 置 false 是「放弃卸载」，31a 已证明放弃卸载才是那个死锁；
+                // 而「无限冻结」的代价由 hold 留痕 + 每拍一句承担。
+                //
+                // Merged ruling 1: two different things. The **unmount** never gives up
+                // (31a: giving up strands `card` and every later mount is refused with
+                // `stale card`). The **push freeze** gets its mark at the moment it crosses
+                // the fast tier (31b: a freeze that cannot say why is the silent-freeze
+                // failure the three-beat exists to prevent). `hold` is a mark, not a
+                // terminal state; the thaw above still fires on success.
+                if (s_release_tries == SD_PROBE_RETRY_MAX) {
+                    push_sink_quiesce_hold("release latch exhausted: unmount failed",
+                                           PUSH_HOLD_WHY_RELEASE);
+                    ESP_LOGE(TAG, "sd: release gave up fast retries (%s), now retrying every 10 s",
+                             esp_err_to_name(s_last_release));
+                }
+                if (s_release_tries < 0xFFu) ++s_release_tries;
+                // 条件①：10 s 一拍必须逐拍可见，不能每 6 次才吭一声。
+                // Ruling 1: one line per 10 s attempt, not one per six.
+                ESP_LOGW(TAG, "sd: release still failing (%s, try %u), retry in 10 s",
+                         esp_err_to_name(s_last_release), (unsigned)s_release_tries);
+                s_next_release_us = now + SD_WD_FAST_US;
+            }
+        }
+        return false;
+    }
 
     // ---- 26.9.31a P0-1(e)：看门狗 --------------------------------------------
     // 三次快速重试（8 s 间隔）之后**不再撒手**，改 10 s ×3、之后 60 s 一次的周期重试，

@@ -18,7 +18,16 @@ tolerant() {
     fi
     if grep -qE "$shape" "$log"; then
         KNOWN_HITS=$((KNOWN_HITS + 1))
-        echo "$tag: KNOWN-FAIL (registered in tools/KNOWN_FAILURES.md §7) — not a regression"
+        # 2026-11-01 起：跳过允许存在，但不许在输出里隐形。每次放行必须留一行，
+        # 带测试名与**实际命中片段**——`test_sd_media_guard` 案就是靠「输出全绿、
+        # 却从未跑过」藏了一整年：tolerant 按 `fatal error: esp_timer.h` 把头文件
+        # 缺失当成已登记形态吞了，而门禁只看到 exit 0。
+        # Since 2026-11-01 a skip is allowed but never invisible: one line per tolerance,
+        # with the test name and the exact text that matched. That is how the
+        # `test_sd_media_guard` case hid a never-compiled test behind a green gate.
+        local hit
+        hit=$(grep -m1 -oE "$shape" "$log" | cut -c1-100)
+        echo "$tag: TOLERATED-SKIP — did NOT pass; matched: ${hit:-<unprintable>}"
         rm -f "$log"; return 0
     fi
     cat "$log"; rm -f "$log"; return 1
