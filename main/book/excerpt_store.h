@@ -119,10 +119,19 @@ bool excerpt_store_take_saved(void);
 /// "keep the entry only while the card's visible content does not contain this line".
 excerpt_flush_t excerpt_store_tick(uint32_t now_ms);
 
-/// 挂载成功后调用：设定让行窗口（细化账一.4，5s 由家务片状态机计，不起软件定时器）。
-/// Call after a mount: start the yield window (item one point four; the 5 s is counted by
-/// the housekeeping state machine, never by a software timer).
-void excerpt_store_notify_mounted(uint32_t now_ms);
+/// 观测到**新的挂载代号**时调用：设定让行窗口（细化账一.4，5s 由家务片状态机计，不起
+/// 软件定时器）。幂等——同一代号重复到达不重开窗口。
+///
+/// **为什么参数是代号而不是「挂载了」这件事**：状态位是快照，拔插快于一次轮询时
+/// 「刚挂载」与「一直在」在快照上同形，边沿会整个丢失（26.9.31 现场丢了 886 ms，
+/// 那一段每次家务片都在无让行状态下冲账）。代号是事件，挂载一次 +1 一次。
+///
+/// 调用点有两处，缺一不可：`poll_media`（最早的可知时刻）与 `excerpt_footer_tick` 首行
+/// （紧邻 `excerpt_store_tick`，让观测与写卡之间无物可插，窗口归零）。
+/// Call on a NEW mount epoch: start the yield window. Idempotent - the same epoch twice
+/// does not restart it. The epoch (not the mounted bit) is the event; the bit is a snapshot
+/// and can hide an edge entirely when a replug beats one poll interval.
+void excerpt_store_mount_yield(uint32_t mount_epoch, uint32_t now_ms);
 
 /// 清空队列（测试/切书用）。/ Drop everything (tests, book switch).
 void excerpt_store_reset(void);

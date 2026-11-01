@@ -41,6 +41,18 @@ static bool filesystem_unreadable;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool media_invalidated;
 static read_pico_sd_info_t cached_info;
+// E-2（§19.4）：**挂载代号**。挂载成功一次 +1，只增不减。
+//
+// 为什么需要它：状态位（`present`/`mounted`）是**快照**，不是事件。26.9.31 现场
+// `Mounted` 100.977 → 队列 100.994 就写卡（17 ms）→ `mounted=1` 101.863 才开始计
+// 5 s 让行。中间 886 ms 里 `!*mounted && ready` 这条边沿根本没成立——拔插快于一次
+// 轮询时，app 侧看到的 `*mounted` 一直是 true，"从没挂载"与"刚挂载"在快照上同形。
+// 代号没有这个歧义：挂载就是 +1，漏不掉，也不会因为状态抖动而重复触发（幂等由消费侧守）。
+// Why: state bits are snapshots, not events. In the 26.9.31 trace the card mounted at
+// 100.977 ms and the queue wrote at 100.994 ms, while `mounted=1` only showed up at
+// 101.863 ms - the edge never existed inside that 886 ms window. A monotonic epoch has
+// no such ambiguity: one mount, one increment.
+static uint32_t s_mount_epoch;
 // 26.9.23 S24：urge 请求位住在 cached_info.space_urge（头文件 bool 组的原有填充里，
 // 结构体仍 56 B）。**为什么这么绕**：ld 的装箱对符号集敏感，不止对字节数敏感——
 // 实测 uint16 版 s_sd_flags 被 ld 塞进 s_mounted_fs 后的对齐空隙，符号集体积没变，
@@ -469,10 +481,30 @@ static esp_err_t mount_card(bool format_if_failed) {
         ESP_LOGW(TAG, "Mount failed: %s", esp_err_to_name(err));
         if (!format_if_failed && err == ESP_FAIL) filesystem_unreadable = probe_unsupported_filesystem(host, &slot);
     } else {
+        // E-2：**真挂载成功处**才 +1。不放在 `publish_info()`——空间回填会再发布一次
+        // （`probe_fill_space_deferred`），那会把同一张卡算成第二次挂载，让行窗口被
+        // 重置到 20 s 之后，摘抄看起来像"永远不落盘"。
+        // E-2: bumped at the successful mount, NOT in publish_info() - the deferred space
+        // scan publishes a second time, and counting that would restart the yield window
+        // 20 s later, which reads as "excerpts never flush".
+        portENTER_CRITICAL(&state_lock);
+        ++s_mount_epoch;
+        portEXIT_CRITICAL(&state_lock);
         invalidate_mount_space();
         ensure_media_dirs();
     }
     return err;
+}
+
+/// 挂载代号：每次挂载成功 +1 的单调计数，供 app 侧把「挂载事件」与「状态快照」分开。
+/// 0 表示本次开机还没挂载过。
+/// / Monotonic mount epoch: one increment per successful mount, so the app can tell an
+/// event from a snapshot. Zero means nothing has been mounted this boot.
+uint32_t read_pico_sd_mount_epoch(void) {
+    portENTER_CRITICAL(&state_lock);
+    const uint32_t epoch = s_mount_epoch;
+    portEXIT_CRITICAL(&state_lock);
+    return epoch;
 }
 
 static esp_err_t close_card(void) {

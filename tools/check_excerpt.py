@@ -295,37 +295,31 @@ def _body_of(src, pattern):
 
 
 def check_b35_mount_wiring():
-    """S26-4：挂载让行必须接在「刚拿到卡」那一拍，而不是每一拍。"""
+    """S26-4 / E-2：让行必须由**挂载代号**驱动，不是状态边沿，也不是每一拍。
+
+    S26-4 原本咬的是「挂在哪个条件上」。E-2 把锚点从条件换成了事件，这条牙跟着换：
+    现在要咬的是「传入的是代号」以及「不许退回状态边沿」。E-2 现场正是后者失败——
+    `gained = !*mounted && ready` 在拔插快于一次轮询时全程为 false，让行一次都没落下，
+    100.977 挂载、100.994 就写卡（17 ms），而 `mounted=1` 到 101.863 才出现。
+    S26-4 asked "which condition". E-2 moved the anchor from a condition to an event, so the
+    tooth now asks "is the argument the epoch" and "did it fall back to a state edge".
+    """
     src = strip_comments((ROOT / "main/app/app_loop.c").read_text(errors="replace"))
     poll = _body_of(src, r"static bool poll_media\(")
     if not poll:
         bad("B35 poll_media() is gone: mount observation lost its anchor, so nothing can "
             "ever arm the excerpt yield window")
         return
-    # 允许两种写法（单语句 / 带花括号），咬的是「挂在哪个条件上」，不是排版。
-    # Tolerant of both shapes; the tooth is about WHICH condition, not about layout.
-    if not re.search(r"if\s*\(gained\)\s*\{?\s*excerpt_store_notify_mounted\s*\(", poll):
-        bad("B35 poll_media() does not arm the yield window on the mount EDGE: without "
-            "`if (gained) excerpt_store_notify_mounted(...)` the queue flushes straight "
-            "into the shelf scan (or never at all)")
-    # 反证：`if (ready)` 里的 notify 是「每拍重起窗口」——最坏的假接线，队列永不落盘。
-    # Counter-proof: notify inside `if (ready)` re-arms every tick - the worst fake wiring.
-    ready_body = ""
-    m = re.search(r"if\s*\(ready\)\s*\{", poll)
-    if m:
-        depth, i = 0, m.end() - 1
-        while i < len(poll):
-            if poll[i] == '{':
-                depth += 1
-            elif poll[i] == '}':
-                depth -= 1
-                if depth == 0:
-                    ready_body = poll[m.end():i]
-                    break
-            i += 1
-    if "excerpt_store_notify_mounted" in ready_body:
-        bad("B35 the yield window is armed inside `if (ready)`: that restarts the five "
-            "seconds on EVERY tick, so the queue never becomes flushable")
+    if not re.search(r"excerpt_store_mount_yield\s*\(\s*read_pico_sd_mount_epoch\s*\(\s*\)", poll):
+        bad("B35 poll_media() does not arm the yield window from the mount EPOCH: either the "
+            "call is gone (the queue flushes straight into the shelf scan) or it is fed "
+            "something other than the epoch (the anchor is back to a snapshot)")
+    # 反证：退回状态边沿。这是 E-2 的原始病灶，必须点名拦下而不是笼统说"接线不对"。
+    # Counter-proof: falling back to a state edge - the exact E-2 defect.
+    if re.search(r"if\s*\(\s*gained\s*\)\s*\{?\s*excerpt_store_", poll):
+        bad("B35 the yield is armed inside `if (gained)` again: that edge is a state "
+            "difference, and a replug faster than one poll interval keeps it false for the "
+            "whole window (886 ms in the 26.9.31 trace)")
 
 
 def check_b36_footer_contract():
@@ -1079,6 +1073,110 @@ def check_b57_excerpt_backoff():
             "accepts this fix on exactly N and T, and neither can be read without it")
 
 
+READ_PICO_SD_C = ROOT / "components/read_pico/read_pico_sd.c"
+READ_PICO_SD_H = ROOT / "components/read_pico/include/read_pico_sd.h"
+
+
+def check_b58_mount_epoch():
+    """31b E-2（§19.4 / §19.4a）：让行的锚点必须是**挂载代号**，而不是状态边沿。
+
+    现场：`Mounted` 100.977 → 队列 100.994 就写卡（17 ms）→ `mounted=1` 101.863 才计 5 s。
+    根因不是「接在哪个 if 上」，而是**锚错了对象**：`gained = !*mounted && ready` 是状态
+    **差分**，拔插快于一次轮询时 `*mounted` 全程为 true，这条边沿一次都不成立。那 886 ms
+    里的每一次家务片都在无让行状态下冲账——判据被绕过，而且日志上看不出任何异常。
+
+    五件事，少一条这条修复就退回去：
+      ① 组件侧有代号，且 **只在真挂载成功处 +1**。放进 `publish_info()` 就错：空间回填
+         会再发布一次，同一张卡被算成第二次挂载，窗口推到 20 s 之后（读起来像"永不落盘"）；
+      ② 代号有 getter，消费方读得到（不许让 app 去猜状态位的变化）；
+      ③ 消费侧幂等：同一代号重复到达不重开窗口。两处调用点（poll 与家务片）都每拍/频繁
+         调用，没有幂等就是 `if (ready)` 那个坑的等价形态，窗口被每拍往后推；
+      ④ 家务片把观测压在 `excerpt_store_tick` **之前且相邻**——挂载发生在 sd_probe 任务里，
+          poll 最早下一拍才知道，只有贴着写卡才能力把窗口压到 0；
+      ⑤ 旧入口 `excerpt_store_notify_mounted` 零残留。留着它，下一次"顺手"就会绕过代号。
+    """
+    for f in (READ_PICO_SD_C, READ_PICO_SD_H, EXCERPT_STORE_C, APP_BOOK):
+        if not f.exists():
+            bad("B58 %s is missing: the mount epoch cannot be judged" % f)
+            return
+    sd = strip_comments(READ_PICO_SD_C.read_text(errors="replace"))
+    sdh = strip_comments(READ_PICO_SD_H.read_text(errors="replace"))
+    ex = strip_comments(EXCERPT_STORE_C.read_text(errors="replace"))
+    book = strip_comments(APP_BOOK.read_text(errors="replace"))
+
+    # ① 代号存在
+    if not re.search(r"static\s+uint32_t\s+s_mount_epoch\s*;", sd):
+        bad("B58 read_pico_sd holds no s_mount_epoch: without an epoch the consumer can only "
+            "compare state bits, and a fast replug makes that comparison disappear")
+        return
+    if not re.search(r"uint32_t\s+read_pico_sd_mount_epoch\s*\(\s*void\s*\)", sdh):
+        bad("B58 read_pico_sd.h does not declare read_pico_sd_mount_epoch(): the fact exists "
+            "inside the component and cannot reach the side that needs it")
+    if not re.search(r"uint32_t\s+read_pico_sd_mount_epoch\s*\(\s*void\s*\)\s*\{", sd):
+        bad("B58 read_pico_sd_mount_epoch() has no body: a declaration without a reader is "
+            "the same as no epoch at all")
+
+    # ①' 递增点：在 mount_card 里，**不在** publish_info 里
+    mount = _body_of(sd, r"static esp_err_t\s+mount_card\s*\(")
+    if not mount:
+        bad("B58 mount_card() is gone: the epoch has no legitimate increment point")
+    elif not re.search(r"\+\+\s*s_mount_epoch", mount):
+        bad("B58 mount_card() never bumps the epoch: every mount would look like the first, "
+            "and the second insertion would never arm the window")
+    publish = _body_of(sd, r"static void\s+publish_info\s*\(")
+    if "s_mount_epoch" in publish:
+        bad("B58 publish_info() touches the epoch: it is called a SECOND time by the deferred "
+            "space scan, so one card would count as two mounts and the yield window would be "
+            "pushed past the moment the queue was supposed to flush")
+
+    # ③ 幂等
+    my = _body_of(ex, r"void\s+excerpt_store_mount_yield\s*\(")
+    if not my:
+        bad("B58 excerpt_store_mount_yield() is gone: the yield window lost its only entry")
+        return
+    if not re.search(r"if\s*\(\s*mount_epoch\s*==\s*s_mount_epoch_seen\s*\)\s*return", my):
+        bad("B58 excerpt_store_mount_yield() is not idempotent: both call sites fire often, "
+            "so every repeat would push the window five seconds forward - the `if (ready)` "
+            "trap, relocated into the callee")
+    if not re.search(r"s_mount_epoch_seen\s*=\s*mount_epoch", my):
+        bad("B58 excerpt_store_mount_yield() never records the epoch it consumed: idempotence "
+            "would then depend on a value that is read but never written")
+    rst = _body_of(ex, r"void\s+excerpt_store_reset\s*\(")
+    if rst and "s_mount_epoch_seen" not in rst:
+        bad("B58 excerpt_store_reset() forgets s_mount_epoch_seen: after a reset the first "
+            "real mount of the boot would match the stale value and never arm the window")
+
+    # ④ 家务片：观测在写卡之前且相邻
+    tick = _body_of(book, r"static bool\s+excerpt_footer_tick\s*\(")
+    if not tick:
+        bad("B58 excerpt_footer_tick() is gone: the write-side observation point vanished")
+    else:
+        obs = re.search(r"excerpt_store_mount_yield\s*\(\s*read_pico_sd_mount_epoch\s*\(\s*\)", tick)
+        wr = tick.find("excerpt_store_tick(")
+        if not obs:
+            bad("B58 the housekeeping slot does not observe the epoch: the mount happens on "
+                "another task, so poll_media alone can be a whole tick late")
+        elif wr < 0:
+            bad("B58 excerpt_footer_tick() no longer calls excerpt_store_tick(): nothing to guard")
+        elif obs.start() > wr:
+            bad("B58 the epoch is observed AFTER the write attempt: the window would be armed "
+                "one write too late - exactly the 17 ms in the 26.9.31 trace")
+        else:
+            between = tick[obs.end():wr]
+            if between.count(';') > 2:
+                bad("B58 %d statements sit between observing the epoch and writing: keep them "
+                    "adjacent or the zero-width window is a comment, not a property"
+                    % between.count(';'))
+
+    # ⑤ 旧入口零残留
+    for path in (ROOT / "main").rglob("*.c"):
+        if "excerpt_store_notify_mounted" in strip_comments(path.read_text(errors="replace")):
+            bad("B58 %s still calls excerpt_store_notify_mounted(): the old entry has no "
+                "epoch, so anything reaching it arms the window without an event"
+                % path.relative_to(ROOT))
+            break
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -1097,6 +1195,7 @@ def main():
     check_b55_verify_single_exit()
     check_b56_three_beat_wiring()
     check_b57_excerpt_backoff()
+    check_b58_mount_epoch()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -1107,7 +1206,7 @@ def main():
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
           "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat + "
-          "B57 excerpt backoff - all PASS")
+          "B57 excerpt backoff + B58 mount epoch - all PASS")
     return 0
 
 

@@ -669,7 +669,15 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // the excerpt queue touches it, so the shelf scan and cover prefetch go first. Writing
     // `if (ready)` would push the window forward every tick and the queue would never flush -
     // the worst kind of fake wiring. The housekeeping state machine counts the five seconds.
-    if (gained) excerpt_store_notify_mounted((uint32_t)ctx->now_ms);
+    // E-2（§19.4）：锚点换成**挂载代号**，不是 `gained` 状态边沿。
+    // `gained = !*mounted && ready` 是状态差分：拔插快于一次轮询时 `*mounted` 全程为 true，
+    // 这条边沿一次都不成立（26.9.31 现场 100.977 挂载、100.994 写卡、101.863 才见 mounted=1，
+    // 中间 886 ms 全程无让行）。代号是事件，挂载一次 +1 一次，漏不掉。
+    // 这里每拍都调，靠 `excerpt_store_mount_yield()` 的幂等收口——同一代号只开一次窗口。
+    // E-2: the anchor is the mount EPOCH, not the `gained` state edge. A state difference
+    // vanishes when a replug beats one poll interval; an event does not. Called every tick,
+    // made idempotent by the callee.
+    excerpt_store_mount_yield(read_pico_sd_mount_epoch(), (uint32_t)ctx->now_ms);
 
     const uint8_t flags = (uint8_t)((info.present ? 1u : 0u) | (info.mounted ? 2u : 0u) |
                                     (*invalidated ? 4u : 0u));

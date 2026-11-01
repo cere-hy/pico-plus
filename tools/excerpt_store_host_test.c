@@ -311,11 +311,26 @@ static void case_half_line(void) {
 static void case_mount_yield(void) {
     reset_all();
     assert(excerpt_store_enqueue("书", 1, 0u, "内容", NULL) == EXCERPT_OK);
-    excerpt_store_notify_mounted(10000u);
+    excerpt_store_mount_yield(1u, 10000u);
     assert(excerpt_store_tick(10000u) == EXCERPT_FLUSH_YIELD); // 窗口内不落 / inside the window
     assert(excerpt_store_tick(14999u) == EXCERPT_FLUSH_YIELD);
     assert(excerpt_store_pending() == 1);
     assert(excerpt_store_tick(15000u) == EXCERPT_FLUSH_OK);    // 窗口结束 / window over
+
+    // E-2 幂等：同一代号再来一次**不许**重开窗口。调用点在 poll_media 与家务片各一处，
+    // 而家务片每片都跑——没有幂等，窗口会被每片往后推 5 s，队列永远等不到能落盘的那拍。
+    // 这正是 `if (ready)` 那个坑的等价形态，只是搬进了被调方，所以必须在这里咬住。
+    // E-2 idempotence: the same epoch must NOT re-arm. Both call sites fire often; without
+    // idempotence the window would be pushed forward every turn - the `if (ready)` trap,
+    // relocated into the callee.
+    assert(excerpt_store_enqueue("书", 2, 0u, "第二条", NULL) == EXCERPT_OK);
+    excerpt_store_mount_yield(1u, 15000u);   // 旧代号：应被忽略 / stale epoch, must be ignored
+    assert(excerpt_store_tick(15000u) == EXCERPT_FLUSH_OK);   // 立刻落 = 窗口没被重开
+    assert(excerpt_store_enqueue("书", 3, 0u, "第三条", NULL) == EXCERPT_OK);
+    excerpt_store_mount_yield(2u, 16000u);   // 新代号：开窗 / new epoch, arms
+    assert(excerpt_store_tick(16000u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(20999u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(21000u) == EXCERPT_FLUSH_OK);
     printf("  case_mount_yield ok\n");
 }
 
@@ -335,7 +350,7 @@ static void case_mount_backlog(void) {
     }
     assert(excerpt_store_pending() == 9);
 
-    excerpt_store_notify_mounted(1000u); // 插卡 → 让行到 6000 / mounted at 1000, armed to 6000
+    excerpt_store_mount_yield(1u, 1000u); // 插卡 → 让行到 6000 / mounted at 1000, armed to 6000
     for (uint32_t t = 1000u; t < 6000u; t += 250u)
         assert(excerpt_store_tick(t) == EXCERPT_FLUSH_YIELD);
     assert(test_write_calls == 0); // 窗口内一个字节都没写 / not a byte inside the window
@@ -365,14 +380,14 @@ static void case_mount_backlog(void) {
     // 拔了又插：窗口重新起算——「第二张卡不算新挂载」是这类窗口最容易写漏的一句。
     // Pull and reinsert: the window restarts, because a second mount is still a mount.
     assert(excerpt_store_enqueue("书", 10, 0u, "再插", NULL) == EXCERPT_OK);
-    excerpt_store_notify_mounted(9000u);
+    excerpt_store_mount_yield(2u, 9000u);
     assert(excerpt_store_tick(9000u) == EXCERPT_FLUSH_YIELD);
     assert(excerpt_store_tick(13999u) == EXCERPT_FLUSH_YIELD);
     assert(excerpt_store_tick(14000u) == EXCERPT_FLUSH_OK);
 
     // 队列空时插卡：让行窗口不制造「空转」的刷新请求。
     // Mounting with an empty queue must not manufacture a redraw request.
-    excerpt_store_notify_mounted(20000u);
+    excerpt_store_mount_yield(3u, 20000u);
     assert(excerpt_store_tick(20000u) == EXCERPT_FLUSH_IDLE);
     printf("  case_mount_backlog ok\n");
 }
@@ -583,7 +598,7 @@ static void case_backoff_ladder(void) {
     // The yield shares the one gate: nothing lands for 5 s after a mount, then it lands.
     reset_all();
     assert(excerpt_store_enqueue("书", 2, 0u, "乙", NULL) == EXCERPT_OK);
-    excerpt_store_notify_mounted(1000u);
+    excerpt_store_mount_yield(1u, 1000u);
     assert(excerpt_store_tick(1000u) == EXCERPT_FLUSH_YIELD);
     assert(excerpt_store_tick(5999u) == EXCERPT_FLUSH_YIELD);
     assert(excerpt_store_tick(6000u) == EXCERPT_FLUSH_OK);
@@ -594,7 +609,7 @@ static void case_backoff_ladder(void) {
     assert(excerpt_store_enqueue("书", 3, 0u, "丙", NULL) == EXCERPT_OK);
     test_open_fail = true;
     for (uint32_t t = 0; t < 6; ++t) { (void)excerpt_store_tick(t * 10000u); } // 把档推到末档
-    excerpt_store_notify_mounted(100000u);
+    excerpt_store_mount_yield(1u, 100000u);
     assert(excerpt_store_tick(105000u) == EXCERPT_FLUSH_FAILED);  // 让行期满，首败
     test_open_fail = false;
     assert(excerpt_store_tick(105049u) == EXCERPT_FLUSH_YIELD);   // 又是 50 ms，不是 1000

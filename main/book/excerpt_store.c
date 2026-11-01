@@ -87,6 +87,7 @@ static unsigned s_dropped;               ///< 累计「弃」次数（诊断；r
 // 0 = 立即可落。19.3 的代码表原来只有 s_ready_at_ms，失败档完全不参与——这就是风暴的根。
 // The single time gate (E-1): the mount yield and the retry backoff share ONE field. Two
 // fields judging separately is exactly how 389 retries went unnoticed in 4.7 s.
+static uint32_t s_mount_epoch_seen;      ///< 已让过行的挂载代号（幂等锚）/ epoch already yielded
 static uint32_t s_next_try_ms;           ///< 下次允许尝试的时刻；0 = 立即 / next allowed try; 0 = now
 static uint32_t s_retry_since_ms;        ///< 本轮首次失败时刻（成功报 T ms 用）/ first failure of this run
 static uint16_t s_retry_count;           ///< 本轮重试次数（验收行 N）/ retries in this run
@@ -134,6 +135,7 @@ void excerpt_store_reset(void) {
     }
     s_head = s_count = 0;
     s_saved_latch = false;
+    s_mount_epoch_seen = 0; // 组件侧代号也从 0 起，两侧必须一起归零 / both sides restart at 0
     s_next_try_ms = 0;
     s_retry_since_ms = 0;
     s_retry_count = 0;
@@ -151,7 +153,24 @@ bool excerpt_store_take_saved(void) {
     return v;
 }
 
-void excerpt_store_notify_mounted(uint32_t now_ms) {
+void excerpt_store_mount_yield(uint32_t mount_epoch, uint32_t now_ms) {
+    // E-2（§19.4）：让行的锚点从「状态位边沿」换成「挂载代号」。
+    //
+    // 旧接法 `if (gained) notify_mounted()` 里 `gained = !*mounted && ready` 是**状态差分**：
+    // 拔插快于一次轮询时 app 侧的 `*mounted` 全程为 true，这条边沿一次都没成立。
+    // 26.9.31 现场 100.977 挂载、100.994 就写卡（17 ms），而 `mounted=1` 到 101.863 才出现——
+    // 那 886 ms 里的每一次家务片都在无让行的状态下冲账。
+    // 代号是**事件**：挂载一次 +1 一次，不依赖任何快照的前后值。
+    //
+    // 幂等是必需的，不是保险：本函数被两个地方各调一次——`poll_media`（挂载发现的最早时机）
+    // 和 `excerpt_footer_tick` 首行（写卡前一刻，与 `excerpt_store_tick` 相邻两行）。
+    // 后者让「观测」与「写卡」之间物理上没有别的事情可插，窗口归零；前者让让行在最早处落下。
+    // 同一代号到达两次只写一次让行，否则第二次会把窗口往后推 5 s（`if (ready)` 那种假接线）。
+    // Idempotent by necessity: both poll_media and the footer tick call this. The tick's call
+    // sits immediately before the write attempt, so nothing can run between observation and
+    // write; the poll call lands the window as early as it is knowable. One epoch, one window.
+    if (mount_epoch == s_mount_epoch_seen) return;
+    s_mount_epoch_seen = mount_epoch;
     // 让行 5 s 与失败退避共用同一判据；挂载即新一轮，退避档从头起算。
     // The 5 s yield shares the one gate with the retry backoff; a mount starts a new run.
     s_next_try_ms = now_ms + EXCERPT_MOUNT_YIELD_MS;

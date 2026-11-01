@@ -57,6 +57,16 @@ esp_err_t read_pico_sd_remount(void);
 /// 仅显式用户确认后调用；失效挂载必须先 remount，绝不自动建议格式化拔出的卡。
 /// / Explicit user confirmation only; an invalidated mount needs remount first, never a removal-triggered format suggestion.
 esp_err_t read_pico_sd_format(void);
+/// 挂载代号：每次挂载成功 +1，只增不减；0 = 本次开机尚未挂载。
+/// **为什么消费方要用它而不是 `mounted` 状态位**：状态位是快照，拔插快于一次轮询时
+/// 「刚挂载」与「一直在」在快照上同形，边沿会整个丢失（26.9.31 现场丢了 886 ms）。
+/// 代号是事件：挂载一次 +1 一次，漏不掉。消费侧必须按代号变化判边沿，同代号重复到达
+/// 应视作同一次挂载（幂等由消费侧守，本函数只报事实）。
+/// / Monotonic mount epoch: +1 per successful mount, never decreasing. Consumers must
+/// edge-detect on this instead of on the `mounted` bit, which is a snapshot and can hide
+/// an edge entirely when a replug is faster than one poll interval.
+uint32_t read_pico_sd_mount_epoch(void);
+
 /// 已挂载则卸载落盘。探测未完成返回 ESP_ERR_NOT_FINISHED。
 /// / Unmount if mounted so writes land. ESP_ERR_NOT_FINISHED while probing.
 esp_err_t read_pico_sd_sync(void);

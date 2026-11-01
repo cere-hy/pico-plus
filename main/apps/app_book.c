@@ -2015,6 +2015,17 @@ static void reader_footer_band_paint(uint8_t *fb, size_t page) {
 /// changed (the caller asks for one local refresh); otherwise nothing happens - no extra DU
 /// for a frame nobody asked for.
 static bool excerpt_footer_tick(app_ctx_t *ctx) {
+    // E-2（§19.4）：让行的观测点就放在**写卡前一行**。
+    //
+    // 挂载发生在 `sd_probe` 任务里，`poll_media` 最早下一拍才知道；而家务片每片都在跑。
+    // 把「读代号 + 写让行」压在这里，观测与写卡之间没有别的事情可插——窗口物理上为 0，
+    // 比「同一循环片内」更强。幂等由被调方守，与 poll_media 那一处重复调用是设计。
+    // E-2: observe the epoch on the line right before the write attempt. The mount happens
+    // on another task, so poll_media can be a tick late; the housekeeping slot runs every
+    // turn. Observation and write end up adjacent - a zero-width window, stronger than
+    // "same loop turn". The duplicate call with poll_media is intentional; the callee is
+    // idempotent.
+    excerpt_store_mount_yield(read_pico_sd_mount_epoch(), ctx->now_ms);
     const unsigned before = excerpt_store_pending();
     const excerpt_flush_t r = excerpt_store_tick(ctx->now_ms);
     if (r == EXCERPT_FLUSH_IDLE) return false; // 无事可做 / nothing queued

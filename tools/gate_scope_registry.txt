@@ -52,7 +52,7 @@ tools/run_book_id_host_test.sh	out-gap	宿主 runner 未接入总入口；2026-1
 tools/run_boot_order_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_clock_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_d3_constant_mutations.sh	out-gap	变异脚本未接入总入口
-tools/run_dict_hit_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**红**（book_layout_twin 的 justify 同源断言与当前 draw 不符，既有红非本轮引入），先定性再接入
+tools/run_dict_hit_host_tests.sh	out-gap	宿主 runner 未接入总入口。**已定性：stale 不是 bug**（§13.32）——26.9.12 起 draw 侧走 line_ink_width()，它内部就是 justify_target_px()；twin 测试写死「两边都出现同一个名字」而失效。2026-11-01 已把断言拆成 直接/间接 两层并修绿（四向先红），接入随 Tier 1 批
 tools/run_dict_popup_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_dualgesture_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_epub_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入

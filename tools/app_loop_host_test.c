@@ -261,9 +261,28 @@ int read_pico_sd_start_probe(void) {probes++;return ESP_ERR_NOT_FINISHED;}
 // S26-4: evidence that a mount arms the excerpt yield window. Edge only: once when the
 // card arrives, never again while it stays mounted (re-arming every tick would push the
 // window forward forever and the queue would never flush).
-static int excerpt_mount_calls, excerpt_mount_step;
-static uint32_t excerpt_mount_at;
-void excerpt_store_notify_mounted(uint32_t now_ms) {++excerpt_mount_calls;excerpt_mount_step=step;excerpt_mount_at=now_ms;}
+// E-2（§19.4）：让行的锚点从状态边沿换成挂载代号。桩替身必须同时复刻两件事——
+// **每拍都调**（调用点不变）与**同代号不重开窗口**（幂等在被调方）。只复刻前者，
+// 断言就退化成「函数被调用过」；只复刻后者，就看不见调用频率。两个数分开记：
+// `excerpt_mount_calls` = 调用次数（应当每拍递增），`excerpt_yield_rearms` = 真正开窗次数
+// （应当只在新代号上 +1）。幂等语义的真身在 excerpt_store_host_test 的 case_mount_yield
+// 里独立验证，这里只是把它当契约复刻，不是第二份实现。
+// E-2: the stub reproduces both halves of the contract - called every turn, re-arms only
+// on a new epoch. Call count and re-arm count are separate on purpose; the real idempotence
+// lives in excerpt_store and is verified by its own host case.
+static int excerpt_mount_calls, excerpt_mount_step, excerpt_yield_rearms;
+static uint32_t excerpt_mount_at, excerpt_yield_epoch;
+// 组件侧代号桩：按拍查表，用例用它表达「第 N 拍挂载，之后在位」。
+static uint32_t epoch_steps[8];
+uint32_t read_pico_sd_mount_epoch(void) {return media_test ? epoch_steps[step] : 0u;}
+void excerpt_store_mount_yield(uint32_t mount_epoch, uint32_t now_ms) {
+    ++excerpt_mount_calls;
+    if (mount_epoch == excerpt_yield_epoch) return;   // 幂等：同代号不重开
+    excerpt_yield_epoch = mount_epoch;
+    ++excerpt_yield_rearms;
+    excerpt_mount_step = step;
+    excerpt_mount_at = now_ms;
+}
 int read_pico_sd_remount(void) {remounts++;return 0;}
 static void lost(app_ctx_t*c) {(void)c;media_lost++;loss_step=step;}
 static void ready(app_ctx_t*c) {(void)c;media_ready++;}
@@ -352,7 +371,8 @@ static void reset(void) {
     main_source_visible=main_target_visible=true;
     media_test=sd_font=saved_sd_font=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
     quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;
-    excerpt_mount_calls=excerpt_mount_step=0;excerpt_mount_at=0;
+    excerpt_mount_calls=excerpt_mount_step=excerpt_yield_rearms=0;excerpt_mount_at=excerpt_yield_epoch=0;
+    for(int ei=0;ei<8;++ei) epoch_steps[ei]=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
     long_keys=0;
     landscape_renders=0;host_rotation=EPD_ROT_INVERTED_PORTRAIT;tap_x0=tap_y0=tap_x=tap_y=-1;
@@ -942,25 +962,34 @@ int main(void) {
     puts("PASS: shutdown dialog gatekeepers: landscape long-press resets the dialog branch to portrait, and cancel repaints through render() to restore landscape");
     puts("PASS: gen21 manual-sleep gatekeeper: armed manual sleep silently disarms (one cancel_why \"manual sleep\") then sleeps; armed auto lock stays blocked with no cancel");
 
-    // S26-4：插卡只叫一次让行。三个样本 = 无卡 / 插卡 / 继续在位；`if (ready)` 这种
-    // 「每拍重起窗口」的写法会在这里数出 2 次，队列也就永远等不到能落盘的那一拍。
-    // S26-4: a mount arms the yield window exactly once. Three samples: absent, inserted,
-    // still there. The `if (ready)` shape (window restarted every tick) would count 2 here
-    // and the queue would never get a flushable tick.
+    // S26-4 / E-2：插卡只**开一次窗**。三个样本 = 无卡 / 插卡 / 继续在位。
+    // 判据从「边沿被叫了几次」换成「窗口被开了几次」：现在调用点是每拍都调（E-2 要求
+    // 观测与写卡贴在一起），幂等由被调方守。`if (ready)` 那种写法会在这里数出 2 次开窗，
+    // 队列也就永远等不到能落盘的那一拍——所以这条断言守的正是同一个坑，只是换了计数口。
+    // S26-4 / E-2: the window opens exactly once. The call site now fires every turn (E-2
+    // wants observation adjacent to the write), and idempotence lives in the callee. The
+    // `if (ready)` shape would still count 2 re-arms here - same trap, different counter.
     reset();media_test=true;time_step=600000;
     add(0,0,0,0);
-    present_steps[1]=mounted_steps[1]=true;
-    present_steps[2]=mounted_steps[2]=true;
+    present_steps[1]=mounted_steps[1]=true;epoch_steps[1]=1u;
+    present_steps[2]=mounted_steps[2]=true;epoch_steps[2]=1u;
     add(0,0,0,0);add(0,0,0,0);
     run();
-    assert(excerpt_mount_calls==1&&excerpt_mount_step==1&&excerpt_mount_at==1200u);
-    // 开机就带着卡：没有「获得」这个边沿，不打扰（开机队列本来就是空的）。
+    assert(excerpt_yield_rearms==1&&excerpt_mount_step==1&&excerpt_mount_at==1200u);
+    assert(excerpt_mount_calls>1);   // 每拍都调，但只开一次窗 / called every turn, armed once
+    // 开机就带着卡：**这里的行为变了，且是有意的**。旧判据「没有『获得』边沿所以不打扰」
+    // 是状态差分的副产物，不是 S26-4 的意图——S26-4 要躲的是**书架扫描**，而开机那一段
+    // 恰好是扫描最密集的时候。代号是事件：开机首挂 = 1，照样开窗。队列此时为空，代价为零。
+    // A card present at boot now DOES arm the window. The old "no edge, no yield" reading was
+    // a side effect of state differencing, not S26-4's intent - S26-4 exists to dodge the
+    // shelf scan, which is densest right after boot. An event has no such special case.
     reset();media_test=true;time_step=600000;
     present_steps[0]=mounted_steps[0]=true;present_steps[1]=mounted_steps[1]=true;
+    epoch_steps[0]=1u;epoch_steps[1]=1u;
     add(0,0,0,0);add(0,0,0,0);
     run();
-    assert(excerpt_mount_calls==0);
-    puts("PASS: 26.9.27 S26-4 mount yield: a fresh mount arms the excerpt window exactly once, a card already present at boot does not, and staying mounted never re-arms it");
+    assert(excerpt_yield_rearms==1);
+    puts("PASS: 26.9.27 S26-4 / E-2 mount yield: a mount arms the window exactly once even though the call site fires every turn; a card already present at boot arms it too (the epoch is an event, and boot-time is exactly when the shelf scan runs); staying mounted never re-arms it");
 
     // 26.11.1 用例 20：两拍提交泵的真身。出包门第 3 条 7b 的 busy 路径真机没走到
     // （`dropped after` 0 / `ERR(7)` 0），宿主这边原是空桩——两头都没覆盖。用户的
