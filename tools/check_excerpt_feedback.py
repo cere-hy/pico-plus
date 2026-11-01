@@ -142,13 +142,55 @@ def main() -> int:
                 "excerpt_footer_tick():%d repaints but never records what it painted — the next "
                 "tick would repaint forever (or never)" % tick_line)
 
+    # ---- ③ 落盘回执必须上顶部气泡（hint 槽只在页脚带消费，全屏不可达）------
+    # 26.11.1 toast 回执：全部开书入口都落全屏，「已存 ✓」挂在页脚 = 构造上不可见。
+    # 判据按分支切块——OK 与 DROPPED 紧邻，整段窗口会被隔壁分支的调用骗过。
+    if tick is not None:
+        code = strip_comments(tick)
+        m_ok = re.search(r"EXCERPT_FLUSH_OK\s*\)?\s*\{", code)
+        if not m_ok:
+            problems.append("excerpt_footer_tick(): no EXCERPT_FLUSH_OK branch (renamed enum?)")
+        else:
+            ok_block = code[m_ok.end():code.find("EXCERPT_FLUSH_DROPPED", m_ok.end())]
+            if "excerpt_notice(" not in ok_block:
+                problems.append(
+                    "excerpt_footer_tick(): EXCERPT_FLUSH_OK does not fire the toast via "
+                    "excerpt_notice() — the hint slot is consumed only by the footer band, "
+                    "which no open path can reach (all opens land full-screen)")
+        m_drop = re.search(r"EXCERPT_FLUSH_DROPPED\s*\)?\s*\{", code)
+        if m_drop:
+            drop_end = code.find("EXCERPT_FLUSH_FAILED", m_drop.end())
+            drop_block = code[m_drop.end():drop_end if drop_end > 0 else len(code)]
+            if "excerpt_notice(" not in drop_block:
+                problems.append(
+                    "excerpt_footer_tick(): EXCERPT_FLUSH_DROPPED does not fire the toast — "
+                    "silently losing user data must not be quieter than saving it")
+
+    # ---- ④ 气泡的擦除/回执几何必须走 reader_notice_area()，不许硬编码 --------
+    # 擦除矩形曾是竖屏硬编码 {208,150,268,68}；横屏气泡中心随 ui_w() 右移，
+    # 硬编码擦不到，气泡只能等翻页陪葬（26.11.1 toast 回执第 2 条）。
+    # 判据咬去注释后的代码——注释里提到坐标不算（本牙自己的教训：文本巧合不是行为）。
+    whole_code = strip_comments(text)
+    n_area = len(re.findall(r"reader_notice_area\(\)", whole_code))
+    hard = re.findall(r"\{\s*208\s*,\s*150\s*,\s*268\s*,\s*68\s*\}", whole_code)
+    if n_area < 2:
+        problems.append(
+            "reader_notice_area() is used %d time(s) — paint/erase/receipt must share one "
+            "geometry (need >=2 call sites); hardcoding coordinates again is how the "
+            "landscape toast got stuck" % n_area)
+    if hard:
+        problems.append(
+            "hardcoded notice rect {208,150,268,68} found in app_book.c — use "
+            "reader_notice_area(); the constant is portrait-only and misses in landscape")
+
     if problems:
         for p in problems:
             print("excerpt-feedback: FAIL — " + p, file=sys.stderr)
         return 1
 
     print("excerpt-feedback: PASS — enqueue speaks via s_reader_notice; "
-          "footer baseline is cross-tick")
+          "footer baseline is cross-tick; flush receipts hit the toast; "
+          "notice geometry is computed, not hardcoded")
     return 0
 
 
