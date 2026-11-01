@@ -22,8 +22,10 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "esp_heap_caps.h"
@@ -113,19 +115,67 @@ static size_t utf8_cut(const char *s, size_t n) {
     return i;
 }
 
-/// 按上限拷贝并按需打 `[截]`。返回写入字节数。/ Copy up to cap, marking truncation.
-static size_t copy_capped(char *dst, size_t cap, const char *src) {
-    const size_t src_len = src ? strlen(src) : 0u;
-    if (src_len <= cap) {
-        if (src_len) memcpy(dst, src, src_len);
-        return src_len;
+/// P0-4（26.11.2）：净化——`\r` `\n` `\t` 与连续空白折叠成单个空格，行首空白不落。
+/// 一行必须是一行：字段分隔符 `\t` 与记录分隔符 `\n` 从此不可能出现在正文或书名里。
+/// 长度只减不增（每段空白折一、其余逐字节拷贝），所以折叠长度 ≤ 源长——
+/// 先数折叠长度再决定是否走截断路径，绝不虚报 truncated。
+/// 26 天的存量多行记录写入端救不了，由读取端容忍（excerpt_store_render_view）。
+/// P0-4 sanitize: CR/LF/tab and whitespace runs fold into one space; a line stays a
+/// line. Folded length never exceeds the source, so we measure first and only take the
+/// truncation path when folding alone cannot fit.
+static size_t fold_ws(char *dst, size_t cap, const char *src, bool *truncated) {
+    if (truncated) *truncated = false;
+    const char *s = src ? src : "";
+    // 一遍数折叠长度。/ Pass one: folded length.
+    size_t folded = 0;
+    bool in_ws = false;
+    for (; *s; ++s) {
+        if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+            if (!in_ws && folded) ++folded;
+            in_ws = true;
+        } else {
+            ++folded;
+            in_ws = false;
+        }
     }
-    // 预留 `[截]`（5 字节）/ reserve room for the marker
-    const size_t room = (cap > 5u) ? cap - 5u : 0u;
-    const size_t n = utf8_cut(src, room);
-    memcpy(dst, src, n);
-    memcpy(dst + n, "[截]", 5);
-    return n + 5;
+    if (folded <= cap) {
+        size_t at = 0;
+        in_ws = false;
+        for (s = src ? src : ""; *s; ++s) {
+            if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+                if (!in_ws && at) dst[at++] = ' ';
+                in_ws = true;
+            } else {
+                dst[at++] = *s;
+                in_ws = false;
+            }
+        }
+        dst[at] = '\0';
+        return at;
+    }
+    // 超长：留出 `[截]` 的 5 字节，写满 room 后回退到 UTF-8 边界再补标记——
+    // 绝不在续字节上切断（utf8_cut 同源纪律，M108 的教训）。
+    // Overlong: reserve room for the marker, cut at a character boundary, then mark.
+    if (truncated) *truncated = true;
+    const size_t room = cap > 5u ? cap - 5u : 0u;
+    size_t at = 0;
+    in_ws = false;
+    for (s = src ? src : ""; *s; ++s) {
+        const bool ws = (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r');
+        if (ws) {
+            if (in_ws || !at) continue; // 连续空白折一；行首空白不落
+            if (at >= room) break;
+            dst[at++] = ' ';
+            in_ws = true;
+        } else {
+            if (at >= room) break;
+            dst[at++] = *s;
+            in_ws = false;
+        }
+    }
+    at = utf8_cut(dst, at);
+    memcpy(dst + at, "[截]", 5);
+    return at + 5;
 }
 
 void excerpt_store_reset(void) {
@@ -219,8 +269,9 @@ excerpt_status_t excerpt_store_enqueue(const char *book, size_t page, uint32_t u
 
     size_t at = 0;
     line[at++] = '[';
-    const size_t title = copy_capped(line + at, EXCERPT_TITLE_MAX, book ? book : "未知");
-    at += title;
+    // P0-4：书名与正文都过净化。书名截断保持原语义（不亮 truncated，正文才亮）。
+    // P0-4: both title and body pass the fold; only a cut body lights `truncated`.
+    at += fold_ws(line + at, EXCERPT_TITLE_MAX, book ? book : "未知", NULL);
     at += (size_t)snprintf(line + at, EXCERPT_LINE_MAX - at, "]\tp=%u\t", (unsigned)page);
     if (unix_now) {
         at += (size_t)snprintf(line + at, EXCERPT_LINE_MAX - at, "t=%u\t", (unsigned)unix_now);
@@ -230,9 +281,9 @@ excerpt_status_t excerpt_store_enqueue(const char *book, size_t page, uint32_t u
 
     const size_t room = EXCERPT_LINE_MAX - at - 2u; // 正文 + 换行 + 结尾 0 / text + newline + NUL
     const size_t cap = room < EXCERPT_TEXT_MAX ? room : EXCERPT_TEXT_MAX;
-    const size_t text_len = strlen(text);
-    if (text_len > cap && truncated) *truncated = true;
-    const size_t body = copy_capped(line + at, cap, text);
+    bool body_truncated = false;
+    const size_t body = fold_ws(line + at, cap, text, &body_truncated);
+    if (body_truncated && truncated) *truncated = true;
     at += body;
     line[at++] = '\n';
     line[at] = '\0';
@@ -344,4 +395,390 @@ excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
     s_backoff_idx = 0;
     s_logged_mask = 0;
     return EXCERPT_FLUSH_OK;
+}
+
+const char *excerpt_store_peek_line(unsigned index) {
+    // P1-2：零拷贝、零出队——返回队列槽位本身。绝不在这里碰 s_head / s_count。
+    // P1-2: zero copy, zero dequeue - the slot itself. Never touch s_head/s_count here.
+    if (index >= s_count) return NULL;
+    return s_q[(s_head + index) % EXCERPT_QUEUE_MAX].line;
+}
+
+/* ---------- P0-5 虚拟摘抄本 / The virtual excerpt book (26.11.2) ---------- */
+//
+// 解析规则（送审定案 §P0-5，注释即规格，正则靠不住）：
+// Parsing rules (design ruling §P0-5; the comment IS the spec, regexes are not):
+//   1. 以 `[` 开头**且含 `]\t`** 的行才是新记录；其余行并入上一条。P0-4 只救写入端，
+//      救不了已追加 26 天的存量多行记录——归并就是对这些历史的容忍。
+//      批文里「行首 `p=` 开新记录」一读按字面在真实格式（`[书名]\tp=…`，自 26.9.26
+//      df3a4a4 起从未变过）下永不命中；两读并存不进码（E-1 19.3 同纪律），以
+//      存储格式为准、按定案规则落码。
+//      A record starts at a line beginning with `[` AND containing `]\t`; every other
+//      line merges into the previous record. The writer-side fold cannot repair 26 days
+//      of legacy multi-line records; merging is the tolerance. The "p= starts a record"
+//      reading never matches the real format and is not coded (two readings never both
+//      enter code, same as E-1 §19.3).
+//   2. 书名 = 第一个 `]\t` 之前（书名里可以有 `]`）。/ Title = before the FIRST `]\t`.
+//   3. 之后依次 p=<十进制>、t=<十进制> 或 #<序号>、`\t`，其余全是正文。
+//   4. p 是 0 基视觉页序，显示 +1。/ p is 0-based; display adds one.
+//   5. t=0（#序号）显示「未校时」，不编日期。/ No clock: say so, never invent a date.
+//   6. 正文尾部 `[截]` 显示为（摘录时已截断）。/ The marker becomes a phrase.
+//   7. `[` 开头但无 `]\t` 的行 = 残片；无上一条可归并的续行同计——末尾给
+//      「另有 N 条无法识别」，不静默丢。/ Bad lines are counted, never dropped silently.
+
+typedef struct {
+    long     off;    ///< 记录首行起始偏移 / offset of the record's first line
+    uint32_t len;    ///< 到下一记录起始（或 EOF）的字节数 / bytes to the next record or EOF
+    uint32_t t;      ///< unix 时间；0 = 未校时 / unix time; 0 = clock never set
+    uint32_t p;      ///< 0 基视觉页序 / 0-based visual page
+    uint32_t hash;   ///< 书名 FNV-1a（月度「来自 N 本书」去重用）/ title hash for the count
+    uint32_t seq;    ///< 原始顺序（qsort 并列 tiebreak）/ original order for stable ties
+} ex_rec_t;
+
+typedef struct {
+    ex_rec_t *v;
+    size_t n, cap;
+} ex_recs_t;
+
+/// 索引硬顶：2 万条 ≈ 480 KB PSRAM。摘抄是人手一条条存的，到不了；到了就停，
+/// 不做无界承诺（渲染侧另有 4,000 条软顶）。/ Hard index cap, PSRAM bounded.
+#define EX_REC_INDEX_CAP 20000u
+
+static bool ex_recs_push(ex_recs_t *r, const ex_rec_t *e) {
+    if (r->n >= EX_REC_INDEX_CAP) return false;
+    if (r->n == r->cap) {
+        const size_t next_cap = r->cap ? r->cap * 2u : 64u;
+        ex_rec_t *nv = (ex_rec_t *)heap_caps_realloc(r->v, next_cap * sizeof(ex_rec_t),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!nv) return false;
+        r->v = nv;
+        r->cap = next_cap;
+    }
+    r->v[r->n++] = *e;
+    return true;
+}
+
+static uint32_t ex_fnv1a(const char *s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/// 解析记录首行字段（就地切分，调用方先去行尾换行）。返回 false = 无 `]\t`（残片）。
+/// Parse a record's first line in place. false = no `]\t` (a fragment).
+static bool ex_parse_head(char *line, char **title, uint32_t *p, uint32_t *t,
+                          bool *has_t, char **body) {
+    if (line[0] != '[') return false;
+    char *end = strstr(line, "]\t");
+    if (!end) return false;
+    *end = '\0';
+    *title = line + 1;
+    char *cur = end + 2;
+    *p = 0;
+    *t = 0;
+    *has_t = false;
+    if (!strncmp(cur, "p=", 2)) *p = (uint32_t)strtoul(cur + 2, NULL, 10);
+    cur = strchr(cur, '\t');
+    if (!cur) { *body = ""; return true; }
+    ++cur;
+    if (!strncmp(cur, "t=", 2)) {
+        *has_t = true;
+        *t = (uint32_t)strtoul(cur + 2, NULL, 10);
+    } else if (*cur == '#') {
+        (void)strtoul(cur + 1, NULL, 10); // #序号：接受但不编时间 / accepted, never a date
+    }
+    cur = strchr(cur, '\t');
+    *body = cur ? cur + 1 : "";
+    return true;
+}
+
+static void ex_fmt_when(uint32_t t, char *out, size_t cap) {
+    if (!t) {
+        snprintf(out, cap, "未校时");
+        return;
+    }
+    const time_t tt = (time_t)t;
+    struct tm tmv;
+    localtime_r(&tt, &tmv);
+    snprintf(out, cap, "%02d-%02d %02d:%02d", tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min);
+}
+
+/// 自然月键：t==0 归 0 号组（时间未校准，排最末）。/ Calendar-month key; 0 = untimed.
+static uint32_t ex_month_key(uint32_t t) {
+    if (!t) return 0;
+    const time_t tt = (time_t)t;
+    struct tm tmv;
+    localtime_r(&tt, &tmv);
+    return (uint32_t)((tmv.tm_year + 1900) * 12 + tmv.tm_mon);
+}
+
+static void ex_fmt_month(uint32_t key, char *out, size_t cap) {
+    if (!key) {
+        snprintf(out, cap, "时间未校准");
+        return;
+    }
+    snprintf(out, cap, "%u年%u月", (unsigned)(key / 12), (unsigned)(key % 12 + 1));
+}
+
+/// 正文折叠输出：连续空白折一，行首空白不落（P0-4 同款语义）。空格**挂起**到
+/// 下一个非空白字符才落；两个状态（at_start / pending_space）由调用方持有，
+/// 跨多次调用与跨行归并共享——连接空格因此自然浮现，绝不出现双空格。
+/// Folded body output: whitespace runs fold into one space, none at the start. The
+/// space is HELD until the next non-blank character; BOTH states belong to the caller
+/// so merges across calls and lines share one stream of state - the joining space
+/// emerges naturally and doubles never happen.
+static void ex_fold_fputs(FILE *out, const char *s, bool *at_start, bool *pending_space) {
+    for (const char *p = s; *p; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            if (!*at_start) *pending_space = true;
+        } else {
+            if (*pending_space) {
+                fputc(' ', out);
+                *pending_space = false;
+            }
+            fputc(*p, out);
+            *at_start = false;
+        }
+    }
+}
+
+/// 正文尾部是否带 `[截]`（带则剥掉，由调用方换成可读短语）。/ Tail marker detect+strip.
+static bool ex_strip_cut_marker(char *s) {
+    const size_t n = strlen(s);
+    if (n < 5u || strcmp(s + n - 5u, "[截]")) return false;
+    s[n - 5u] = '\0';
+    return true;
+}
+
+static bool ex_is_view(const char *path) {
+    if (!path || !path[0]) return false;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char *view = strrchr(EXCERPT_VIEW, '/');
+    view = view ? view + 1 : EXCERPT_VIEW;
+    return !strcasecmp(base, view);
+}
+
+bool excerpt_store_is_view_path(const char *path) { return ex_is_view(path); }
+const char *excerpt_store_view_path(void) { return EXCERPT_VIEW; }
+
+static int ex_rec_cmp(const void *a, const void *b) {
+    const ex_rec_t *x = (const ex_rec_t *)a;
+    const ex_rec_t *y = (const ex_rec_t *)b;
+    if (x->t != y->t) return x->t > y->t ? -1 : 1; // 最新在前 / newest first
+    return x->seq > y->seq ? -1 : 1;               // 同刻：文件靠后在前 / later file order first
+}
+
+bool excerpt_store_render_view(unsigned *out_count) {
+    if (out_count) *out_count = 0;
+    // 目录可能尚不存在（从未落过摘抄的机器也要能开空态书）。
+    // The directory may not exist yet; even an empty book needs somewhere to land.
+    if (mkdir(EXCERPT_DIR, 0777) != 0 && errno != EEXIST) return false;
+
+    ex_recs_t recs = {0};
+    unsigned bads = 0;
+    FILE *in = fopen(EXCERPT_PATH, "r");
+
+    // ---- 第一遍：建 PSRAM 行索引（记录偏移 + 字段），顺手数坏行。----
+    // ---- Pass one: build the PSRAM line index, counting bad lines on the way. ----
+    if (in) {
+        char line[EXCERPT_LINE_MAX];
+        long line_off = ftell(in);
+        long rec_off = -1;     // 当前打开的记录起始；-1 = 无 / open record start, -1 = none
+        uint32_t rec_t = 0, rec_p = 0, rec_hash = 0;
+        uint32_t seq = 0;
+        while (fgets(line, sizeof(line), in)) {
+            const long next = ftell(in);
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            char *title = NULL, *body = NULL;
+            uint32_t p = 0, t = 0;
+            bool has_t = false;
+            const bool is_record = line[0] == '[' && ex_parse_head(line, &title, &p, &t, &has_t, &body);
+            if (is_record) {
+                if (rec_off >= 0) {
+                    const ex_rec_t e = {rec_off, (uint32_t)(line_off - rec_off), rec_t,
+                                        rec_p, rec_hash, seq++};
+                    if (!ex_recs_push(&recs, &e)) break; // 索引顶：停止（见 EX_REC_INDEX_CAP）
+                }
+                rec_off = line_off;
+                rec_t = has_t ? t : 0;
+                rec_p = p;
+                rec_hash = ex_fnv1a(title, strlen(title));
+            } else if (line[0] == '[') {
+                // 残片（`[` 开头无 `]\t`）：计数、终结上一条。/ A fragment: count it.
+                if (rec_off >= 0) {
+                    const ex_rec_t e = {rec_off, (uint32_t)(line_off - rec_off), rec_t,
+                                        rec_p, rec_hash, seq++};
+                    if (!ex_recs_push(&recs, &e)) break;
+                    rec_off = -1;
+                }
+                ++bads;
+            } else if (rec_off < 0) {
+                ++bads; // 无上一条可归并的续行 / an orphan continuation
+            }
+            line_off = next;
+        }
+        if (rec_off >= 0) {
+            const long end = ftell(in);
+            const ex_rec_t e = {rec_off, (uint32_t)(end - rec_off), rec_t, rec_p, rec_hash, seq++};
+            (void)ex_recs_push(&recs, &e);
+        }
+        // in 保持打开：第二遍按索引偏移重读正文；关闭统一走函数尾部。
+        // `in` stays open: pass two re-reads bodies by offset; closing is centralized
+        // at the tail of this function.
+    }
+
+    qsort(recs.v, recs.n, sizeof(ex_rec_t), ex_rec_cmp);
+
+    // ---- 分组（自然月），组内「来自 N 本书」按书名哈希去重。----
+    // ---- Group by month; distinct books per group via title hashes. ----
+    typedef struct { uint32_t key; size_t begin, end; } ex_group_t;
+    const size_t total = recs.n;
+    const size_t render_n = total > EXCERPT_VIEW_MAX_RECORDS ? EXCERPT_VIEW_MAX_RECORDS : total;
+    ex_group_t *groups = (ex_group_t *)heap_caps_calloc(
+        render_n ? render_n : 1u, sizeof(ex_group_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint32_t *hashes = (uint32_t *)heap_caps_calloc(
+        render_n ? render_n : 1u, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t group_count = 0;
+    bool ok = groups && hashes;
+    if (ok) {
+        for (size_t i = 0; i < render_n; ++i) {
+            const uint32_t key = ex_month_key(recs.v[i].t);
+            if (group_count == 0 || groups[group_count - 1].key != key) {
+                groups[group_count].key = key;
+                groups[group_count].begin = i;
+                groups[group_count].end = i;
+                ++group_count;
+            }
+            groups[group_count - 1].end = i + 1;
+            hashes[i] = recs.v[i].hash;
+        }
+    }
+
+    FILE *out = ok ? fopen(EXCERPT_VIEW_TMP, "w") : NULL;
+    ok = ok && out;
+    unsigned pending_shown = 0;
+    if (ok && total == 0 && excerpt_store_pending() == 0) {
+        // 空态：与生词本同款，写一本只有提示的书。/ Empty state, same as vocab.
+        const int wr = fprintf(out, "还没有摘抄。\n\n读书时框选一段文字，点「存摘抄」，\n"
+                                    "摘抄会先排队，插回卡后自动保存到这里。\n");
+        const int cl = fclose(out);
+        out = NULL;
+        ok = wr >= 0 && cl == 0;
+    } else if (ok) {
+        char line[EXCERPT_LINE_MAX];
+        ok = fprintf(out, "第1章\n\n") >= 0;
+        // 首行注明（定案：超 4,000 条只渲染最近的）。/ The cap note, as ruled.
+        if (ok && total > EXCERPT_VIEW_MAX_RECORDS)
+            ok = fprintf(out, "（共 %u 条，仅显示最近 %u 条）\n\n", (unsigned)total,
+                         (unsigned)EXCERPT_VIEW_MAX_RECORDS) >= 0;
+        // P1-2：待落盘节置顶——只读窥队列，不复制、不出队。
+        // P1-2: the pending section on top, peeked read-only.
+        const unsigned pend = excerpt_store_pending();
+        if (ok && pend) {
+            ok = fprintf(out, "〔待落盘 %u 条 · 插卡后自动保存〕\n\n", pend) >= 0;
+            for (unsigned i = 0; ok && i < pend; ++i) {
+                const char *raw = excerpt_store_peek_line(i);
+                if (!raw) break;
+                snprintf(line, sizeof(line), "%s", raw);
+                char *nl = strpbrk(line, "\r\n");
+                if (nl) *nl = '\0';
+                char *title = NULL, *body = NULL;
+                uint32_t p = 0, t = 0;
+                bool has_t = false;
+                if (line[0] == '[' && ex_parse_head(line, &title, &p, &t, &has_t, &body)) {
+                    char when[32];
+                    ex_fmt_when(has_t ? t : 0, when, sizeof(when));
+                    const bool cut = ex_strip_cut_marker(body);
+                    ok = fprintf(out, "《%s》· 第 %u 页 · %s\n「", title, (unsigned)(p + 1), when) >= 0;
+                    bool at_start = true, pending_space = false;
+                    if (ok) ex_fold_fputs(out, body, &at_start, &pending_space);
+                    if (ok) ok = fprintf(out, "」%s\n\n", cut ? "（摘录时已截断）" : "") >= 0;
+                }
+            }
+            if (ok) ok = fputc('\n', out) != EOF;
+        }
+        pending_shown = excerpt_store_pending();
+        // ---- 章与条目。/ Chapters and entries. ----
+        for (size_t g = 0; ok && g < group_count; ++g) {
+            const ex_group_t *grp = &groups[g];
+            unsigned books = 0;
+            for (size_t i = grp->begin; i < grp->end; ++i) {
+                bool seen = false;
+                for (size_t j = grp->begin; j < i; ++j)
+                    if (hashes[j] == hashes[i]) { seen = true; break; }
+                if (!seen) ++books;
+            }
+            char month[32];
+            ex_fmt_month(grp->key, month, sizeof(month));
+            ok = fprintf(out, "第%u章\n\n%s · %u 条 · 来自 %u 本书\n\n",
+                         (unsigned)(g + 1), month, (unsigned)(grp->end - grp->begin),
+                         books) >= 0;
+            for (size_t i = grp->begin; ok && i < grp->end; ++i) {
+                const ex_rec_t *r = &recs.v[i];
+                if (!in || fseek(in, r->off, SEEK_SET) != 0) { ok = false; break; }
+                if (!fgets(line, sizeof(line), in)) { ok = false; break; }
+                char *nl = strpbrk(line, "\r\n");
+                if (nl) *nl = '\0';
+                char *title = NULL, *body = NULL;
+                uint32_t p = 0, t = 0;
+                bool has_t = false;
+                if (!ex_parse_head(line, &title, &p, &t, &has_t, &body)) { ++bads; continue; }
+                char when[32];
+                ex_fmt_when(has_t ? t : 0, when, sizeof(when));
+                ok = fprintf(out, "《%s》· 第 %u 页 · %s\n「", title,
+                             (unsigned)(p + 1), when) >= 0;
+                bool at_start = true, pending_space = false;
+                bool cut = ex_strip_cut_marker(body);
+                if (ok) ex_fold_fputs(out, body, &at_start, &pending_space);
+                // 续行归并：并入正文（规则 1 的读取端容忍）。行界换行被 fgets 吃掉，
+                // 归并空格在这里补——挂起语义保证与续行自身的行首空白不叠加。
+                // Merge continuation lines (the read-side tolerance). fgets eats the line
+                // break, so the merging space is supplied HERE; the held-space rule keeps
+                // it from stacking with the continuation's own leading blanks.
+                while (ok) {
+                    const long pos = ftell(in);
+                    if (pos < 0 || (uint32_t)pos >= r->off + r->len) break;
+                    if (!fgets(line, sizeof(line), in)) break;
+                    char *nl2 = strpbrk(line, "\r\n");
+                    if (nl2) *nl2 = '\0';
+                    if (!at_start) pending_space = true;
+                    ex_fold_fputs(out, line, &at_start, &pending_space);
+                    cut = cut || ex_strip_cut_marker(line);
+                }
+                if (ok) ok = fprintf(out, "」%s\n\n", cut ? "（摘录时已截断）" : "") >= 0;
+            }
+        }
+        if (ok && bads) ok = fprintf(out, "另有 %u 条无法识别。\n", bads) >= 0;
+        if (out && fclose(out) != 0) ok = false;
+        out = NULL;
+    }
+
+    heap_caps_free(hashes);
+    heap_caps_free(groups);
+    heap_caps_free(recs.v);
+    if (in) fclose(in);
+
+    if (!ok) {
+        remove(EXCERPT_VIEW_TMP);
+        return false;
+    }
+    // 成品不变式：rename 前旧成品要么在、要么 ENOENT；失败删 tmp，成品原样。
+    // The finished-file invariant: rename onto a clean slate; failure leaves it intact.
+    if (remove(EXCERPT_VIEW) != 0 && errno != ENOENT) {
+        remove(EXCERPT_VIEW_TMP);
+        return false;
+    }
+    if (rename(EXCERPT_VIEW_TMP, EXCERPT_VIEW) != 0) {
+        remove(EXCERPT_VIEW_TMP);
+        return false;
+    }
+    if (out_count)
+        *out_count = (unsigned)render_n + pending_shown;
+    return true;
 }

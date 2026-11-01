@@ -45,8 +45,28 @@ extern "C" {
 #endif
 
 /// 落盘路径。/ Where excerpts land.
+/// #ifndef 与 vocab_log 同款：宿主测试用 -D 注入临时目录，设备侧默认 /sdcard。
+/// The #ifndef matches vocab_log: host tests inject a temp dir, the device keeps /sdcard.
+#ifndef EXCERPT_PATH
 #define EXCERPT_PATH "/sdcard/.readpico/excerpts.txt"
+#endif
+#ifndef EXCERPT_DIR
 #define EXCERPT_DIR  "/sdcard/.readpico"
+#endif
+
+/// P0-5（26.11.2）：虚拟摘抄本。渲染走 tmp → rename，成品路径不变式与生词本同族。
+/// P0-5 (26.11.2): the virtual excerpt book. Render goes through tmp then rename;
+/// the finished-file invariant matches the vocabulary book.
+#ifndef EXCERPT_VIEW
+#define EXCERPT_VIEW     "/sdcard/.readpico/excerpt_view.txt"
+#endif
+#ifndef EXCERPT_VIEW_TMP
+#define EXCERPT_VIEW_TMP "/sdcard/.readpico/.excerpt_view.tmp"
+#endif
+/// 渲染上限（送审定案：超出只渲染最近 N 条并在首行注明，不做无界 PSRAM 承诺）。
+/// Render cap (design ruling): beyond N only the most recent are rendered, noted on
+/// the first line; no unbounded PSRAM promise.
+#define EXCERPT_VIEW_MAX_RECORDS 4000u
 
 /// 长度账（答辩书细化账 3，静态断言锁死在 .c）：书名 ≤160 + 前缀 ≈190 + 正文 700
 /// + `[截]` 5 + 换行 → 单行 ≈895B，恒低于 1,024B 上限。
@@ -135,6 +155,28 @@ void excerpt_store_mount_yield(uint32_t mount_epoch, uint32_t now_ms);
 
 /// 清空队列（测试/切书用）。/ Drop everything (tests, book switch).
 void excerpt_store_reset(void);
+
+/// P1-2（26.11.2）：只读窥队列第 i 条（i < pending()），返回入队时格式化的整行
+/// （`[书名]\tp=…\t…\t正文`）。**零拷贝、零出队**——指针指向队列槽位本身，任何
+/// 冲账/reset 都会让它失效，调用方必须在同一次调用内用完。越界返回 NULL。
+/// P1-2: read-only peek at queued line i (i < pending()). Zero copy, zero dequeue -
+/// the pointer is the queue slot itself and any flush/reset invalidates it; use it
+/// within the call. NULL beyond the end.
+const char *excerpt_store_peek_line(unsigned index);
+
+/// P0-5（26.11.2）：把 excerpts.txt 渲染成虚拟摘抄本（排序倒序、按月分章、坏行计数、
+/// 待落盘节置顶）。先写 EXCERPT_VIEW_TMP 再 rename；任一步失败删 tmp、成品保持原样。
+/// *out_count = 磁盘渲染条数 + 待落盘条数（0 = 写出的是空态提示书）。
+/// P0-5: render excerpts.txt into the virtual excerpt book (newest first, chapters by
+/// month, bad lines counted, pending section on top). tmp then rename; on any failure
+/// the tmp is removed and the finished file is untouched. *out_count = rendered +
+/// pending (0 = the hint-only empty book was written).
+bool excerpt_store_render_view(unsigned *out_count);
+
+/// 视图路径识别：只比文件名、精确匹配、大小写不敏感（FAT 不分大小写）——
+/// 与 vocab_log 同一套三条判据。/ View path check: same three rules as vocab_log.
+bool excerpt_store_is_view_path(const char *path);
+const char *excerpt_store_view_path(void);
 
 #ifdef __cplusplus
 }
