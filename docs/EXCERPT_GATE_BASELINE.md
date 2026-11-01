@@ -1863,6 +1863,80 @@ host_test 分摊。
 
 ---
 
+### 13.38 真机轮第 1 轮：摘抄闭环成立，插卡回书架是**书源已关**（2026-11-01）
+
+**批次**：merged bin `9246b7113a02` 真机轮（日志 142,920 B / 2,097 行 / 564.3 s）。
+
+#### 一、三条核销
+
+| 组 | 证据 | 结论 |
+|---|---|---|
+| A 摘抄 | `enqueue → pending=1/2/3`（无卡期 `mkdir errno=2`，3 次退避后 1 s 节拍保持）→ 挂载 473.0 s → `flushed pending=2/1/0` at 478.4 s | **PASS**，冲账 5.3 s（判据 ≤10 s），用户读卡见 3 文件 |
+| E push 冒烟 | `verify ok: sz=7247 crc=0xe48eecf5` → `beat 1/2` → `beat 2/2`（同毫秒），`judge_push_smoke.py` 三判据 PASS | **PASS**，push 等价链在 merged bin 上重闭（前次绑 `0e66a922`，pre-merge） |
+| A 观感·拔卡半边 | `offline reading: anchor=28212 -> page 56/206 (chapter 9/41)`，无 panic，能继续翻页 | **PASS**，B′ 就地重排按写的样子工作 |
+
+#### 二、缺陷：插卡被踢回书架（三个真机样本同形）
+
+```
+sd: err=ESP_OK present=1 mounted=1          ← 挂载成功
+book: chapter load failed: ESP_ERR_INVALID_ARG
+book: shelf books=18 roots=2                ← 回书架重扫
+```
+
+t=139446 / 300679 / 473148，**一次插卡一次命中，100% 复现**。第三次发生在 A 摘抄组内，被「冲账成功」盖住了——**功能成功不等于状态正确**，这是本轮最值得记的一行。
+
+**根因（不是 UI 重绘）**：`book_enter_offline()` 为不留悬空 `FILE*` 调 `book_close()`
+（同时 `s_book.count` 清零）；`book_leave_offline()` 未重开书源就 `load_chapter()`，
+`book_chapter_load()` 的 `!s_book.file` 分支返回 `ESP_ERR_INVALID_ARG`，失败路径把 view 打回 SHELF。
+**失败路径本身是对的，错的是它不该失败。**
+
+**修法**：先 `book_open(s_path)` 再 `load_chapter()`；重开后 `s_off_chapters`/`s_off_total_bytes`
+对不上（换卡/改内容）→ 锚点作废回章首；`s_chapter` 越界 clamp。
+
+**与 §13.37 同族第二次**：上一次是「边沿必须排在重试前」，这次是「重开必须排在加载前」。
+**顺序错误在这一层的复发率已经可以当规律用**——凡是「状态转换 + 恢复动作」写在一个函数里，
+先问「哪一步是前置条件」。
+
+#### 三、牙分两层，理由各不相同
+
+| 层 | 位置 | 咬什么 | 为什么非它不可 |
+|---|---|---|---|
+| 行为 | `book_source_host_test.c` +4 条 | `book_close()` 后 load **必** INVALID_ARG；重开同章可加载；字节偏移语义不变；换内容后 count/bytes 必变 | 钉住「不重开就是这个错」，把真机签名变成可复现断言 |
+| 结构 | `check_offline_reopen.py`（11/15） | `book_enter_offline` 含 `book_close`；`book_leave_offline` 含 `book_open` **且在 `load_chapter` 之前** | **删掉那一句，所有宿主测试仍全绿**——app 层无完整 harness（切片 harness 已 KF-7.1） |
+
+结构牙正反两向实测：删掉 `book_open` 即红。**静态牙的正当性来自「行为牙够不着」**，不是来自「静态更好写」。
+
+#### 四、自曝：我自己的牙被门禁过滤掉了
+
+11/15 只 `grep -E "known-failures|KNOWN-FAIL|pkg-validity"`，新增的 `offline-reopen: PASS`
+被过滤——牙跑了，输出隐形。**这与本批 §13.37 第六条「跳过不许在输出里隐形」是同一条纪律**，
+只是这次犯在自己身上。已把 `offline-reopen` 加进白名单；结论升格为通例：
+
+> **门禁对每一步的输出过滤必须白名单显式列出该步所有「牙」的产出标记**。
+> 新加一条牙而忘了加白名单 = 牙存在但不可见 = 假绿的第三种形态（区别于 tolerant 吞错、断言过期）。
+> 已登记为 §13.32 旁记的第三个样本。
+
+#### 五、两个边角
+
+1. **`0x107` 是 1 条，不是零条**（t=495706，紧贴 lost 判定 495688）。按「2 s 内零条」是 FAIL-边缘，
+   按「83 条回归」是 PASS。**判据口径必须改**——「零条」这个词在真机上从来没成立过。
+2. **无卡期摘抄日志 1 s 一条**：`excerpt: flush failed, keeping N queued` 443→472 s 约 30 条。
+   功能无损、纯噪声，与 E-1 同族轻量版 → **B61**。
+
+#### 六、用户拒测 C-4/C-5 的处置
+
+用户只有一张主力卡，拒绝格式化做假挂载/换卡。**不劝、不代跑、不记 PASS**：
+
+| 项 | 宿主现状 | 台账记法 |
+|---|---|---|
+| C-4 假挂载 | `needs_format` 路径有宿主用例（挂载层） | 只到「挂载层拒绝」，app 层未见 → **半覆盖** |
+| C-5 换卡误判 | 本轮书源牙④覆盖「锚点作废的输入」 | 进度/书架缓存不串**无 harness** → **半覆盖** |
+| 真机 | 未执行 | **UNCOVERED — user-declined** |
+
+原则一句：**用户拒测的项不许用宿主覆盖冒充真机覆盖**；半覆盖要写「半」，让审计能看见缺口在哪一层。
+
+---
+
 ## 十四、31a 收口
 
 达成：把「必须重启」变成历史（S2 上升沿清闩、S3 锁存期真探、S5 看门狗永不放弃）。
