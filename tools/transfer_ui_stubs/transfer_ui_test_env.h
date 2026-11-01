@@ -304,6 +304,18 @@ static inline bool push_sink_take_err(int *code) {
     return true;
 }
 
+/* 26.9.30 commit 2/3：提交段封送后的三个入口。`transfer_commit.c` 直接调它们，
+   而本测试不跑真实会话机，故给最小替身：没有待提交请求（空转）、跑提交恒成功、
+   abort 只记参数不做事。两拍逻辑本身由 `app_loop_host_test.c` 用例 20 跑真身
+   （那里有可拨的时钟与可注入的失败），这里只为让链接成立。
+   26.9.30 commit 2/3: the three post-mailbox entries. This test never runs the real
+   session machine, so they are minimal: no pending request, commit always succeeds,
+   abort discards its code. The two-beat logic itself runs for real in app_loop's
+   case 20 (dialable clock, injectable failure); these exist so the link holds. */
+static inline bool push_sink_take_commit_request(void) { return false; }
+static inline bool push_sink_run_commit(void) { return true; }
+static inline void push_sink_commit_abort(int err) { (void)err; }
+
 /* gen24：ble_page_turner 的锁态查询、堆快照与失败重置桩——多态按钮一键自愈
    路径的旋钮。快照默认给富余值（闸门全过），用例按需调成碎片现场
    （largest 19K）验证「预检不过 → 行内提示、零等待」。

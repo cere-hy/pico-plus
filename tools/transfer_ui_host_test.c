@@ -55,6 +55,19 @@ static int test_prep_stop_calls_book, test_yield_calls, test_restore_calls;
 void app_book_request_prep_stop(void) { ++test_prep_stop_calls_book; }
 bool app_book_prep_stopped(void) { return test_prep_stopped; }
 bool app_book_has_open_book(void) { return test_book_open_held; }
+/* 26.9.30 commit 3：提交前完整关书（释放读者句柄）。抽层后 `transfer_commit.c`
+   是独立编译单元，它调的是外部符号，所以替身必须是真函数、不能是 static inline。
+   默认「能关」；用例把它拨到 false 才走「留标志到下一帧 → 超时 abort」。
+   26.9.30 commit 3: full book release before commit. After the pump was lifted into
+   its own translation unit this must be a real symbol, not a static inline. Defaults
+   to "can release"; cases dial it to false to reach "keep the flag, abort on timeout". */
+static bool test_release_hold_ok = true;
+static int test_release_hold_calls;
+bool app_book_release_hold(const char *path) {
+    (void)path;
+    ++test_release_hold_calls;
+    return test_release_hold_ok;
+}
 bool app_book_yield_active(void) { return test_yield_active; }
 static int test_push_first_open_marks;
 void app_book_mark_push_first_open(void) { ++test_push_first_open_marks; }

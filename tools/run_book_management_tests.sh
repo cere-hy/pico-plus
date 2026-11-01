@@ -116,7 +116,7 @@ gcc "${flags[@]}" -Imanaged_components/espressif__cjson/cJSON tools/transfer_wif
 build/book-tests/transfer-wifi
 python3 tools/test_transfer_wifi_forget.py
 gcc "${flags[@]}" -Itools/transfer_ui_stubs -Icomponents/read_pico_transfer/include -Icomponents/read_pico_search/include -Imain/ui -Icomponents/ble_page_turner/include \
-    tools/transfer_ui_host_test.c main/ui/ui_text_edit.c main/ui/ui_text_input.c main/ui/ui_keyboard.c main/ui/ui_ime.c components/read_pico_search/read_pico_search.c -o build/book-tests/transfer-ui
+    tools/transfer_ui_host_test.c main/ui/ui_text_edit.c main/ui/ui_text_input.c main/ui/ui_keyboard.c main/ui/ui_ime.c components/read_pico_search/read_pico_search.c main/apps/transfer_commit.c -o build/book-tests/transfer-ui
 python3 tools/test_usb_storage.py
 build/book-tests/transfer-ui
 bash tools/run_app_loop_host_tests.sh
