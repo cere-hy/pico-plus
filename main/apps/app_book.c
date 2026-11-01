@@ -8458,8 +8458,33 @@ static void book_leave_offline(app_ctx_t *ctx) {
     // back would quietly overwrite their choice.
     app_font_activate_reading();
     if (!s_path[0]) { s_view = SHELF; s_scan_pending = true; return; }
-    // 重新打开：`load_chapter_at` 走的是正常链路，掉盘闸已经放下。
-    if (!load_chapter(ctx, s_chapter, anchor, false)) {
+    // ---- 书源必须**先重开**（26.11.1 真机「插卡被踢回书架」的根因）------------
+    // `book_enter_offline()` 在掉盘那一刻调了 `book_close()`——句柄不能跨卷卸载存活，
+    // 否则就是悬空 FILE*。它同时把 `s_book.file` 关掉、`s_book.count` 归零。这里若不
+    // 重开就直接 `load_chapter()`，`book_chapter_load()` 的 `!s_book.file` 立刻返回
+    // `ESP_ERR_INVALID_ARG`，于是走「加载失败 → set_reader_view(SHELF)」——用户看到的
+    // 就是插回卡的瞬间被踢回书架。
+    // 真机日志实证（26.11.1 merged，t=300679 / 139446 两次同形）：
+    //     sd: err=ESP_OK present=1 mounted=1   ← 挂载成功
+    //     book: chapter load failed: ESP_ERR_INVALID_ARG
+    //     book: shelf books=18 roots=2         ← 回书架重扫
+    // The source was closed on removal; reopening is a prerequisite, not an optimisation.
+    if (book_open(s_path) != ESP_OK) {
+        ESP_LOGE(TAG, "reopen after media-ready failed (%s): falling back to the shelf", s_path);
+        copy_text(s_message, sizeof(s_message), "存储卡内容已变化，请重新打开");
+        set_reader_view(SHELF);
+        s_scan_pending = true;
+        return;
+    }
+    // 换了一张卡 / 内容被改过：章节数或总字节对不上，锚点就失去意义——回该章开头，
+    // 不拿旧偏移去跳一本已经不是那本书的书。
+    // A different card (or an edited file) invalidates the anchor: restart the chapter.
+    size_t chapter = s_chapter;
+    if (chapter >= book_chapter_count())
+        chapter = book_chapter_count() ? book_chapter_count() - 1 : 0;
+    const bool same_book = s_off_chapters && book_chapter_count() == s_off_chapters &&
+                           book_total_bytes() == s_off_total_bytes;
+    if (!load_chapter(ctx, chapter, same_book ? anchor : 0, false)) {
         set_reader_view(SHELF);
         s_scan_pending = true;
         return;
