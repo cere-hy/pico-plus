@@ -858,6 +858,20 @@ test.c:126 snapshot_reader: Assertion
    这类失败的表象永远指向越界吞进来的那个符号，不指向真正的破坏点——与「哈希骗人」「段值骗人」
    同族：**报错位置 ≠ 故障位置**。
 
+3. **盘点的第一批样本已经够了（同批顺手跑出来的，全部用旧代码复验过「本来就红」）**：
+
+   | 脚本 | 状态 | 位置 |
+   |---|---|---|
+   | `transfer-ui`（§13.12） | 早修好 | 入口内，曾静默三周 |
+   | `settings_entry_clock_host_test.py` | **红（`ui_fill_rect_fast` 未声明）** | **不在任何 runner 里** |
+   | `reader_refresh_release_host_test.py` | 红（`git show 4bd2b9e…` 对象缺失） | 不在入口 |
+   | `ai_detail_wiring_host_test.py` | 红（静态 5 项） | 不在入口 |
+   | `book_ui_host_test.py` | 红（既有，登记放过） | 入口内，有 registry 行 |
+
+   结论先行：**「静默豁免区」不是孤例，至少四例**；其中 `settings_entry_clock` 与
+   `transfer-ui` 同形（存在、能红、没人知道），差别只是它连 runner 都没进。
+   §13.15 的盘点因此不只是「补清单」，还得决定这四颗是修、是登记、还是删。
+
 ### 13.16 设备三态账与「禁止拔卡测试」约束（2026-11-01 立）
 
 26.9.30 包**不含** 31a 的 `390189f`（在 `fix/pico26.9.31a-sd-deadlock` 分支），
