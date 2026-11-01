@@ -511,6 +511,29 @@ static bool s_open_full_once;
 // finale; consumed once.
 static bool s_push_first_open_once;
 static bool s_reader_footer_pending;
+// ---- 31b 第 2 条 B′：掉盘阅读态 -------------------------------------------
+// 拔卡时不再 `s_view = SHELF`（那是「跳书架」），而是留在阅读器、按**字节偏移**
+// 重排当前页：正文与已解码位图都在 RAM，卡没了照样能读这一章。
+// 跨章（任何要读卡的动作）一律被拦住，给「存储卡已移除」——静默失败比拒绝更坏。
+// 26.9.31a 收口里被挂账的「拔卡瞬间跳书架」就在这里结清。
+//
+// B′: the reader no longer bounces to the shelf on card removal. It stays put and
+// re-typesets the current page from a **byte offset**; body text and decoded bitmaps
+// live in RAM, so this chapter stays readable without the card. Anything that needs
+// the card (any chapter load) is refused with "存储卡已移除" - a silent failure is worse
+// than an honest refusal.
+static bool s_media_offline;
+// 掉盘快照：`book_close()` 会 memset 书籍元数据，章数与字节基准必须在这之前留下。
+// Offline snapshot: book_close() zeroes the book metadata, so chapter count and byte
+// bases must be captured before the handle is closed.
+static size_t s_off_chapters;
+static uint32_t s_off_total_bytes;
+static uint32_t s_off_chapter_offset;
+// 页脚文案（B′ 条件 2 的固定位）：掉盘时左端恒为这两条之一，不随章节名让位。
+// Footer copy (B' condition 2, fixed slot): the left end is always one of these two
+// while offline; it never yields to the chapter title.
+#define READER_OFFLINE_NOTE "TF 卡已移除"
+#define READER_OFFLINE_TAIL "存储卡已移除"
 static bool s_water_turn_pending;
 static e0470_turn_dir_t s_water_turn_dir;
 static int s_pressed_control = -1;
@@ -574,6 +597,9 @@ static void copy_text(char* dst, size_t cap, const char* src);
 static void fit_text(char* text, int px, int width);
 static void free_book(void);
 static void save_progress(void);
+// B′：load_chapter_at 的掉盘闸在函数定义之前使用，声明前移（定义在阅读器尾部）。
+// B': the offline gate in load_chapter_at uses this before its definition.
+static void reader_offline_refuse(void);
 // commit 3 的读者释放要在 lock_draw/unlock_draw 定义之前试取绘制锁（不阻塞）。
 // Commit 3's reader release try-takes the draw lock before those helpers are defined.
 static void unlock_draw(void);
@@ -1791,6 +1817,16 @@ static size_t reader_page_offset(size_t page) {
 static size_t reader_visual_count(void);
 static size_t reader_visual_index(size_t logical);
 static unsigned percent(size_t page) {
+    // 掉盘：书籍元数据已随句柄关闭，百分比只能用快照算。章内偏移仍是内存版面的真值，
+    // 所以这一页的进度和拔卡前逐位一致——不是估的。
+    // Offline: the book metadata left with the handle, so the percentage comes from the
+    // snapshot. The in-chapter offset is still the real one from the in-memory layout, so
+    // this page's progress matches the pre-removal value exactly - it is not an estimate.
+    if (s_media_offline) {
+        if (!s_off_total_bytes) return 0;
+        uint64_t off = (uint64_t)s_off_chapter_offset + reader_page_offset(page);
+        return (unsigned)(off * 100 / s_off_total_bytes);
+    }
     uint32_t total = book_total_bytes();
     if (!total) return 0;
     if (s_chapter + 1 == book_chapter_count() &&
@@ -1923,6 +1959,30 @@ static void excerpt_footer_prefix(char *dst, size_t cap, int px, int budget_px) 
 /// asynchronous receipt can repaint just this strip.
 static void reader_footer_band_paint(uint8_t *fb, size_t page) {
     EpdRect track = progress_rect();
+    // ---- B′ 条件 2：掉盘页脚，固定位 ----------------------------------------
+    // 左端恒为「TF 卡已移除 [· 待落盘 N]」，不再是章节名。为什么固定：拔卡后章节名
+    // 来源（书内导航 / 章节标题）都在卡上，拿不到就会退化成「未命名章节」——那是在
+    // 用一个假标题盖住「卡没了」这个真事实。N 取 excerpt_store_pending()（唯一真值，
+    // 不是估的），掉盘时摘抄照样入队、tick 失败留队，所以这个数会诚实地涨。
+    // Fixed left slot while offline: chapter names come from the card, so falling back to
+    // "untitled" would hide the real fact behind a fake title. N is the store's only truth;
+    // excerpts still enqueue while the card is gone, so the count honestly grows.
+    if (s_media_offline) {
+        char left[64];
+        const unsigned pending = excerpt_store_pending();
+        if (pending) snprintf(left, sizeof(left), READER_OFFLINE_NOTE " · 待落盘 %u", pending);
+        else copy_text(left, sizeof(left), READER_OFFLINE_NOTE);
+        char offline_progress[48];
+        // 掉盘不显示「全书 x%」：总字节是快照，百分比只在页脚右侧留页码，宁可少说一句。
+        // No whole-book percentage while offline: keep the page numbers, say less.
+        snprintf(offline_progress, sizeof(offline_progress), "%u/%u",
+                 (unsigned)reader_visual_index(page) + 1, (unsigned)reader_visual_count());
+        fit_fixed_text(left, 24, track.width - ui_text_fixed_width_px(24, offline_progress) - 16);
+        ui_text_fixed(fb, track.x, track.y + 35, 24, left, EPD_DRAW_ALIGN_LEFT, false);
+        ui_text_fixed(fb, track.x + track.width, track.y + 35, 24,
+                      offline_progress, EPD_DRAW_ALIGN_RIGHT, false);
+        return;
+    }
     char chapter_name[72] = {0};
     reader_footer_chapter_name(chapter_name, sizeof(chapter_name));
     const int footer_px = 24;
@@ -5128,6 +5188,11 @@ static void free_book(void) {
     s_prep_cursor.started = false;
     book_close();
     s_path[0] = 0;
+    // 掉盘态随书一起结束：下一次开书走正常链路，不该继承上一条命的上一次事故。
+    // The offline state ends with the book: the next open takes the normal path and must
+    // not inherit the previous book's accident.
+    s_media_offline = false;
+    s_off_chapters = 0; s_off_total_bytes = 0; s_off_chapter_offset = 0;
     s_reader_favorite = false;
     s_book_title[0] = 0;
     app_font_activate_system();
@@ -5161,6 +5226,13 @@ static void release_page_images(void) {
     s_page_images_for = SIZE_MAX;
 }
 static void prepare_inline_image(void) {
+    // B′ 条件 4：掉盘时当前页位图已经解码在 PSRAM，**绝不再读卡**——这里的每一次
+    // 读取都会落到一个已卸载的卷上。缓存保持原样（重排后由 reader_offline_rebind_images
+    // 把页号与布局代次重新绑上），翻到别的页则自然不画（槽位不匹配），页脚有「卡已移除」。
+    // Offline, the current page's bitmaps are already decoded in PSRAM: never touch the card
+    // again here. The cache is kept as-is and re-bound after the reflow; other pages simply
+    // paint no illustration, with the footer already saying why.
+    if (s_media_offline) return;
     if (app_settings_reader_hide_images()) { release_page_images(); return; }
     uint32_t generation = book_layout_generation();
     if (s_page_images_for == s_page && s_page_images_generation == generation) return;
@@ -5287,6 +5359,14 @@ static bool heading_text_matches(const char *text, const char *toc, const char *
 
 static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
                             bool last_page, const char *anchor, size_t source_offset) {
+    // ---- 掉盘闸（B′ 条件 3）------------------------------------------------
+    // 单一闸：**所有**跨章/重排路径都过这里（TOC、书签、跳转、字号重排、章末翻页），
+    // 所以只在这一处拒绝，就不会有第二条读卡的路漏过去。
+    // 拒绝要说出来：「静默失败」在墨水屏上是「按了没反应」，用户会以为机器坏了。
+    // One gate: every chapter/reflow path goes through here, so refusing at this single
+    // point cannot leave a second route that still reads the card. And it refuses out
+    // loud: on e-paper a silent failure reads as "the button is broken".
+    if (s_media_offline) { reader_offline_refuse(); return false; }
     bool clear_toc = chapter != s_chapter || (!anchor && source_offset == SIZE_MAX);
     html_text_t loaded = {0};
     size_t anchor_offset = 0;
@@ -6608,6 +6688,14 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     size_t visual = reader_visual_index(s_page);
     if (dir > 0 && visual + 1 < reader_visual_count()) s_page = reader_visual_start(visual + 1);
     else if (dir < 0 && visual) s_page = reader_visual_start(visual - 1);
+    // ---- B′ 条件 3：翻到本章末尾 -------------------------------------------
+    // 卡不在，下一章读不出来。此处必须**明说**并留在这一页——若放它走到下面的
+    // load_chapter，失败分支会 `set_reader_view(TOC)`，用户看到的是「一翻页就跳目录」，
+    // 比没反应更像故障。章内翻页不受影响（版面在内存里）。
+    // B' condition 3: the next chapter needs the card. Say so and stay on this page;
+    // letting it reach load_chapter would jump to the TOC on failure, which looks more
+    // like a fault than a dead key. In-chapter turns are unaffected (the layout is in RAM).
+    else if (s_media_offline) { reader_offline_refuse(); return APP_REDRAW_PAGE; }
     else if (dir > 0 && s_chapter + 1 < book_chapter_count()) { save_progress(); changed = load_chapter(ctx, s_chapter + 1, 0, false); }
     else if (dir < 0 && s_chapter) { save_progress(); changed = load_chapter(ctx, s_chapter - 1, 0, true); }
     else return reader_turn_chrome(ctx) ? APP_REDRAW_PAGE : APP_REDRAW_NONE;
@@ -8258,11 +8346,129 @@ static void book_on_exit(app_ctx_t* ctx) {
 }
 // 先停止使用旧卡句柄与字体预渲染，主循环随后切换内置字体。
 // Stop old-card handles and font preparation before the loop switches to the builtin font.
+// ---- 31b 第 2 条 B′：掉盘就地重排 ----------------------------------------
+// 三条不变量，后面每一行都服务其中一条：
+//   ① 锚点是**字节偏移**，不是页号——字面变了，页表全换，页号没有跨字面的意义；
+//   ② 页脚文案位固定，「TF 卡已移除 · 待落盘 N」不许被章节名挤掉；
+//   ③ 任何要读卡的动作在掉盘态一律拒绝并给出「存储卡已移除」，不静默失败。
+// Three invariants; every line below serves one:
+//   1) the anchor is a byte offset, not a page number - the face changes, the page table
+//      is rebuilt, and a page number carries no meaning across two typesettings;
+//   2) the footer slot is fixed and never yields to a chapter title;
+//   3) anything that reads the card is refused out loud, never silently.
+static void reader_offline_refuse(void) {
+    copy_text(s_reader_notice, sizeof(s_reader_notice), READER_OFFLINE_TAIL);
+    s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
+}
+
+/// 重排把页表整张换掉，位图缓存要重新绑到新页号与新布局代次上，否则
+/// `draw_reader_images` 的代次守卫会一直拒绝——用户看到的是「图突然没了」。
+/// The reflow replaces the whole page table, so the bitmap cache is re-bound to the new
+/// page and layout generation; otherwise draw_reader_images' generation guard keeps
+/// refusing and the illustration silently disappears.
+static void reader_offline_rebind_images(void) {
+    if (!s_page_images || s_page_image_count <= 0) return;
+    if (reader_image_slots(s_page) <= 0) { release_page_images(); return; }
+    s_page_images_for = s_page;
+    s_page_images_generation = book_layout_generation();
+}
+
+/// 拔卡且正在阅读：留在阅读器，按字节偏移重排当前页。成功返回 true。
+/// Card gone while reading: stay in the reader and re-typeset the current page from its
+/// byte offset. Returns true when the reader stays up.
+static bool book_enter_offline(app_ctx_t *ctx) {
+    // 锚点必须最先取：重排一发生，旧页表就没了。
+    // The anchor comes first: once the reflow starts, the old page table is gone.
+    const size_t anchor = reader_page_offset(s_page);
+    // 快照必须早于 book_close()——那之后书籍元数据被 memset 清零。
+    s_off_chapters = book_chapter_count();
+    s_off_total_bytes = book_total_bytes();
+    s_off_chapter_offset = book_chapter_byte_offset(s_chapter);
+    lock_draw();
+    // 进度先记进内存 pending；落卡必然失败，`未保存` 的语义因此是诚实的。
+    save_progress();
+    invalidate_prep();
+    s_reader_tap.pending = false;
+    // 预排版任务等的是卡上的下一章，卡没了它只会空转失败；先请它退（只请求，不强删）。
+    prep_task_request_stop("media-lost");
+    s_prep_page = -1; s_next_page = -1; s_next_generation = 0;
+    memset(&s_prep_cursor, 0, sizeof(s_prep_cursor));
+    // 句柄必须在 app_loop 卸载卷之前关掉：顺序反了就是悬空句柄。
+    book_close();
+    // 卡上的字体已经读不到：切内置字面后再重排，否则排出来的是马上要换掉的字面。
+    // app_loop 在回调返回后也会调一次，那次将成为 no-op（幂等）。
+    if (ttf_font_ready() && !ttf_font_is_builtin()) ttf_font_open_builtin();
+    ui_text_set_system_font(false);
+    // 先置位再重排：重排链上任何一步想读卡都会被拦住。
+    s_media_offline = true;
+    bool ok = s_text && s_text_len && reader_relayout(body_rect());
+    if (!ok) {
+        // 内存不够重排：只能退回书架。这是 B′ 唯一允许跳书架的出口，必须留痕。
+        ESP_LOGE(TAG, "offline relayout failed (text=%p len=%u): falling back to the shelf",
+                 (void *)s_text, (unsigned)s_text_len);
+        s_media_offline = false;
+        release_page_images();
+        unlock_draw();
+        return false;
+    }
+    size_t count = book_layout_page_count();
+    size_t mapped = book_layout_page_for_offset(anchor);
+    if (count && mapped >= count) mapped = count - 1;
+    if (count) s_page = reader_clamp_visual_page(mapped);
+    s_jump_offset = SIZE_MAX;
+    reader_offline_rebind_images();
+    // 面板/词典/词汇索引都挂在卡上：一并收掉，避免留一个点到就崩的面板。
+    s_reader_panel = READER_PANEL_NONE;
+    dict_popup_reset();
+    dict_close();
+    vocab_log_invalidate();
+    s_reader_slider = -1;
+    s_clear_confirm = s_batch_confirm = false;
+    s_pressed_control = -1;
+    // 顶部消息不占正文：页脚已经承担了「卡没了」这件事，正文位置还给用户读书。
+    s_message[0] = 0;
+    copy_text(s_storage, sizeof(s_storage), READER_OFFLINE_NOTE);
+    ESP_LOGW(TAG, "offline reading: anchor=%u -> page %u/%u (chapter %u/%u)",
+             (unsigned)anchor, (unsigned)reader_visual_index(s_page) + 1,
+             (unsigned)reader_visual_count(), (unsigned)s_chapter + 1, (unsigned)s_off_chapters);
+    unlock_draw();
+    return true;
+}
+
+/// 插回卡：清掉盘态并把书重新打开到同一章同一字节偏移。
+/// Card back: clear the offline state and reopen the book at the same chapter and offset.
+static void book_leave_offline(app_ctx_t *ctx) {
+    if (!s_media_offline) return;
+    const size_t anchor = reader_page_offset(s_page);
+    s_media_offline = false;
+    release_page_images();
+    // 恢复用户字体选择（拔卡时被迫切了内置字面，不回切就是偷偷改了他的设置）。
+    // Restore the user's face: it was forced to the builtin on removal, and not switching
+    // back would quietly overwrite their choice.
+    app_font_activate_reading();
+    if (!s_path[0]) { s_view = SHELF; s_scan_pending = true; return; }
+    // 重新打开：`load_chapter_at` 走的是正常链路，掉盘闸已经放下。
+    if (!load_chapter(ctx, s_chapter, anchor, false)) {
+        set_reader_view(SHELF);
+        s_scan_pending = true;
+        return;
+    }
+    s_scan_pending = false;
+}
+
 static void book_on_media_lost(app_ctx_t* ctx) {
     boxsel_boundary_reset();
     shelf_category_remember(ctx);
     s_category_menu=false;
     s_reader_tap.pending = false;
+    // ---- 出口 A：正在阅读 → B′ 就地重排（31b 第 2 条）----------------------
+    // 这里是「拔卡瞬间跳书架」的结清点：只要正文还在 RAM，就没有理由把用户踢出书。
+    // Exit A: still reading -> B' re-typesets in place. This is where "card removal
+    // bounces you to the shelf" is settled: while the body text is in RAM there is no
+    // reason to throw the reader out of the book.
+    if (s_view == READING && s_text && s_text_len && book_enter_offline(ctx)) return;
+    // ---- 出口 B：其他视图 / 重排失败 → 原有清场 ---------------------------
+    // Exit B: any other view, or the reflow failed -> the original teardown.
     lock_draw();
     save_progress();
     free_book();
@@ -8287,8 +8493,10 @@ static void book_on_media_lost(app_ctx_t* ctx) {
     copy_text(s_message, sizeof(s_message), "TF 卡已移除");
 }
 static void book_on_media_ready(app_ctx_t* ctx) {
-    (void)ctx;
     s_shelf_cache_valid = false;
+    // B′：插回卡就把书重新打开到掉盘时读到的那一章、那一个字节偏移。
+    // 用户在这段时间里读过的页由 `s_page` 的版面位置给出，不是回到拔卡前的旧页。
+    if (s_media_offline) { book_leave_offline(ctx); return; }
     if (s_view == SHELF) s_scan_pending = true;
 }
 // 控件编号仅用于保持按下与抬起命中同一个目标。/ IDs pair a press with release on the same control.

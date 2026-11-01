@@ -758,6 +758,51 @@ def commit_pump_wired():
     return bool(wrapper) and "transfer_commit_pump(" in wrapper
 
 
+# B54（31b 第 2 条 B′，2026-11-01）：拔卡**不许**跳书架。
+# 三件事缺一件就是回退，每件都能静态看见：
+#   ① `book_enter_offline()` 还在、且不把 `s_view` 拨回 SHELF（拨了就是又跳书架）；
+#   ② 掉盘页脚用固定文案常量（章节名在卡上，拿不到就会退化成「未命名章节」）；
+#   ③ `load_chapter_at()` 的掉盘闸还在——那是唯一的读卡入口闸，删了第二条路就漏过去。
+# 另外 `free_book()` 不许出现在掉盘路径里：正文留在 RAM 才是就地阅读的前提。
+# B54: card removal must not bounce the reader to the shelf. Three static facts: the
+# offline entry point exists and does not touch s_view; the footer prints the fixed
+# offline line; the single chapter-load gate is still there. And the offline path must
+# not free the book - keeping the body text in RAM is what in-place reading rests on.
+B54_NOTE = "READER_OFFLINE_NOTE"
+B54_TAIL = "READER_OFFLINE_TAIL"
+
+
+def check_b54_offline_reader():
+    src = strip_comments(APP_BOOK_C.read_text(errors="replace"))
+    body = _body_of(src, r"static\s+bool\s+book_enter_offline\s*\(")
+    if not body:
+        bad("B54 book_enter_offline() is gone: card removal falls back to the old teardown "
+            "that bounces the reader to the shelf")
+        return
+    if re.search(r"\bs_view\s*=\s*SHELF\b", body):
+        bad("B54 book_enter_offline() sets s_view = SHELF: that is exactly the jump this "
+            "item removes")
+    if "s_media_offline = true" not in body:
+        bad("B54 book_enter_offline() never raises s_media_offline: both the gate and the "
+            "footer line would stay asleep")
+    if "reader_relayout(" not in body:
+        bad("B54 book_enter_offline() does not re-typeset: the page table keeps the face "
+            "that is about to disappear")
+    if re.search(r"\bfree_book\s*\(\s*\)", body):
+        bad("B54 book_enter_offline() calls free_book(): the body text in RAM is what makes "
+            "in-place reading possible")
+    gate = _body_of(src, r"static\s+bool\s+load_chapter_at\s*\(")
+    head = gate.split("book_chapter_load_blocks_target")[0]
+    if "s_media_offline" not in head:
+        bad("B54 load_chapter_at() lost its offline gate: every chapter path reads a card "
+            "that is no longer there")
+    footer = _body_of(src, r"static\s+void\s+reader_footer_band_paint\s*\(")
+    if "s_media_offline" not in footer or B54_NOTE not in footer:
+        bad("B54 the footer band no longer prints the fixed offline line")
+    if B54_NOTE not in src or B54_TAIL not in src:
+        bad("B54 offline copy constants are gone (fixed slot and the tail notice)")
+
+
 def check_b46_reader_hold():
     for p in (APP_BOOK_C, APP_TRANSFER_C):
         if not p.exists():
@@ -822,6 +867,7 @@ def main():
     check_b49_commit_dance()
     check_b50_bak_order()
     check_b46_reader_hold()
+    check_b54_offline_reader()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -831,7 +877,7 @@ def main():
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
-          "B49 commit dance + B50 bak order - all PASS")
+          "B49 commit dance + B50 bak order + B54 offline reader - all PASS")
     return 0
 
 
