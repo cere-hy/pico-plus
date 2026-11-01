@@ -549,6 +549,88 @@ static void test_part_owed_order(void) {
     printf("16g part owed order: owed lands before the next packet, explicit drain ok\n");
 }
 
+// 16h：重试成功不重复不缺（出包门第 4 条「注入三案」之 1）。
+// 短写一次 = 瞬时忙；回退到本包起点重写一次必须救回来，且结果与「没失败过」
+// 逐字节相同：长度精确（多一字节就是重复）、前缀不动、偏移对得上。
+// 16h: a successful retry neither duplicates nor drops (injection case 1 of 3).
+// One short write = a transiently busy card; rewinding to this packet's start and
+// writing once more must land byte-identical to a clean run: exact length (one
+// extra byte is a duplicate), untouched prefix, correct offset.
+static void test_part_retry_clean(void) {
+    s_case = "16h";
+    const char *dir = "/tmp/push_part_16h";
+    const char *path = "/tmp/push_part_16h/push.part";
+    uint8_t C[100], A[241];
+    for (size_t i = 0; i < sizeof(C); i++) C[i] = 0xCC;
+    for (size_t i = 0; i < sizeof(A); i++) A[i] = (uint8_t)(i * 7u + 3u);
+
+    push_part_test_reset(dir);
+    CHECK(push_part_open_fresh() == true);
+    // 起点故意非 0：这样才能证明回退到的是「本包起点」而不是 0。
+    // The origin is deliberately non-zero: that is what proves the rewind targets
+    // this packet's start and not zero.
+    CHECK(push_part_append(C, sizeof(C)) == true);
+    CHECK(file_len(path) == 100);
+
+    push_part_test_short_next_write(1);
+    CHECK(push_part_append(A, sizeof(A)) == true);
+    CHECK(push_part_test_last_truncate() == 100);
+
+    CHECK(file_len(path) == 341);        // 多一字节 = 重复 / one extra byte = duplicate
+    CHECK(file_eq(path, 0, C, sizeof(C)));
+    CHECK(file_eq(path, 100, A, sizeof(A)));
+    CHECK(push_part_len() == 341);
+    printf("16h part retry clean: one short write recovered with exact length, no duplicate, no gap ok\n");
+}
+
+// 16i：槽接不住 = 会话必须终止（注入三案之 3）。返回值 false 就是调用方的
+// CANCEL+ERR 依据；配套三件事必须同时成立：槽作废（不重试）、句柄关闭（否则
+// adopt 的 truncate 被单开挡住）、半包能被下次 adopt 截回。
+// 16i: when the slot cannot take it the session must end (injection case 3). A
+// false return is what CANCEL+ERR keys off; three things must hold together: the
+// slot is voided (no retry), the handle is closed (or adopt's truncate hits the
+// single-open rule), and the partial bytes are cut back by the next adopt.
+static void test_part_owed_giveup(void) {
+    s_case = "16i";
+    const char *dir = "/tmp/push_part_16i";
+    const char *path = "/tmp/push_part_16i/push.part";
+    uint8_t C[241], A[241];
+    memset(C, 0xCC, sizeof(C));
+    memset(A, 0xAA, sizeof(A));
+
+    push_part_test_reset(dir);
+    CHECK(push_part_open_fresh() == true);
+    CHECK(push_part_append(C, sizeof(C)) == true);
+    CHECK(file_len(path) == 241);
+
+    // A 连败两次进槽（返回值仍 true：数据在槽里，没丢）。
+    push_part_test_short_writes(241, 2);
+    CHECK(push_part_append(A, sizeof(A)) == true);
+    CHECK(file_len(path) == 241);
+
+    // 槽补写也失败 → false，这是「接不住」的唯一信号。
+    push_part_test_short_next_write(1);
+    CHECK(push_part_drain() == false);
+    CHECK(push_part_is_open() == false);          // 句柄必须关 / handle must be closed
+    const long after_fail = file_len(path);
+    // 槽作废：再 drain 既不重试也不再报错，且**一个字节都不许再落盘**——
+    // 只看返回值不够（短写注入只生效一次，第二次会「成功」并掩盖槽没作废）。
+    // Voided: another drain neither retries nor fails again, and not a single byte
+    // more may land - the return value alone is not enough (the short-write
+    // injection fires once, so a second attempt would "succeed" and hide a slot
+    // that was never voided). M124 is exactly that shape.
+    CHECK(push_part_drain() == true);
+    CHECK(file_len(path) == after_fail);
+
+    // 短写落进文件的那 240 B 半包，由下次 ARM 的 adopt 按 NVS 记账截回。
+    // The 240 partial bytes the short write left behind are cut back by the next
+    // ARM's adopt, which truncates to the NVS ledger.
+    CHECK(push_part_adopt(241) == PUSH_PART_ADOPT_OK);
+    CHECK(file_len(path) == 241);
+    CHECK(file_eq(path, 0, C, sizeof(C)));
+    printf("16i part owed giveup: drain fails cleanly, slot voided, handle closed, partial cut back by adopt ok\n");
+}
+
 static void test_teeth(void) {
     // 有牙 1：seq 跳号拒收且不落盘。/ Tooth 1: a seq gap is refused and never lands.
     push_session_init(&s_sess);
@@ -1508,6 +1590,12 @@ int main(void) {
     test_part_origin_adopt();
     test_part_origin_fresh();
     test_part_owed_order();
+    // 出包门第 4 条「注入三案」：1 = 重试成功不重复不缺（16h）、2 = 欠账保留整包
+    // （16g 的连败进槽 + 顺序 + 显式 drain）、3 = 槽接不住 → false/CANCEL+ERR（16i）。
+    // Gate #4's three injection cases: 1 = clean retry (16h), 2 = owed keeps the whole
+    // packet (16g), 3 = slot cannot take it -> false/CANCEL+ERR (16i).
+    test_part_retry_clean();
+    test_part_owed_giveup();
     test_teeth();
     printf("push_sink_host_test: %d checks, %d red\n", s_checks, s_red);
     return s_red == 0 ? 0 : 1;

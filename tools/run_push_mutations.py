@@ -98,6 +98,39 @@ MUTANTS = [
         "B50",
         "先清后捡：上一次被打断的提交留下的唯一那份书，被当成垃圾删掉",
     ),
+    # ---- 26.11.1 注入三案补课（出包门第 4 条） ----
+    # 三把刀各咬「接住 / 记录 / 放弃」里的一环，靶点是新增的 16h 与 16i。
+    # Three teeth, one per link of "catch / record / give up"; targets are 16h and 16i.
+    (
+        "M122",
+        PART,
+        "    if (!part_rewind()) return false; // 回不去 = 保证不了不重复 / cannot prove no duplication",
+        "    /* M122: 重试前不回退，从脏位置接着写 */",
+        "cases",
+        "16h",
+        "重试前不回退：短写之后从脏位置继续写，包内容错位且长度不对"
+        "（16g 同缺陷也会红——同一处缺陷的两个观察点，指名靶是 16h）",
+    ),
+    (
+        "M123",
+        PART,
+        "    push_part_close();\n    return false;\n}",
+        "    /* M123: 给不出去了也不关句柄 */\n    return false;\n}",
+        "cases",
+        "16i",
+        "欠账补不上却不关句柄：CANCEL 走 goto_idle 不 discard，句柄跨会话残留，"
+        "下一个 ARM 的 adopt truncate 被单开约定挡死（v36 :986 的软硬不对称）",
+    ),
+    (
+        "M124",
+        PART,
+        "    s_owed_valid = false;\n    // 这里**不**回退",
+        "    /* M124: 槽不作废，留着下次再试 */\n    // 这里**不**回退",
+        "cases",
+        "16i",
+        "补不上的槽不作废：下一包进门先 drain 又失败一次，整篇在同一个死包上反复空转，"
+        "而回调栈上等着的是下一条数据（只有一格，重试就是丢包）",
+    ),
 ]
 
 

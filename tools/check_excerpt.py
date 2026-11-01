@@ -588,9 +588,8 @@ def check_b47_commit_ticket():
     # 等待态先清、再 abort：顺序错则下一帧 now > deadline 仍成立，泵会重入 abort。
     # The wait flag clears BEFORE the abort call; reversed, the next frame still has
     # now > deadline and re-enters the abort.
-    if APP_TRANSFER_C.exists():
-        tr = strip_comments(APP_TRANSFER_C.read_text(errors="replace"))
-        body = push_func_body(tr, r"void transfer_pump_commit\(")
+    if APP_TRANSFER_C.exists() or TRANSFER_COMMIT_C.exists():
+        body = commit_pump_body()
         if not body:
             bad("B47 transfer_pump_commit() is gone")
         else:
@@ -719,8 +718,44 @@ def check_b50_bak_order():
 # before it - as a full close, never as handle-only (book_close() memsets s_book).
 APP_BOOK_C = ROOT / "main/apps/app_book.c"
 APP_TRANSFER_C = ROOT / "main/apps/app_transfer.c"
+# 26.11.1：两拍泵抽到独立文件（宿主跑真身）。牙跟着检查对象走——§13.4 牙体检
+# 通例：检查对象搬走就必须同批移栽，不许记「照常 PASS」。
+# 2026-11-01: the two-beat pump moved to its own file so the host can run the real
+# body. The teeth follow their subject (house rule §13.4: when the subject moves,
+# transplant in the same batch - never record "still passing").
+TRANSFER_COMMIT_C = ROOT / "main/apps/transfer_commit.c"
 HOLD_BITS = ("BOOK_HOLD_PREP", "BOOK_HOLD_DRAW", "BOOK_HOLD_TURN", "BOOK_HOLD_WATER",
              "BOOK_HOLD_FOOTER", "BOOK_HOLD_BOXSEL", "BOOK_HOLD_PANEL")
+
+
+def commit_pump_body():
+    """两拍泵的函数体。26.11.1 起在 `transfer_commit.c`（`transfer_commit_pump`），
+    `app_transfer.c` 只剩同名封装 `transfer_pump_commit` -> 转发。两种形态都认，
+    但**封装必须真的转发**，否则等于泵被摘掉而牙还绿——那就是死牙的形状。
+    The pump body: since 2026-11-01 it lives in transfer_commit.c as
+    transfer_commit_pump(); app_transfer.c keeps a same-named wrapper that forwards.
+    Both shapes are accepted, but the wrapper must really forward - a wrapper that
+    no longer calls the pump is a dead tooth with a green light."""
+    if TRANSFER_COMMIT_C.exists():
+        b = push_func_body(strip_comments(TRANSFER_COMMIT_C.read_text(errors="replace")),
+                           r"void transfer_commit_pump\(")
+        if b:
+            return b
+    if APP_TRANSFER_C.exists():
+        return push_func_body(strip_comments(APP_TRANSFER_C.read_text(errors="replace")),
+                              r"void transfer_pump_commit\(")
+    return ""
+
+
+def commit_pump_wired():
+    """若泵已抽层，`app_transfer.c` 的封装必须调它。/ If extracted, the wrapper must call it."""
+    if not TRANSFER_COMMIT_C.exists():
+        return True
+    if not APP_TRANSFER_C.exists():
+        return False
+    wrapper = push_func_body(strip_comments(APP_TRANSFER_C.read_text(errors="replace")),
+                             r"void transfer_pump_commit\(")
+    return bool(wrapper) and "transfer_commit_pump(" in wrapper
 
 
 def check_b46_reader_hold():
@@ -728,8 +763,10 @@ def check_b46_reader_hold():
         if not p.exists():
             bad("B46 %s is missing: the reader release cannot be judged" % p)
             return
-    pump = push_func_body(strip_comments(APP_TRANSFER_C.read_text(errors="replace")),
-                          r"void transfer_pump_commit\(")
+    if not commit_pump_wired():
+        bad("B46 transfer_pump_commit() no longer forwards to transfer_commit_pump(): the "
+            "pump is unplugged at the call site while the body still looks right")
+    pump = commit_pump_body()
     if not pump:
         bad("B46 transfer_pump_commit() is gone: the commit lost its safe point")
     else:

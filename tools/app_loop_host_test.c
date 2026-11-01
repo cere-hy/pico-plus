@@ -12,6 +12,19 @@
 // gen26 AI 释义轮询的 API/尺寸宏来源（PUSH_AI_WORD_MAX 等）。
 // Source of the gen26 AI poll API and size macros (PUSH_AI_WORD_MAX etc.).
 #include "push_sink.h"
+// 26.11.1：两拍提交泵（真身进宿主，用例 20 直接驱动它）。
+// The two-beat commit pump - case 20 drives the real body.
+#include "transfer_commit.h"
+
+// 用例 20 的控制量：main 在前、桩区在后，故定义放这里（桩函数只读写它们）。
+// Case 20's controls: main comes before the shim block, so they are defined here and
+// the shims only read/write them.
+static bool commit_take_hit;          // take 是否命中 / whether take hits
+static bool commit_release_ok;        // 关书是否成功 / whether the reader lets go
+static bool commit_run_ok;            // 四拍是否成功 / whether the four beats succeed
+static int commit_run_calls, commit_abort_calls, commit_abort_err;
+static bool commit_waiting_at_abort;  // abort 那一刻等待态是否已归零 / was the flag cleared at abort
+static bool commit_abort_err_ok;      // abort 收到的是否 ERR(BUSY) / did abort get ERR(BUSY)
 uint8_t app_settings_system_contrast(void) {return 100;}
 void pico_boot_ready(void) {}
 void app_book_cover_mode_changed(void) {}
@@ -921,7 +934,53 @@ int main(void) {
     run();
     assert(excerpt_mount_calls==0);
     puts("PASS: 26.9.27 S26-4 mount yield: a fresh mount arms the excerpt window exactly once, a card already present at boot does not, and staying mounted never re-arms it");
-    puts("app_loop: 57 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
+
+    // 26.11.1 用例 20：两拍提交泵的真身。出包门第 3 条 7b 的 busy 路径真机没走到
+    // （`dropped after` 0 / `ERR(7)` 0），宿主这边原是空桩——两头都没覆盖。用户的
+    // 拒绝（「连翻 20 次不是人干的事」）把这条路封成唯一合法通道：宿主跑真身。
+    // 四段覆盖：正常两拍 / 下一帧重试成功 / 越过死线 abort / 无请求空转。
+    // Case 20: the two-beat pump, real body. 7b's busy path never fired on hardware
+    // and the host side was an empty stub - neither end covered it. The user's refusal
+    // ("tapping 20 times is not a human action") left this as the only legitimate
+    // channel. Four segments: happy beats / retry succeeds next frame / past-deadline
+    // abort / idle with no request.
+    commit_take_hit=true; commit_release_ok=true; commit_run_ok=true;
+    commit_run_calls=commit_abort_calls=0; time_step=0; time_offset=0;
+    transfer_commit_pump();
+    assert(commit_run_calls==1 && commit_abort_calls==0);
+    assert(!transfer_commit_waiting() && transfer_commit_beat()==1);
+    // 下一帧重试成功：第一次关不掉（拍号 1→2），第二帧关掉 → 走拍 2/2 并跑四拍。
+    // Retry succeeds next frame: first frame cannot close (beat 1->2), the second
+    // closes -> beat 2/2 runs the four beats.
+    commit_take_hit=true; commit_release_ok=false; commit_run_ok=true;
+    commit_run_calls=commit_abort_calls=0; time_offset=0;
+    transfer_commit_pump();
+    assert(transfer_commit_waiting() && transfer_commit_beat()==2 && commit_run_calls==0);
+    // esp_timer_get_time() 是微秒（真语义），毫秒数要乘 1000。
+    // esp_timer_get_time() is microseconds; milliseconds must be multiplied by 1000.
+    commit_release_ok=true; time_offset=1000*1000;
+    transfer_commit_pump();
+    assert(!transfer_commit_waiting() && commit_run_calls==1 && commit_abort_calls==0);
+    // 越过死线：1500 ms 到点仍关不掉 → 清等待态 + abort(ERR_BUSY)，四拍一次都不跑。
+    // Past the deadline: still held at 1500 ms -> clear the flag and abort(ERR_BUSY),
+    // without running the four beats even once.
+    commit_take_hit=true; commit_release_ok=false; commit_run_ok=true; commit_run_calls=0;
+    commit_abort_calls=0; commit_waiting_at_abort=true; time_offset=0;
+    transfer_commit_pump();                       // 拍 1，等
+    assert(transfer_commit_waiting() && transfer_commit_beat()==2);
+    time_offset=1400*1000; transfer_commit_pump(); // 死线内，再等一帧
+    assert(transfer_commit_waiting() && transfer_commit_beat()==3 && commit_abort_calls==0);
+    time_offset=1500*1000; transfer_commit_pump(); // 到点 → 放弃
+    assert(commit_abort_calls==1 && commit_abort_err_ok);
+    assert(!commit_waiting_at_abort && !transfer_commit_waiting());
+    assert(commit_run_calls==0);
+    // 无请求空转：take 不命中就什么都不做，等待态不会被凭空置起。
+    // Idle with no request: nothing happens and the flag is never set from thin air.
+    commit_take_hit=false; commit_run_calls=commit_abort_calls=0;
+    transfer_commit_pump(); transfer_commit_pump();
+    assert(!transfer_commit_waiting() && commit_run_calls==0 && commit_abort_calls==0);
+    puts("PASS: 26.11.1 case 20 commit pump (real body): happy two beats, retry succeeds next frame, past-deadline abort clears the wait flag before aborting with ERR(BUSY) and never runs the four beats, idle frames do nothing");
+    puts("app_loop: 58 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
     return 0;
 }
 
@@ -937,14 +996,40 @@ bool pico_online_busy(void) { return online_busy; }
    page's rendering paths are covered by the transfer_ui regression alone. */
 bool push_sink_armed(void) { return push_armed; }
 void push_sink_poll(void) {}
-// 26.9.30 commit 2：提交泵的两个链接点。宿主默认「没有待提交请求」，泵因此永不
-// 被调到；行为断言（请求被取走后四拍真的跑）留给 commit 5 的用例 20——这里只保证
-// app_loop 的调用点被编进来，不新增断言。
-// Commit-pump link points. The host defaults to "no request pending", so the pump is
-// never entered; behaviour assertions (taken request -> four beats actually run) come
-// with case 20 in commit 5 - this only keeps app_loop's call site compiled.
-bool push_sink_take_commit_request(void) { return false; }
-void transfer_pump_commit(void) {}
+// 26.9.30 commit 2 / 26.11.1：提交泵的两个链接点。
+// commit 2 时这里只是空桩（「行为断言留给用例 20」，而用例 20 一直没落）；26.11.1
+// 补课时把泵的真身编进来（main/apps/transfer_commit.c），下面三个 push_sink 入口和
+// app_book_release_hold 全部改成**可控桩**——宿主因此能跑真身的两拍状态机，而不是
+// 给测试另写一套复制品（复制品会漂移，见 transfer_commit.h 头注）。
+// Commit 2 left this an empty stub ("behaviour assertions come with case 20", which
+// never landed). The 2026-11-01 top-up builds the pump's real body in
+// (main/apps/transfer_commit.c) and turns the three push_sink entries plus
+// app_book_release_hold into controllable stubs - so the host runs the real two-beat
+// machine instead of a test-only copy (copies drift, see transfer_commit.h).
+// 控制量与前面顶部同一组（定义在文件上方，此处不重复声明）。
+// The controls are the group defined near the top; nothing is redeclared here.
+bool push_sink_take_commit_request(void) {
+    const bool hit = commit_take_hit;
+    commit_take_hit = false;          // 读即清，与真实 take 一致 / read-and-clear like the real take
+    return hit;
+}
+bool push_sink_run_commit(void) { ++commit_run_calls; return commit_run_ok; }
+void push_sink_commit_abort(int err) {
+    ++commit_abort_calls;
+    commit_abort_err = err;
+    commit_abort_err_ok = (err == PUSH_ERR_BUSY);
+    // 26.9.30 commit 4 核销钉的第 1 条：abort 之前泵内等待态必须已经归零。
+    // 在这里采样，而不是事后问——事后问区分不出「先清后 abort」与「abort 后清」。
+    // Audit nail #1 (commit 4): the wait flag must already be zero when abort is
+    // called. Sampled here, not afterwards - afterwards cannot tell "clear then
+    // abort" from "abort then clear".
+    commit_waiting_at_abort = transfer_commit_waiting();
+}
+bool app_book_release_hold(const char *path) {
+    assert(path && strstr(path, "push.txt"));
+    return commit_release_ok;
+}
+void transfer_pump_commit(void) { transfer_commit_pump(); }
 // gen26 AI 释义回流替身（M1 漏同步、两 runner 编译红躺到 gen26.3 补）：
 // take 命中即取空（与真实 UI 槽语义一致），ready 的可受理性由 ai_ready_ok 编程。
 // gen26 AI definition return shims (M1 missed these and two runners stayed
