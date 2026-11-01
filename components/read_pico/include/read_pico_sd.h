@@ -67,6 +67,24 @@ esp_err_t read_pico_sd_format(void);
 /// an edge entirely when a replug is faster than one poll interval.
 uint32_t read_pico_sd_mount_epoch(void);
 
+/// 31b P1-1：掉盘的**第二个信源**——主动读一次卡，连读不到就判卡不在。
+///
+/// 为什么需要它：`read_pico_sd_get_info()` 的「在不在」只由 CD 脚回答，而 CD 只擅长
+/// 「快」不擅长「准」。卡还在槽里、但已经读不出来（触点氧化、半拔出、卡内部坏）时，
+/// CD 仍然说 present，卷就一直挂着空转——26.9.16 现场 83 条 `sdmmc_read_blocks failed
+/// (0x107)` 就是那个形状。本函数补上「准」的那一半：连续 8 次超时，或从第一次超时起
+/// 满 3 s（墙钟是判据，次数只是快路径），判定「CD 说在、I/O 说不在」，置失效闩并把
+/// 快照落成「卡不在」（`present` 保持 CD 的事实，不替它撒谎）。
+///
+/// 调用方式：主循环每拍调，内部自带节流（正常 1 s / 失败 100 ms）与幂等，被调方不会
+/// 因为被频繁调用而多读卡。**只许 app 侧调用**——它读卡，不能进 render 或中断上下文。
+/// `fail_count` / `elapsed_ms` 仅在返回 `ESP_ERR_NOT_FOUND` 那一次有值（给黑匣子记
+/// 「几次、多久」）；`ESP_ERR_INVALID_STATE` = 当前没有可监视的挂载卷，不是失败。
+/// / P1-1: the second source of truth for removal - read the card on purpose. Eight
+/// consecutive timeouts, or 3 s of wall clock since the first one, means "CD says
+/// present, I/O says gone". Call once per main-loop tick; it throttles itself.
+esp_err_t read_pico_sd_watch_io(uint8_t *fail_count, uint16_t *elapsed_ms);
+
 /// 已挂载则卸载落盘。探测未完成返回 ESP_ERR_NOT_FINISHED。
 /// / Unmount if mounted so writes land. ESP_ERR_NOT_FINISHED while probing.
 esp_err_t read_pico_sd_sync(void);

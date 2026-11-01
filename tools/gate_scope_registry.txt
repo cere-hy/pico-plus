@@ -63,3 +63,4 @@ tools/vertical_number_host_test.py	out-gap	单文件宿主用例，未被任何 
 tools/vertical_punctuation_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/wallpaper_cache_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/run_tier1_first_red.sh	out-ok	Tier 1 先红验证工具（19 条各打掉一条断言必须见红）。要改产品源码再回滚，只适合接入批/复验时跑，不适合常驻门禁；日常门禁只跑「跑得起来」那一半
+tools/run_p11_first_red.sh	out-ok	P1-1 / B42 先红验证（6 条各打掉一处语义必须见红）。改产品码再还原，回滚锚点是注入前文件内容而非 HEAD，只适合复验时跑

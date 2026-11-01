@@ -12,7 +12,10 @@
 #include "esp_vfs_fat.h"
 #include "freertos/task.h"
 
+// 31b P1-1：时间轴由测试推进（判据是墙钟 3 s，真等不起）。
+int64_t sd_test_now_us;
 static bool test_present, test_exfat, test_raw_error;
+static esp_err_t test_read_error = ESP_ERR_TIMEOUT;   // 读失败的**码**，默认 0x107
 static bool detect_failure;
 static int mount_calls, unmount_calls, test_fail_above_khz;
 static int task_creations;
@@ -70,7 +73,7 @@ esp_err_t sdmmc_read_sectors(sdmmc_card_t *c,void *buffer,size_t start,size_t co
     }
     assert(count==1);
     (void)start;
-    if(test_raw_error)return ESP_ERR_TIMEOUT;
+    if(test_raw_error)return test_read_error;
     memset(buffer,0x5a,512);
     if(test_exfat)memcpy((char*)buffer+3,"EXFAT   ",8);
     return ESP_OK;
@@ -328,6 +331,75 @@ int main(void) {
         assert(mount_calls == mounts_before && task_creations == tasks_before);
         assert(read_pico_sd_get_info(&info) == ESP_ERR_NOT_FOUND && !info.mounted && !info.present);
     }
-    puts("sd_probe: empty boot/insertion, checked CD, bounded settle/fallback, CMD6 busy, OOM, no format suggestion, 256 GiB, release-without-probe passed");
+    // ---- 31b P1-1：掉盘的第二个信源 ------------------------------------------
+    // 场景就是判据原文：CD 脚恒 present（`test_present=true`），卡已经读不出来
+    // （每次读都 0x107）。下面四条各自打掉一种走法，缺一条就有一种真实故障没人管。
+    // P1-1: CD pinned present, every read times out. Four cases, one per way this
+    // can go wrong.
+    test_present = true; test_raw_error = false;
+    assert(read_pico_sd_start_probe() == ESP_ERR_NOT_FINISHED);
+    assert(read_pico_sd_get_info(&info) == ESP_OK && info.mounted);
+
+    // (a) 快路径：连续 8 次超时判死。每次推进 300 ms（实测单次 117 ms + 余量），
+    //     8 次 ≈ 2.1 s < 3 s——**这一次是次数先到**，墙钟还没满。
+    test_raw_error = true;
+    uint8_t io_fails = 0; uint16_t io_ms = 0;
+    sd_test_now_us = 1000000;
+    for (int i = 0; i < 7; ++i) {
+        sd_test_now_us += 300000;
+        assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);
+    }
+    assert(!io_fails || io_fails == 7);
+    sd_test_now_us += 300000;
+    assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_ERR_NOT_FOUND);
+    assert(io_fails == 8 && io_ms >= 2000 && io_ms < 3000);
+    // 判死之后快照必须是「CD 说在、卷不可用」——present 不改，它说的是另一个事实。
+    assert(read_pico_sd_get_info(&info) != ESP_OK && info.present && !info.mounted);
+
+    // (b) 墙钟才是判据：卡比 8 次慢时，3 s 一到照样判死。这一条若只按次数写，
+    //     最坏路径（单次 2 s）要求 16 s，而要求是「3 s 内」——两个参数不同源。
+    test_raw_error = false;
+    assert(read_pico_sd_remount() == ESP_ERR_NOT_FINISHED);
+    assert(read_pico_sd_get_info(&info) == ESP_OK && info.mounted);
+    test_raw_error = true;
+    sd_test_now_us += 1000000;
+    assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);   // 第 1 次失败，t0
+    sd_test_now_us += 1600000;
+    assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);   // 第 2 次，未满 3 s
+    sd_test_now_us += 1500000;                                    // 累计 3.1 s
+    assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_ERR_NOT_FOUND);
+    assert(io_fails == 3 && io_ms >= 3000);
+
+    // (c) 成功必须清零：5 次失败 → 1 次成功 → 再 5 次失败仍然是 5，不是 10。
+    //     不清零的话「插拔抖动 + 一次偶发成功」会把两次无关的坏卡拼成一次判死。
+    test_raw_error = false;
+    assert(read_pico_sd_remount() == ESP_ERR_NOT_FINISHED);
+    test_raw_error = true;
+    for (int i = 0; i < 5; ++i) {
+        sd_test_now_us += 300000;
+        assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);
+    }
+    test_raw_error = false;
+    sd_test_now_us += 300000;
+    assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);   // 成功 → 清零
+    test_raw_error = true;
+    for (int i = 0; i < 5; ++i) {
+        sd_test_now_us += 300000;
+        assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);
+    }
+    assert(read_pico_sd_get_info(&info) == ESP_OK && info.mounted);   // 没被误判
+
+    // (d) 只数 0x107：驱动内部状态（INVALID_STATE / NO_MEM）不说明「卡不答」。
+    //     一次内存紧张把好卡判死，比漏判一次更坏——卷会被无谓卸载。
+    test_read_error = ESP_ERR_INVALID_STATE;
+    for (int i = 0; i < 10; ++i) {
+        sd_test_now_us += 300000;
+        assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_OK);
+    }
+    assert(read_pico_sd_get_info(&info) == ESP_OK && info.mounted);
+    test_read_error = ESP_ERR_TIMEOUT;
+    test_raw_error = false;
+
+    puts("sd_probe: empty boot/insertion, checked CD, bounded settle/fallback, CMD6 busy, OOM, no format suggestion, 256 GiB, release-without-probe, P1-1 I/O-dead (8-fast / 3s-wall / reset-on-success / timeout-only) passed");
     return 0;
 }

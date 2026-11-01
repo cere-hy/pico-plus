@@ -25,3 +25,4 @@ PICO_BOOTBB_NOTE_SD_DMA	normal	派生事件：DMA 池创新低才记，健康会
 PICO_BOOTBB_NOTE_PUSH_WRITE_FAIL	critical	卡在变坏的早期信号，写失败是数据丢失前兆
 PICO_BOOTBB_NOTE_PUSH_FREEZE	critical	看门狗超时冻结，只有重启能出
 PICO_BOOTBB_NOTE_PUSH_HOLD	critical	毒卷有意保持冻结，只有重启或重挂能出
+PICO_BOOTBB_NOTE_SD_IO_DEAD	critical	CD 说在、I/O 说不在一一掉盘的第二信源，出现即代表卷即将卸载（31b P1-1）

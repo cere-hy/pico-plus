@@ -53,6 +53,11 @@ static read_pico_sd_info_t cached_info;
 // 101.863 ms - the edge never existed inside that 886 ms window. A monotonic epoch has
 // no such ambiguity: one mount, one increment.
 static uint32_t s_mount_epoch;
+// P1-1 的状态（定义在此处：`mount_card()` 先于本文件的 P1-1 段落，换卡时要清零）。
+// P1-1 state, declared up here because mount_card() clears it on every successful mount.
+static uint8_t  s_io_fails;      // 连续 0x107 次数（成功即清零）/ consecutive timeouts
+static uint32_t s_io_fail_ms;    // 首次失败时刻（0 = 当前没有连续失败）
+static uint32_t s_io_next_ms;    // 下次允许探测的时刻（0 = 立刻）
 // 26.9.23 S24：urge 请求位住在 cached_info.space_urge（头文件 bool 组的原有填充里，
 // 结构体仍 56 B）。**为什么这么绕**：ld 的装箱对符号集敏感，不止对字节数敏感——
 // 实测 uint16 版 s_sd_flags 被 ld 塞进 s_mounted_fs 后的对齐空隙，符号集体积没变，
@@ -489,6 +494,13 @@ static esp_err_t mount_card(bool format_if_failed) {
         // 20 s later, which reads as "excerpts never flush".
         portENTER_CRITICAL(&state_lock);
         ++s_mount_epoch;
+        // P1-1：新一次挂载 = 新一笔账。上一张卡的连续超时不属于这一张——
+        // 不清零的话，换卡后第一次心跳就会带着旧的 8 次直接判死（宿主测试当场抓到）。
+        // P1-1: a new mount starts a new ledger. Carry-over made the first heartbeat
+        // after a swap die instantly with the previous card's count.
+        s_io_fails = 0;
+        s_io_fail_ms = 0;
+        s_io_next_ms = 0;
         portEXIT_CRITICAL(&state_lock);
         invalidate_mount_space();
         ensure_media_dirs();
@@ -505,6 +517,121 @@ uint32_t read_pico_sd_mount_epoch(void) {
     const uint32_t epoch = s_mount_epoch;
     portEXIT_CRITICAL(&state_lock);
     return epoch;
+}
+
+// ---- 31b P1-1：掉盘的第二个信源：I/O 连续超时 --------------------------------
+//
+// 「卡没了」此前只有一个信源：CD 脚（`read_pico_sd_detect()`，无去抖、单次采样）。
+// 26.9.31 现场 present 在 888/892/923/927 行之间来回跳，就是单一信源在抖。CD 脚擅长
+// 「快」——卡一离开槽位它立刻知道；它答不了「准」——卡还在槽里、但已经读不出来了。
+//
+// 第二个信源只能**主动读**。原因不是设计偏好：本工程所有读卡都走 FatFs/VFS，没有
+// 自建 diskio 层可挂钩（`diskio_sdmmc` 是 IDF vendor 件，不在本项目改动范围），而判据
+// 要求的场景恰恰是「没人读卡的时候拔卡」——首页静止、CD 被飞线短接到 present。没有
+// 心跳，这个场景永远等不到第一个 0x107。
+//
+// **8 次是快路径，墙钟才是判据**：单次 `read_blocks` 最坏 2×1,000 ms（失败后还要发
+// CMD13 取状态），8 次 = 16 s，装不进「3 s 内判 lost」；实测单次 117 ms，8 次 ≈ 0.94 s
+// 才装得进。所以判据写成 `now - t0 >= 3 s` **无条件**成立，次数只在卡响应快时提前收工。
+// 两处参数不同源——把它们写成同一个数，下一次调采样率就会互相打架（§13.5 第一课的
+// 「段值骗人」同族：一个数字承担两个语义，读的人无法判断该改哪一个）。
+//
+// 采样节拍：正常态 1 s 一次（512 B 读 ≈ 1 ms，占空比 0.1%），失败态 100 ms 一次
+// （让连续失败在 3 s 内攒够 8 次）。**失败态不重试到 8 次再返回**：那是把 app_loop
+// 的 5 ms tick 堵住最多 3 s，UI 会肉眼可见地卡；跨拍累计才是唯一不伤主循环的形态。
+//
+// 为什么只数 0x107：其它错误码是驱动内部状态（INVALID_STATE / NO_MEM / 参数错），
+// 它们说明「这次没读成」，不说明「卡不答」。把它们一并计入，一次内存紧张就能把
+// 一张好卡判死——「准」是这条信源存在的全部理由。
+#define SD_IO_FAIL_LIMIT     8u
+#define SD_IO_DEAD_MS        3000u
+#define SD_IO_IDLE_GAP_MS    1000u
+#define SD_IO_FAIL_GAP_MS    100u
+
+static uint32_t io_now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void io_watch_reset(void) {
+    s_io_fails = 0;
+    s_io_fail_ms = 0;
+}
+
+esp_err_t read_pico_sd_watch_io(uint8_t *fail_count, uint16_t *elapsed_ms) {
+    if (fail_count != NULL) *fail_count = 0;
+    if (elapsed_ms != NULL) *elapsed_ms = 0;
+
+    portENTER_CRITICAL(&state_lock);
+    const bool armed = cached_info.mounted && !media_invalidated && probe_state == 2;
+    const uint32_t now = io_now_ms();
+    const bool due = s_io_next_ms == 0 || (int32_t)(now - s_io_next_ms) >= 0;
+    portEXIT_CRITICAL(&state_lock);
+
+    sdmmc_card_t *owner = card;
+    if (!armed || owner == NULL) {
+        io_watch_reset();
+        s_io_next_ms = 0;
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!due) return ESP_OK;
+
+    // 512 B 读一个固定扇区（MBR/引导扇区）。**不读 FatFs 的 FAT 或数据区**：心跳要的是
+    // 「卡还答不答」，不是「文件系统还对不对」——后者是挂载与校验的职责，混进来会让
+    // 一次目录损坏被记成掉卡。
+    uint8_t buf[512] __attribute__((aligned(4)));
+    FATFS *fs = s_mounted_fs;
+    esp_err_t err;
+#if FF_FS_REENTRANT
+    if (fs != NULL && !ff_mutex_take(fs->ldrv)) {
+        // 卷锁被别人拿着：这一拍没读到，不是卡坏了。按失败间隔退一步，不计数。
+        portENTER_CRITICAL(&state_lock);
+        s_io_next_ms = now + SD_IO_FAIL_GAP_MS;
+        portEXIT_CRITICAL(&state_lock);
+        return ESP_OK;
+    }
+#endif
+    err = sdmmc_read_sectors(owner, buf, 0, 1);
+#if FF_FS_REENTRANT
+    if (fs != NULL) ff_mutex_give(fs->ldrv);
+#endif
+
+    portENTER_CRITICAL(&state_lock);
+    if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+        // 驱动内部状态，不算「卡不答」（见上）。
+        s_io_next_ms = now + SD_IO_FAIL_GAP_MS;
+        portEXIT_CRITICAL(&state_lock);
+        return ESP_OK;
+    }
+    if (err == ESP_OK) {
+        io_watch_reset();
+        s_io_next_ms = now + SD_IO_IDLE_GAP_MS;
+        portEXIT_CRITICAL(&state_lock);
+        return ESP_OK;
+    }
+    if (s_io_fails == 0) s_io_fail_ms = now ? now : 1u;  // 0 保留给「无失败」
+    if (s_io_fails < 0xFFu) ++s_io_fails;
+    const uint8_t fails = s_io_fails;
+    const uint32_t since = (uint32_t)(now - s_io_fail_ms);
+    const bool dead = fails >= SD_IO_FAIL_LIMIT || since >= SD_IO_DEAD_MS;
+    s_io_next_ms = now + SD_IO_FAIL_GAP_MS;
+    if (!dead) {
+        portEXIT_CRITICAL(&state_lock);
+        return ESP_OK;
+    }
+    // 判死：置失效闩，快照落成「卡不在」。
+    // 为什么**不改 present**：CD 说在，那是它的事实；I/O 说的是「卷不可用」。两个事实
+    // 各自保留，拼一起才是完整现场——把 present 改成 false 等于替 CD 撒谎，
+    // 下一个看日志的人会以为是槽位开关坏了。
+    media_invalidated = true;
+    cached_info.mounted = false;
+    cached_info.error = ESP_ERR_NOT_FOUND;
+    portEXIT_CRITICAL(&state_lock);
+
+    if (fail_count != NULL) *fail_count = fails;
+    if (elapsed_ms != NULL) *elapsed_ms = (uint16_t)(since > 0xFFFFu ? 0xFFFFu : since);
+    ESP_LOGE(TAG, "sd: io dead (cd still present): %u timeouts over %u ms",
+             (unsigned)fails, (unsigned)since);
+    return ESP_ERR_NOT_FOUND;
 }
 
 static esp_err_t close_card(void) {

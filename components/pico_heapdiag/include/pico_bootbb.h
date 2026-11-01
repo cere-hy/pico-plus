@@ -143,6 +143,18 @@ enum {
     /// but only a log line recorded it - lose that session's UART capture and the next boot
     /// has no way to answer "why is push dead". `a` = reason code, `b` = FILE* still open.
     PICO_BOOTBB_NOTE_PUSH_HOLD = 10,
+
+    /// 31b P1-1：**掉盘的第二个信源**——CD 脚说「在」，I/O 说「不在」。
+    /// 现场 26.9.31 的 present 在 888/892/923/927 之间来回跳，是因为「卡没了」只由
+    /// 一个无去抖的 CD 采样回答。本码记录判定时刻：`a` = 连续 I/O 失败次数（饱和 255），
+    /// `b` = 从第一次失败到判决的毫秒数（截断 16 位）。**为什么值得 critical**：这条
+    /// 只在「CD 与 I/O 打架」时出现，而那个状态意味着卷已经不可信、马上要卸载——
+    /// 环满时它必须活下来，否则下次现场只有一行 `err=ESP_ERR_INVALID_STATE`，
+    /// 看不出是谁先说话。
+    /// P1-1: the second source of truth for card removal. `a` = consecutive I/O failures,
+    /// `b` = ms from first failure to the verdict. Critical because this only fires when
+    /// CD and I/O disagree, which is exactly when the volume is about to be dropped.
+    PICO_BOOTBB_NOTE_SD_IO_DEAD = 11,
 };
 
 #if CONFIG_PICO_BOOTBB

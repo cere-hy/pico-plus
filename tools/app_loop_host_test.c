@@ -162,6 +162,7 @@ static bool main_source_visible, main_target_visible;
 static bool media_test, sd_font, saved_sd_font;
 static bool mounted_steps[32], present_steps[32];
 static int media_lost, media_ready, builtin_opens, font_opens, probes, loss_step, remounts;
+static int cover_discards;  // B42：插拔边沿作废封面代次的次数 / hotplug discards
 // 31b 第 1 条：三拍封送的可控桩（quiesce 是否成功、调用次数、解冻/毒卷标记次数）。
 // 顺序证据用 remounts_before_quiesce 采样——事后问区分不出「先 quiesce 后 remount」
 // 与「先 remount 后 quiesce」，与 commit 4 的 abort 采样同一条纪律。
@@ -249,7 +250,11 @@ int ttf_font_open_builtin(void) {assert(media_lost>0);builtin_opens++;sd_font=fo
 // returned NOT_FOUND, so the fact that a removal is NOT_FOUND rather than
 // INVALID_STATE was never exercised here, and nothing stopped the `!*invalidated`
 // deadlock from landing.
+// P1-1：判死之后，快照必须是「卡在（CD 的事实）、卷不可用（I/O 的事实）」。
+// 桩复刻这条契约，不复制判据本身——计数与墙钟的真身在 sd_probe_host_test。
+static bool io_dead;
 int read_pico_sd_get_info(read_pico_sd_info_t*i) {
+    if (io_dead) { i->present = true; i->mounted = false; fprintf(stderr,"GI step=%d DEAD\n",step); return ESP_ERR_NOT_FOUND; }
     i->present = media_test ? present_steps[step] : font_due;
     i->mounted = media_test ? mounted_steps[step] : font_due;
     if (!i->present) return ESP_ERR_NOT_FOUND;
@@ -275,6 +280,20 @@ static uint32_t excerpt_mount_at, excerpt_yield_epoch;
 // 组件侧代号桩：按拍查表，用例用它表达「第 N 拍挂载，之后在位」。
 static uint32_t epoch_steps[8];
 uint32_t read_pico_sd_mount_epoch(void) {return media_test ? epoch_steps[step] : 0u;}
+// P1-1 接线：①每拍都被调（计数）；②第 `io_dead_after` 次调用返回一次 NOT_FOUND，
+// 此后 get_info 落成「卡在、卷不可用」。两次失败之间的真实节流不在这里复刻。
+static int io_watch_calls, io_dead_after = -1;
+int read_pico_sd_watch_io(uint8_t *fails, uint16_t *ms) {
+    ++io_watch_calls;
+    if (io_dead_after <= 0 || io_watch_calls < io_dead_after)
+        return (media_test && mounted_steps[step]) ? ESP_OK : ESP_ERR_INVALID_STATE;
+    io_dead_after = 0;
+    io_dead = true;
+    fprintf(stderr,"DEAD step=%d calls=%d mounted_step=%d\n",step,io_watch_calls,(int)mounted_steps[step]);
+    if (fails) *fails = 8u;
+    if (ms) *ms = 940u;
+    return ESP_ERR_NOT_FOUND;
+}
 void excerpt_store_mount_yield(uint32_t mount_epoch, uint32_t now_ms) {
     ++excerpt_mount_calls;
     if (mount_epoch == excerpt_yield_epoch) return;   // 幂等：同代号不重开
@@ -284,7 +303,7 @@ void excerpt_store_mount_yield(uint32_t mount_epoch, uint32_t now_ms) {
     excerpt_mount_at = now_ms;
 }
 int read_pico_sd_remount(void) {remounts++;return 0;}
-static void lost(app_ctx_t*c) {(void)c;media_lost++;loss_step=step;}
+static void lost(app_ctx_t*c) {(void)c;media_lost++;loss_step=step;fprintf(stderr,"LOST cb step=%d\n",step);}
 static void ready(app_ctx_t*c) {(void)c;media_ready++;}
 EpdRect ui_content_refresh_area(void) {return (EpdRect){0,0,684,1000};}
 const app_desc_t* app_home_page(void) {return &first;}
@@ -372,6 +391,7 @@ static void reset(void) {
     media_test=sd_font=saved_sd_font=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
     quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;
     excerpt_mount_calls=excerpt_mount_step=excerpt_yield_rearms=0;excerpt_mount_at=excerpt_yield_epoch=0;
+    io_dead=false;io_watch_calls=0;io_dead_after=-1;cover_discards=0;
     for(int ei=0;ei<8;++ei) epoch_steps[ei]=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
     long_keys=0;
@@ -619,6 +639,20 @@ int main(void) {
     first.on_media_lost=lost;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&quiesce_calls==1&&remounts==1&&remounts_before_quiesce==0&&thaw_calls==1);
+    // 31b P1-1：CD 说「在」、I/O 说「不在」。判死那一次之后，**同一拍**必须走 lost
+    // （组件把 mounted 落成 0，get_info 立刻反映），三拍照常，且只报一次——
+    // 若判死只写进一个没人读的标志，真机上就是「卡拔了、阅读器还在读一张没了的卡」。
+    // P1-1: CD says present, I/O says gone. The same tick must reach lost, exactly once.
+    reset();media_test=true;time_step=600000;
+    present_steps[0]=mounted_steps[0]=true;
+    first.on_media_lost=lost;
+    add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);
+    io_dead_after=3;   // 第 0 拍 poll_media 被调两次（初始化 + 首拍），第 1 拍才判死
+    run();
+    assert(media_lost==1&&remounts==1&&io_watch_calls>=4);
+    // B42：插拔边沿走的是 discard（作废旧封面），不是 quiesce(0)（宣布收口却不等）。
+    assert(cover_discards>=1);
+
     // 31b 第 1 条：quiesce 失败 = 一次 remount 都不许发生。这条断言要是绿得起来，
     // 说明三拍只是个仪式——卷照样被抽走了。
     // A failed quiesce means zero remounts. If this passes with remounts != 0, the
@@ -1036,7 +1070,7 @@ int main(void) {
     transfer_commit_pump(); transfer_commit_pump();
     assert(!transfer_commit_waiting() && commit_run_calls==0 && commit_abort_calls==0);
     puts("PASS: 26.11.1 case 20 commit pump (real body): happy two beats, retry succeeds next frame, past-deadline abort clears the wait flag before aborting with ERR(BUSY) and never runs the four beats, idle frames do nothing");
-    puts("app_loop: 58 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper and the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes)");
+    puts("app_loop: 59 scheduler scenarios passed, including automatic lock, save callback, input reset, busy guards, the shutdown dialog rotation gatekeepers, the gen21 manual-sleep push-arm gatekeeper, the 26.9.17 hot-plug loop (removal releases, reinsertion re-probes) and the 31b P1-1 I/O-dead path (CD present, I/O gone, same-tick lost, B42 discard on the edge)");
     return 0;
 }
 
@@ -1180,6 +1214,8 @@ void app_time_service_poll(bool idle) { (void)idle; }
 
 void ui_avatar_invalidate(void) {}
 bool book_cover_jobs_quiesce(unsigned timeout){(void)timeout;return true;}
+// B42：插拔边沿只作废旧一代封面。桩计数，供「边沿必须作废」的接线断言。
+void book_cover_jobs_discard(void){++cover_discards;}
 void book_lock_collage_invalidate(void) {}
 
 bool ble_pt_connected(void) { return false; }

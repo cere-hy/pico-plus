@@ -565,6 +565,20 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
         ESP_LOGE(TAG, "push freeze watchdog fired: forced thaw after %u ms", frozen_ms);
     }
     read_pico_sd_info_t info = {0};
+    // ---- 31b P1-1：CD 之外的第二个信源 --------------------------------------
+    // 必须在 `get_info()` **之前**：本拍判死后，紧接着的 get_info 就会把 `mounted`
+    // 读成 0，于是同一拍的 lost 判定照常成立——不会多花一拍。
+    // 为什么不放在组件里自己记黑匣子：组件不反向依赖 pico_bootbb（§13.8 同一条纪律），
+    // 事件归 app 写。
+    // P1-1: before get_info() so the same tick's lost judgement sees it. The note is
+    // written here because components never depend on pico_bootbb.
+    {
+        uint8_t io_fails = 0;
+        uint16_t io_ms = 0;
+        if (read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_ERR_NOT_FOUND) {
+            pico_bootbb_note(PICO_BOOTBB_NOTE_SD_IO_DEAD, io_fails, io_ms);
+        }
+    }
     esp_err_t err = read_pico_sd_get_info(&info);
 
     // ---- R3-a：状态一变就说话 ------------------------------------------------
@@ -791,7 +805,18 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
 
     *mounted = ready;
     if (ready) s_retries = 0;
-    if (gained || lost) { ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); book_lock_collage_invalidate(); }
+    if (gained || lost) {
+        ui_avatar_invalidate();
+        // B42：插拔边沿只作废旧一代封面，**不在这里收口**。收口是有代价的等待（2 s），
+        // 属于 lost 分支的三拍；此处传 0 曾写成 `quiesce(0)`——那是「宣布收口却不等」，
+        // 返回值还被 `(void)` 扔掉。两个语义分开：要旧结果消失用 discard，要句柄收齐用
+        // quiesce(2000)。
+        // B42: the hotplug edge only discards the stale generation; the real join belongs
+        // to the three beats in the lost branch. `quiesce(0)` announced a join it never
+        // performed, and its result was discarded anyway.
+        book_cover_jobs_discard();
+        book_lock_collage_invalidate();
+    }
     // 31b：插回后重新挂载 = 解冻的**主通道**，不是兜底。
     // 「卸卷完成」只在掉卡场景出现；格式化 / USB 挂载 / 深睡之后卡还在卷还在，
     // 靠的就是这一条边沿。先解冻再叫页面，免得 on_media_ready 里的扫描被自己的闸挡住。
