@@ -293,6 +293,13 @@ def main():
     check_quick_button()
     check_single_exit_wired()
     check_exit_declaration()
+    # 体检批 ②（2026-11-01）：本函数自 E-S3 起就存在，但注册行从来没写进来——
+    # 「定义了没调用」第五例，由 check_selftest_registry.py 第一次运行捕获。
+    # 补注册后先确认它对新代码还有效（牙体检：检查对象是否仍在原位）。
+    # Gate-health batch 2 (2026-11-01): this tooth has existed since E-S3 but was never
+    # registered - the fifth instance of "defined, never called", caught the first time
+    # the self-check ran. Registered first, then inspected to see it still bites.
+    check_state_writers()
     if fails:
         print("check_boxsel: FAIL (%d)" % len(fails))
         return 1
