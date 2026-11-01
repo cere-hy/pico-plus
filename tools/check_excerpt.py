@@ -865,6 +865,33 @@ def check_b56_three_beat_wiring():
         bad("B56 the blackbox call is dead code (`if (0)`): the note is written never and "
             "the log line says otherwise")
 
+    # 审计 2026-11-01 补账：**hold 进入必须留痕**。三拍全败进 hold 时只有一行 ESP_LOGW，
+    # 那次会话的串口日志一丢，下次开机查「push 为什么死了」就没有任何依据。
+    # 咬两处：组件里 hold 自己写黑匣子（不是靠调用方记得写），以及原因码被真传下去。
+    # Audit 2026-11-01: entering a hold must leave a trace. Before this, an all-fail hold
+    # printed one ESP_LOGW line; lose the capture and the next boot cannot answer "why is
+    # push dead". The note must be written by the hold itself, not by a caller's memory.
+    hold = _body_of(src, r"void\s+push_sink_quiesce_hold\s*\(")
+    if not hold:
+        bad("B56 push_sink_quiesce_hold() is gone: the poisoned-volume hold lost its home")
+    elif not re.search(r"pico_bootbb_note\s*\(\s*PICO_BOOTBB_NOTE_PUSH_HOLD", hold):
+        bad("B56 push_sink_quiesce_hold() writes no blackbox note: a hold that only ever "
+            "reached the UART did not happen as far as the next boot is concerned")
+    elif "why_code" not in hold:
+        bad("B56 push_sink_quiesce_hold() ignores its reason code: every hold would land in "
+            "the blackbox as the same anonymous event")
+    # 两个原因码**各自**都要被用过。只数总数不够：两处都传 QUIESCE 时总数也是 2，
+    # 而黑匣子里两条岔路从此长得一模一样——弱牙三型里「count >= 2 防单岔」的边界正在
+    # 这里：它防的是只接一条，防不住两条接到同一个码上。
+    # Each reason code must appear on its own. Counting the total is not enough: two call
+    # sites passing the SAME code still count 2 while the blackbox can no longer tell the
+    # branches apart. That is exactly where "count >= 2" stops being a tooth.
+    for code, label in (("PUSH_HOLD_WHY_QUIESCE", "the conjunction never closed"),
+                        ("PUSH_HOLD_WHY_RELEASE", "the unmount kept failing")):
+        if not re.search(r"%s\b" % code, loop):
+            bad("B56 app_loop never passes %s (%s): that branch lands in the blackbox "
+                "unnamed, and 'why is push dead' stays unanswered next boot" % (code, label))
+
 
 def check_b54_offline_reader():
     src = strip_comments(APP_BOOK_C.read_text(errors="replace"))
@@ -947,6 +974,111 @@ def check_b46_reader_hold():
                 "gate the release" % "/".join(missing))
 
 
+EXCERPT_STORE_C = ROOT / "main/book/excerpt_store.c"
+EXCERPT_STORE_H = ROOT / "main/book/excerpt_store.h"
+
+
+def check_b57_excerpt_backoff():
+    """31b 第 3 条（E-1 / §19.3）：冲账失败的固定三档退避。
+
+    现场：拔卡 4.7 s 内 389 次重试、49.4 KB 日志 = 115200 的 89%。根因不是「重试」
+    本身，而是**失败不记下次时刻**——每个家务片都无条件再试一次。所以这条牙咬的
+    不是「有没有重试」，是「重试有没有被时间挡住」。
+
+    五件事，缺一条这条修复就退回原状：
+      ① 表就得是 {50,200,1000}（值可静态断言，不许 4× 递进那种两读）；
+      ② 索引封顶末档——没有递增律；
+      ③ 单一时间判据：旧字段 s_ready_at_ms 必须消失，让行与退避共用 s_next_try_ms；
+         两个字段各判各的，就是「让行在挡、退避不在挡」的复发形态；
+      ④ 三条失败路径（mkdir / open / fsync+close）必须都进 backoff——只接一条的话，
+         剩下两条照样每片重试，风暴只少三分之一；
+      ⑤ 成功必须补 `flushed after N retries (T ms)`，否则验收的 N 与 T 无从读起。
+
+    弱牙三型自检：
+      · 谓词正则防短路：不只看符号存在，还看调用点是否在判定/返回路径上；
+      · count >= 2 防单岔：失败路径按 ≥3 计数，单岔接线当场红；
+      · 拒死代码形态：`if (0)` / `if (false)` 包住的接线不算接线。
+    """
+    if not EXCERPT_STORE_C.exists():
+        bad("B57 %s is missing: the backoff cannot be judged" % EXCERPT_STORE_C)
+        return
+    src = strip_comments(EXCERPT_STORE_C.read_text(errors="replace"))
+    hdr = strip_comments(EXCERPT_STORE_H.read_text(errors="replace"))
+
+    # ③ 单一时间判据：旧字段回归即红（这是本条最容易被「顺手改回去」的地方）
+    for f in (src, hdr):
+        if "s_ready_at_ms" in f:
+            bad("B57 s_ready_at_ms is back: the yield window and the retry backoff would be "
+                "judged by two separate fields again - that split IS the 389-retry storm")
+            break
+
+    # ① 表逐值：{50,200,1000}，后缀 u 可有可无，顺序不许变
+    m = re.search(r"k_backoff_ms\s*\[[^\]]*\]\s*=\s*\{([^}]*)\}", src)
+    if not m:
+        bad("B57 k_backoff_ms[] is gone: the fixed three-step table lost its only home")
+    else:
+        vals = [v.strip().rstrip("uU").strip() for v in m.group(1).split(",") if v.strip()]
+        if vals != ["50", "200", "1000"]:
+            bad("B57 k_backoff_ms[] is %s, not {50,200,1000}: section 19.3 closed two "
+                "competing readings of '4x step' and only the fixed table may enter code"
+                % (vals,))
+        if len(vals) != 3:
+            bad("B57 k_backoff_ms[] has %d steps: EXCERPT_BACKOFF_STEPS is 3, and a longer "
+                "table silently changes the ladder" % len(vals))
+    if not re.search(r"#define\s+EXCERPT_BACKOFF_STEPS\s+3u?\b", hdr):
+        bad("B57 EXCERPT_BACKOFF_STEPS is not 3 in the header: the step count is the one "
+            "number the host tests freeze, and it just drifted")
+
+    # ④ 三条失败路径都要进 backoff（单岔接线是弱牙三型的第二型）
+    n_cost = len(re.findall(r"backoff_on_fail\s*\(", src))
+    if n_cost < 4:  # 1 定义 + 3 调用
+        bad("B57 backoff_on_fail() appears %d time(s): expected one definition plus three "
+            "call sites (mkdir / open / fsync+close). A single wired branch leaves the other "
+            "two retrying every slot - the storm only drops by a third" % n_cost)
+    body = _body_of(src, r"static\s+void\s+backoff_on_fail\s*\(")
+    if not body:
+        bad("B57 backoff_on_fail() is gone: the ladder has no place to live")
+        return
+    # 拒死代码形态：接线被 `if (0)` / `if (false` 包住等于没接
+    if re.search(r"if\s*\(\s*(0|false)\s*\)", body):
+        bad("B57 backoff_on_fail() is wrapped in a never-true branch: a wired-but-dead "
+            "retry looks identical to a working one in every log line")
+
+    # ② 封顶：只在未到末档时递增；无条件 ++ 会越过表尾
+    if not re.search(r"s_backoff_idx\s*\+\s*1u?\s*<\s*\(uint8_t\)\s*EXCERPT_BACKOFF_STEPS", body):
+        if re.search(r"\+\+\s*s_backoff_idx", body):
+            bad("B57 s_backoff_idx is incremented without the clamp: past the third failure "
+                "the index runs off the table and the gap becomes whatever follows it in .rodata")
+        else:
+            bad("B57 s_backoff_idx is never advanced: every failure retries at 50 ms and the "
+                "ladder is decorative")
+
+    # ② ' 设置点必须就是「now + 表值」，不许乘除（递增律的两种写法都在这里被拦下）
+    if not re.search(r"s_next_try_ms\s*=\s*now_ms\s*\+\s*k_backoff_ms\s*\[\s*step\s*\]\s*;", body):
+        bad("B57 the next-try deadline is not exactly now_ms + k_backoff_ms[step]: any "
+            "multiplication here is the growth law 19.3 explicitly rejected")
+
+    # ③ tick 的判点：一个是让行/退避共用的门，必须在任何 IO 之前
+    tick = _body_of(src, r"excerpt_flush_t\s+excerpt_store_tick\s*\(")
+    if not tick:
+        bad("B57 excerpt_store_tick() is gone: the flush loop lost its entry")
+        return
+    gate = re.search(r"if\s*\(\s*s_next_try_ms\s*&&\s*now_ms\s*<\s*s_next_try_ms\s*\)", tick)
+    if not gate:
+        bad("B57 the single gate is gone from excerpt_store_tick(): without it every "
+            "housekeeping slot retries, which is precisely the 389-retry storm")
+    else:
+        first_io = min([p for p in (tick.find("ex_mkdir"), tick.find("ex_open_append")) if p >= 0] or [10 ** 9])
+        if gate.start() > first_io:
+            bad("B57 the gate sits AFTER the first IO call: the backoff would be consulted "
+                "only after the work has already been done")
+
+    # ⑤ 验收行
+    if not re.search(r'"flushed after %u retries \(%u ms\)"', src):
+        bad("B57 the acceptance line 'flushed after N retries (T ms)' is gone: section 19.3 "
+            "accepts this fix on exactly N and T, and neither can be read without it")
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -964,6 +1096,7 @@ def main():
     check_b54_offline_reader()
     check_b55_verify_single_exit()
     check_b56_three_beat_wiring()
+    check_b57_excerpt_backoff()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -973,7 +1106,8 @@ def main():
           "B34 switch consistency + B35 mount wiring + B36 footer contract + "
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
-          "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat - all PASS")
+          "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat + "
+          "B57 excerpt backoff - all PASS")
     return 0
 
 

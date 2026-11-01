@@ -608,7 +608,8 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
                     // Exhausted = poisoned volume. Thawing would open the gate onto it,
                     // so the freeze is held on purpose and marked.
                     s_release_pending = false;
-                    push_sink_quiesce_hold("release latch exhausted: push never stopped");
+                    push_sink_quiesce_hold("release latch exhausted: push never stopped",
+                                           PUSH_HOLD_WHY_QUIESCE);
                     ESP_LOGE(TAG, "sd: release gave up, push held frozen (%s)",
                              esp_err_to_name(s_last_release));
                 } else {
@@ -623,7 +624,8 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
                 push_sink_thaw("unmount done (latch)");
             } else if (++s_release_tries >= SD_PROBE_RETRY_MAX) {
                 s_release_pending = false;
-                push_sink_quiesce_hold("release latch exhausted: unmount failed");
+                push_sink_quiesce_hold("release latch exhausted: unmount failed",
+                                           PUSH_HOLD_WHY_RELEASE);
                 ESP_LOGE(TAG, "sd: release gave up (%s)", esp_err_to_name(s_last_release));
             } else {
                 s_next_release_us = now + 1000000;

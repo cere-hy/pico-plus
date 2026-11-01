@@ -68,13 +68,30 @@ typedef struct {
     size_t len;    ///< 行字节数（不含结尾 0）/ bytes, NUL excluded
 } excerpt_item_t;
 
+// E-1（19.3）：冲账失败的固定三档退避。**此后维持末档，无递增律。**
+// 19.3 收口过两种读法（「4×档」按递进 = 50/200/800，或按封顶 = 固定三档），两读并存不许进码；
+// 取固定三档：值可静态断言、可入牙，且与判读报告原口径一致。
+// E-1: three fixed backoff steps, then the last one is held. No growth law: section 19.3
+// closed two competing readings of "4x step" and only the fixed table may enter code.
+_Static_assert(EXCERPT_BACKOFF_STEPS == 3u, "E-1: the table is exactly three steps");
+static const uint16_t k_backoff_ms[EXCERPT_BACKOFF_STEPS] = {50u, 200u, 1000u};
+
 static excerpt_item_t s_q[EXCERPT_QUEUE_MAX];
 static unsigned s_head;                  ///< 队首 / head slot
 static unsigned s_count;                 ///< 积压条数 / queued entries
 static bool s_saved_latch;               ///< 「已存 ✓」待取 / "saved" pending pickup
-static uint32_t s_ready_at_ms;           ///< 让行窗口结束时刻；0 = 立即可落 / yield end; 0 = ready now
 static uint32_t s_boot_seq;              ///< 当次开机序号（unix_now==0 时用）/ per-boot sequence
 static unsigned s_dropped;               ///< 累计「弃」次数（诊断；reset 不清）/ cumulative drops
+
+// **单一时间判据**（E-1）：让行窗口与失败退避共用这一个字段，绝不许两个字段各判各的。
+// 0 = 立即可落。19.3 的代码表原来只有 s_ready_at_ms，失败档完全不参与——这就是风暴的根。
+// The single time gate (E-1): the mount yield and the retry backoff share ONE field. Two
+// fields judging separately is exactly how 389 retries went unnoticed in 4.7 s.
+static uint32_t s_next_try_ms;           ///< 下次允许尝试的时刻；0 = 立即 / next allowed try; 0 = now
+static uint32_t s_retry_since_ms;        ///< 本轮首次失败时刻（成功报 T ms 用）/ first failure of this run
+static uint16_t s_retry_count;           ///< 本轮重试次数（验收行 N）/ retries in this run
+static uint8_t  s_backoff_idx;           ///< 当前退避档，封顶末档 / current step, clamped to last
+static uint8_t  s_logged_mask;           ///< 已留痕的档位（每档各一次）/ steps already logged
 
 /// UTF-8 安全截断：回退到字符边界，绝不在 continuation byte 上切断（细化账 7 同源纪律）。
 /// UTF-8-safe truncation: back off to a char boundary so we never cut inside a sequence.
@@ -117,7 +134,11 @@ void excerpt_store_reset(void) {
     }
     s_head = s_count = 0;
     s_saved_latch = false;
-    s_ready_at_ms = 0;
+    s_next_try_ms = 0;
+    s_retry_since_ms = 0;
+    s_retry_count = 0;
+    s_backoff_idx = 0;
+    s_logged_mask = 0;
 }
 
 unsigned excerpt_store_pending(void) { return s_count; }
@@ -131,7 +152,34 @@ bool excerpt_store_take_saved(void) {
 }
 
 void excerpt_store_notify_mounted(uint32_t now_ms) {
-    s_ready_at_ms = now_ms + EXCERPT_MOUNT_YIELD_MS; // 让行 5 s / yield for five seconds
+    // 让行 5 s 与失败退避共用同一判据；挂载即新一轮，退避档从头起算。
+    // The 5 s yield shares the one gate with the retry backoff; a mount starts a new run.
+    s_next_try_ms = now_ms + EXCERPT_MOUNT_YIELD_MS;
+    s_retry_since_ms = 0;
+    s_retry_count = 0;
+    s_backoff_idx = 0;
+    s_logged_mask = 0;
+}
+
+/// 记一次失败：推进退避档（封顶末档）、设下次时刻、按档留痕（每档各一次）。
+/// 留痕只降频不静音——「失败而不留痕」是 26.9.28 的原罪，这行注释本身就是给它立的钉子。
+/// Record a failure: advance the step (clamped), set the next try, and log once per step.
+/// Throttled, never silenced: failing without a trace is the original 26.9.28 defect.
+static void backoff_on_fail(uint32_t now_ms, const char *what, int err) {
+    if (s_retry_count == 0) s_retry_since_ms = now_ms;
+    ++s_retry_count;
+
+    const uint8_t step = s_backoff_idx;
+    s_next_try_ms = now_ms + k_backoff_ms[step];
+    if (s_backoff_idx + 1u < (uint8_t)EXCERPT_BACKOFF_STEPS) ++s_backoff_idx;
+
+    const uint8_t bit = (uint8_t)(1u << step);
+    if (!(s_logged_mask & bit)) {
+        s_logged_mask = (uint8_t)(s_logged_mask | bit);
+        ESP_LOGW(TAG, "%s: errno=%d, keeping %u queued (retry #%u in %u ms, step %u/%u)",
+                 what, err, s_count, (unsigned)s_retry_count,
+                 (unsigned)k_backoff_ms[step], (unsigned)(step + 1u), (unsigned)EXCERPT_BACKOFF_STEPS);
+    }
 }
 
 excerpt_status_t excerpt_store_enqueue(const char *book, size_t page, uint32_t unix_now,
@@ -188,7 +236,8 @@ static void pop_head(void) {
 
 excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
     if (s_count == 0) return EXCERPT_FLUSH_IDLE;
-    if (s_ready_at_ms && now_ms < s_ready_at_ms) return EXCERPT_FLUSH_YIELD;
+    // 单一判据：让行与退避都落在这里。/ One gate for both the yield and the backoff.
+    if (s_next_try_ms && now_ms < s_next_try_ms) return EXCERPT_FLUSH_YIELD;
 
     const excerpt_item_t *it = &s_q[s_head];
 
@@ -199,13 +248,15 @@ excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
     // still fall through to open(), which reports the real errno. In 26.9.28 not a single
     // error line was printed - failing without a trace is a defect of its own.
     if (ex_mkdir(EXCERPT_DIR) != 0 && errno != EEXIST) {
-        ESP_LOGW(TAG, "mkdir(%s): errno=%d, keeping %u queued", EXCERPT_DIR, errno, s_count);
+        const int err = errno;
+        backoff_on_fail(now_ms, "mkdir(" EXCERPT_DIR ")", err);
         return EXCERPT_FLUSH_FAILED;
     }
     FILE *f = ex_open_append(EXCERPT_PATH);
     if (!f) {
         // ① 零字节写入 → 留队重试是免费的。/ Nothing written yet: keeping the head is free.
-        ESP_LOGW(TAG, "open(%s): errno=%d, keeping %u queued", EXCERPT_PATH, errno, s_count);
+        const int err = errno;
+        backoff_on_fail(now_ms, "open(" EXCERPT_PATH ")", err);
         return EXCERPT_FLUSH_FAILED;
     }
 
@@ -225,6 +276,13 @@ excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
         ESP_LOGE(TAG, "write %u/%u / flush failed (errno=%d): fragment terminated, entry dropped (%u so far)",
                  (unsigned)wr, (unsigned)it->len, err, s_dropped);
         pop_head();
+        // 本条已了结：退避归零，下一条立即可以试（卡刚写进过字节，说明它是可写的）。
+        // This entry is finished: clear the backoff so the next one may try at once.
+        s_next_try_ms = 0;
+        s_retry_since_ms = 0;
+        s_retry_count = 0;
+        s_backoff_idx = 0;
+        s_logged_mask = 0;
         return EXCERPT_FLUSH_DROPPED;
     }
 
@@ -237,7 +295,7 @@ excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
         //    拔卡主场景走这一档：卡回来了，同一时间窗口内重试，行不重复。
         // fsync failed and close's own f_sync failed too: the line is not visible, so the
         // entry stays queued. This is the pull-the-card branch, and retrying is safe.
-        ESP_LOGW(TAG, "fsync errno=%d, close also failed, keeping %u queued", sy_errno, s_count);
+        backoff_on_fail(now_ms, "fsync+close", sy_errno);
         return EXCERPT_FLUSH_FAILED;
     }
     if (sy != 0) {
@@ -254,5 +312,17 @@ excerpt_flush_t excerpt_store_tick(uint32_t now_ms) {
 
     pop_head();
     s_saved_latch = true; // 「已存 ✓」的唯一来源 / the only source of "saved"
+
+    // 验收行（19.3）：N 与 T 都要能直接从日志读出，不用回推时间戳。
+    // Acceptance line: both N and T are printed, never reconstructed from wall clock.
+    if (s_retry_count != 0) {
+        ESP_LOGI(TAG, "flushed after %u retries (%u ms)", (unsigned)s_retry_count,
+                 (unsigned)(now_ms - s_retry_since_ms));
+    }
+    s_next_try_ms = 0;
+    s_retry_since_ms = 0;
+    s_retry_count = 0;
+    s_backoff_idx = 0;
+    s_logged_mask = 0;
     return EXCERPT_FLUSH_OK;
 }

@@ -28,6 +28,8 @@
 #include "push_part.h"
 #include "push_sink.h"
 
+#include "pico_bootbb.h" // 31b 第 1 条补账：hold 留痕进黑匣子 / hold leaves a blackbox note
+
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -2434,13 +2436,19 @@ void push_sink_thaw(const char *why) {
     if (was) ESP_LOGI(TAG, "thaw: %s", why ? why : "?");
 }
 
-void push_sink_quiesce_hold(const char *why) {
+void push_sink_quiesce_hold(const char *why, push_hold_why_t why_code) {
     portENTER_CRITICAL(&s_ui_lock);
     s_freeze_flags = FRZ_FROZEN | FRZ_HOLD;
     s_frozen_ms = ms_now(); // 重新起算：这是「有意保持」，不是「卡了 20 s」/ a deliberate hold, not a stuck flow
+    const unsigned still_open = live_files_locked();
     portEXIT_CRITICAL(&s_ui_lock);
-    ESP_LOGW(TAG, "quiesce hold: %s (frozen until a remount edge or a reboot)",
-             why ? why : "?");
+    ESP_LOGW(TAG, "quiesce hold: %s (live files=%u, frozen until a remount edge or a reboot)",
+             why ? why : "?", still_open);
+    // 进黑匣子：串口日志会随会话消失，这一条要活到下次开机。
+    // 带 b = 当时还开着的 FILE* 数——它是「卡在哪一拍」的直接读数。
+    // Into the blackbox: the UART capture dies with the session, this has to survive to
+    // the next boot. `b` is the live FILE* count, i.e. which beat was still holding on.
+    pico_bootbb_note(PICO_BOOTBB_NOTE_PUSH_HOLD, (uint8_t)why_code, (uint16_t)still_open);
 }
 
 bool push_sink_frozen(void) {

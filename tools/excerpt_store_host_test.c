@@ -47,6 +47,9 @@ _Static_assert(EXCERPT_QUEUE_MAX == 10u, "S26-1 frozen: the queue holds ten exce
 _Static_assert(EXCERPT_TITLE_MAX == 160u, "S26-1 frozen: the title caps at 160 B");
 _Static_assert(EXCERPT_TEXT_MAX == 700u, "S26-1 frozen: the text caps at 700 B");
 _Static_assert(EXCERPT_LINE_MAX == 1024u, "S26-1 frozen: one line caps at 1,024 B");
+// E-1 冻结：档数写死在用例里，改档数必须同时改这三处断言（M101 靶点漂移的反面）。
+// E-1 frozen: the step count is spelled out here so adding a step cannot pass silently.
+_Static_assert(EXCERPT_BACKOFF_STEPS == 3u, "E-1 frozen: three fixed backoff steps");
 
 // ---- 桩状态 / stub state ----------------------------------------------------
 bool test_dir_missing = true; // 起始无目录：逼出 mkdir 先手 / start without the dir
@@ -59,7 +62,7 @@ bool test_close_fail;
 bool test_psram_fail;
 int test_mkdir_calls, test_write_calls, test_flush_calls, test_sync_calls, test_close_calls;
 int test_psram_live;
-int test_log_w, test_log_e;
+int test_log_w, test_log_e, test_log_i;
 int test_bb_notes;   ///< 黑匣子记了几条 / black-box notes recorded
 char test_fs_buf[16384];
 size_t test_fs_len;
@@ -157,7 +160,7 @@ static void reset_all(void) {
     test_mkdir_fail = test_open_fail = test_short_write = false;
     test_flush_fail = test_sync_fail = test_close_fail = test_psram_fail = false;
     test_mkdir_calls = test_write_calls = test_flush_calls = test_sync_calls = test_close_calls = 0;
-    test_log_w = test_log_e = 0;
+    test_log_w = test_log_e = test_log_i = 0;
     test_bb_notes = 0;
     test_fs_len = 0;
     memset(test_fs_buf, 0, sizeof(test_fs_buf));
@@ -467,7 +470,11 @@ static void case_pre_write_failure(void) {
     assert(!excerpt_store_take_saved());    // 不亮勾 / no tick
     assert(test_log_w >= 1);                // 留痕 / a trace
     test_open_fail = false;
-    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    // E-1：同一刻再 tick 必须被退避挡住——「每片都重试」正是 389 次风暴的成因。
+    // E-1: an immediate retry must be held off by the backoff - "retry every slot" IS the storm.
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(49u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(50u) == EXCERPT_FLUSH_OK);
     assert(excerpt_store_pending() == 0);
     assert(excerpt_store_take_saved());
 
@@ -481,7 +488,8 @@ static void case_pre_write_failure(void) {
     assert(test_write_calls == 0);          // 零字节写入 / not a byte written
     assert(test_log_w >= 1);
     test_mkdir_fail = false;
-    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_YIELD); // E-1 退避 / backoff holds
+    assert(excerpt_store_tick(50u) == EXCERPT_FLUSH_OK);
     printf("  case_pre_write_failure ok\n");
 }
 
@@ -500,7 +508,8 @@ static void case_durability_branches(void) {
     assert(!excerpt_store_take_saved());
     test_sync_fail = false;
     test_close_fail = false;
-    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_OK);
+    assert(excerpt_store_tick(0u) == EXCERPT_FLUSH_YIELD); // E-1 退避 / backoff holds
+    assert(excerpt_store_tick(50u) == EXCERPT_FLUSH_OK);
     assert(excerpt_store_take_saved());
 
     // ② fsync 失败但 close 内部的 f_sync 成功 → 行已持久 → 算成功（留队就会写重复）
@@ -528,6 +537,72 @@ static void case_durability_branches(void) {
     printf("  case_durability_branches ok\n");
 }
 
+// E-1（19.3）：冲账失败退避。三件事各咬一口——
+//   ① 三档实测间隔恒为 50 / 200 / 1000 ms（不是「大约」）；
+//   ② 索引封顶末档：第 4、5 次失败仍是 1000 ms，**没有递增律**；
+//   ③ 单一时间判据：让行与退避共用一个门，任何时刻只有一条时间线在挡。
+// E-1 (19.3): the retry backoff. Three separate bites: the measured gaps are exactly
+// 50/200/1000 ms; the index clamps at the last step with no growth law; and the mount yield
+// shares the very same gate, so there is never a second timeline.
+static void case_backoff_ladder(void) {
+    reset_all();
+    assert(excerpt_store_enqueue("书", 1, 0u, "甲", NULL) == EXCERPT_OK);
+    test_open_fail = true;
+
+    // ① 三档实测（tick 用的是「到点才许过」，所以 now == 到期点必须能过）
+    // Measured steps: the tick may pass exactly at the deadline, not one ms earlier.
+    assert(excerpt_store_tick(1000u) == EXCERPT_FLUSH_FAILED); // 第 1 次失败 → 50 ms
+    assert(excerpt_store_tick(1049u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(1050u) == EXCERPT_FLUSH_FAILED); // 第 2 次失败 → 200 ms
+    assert(excerpt_store_tick(1249u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(1250u) == EXCERPT_FLUSH_FAILED); // 第 3 次失败 → 1000 ms
+    assert(excerpt_store_tick(2249u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(2250u) == EXCERPT_FLUSH_FAILED); // 第 4 次失败
+
+    // ② 封顶：第 4、5 次仍是 1000 ms；递增律会让它们变成 4000 / 16000
+    // Clamped: steps four and five stay at 1000 ms; a growth law would give 4000 / 16000.
+    assert(excerpt_store_tick(3249u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(3250u) == EXCERPT_FLUSH_FAILED); // 第 5 次失败
+    assert(excerpt_store_tick(4249u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(4250u) == EXCERPT_FLUSH_FAILED); // 第 6 次失败
+
+    // ③ 留痕只降频不静音：六次失败、三档 → 恰好三行（每档各一次）
+    // Throttled but never silenced: six failures across three steps log exactly three lines.
+    assert(test_log_w == 3);
+
+    // 恢复后必须补一条验收行：N 与 T 都要能被读出来
+    // After recovery one acceptance line must appear with both N and T readable.
+    test_open_fail = false;
+    const int logs_before = test_log_i;
+    assert(excerpt_store_tick(5250u) == EXCERPT_FLUSH_OK);
+    assert(test_log_i == logs_before + 1);      // 成功补 `flushed after N retries (T ms)`
+    assert(excerpt_store_pending() == 0);
+    assert(excerpt_store_take_saved());
+
+    // ④ 让行与退避共用同一门：挂载后 5 s 内不落，之后立即落
+    // The yield shares the one gate: nothing lands for 5 s after a mount, then it lands.
+    reset_all();
+    assert(excerpt_store_enqueue("书", 2, 0u, "乙", NULL) == EXCERPT_OK);
+    excerpt_store_notify_mounted(1000u);
+    assert(excerpt_store_tick(1000u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(5999u) == EXCERPT_FLUSH_YIELD);
+    assert(excerpt_store_tick(6000u) == EXCERPT_FLUSH_OK);
+
+    // ⑤ 挂载会重置退避档：新一次冲账从 50 ms 起，不继承上一轮的末档
+    // A mount resets the ladder: the new run starts at 50 ms, never at the held last step.
+    reset_all();
+    assert(excerpt_store_enqueue("书", 3, 0u, "丙", NULL) == EXCERPT_OK);
+    test_open_fail = true;
+    for (uint32_t t = 0; t < 6; ++t) { (void)excerpt_store_tick(t * 10000u); } // 把档推到末档
+    excerpt_store_notify_mounted(100000u);
+    assert(excerpt_store_tick(105000u) == EXCERPT_FLUSH_FAILED);  // 让行期满，首败
+    test_open_fail = false;
+    assert(excerpt_store_tick(105049u) == EXCERPT_FLUSH_YIELD);   // 又是 50 ms，不是 1000
+    assert(excerpt_store_tick(105050u) == EXCERPT_FLUSH_OK);
+
+    printf("  case_backoff_ladder ok\n");
+}
+
 int main(void) {
     case_refuse_new();
     case_no_mem();
@@ -542,6 +617,7 @@ int main(void) {
     case_seq_and_fields();
     case_pre_write_failure();
     case_durability_branches();
+    case_backoff_ladder();
     // 空文本防御 / defensive refusal on empty text
     reset_all();
     assert(excerpt_store_enqueue("书", 1, 0u, "", NULL) == EXCERPT_EMPTY);

@@ -132,6 +132,17 @@ enum {
     /// The freeze watchdog's forced thaw. Normally the three-beat ends within 9 s;
     /// 20 s without a terminal state means a missing branch or a stuck flow.
     PICO_BOOTBB_NOTE_PUSH_FREEZE = 9,
+
+    /// 31b 第 1 条补账（审计 2026-11-01）：**进入 hold 的留痕**。
+    /// 三拍封送的「全败」终态是有意保持冻结（毒卷不放开），但此前只有一行 ESP_LOGW——
+    /// 那次会话的串口日志一旦丢了，下次开机查「push 为什么死了」就完全没有依据。
+    /// 「失败而不留痕」同族，所以进黑匣子：`a` = 原因码（见 push_sink.h 的
+    /// push_hold_why_t），`b` = 当时仍未关闭的 FILE* 数（hold 时还剩几个句柄，最能说明
+    /// 卡在哪一拍）。
+    /// Entering a deliberate hold. The all-fail terminal state keeps the freeze on purpose,
+    /// but only a log line recorded it - lose that session's UART capture and the next boot
+    /// has no way to answer "why is push dead". `a` = reason code, `b` = FILE* still open.
+    PICO_BOOTBB_NOTE_PUSH_HOLD = 10,
 };
 
 #if CONFIG_PICO_BOOTBB

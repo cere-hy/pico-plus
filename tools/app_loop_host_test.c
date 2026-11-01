@@ -1033,7 +1033,11 @@ bool push_sink_quiesce(unsigned timeout_ms) {
     return quiesce_ok;
 }
 void push_sink_thaw(const char *why) { (void)why; ++thaw_calls; }
-void push_sink_quiesce_hold(const char *why) { (void)why; ++hold_calls; }
+void push_sink_quiesce_hold(const char *why, push_hold_why_t why_code) {
+    (void)why;
+    (void)why_code; // 桩只看次数；原因码由结构牙 B56 咬 / count only; the code is held by B56
+    ++hold_calls;
+}
 bool push_sink_frozen(void) { return false; }
 unsigned push_sink_live_files(void) { return 0; }
 bool push_sink_take_freeze_timeout(unsigned *frozen_ms) { (void)frozen_ms; return false; }

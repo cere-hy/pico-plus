@@ -63,6 +63,13 @@ extern "C" {
 /// Yield window after a mount (item one point four: let the shelf scan run).
 #define EXCERPT_MOUNT_YIELD_MS 5000u
 
+/// E-1（19.3）：失败重试的固定档数。三档 {50,200,1000} ms，此后维持末档——**无递增律**。
+/// 表本身在 .c（由牙逐值咬），这里只锁档数：加第四档必须同时改牙，否则自检当场红。
+/// E-1: the retry scheme has exactly three fixed steps and then holds the last one. There
+/// is no growth law. Only the step count lives here; the values live in the .c so a tooth
+/// can read them one by one, and adding a fourth step forces the tooth to be updated.
+#define EXCERPT_BACKOFF_STEPS 3u
+
 typedef enum {
     EXCERPT_OK = 0,     ///< 已入队（未落盘）/ queued, not yet on the card
     EXCERPT_FULL,       ///< 队列满，拒新（不丢旧）/ full: refused the new one, kept all old ones

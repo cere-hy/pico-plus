@@ -188,14 +188,30 @@ bool push_sink_quiesce(unsigned timeout_ms);
 /// Thaw, called by the app after observing a terminal state. Idempotent.
 void push_sink_thaw(const char *why);
 
+/// hold 的原因码：写进黑匣子 `PICO_BOOTBB_NOTE_PUSH_HOLD` 的 `a` 字段。
+/// **数值是账本的一部分**（日志里只出现数字），改语义必须先改这里。
+/// 为什么要码：串口日志会丢，会话一结束就只剩黑匣子里那 3 个字节；没有原因码，
+/// 下次开机看到「冻结保持」也还是不知道是哪一拍烂了。
+/// Reason code for a hold, stored in the blackbox `a` field. The numbers are ledger
+/// entries: the blackbox keeps only bytes, so the meaning has to live here.
+typedef enum {
+    PUSH_HOLD_WHY_QUIESCE = 1,  ///< 三合取一直等不到（卡在谁身上由 `b` 说明）
+                                ///< the conjunction never closed; `b` says who was late
+    PUSH_HOLD_WHY_RELEASE = 2,  ///< 卸卷一直失败（卷在，但放不掉）
+                                ///< unmount kept failing: the volume is there but will not go
+} push_hold_why_t;
+
 /// 显式标记「保持冻结」：闩锁全败 = 卷挂着但逻辑已失效（毒卷）。此时解冻等于
 /// 给新会话开一扇通往毒卷的门，所以**合法地**保持冻结，并留一条显式标记，
 /// 让看门狗知道这不是卡死。只有插回挂载边沿或重启能出去。
+///
+/// 留痕：本函数**一定**写一条黑匣子（`PICO_BOOTBB_NOTE_PUSH_HOLD`，a = why_code，
+/// b = 此刻仍未关闭的 FILE\\* 数）。只有日志没有黑匣子的「失败」在下次开机时等于没发生。
 /// Explicitly hold the freeze: every latch retry failed, the volume is mounted
-/// but logically poisoned. Thawing here would open the gate onto it, so the
-/// freeze is kept on purpose and marked, which tells the watchdog this is not a
-/// stuck flow. Only a remount edge or a restart gets out.
-void push_sink_quiesce_hold(const char *why);
+/// but logically poisoned. Thawing would open the gate onto it, so the freeze is
+/// kept on purpose and marked. This call ALWAYS records a blackbox note: a failure
+/// that only ever reached the UART did not happen as far as the next boot is concerned.
+void push_sink_quiesce_hold(const char *why, push_hold_why_t why_code);
 
 /// 当前是否冻结（诊断 + 宿主牙）。
 bool push_sink_frozen(void);
