@@ -111,7 +111,12 @@ static const char *s_text;
 static void prepare_inline_image(void){}
 static bool test_check_cached;
 static unsigned test_button_draws,test_body_draws;
-static void draw_shelf_header_button(uint8_t *fb,EpdRect r,bool importing){(void)fb;assert(r.width==97&&r.height==54);assert(r.x==(importing?551:442));++test_button_draws;}
+/* 26.11.2 入口甲：签名泛化 (fb,rect,id,label,font)，第三个头部按钮 {333,94,97,54}。
+   桩镜像产品签名（26.9.29 桩纪律：每个参数要么断言要么显式不关心）。
+   26.11.2 entrance A: the generalized signature and the third header button;
+   the stub mirrors the product signature. */
+static const char *shelf_excerpt_label(char *buf,size_t cap){(void)cap;buf[0]=0;return buf;}
+static void draw_shelf_header_button(uint8_t *fb,EpdRect r,int id,const char *label,int font){(void)fb;(void)id;(void)font;assert(label!=NULL);assert(r.width==97&&r.height==54);assert(r.x==551||r.x==442||r.x==333);++test_button_draws;}
 static unsigned test_prepare_order,test_render_order,test_step;
 static void render(app_ctx_t *ctx,uint8_t *fb){(void)ctx;(void)fb;++test_body_draws;if(test_check_cached){assert(test_prepare_order);test_render_order=++test_step;}}
 static void prepare_covers(app_ctx_t *ctx){(void)ctx;++test_prepares;if(test_check_cached)test_prepare_order=++test_step;}
@@ -220,9 +225,10 @@ int main(void){
  assert(test_prepare_order==1&&test_render_order==2&&pushes==1&&trace_count==1&&route==FAST);
  test_check_cached=false;pushes=trace_count=0;
  unsigned body_before=test_body_draws;
+ assert(paint_control(&ctx,(EpdRect){333,94,97,54})==APP_REDRAW_AREA);
  assert(paint_control(&ctx,(EpdRect){442,94,97,54})==APP_REDRAW_AREA);
  assert(paint_control(&ctx,(EpdRect){551,94,97,54})==APP_REDRAW_AREA);
- assert(test_button_draws==2&&test_body_draws==body_before);
+ assert(test_button_draws==3&&test_body_draws==body_before);
  for(int repeat=0;repeat<80;++repeat){
    int row=repeat%9;EpdRect original=row_rect(row);s_pressed_control=repeat%2?row:-1;
    s_reader_fullscreen=true;
