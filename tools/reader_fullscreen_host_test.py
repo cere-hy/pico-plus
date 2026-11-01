@@ -37,6 +37,9 @@ static int s_water_turn_dir;
 static unsigned s_stats_pending_turns,s_session_turns,s_turns,s_unsaved;
 static int64_t s_last_turn_ms,s_stats_activity_ms;
 static bool s_save_failed;
+/* 31b B′：turn_page 的掉盘闸在这个 harness 里不参与用例（恒 false + 空桩）。
+   抽取式 harness 的符号面也是"抽层必核"的一处，漏了就是整颗牙编不出来。 */
+static bool s_media_offline;
 static char s_message[128];
 static unsigned layout_span=100,reflows,paints,saves,failed_reflows;
 static uint8_t full_pages;
@@ -84,6 +87,7 @@ static size_t book_chapter_count(void){return 2;}
 static bool load_chapter(app_ctx_t *ctx,size_t chapter,int off,bool last){(void)ctx;(void)off;if(load_failed)return false;s_chapter=chapter;s_page=last?book_layout_page_count()-1:0;return true;}
 static void set_reader_view(int view){s_view=view;}
 static void skip_hidden_image_pages(app_ctx_t *ctx,int dir){(void)ctx;(void)dir;}
+static void reader_offline_refuse(void){}
 static uint8_t app_settings_reader_full_pages(void){return full_pages;}
 static int effect=1;
 static int app_settings_reader_turn_effect(void){return effect;}

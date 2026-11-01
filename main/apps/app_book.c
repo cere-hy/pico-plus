@@ -530,7 +530,7 @@ static size_t s_off_chapters;
 static uint32_t s_off_total_bytes;
 static uint32_t s_off_chapter_offset;
 // 页脚文案（B′ 条件 2 的固定位）：掉盘时左端恒为这两条之一，不随章节名让位。
-// Footer copy (B' condition 2, fixed slot): the left end is always one of these two
+// Footer copy (B′ condition 2, fixed slot): the left end is always one of these two
 // while offline; it never yields to the chapter title.
 #define READER_OFFLINE_NOTE "TF 卡已移除"
 #define READER_OFFLINE_TAIL "存储卡已移除"
@@ -598,7 +598,7 @@ static void fit_text(char* text, int px, int width);
 static void free_book(void);
 static void save_progress(void);
 // B′：load_chapter_at 的掉盘闸在函数定义之前使用，声明前移（定义在阅读器尾部）。
-// B': the offline gate in load_chapter_at uses this before its definition.
+// B′: the offline gate in load_chapter_at uses this before its definition.
 static void reader_offline_refuse(void);
 // commit 3 的读者释放要在 lock_draw/unlock_draw 定义之前试取绘制锁（不阻塞）。
 // Commit 3's reader release try-takes the draw lock before those helpers are defined.
@@ -6692,7 +6692,7 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     // 卡不在，下一章读不出来。此处必须**明说**并留在这一页——若放它走到下面的
     // load_chapter，失败分支会 `set_reader_view(TOC)`，用户看到的是「一翻页就跳目录」，
     // 比没反应更像故障。章内翻页不受影响（版面在内存里）。
-    // B' condition 3: the next chapter needs the card. Say so and stay on this page;
+    // B′ condition 3: the next chapter needs the card. Say so and stay on this page;
     // letting it reach load_chapter would jump to the TOC on failure, which looks more
     // like a fault than a dead key. In-chapter turns are unaffected (the layout is in RAM).
     else if (s_media_offline) { reader_offline_refuse(); return APP_REDRAW_PAGE; }
@@ -8463,7 +8463,7 @@ static void book_on_media_lost(app_ctx_t* ctx) {
     s_reader_tap.pending = false;
     // ---- 出口 A：正在阅读 → B′ 就地重排（31b 第 2 条）----------------------
     // 这里是「拔卡瞬间跳书架」的结清点：只要正文还在 RAM，就没有理由把用户踢出书。
-    // Exit A: still reading -> B' re-typesets in place. This is where "card removal
+    // Exit A: still reading -> B′ re-typesets in place. This is where "card removal
     // bounces you to the shelf" is settled: while the body text is in RAM there is no
     // reason to throw the reader out of the book.
     if (s_view == READING && s_text && s_text_len && book_enter_offline(ctx)) return;

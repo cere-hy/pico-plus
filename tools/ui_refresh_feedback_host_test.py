@@ -141,6 +141,8 @@ static EpdRect reader_fullscreen_progress_area(void){return (EpdRect){0,1200,684
 static unsigned percent(unsigned page){return page;}
 static unsigned s_page,s_chapter;
 static bool test_hide_images,test_load_failed,s_save_failed,s_input_settle;
+/* 31b B′：turn_page 的掉盘闸在这里不参与用例（恒 false + 空桩）。 */
+static bool s_media_offline;
 static int test_types[2][2],test_push_error,test_effect;
 static uint8_t test_full_pages;
 static unsigned s_turns,s_unsaved,s_stats_pending_turns,s_session_turns;
@@ -172,6 +174,7 @@ static uint8_t app_settings_reader_full_pages(void){return test_full_pages;}
 static int app_settings_reader_turn_effect(void){return test_effect;}
 static void save_progress(void){}
 static void skip_hidden_image_pages(app_ctx_t *ctx,int dir){(void)ctx;(void)dir;}
+static void reader_offline_refuse(void){}
 static bool load_chapter(app_ctx_t *ctx,unsigned chapter,int off,bool last){(void)ctx;(void)off;if(test_load_failed)return false;s_chapter=chapter;s_page=last?1:0;return true;}
 static void set_reader_view(int view){s_view=view;}
 static void lock_draw(void){}
