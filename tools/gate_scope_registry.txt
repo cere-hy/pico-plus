@@ -19,18 +19,10 @@ tools/ai_detail_wiring_host_test.py	out-gap	单文件宿主用例，未被任何
 tools/ai_detail_wiring_mutations.py	out-gap	变异脚本未接入总入口
 tools/avatar_async_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/book_cover_resample_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
-tools/book_layout_twin_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/boot_panel_actions_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
-tools/check_26910_vocab.py	out-gap	结构牙未接入总入口（纯静态、秒级）；2026-11-01 试跑**绿**，接入成本近零
-tools/check_boot_order.py	out-gap	结构牙未接入总入口（纯静态、秒级）；2026-11-01 试跑**绿**，接入成本近零
-tools/check_bootbb_ready.py	out-gap	结构牙未接入总入口（纯静态、秒级）；2026-11-01 试跑**绿**，接入成本近零
-tools/check_clock.py	out-gap	结构牙未接入总入口（纯静态、秒级）；2026-11-01 试跑**绿**，接入成本近零
-tools/check_heapdiag.py	out-gap	结构牙未接入总入口（纯静态、秒级）；2026-11-01 试跑**绿**，接入成本近零
-tools/check_hotplug.py	out-gap	结构牙未接入总入口（纯静态、秒级）；2026-11-01 试跑**绿**，接入成本近零
 tools/cover_disk_cache_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/cover_jobs_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/dashboard_clock_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
-tools/dict_mirror_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/home_preferences_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/ota_release_host_test.c	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/packed_fill_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
@@ -41,35 +33,22 @@ tools/reader_prefetch_map_host_test.py	out-gap	单文件宿主用例，未被任
 tools/reader_refresh_release_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/reader_stability_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/reader_weight_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
-tools/reading_origin_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/reading_settings_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/run_26910_vocab_mutations.sh	out-ok	变异脚本先查工作区是否干净（自指），出包门禁内必然脏，结构上不能进
-tools/run_ai_reader_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
-tools/run_ai_scene_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
-tools/run_ai_scene_view_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/run_apk_host_tests.sh	out-ok	需 Android SDK / javac 工具链，固件门禁环境不具备
-tools/run_book_id_host_test.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/run_boot_order_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_clock_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_d3_constant_mutations.sh	out-gap	变异脚本未接入总入口
-tools/run_dict_hit_host_tests.sh	out-gap	宿主 runner 未接入总入口。**已定性：stale 不是 bug**（§13.32）——26.9.12 起 draw 侧走 line_ink_width()，它内部就是 justify_target_px()；twin 测试写死「两边都出现同一个名字」而失效。2026-11-01 已把断言拆成 直接/间接 两层并修绿（四向先红），接入随 Tier 1 批
 tools/run_dict_popup_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_dualgesture_mutations.sh	out-gap	变异脚本未接入总入口
-tools/run_epub_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/run_gen2664_mutations.sh	out-ok	26.6.4 / 26.6.5 版本窗口的一次性变异，靶点已被后续重构取代
 tools/run_gen2665_mutations.sh	out-ok	26.6.4 / 26.6.5 版本窗口的一次性变异，靶点已被后续重构取代
 tools/run_heapdiag_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_hold_mutations.py	out-gap	变异脚本未接入总入口
 tools/run_hotplug_mutations.sh	out-gap	变异脚本未接入总入口
-tools/run_image_animation_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
-tools/run_reading_origin_host_test.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/run_scene_mutations.sh	out-gap	变异脚本未接入总入口
 tools/run_scene_view_mutations.sh	out-gap	变异脚本未接入总入口
-tools/run_transfer_ui_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
-tools/run_tts_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/run_tts_mutations.sh	out-gap	变异脚本未接入总入口
-tools/run_ui_dualgesture_host_tests.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
-tools/run_wifi_qr_host_test.sh	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/settings_entry_clock_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/settings_layout_font_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/shelf_categories_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
@@ -78,11 +57,9 @@ tools/shelf_guard_cache_host_test.py	out-gap	单文件宿主用例，未被任�
 tools/sleep_power_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/test_fatfs_filenames.py	out-gap	独立测试脚本，未被总入口调用
 tools/test_image_files.py	out-gap	独立测试脚本，未被总入口调用
-tools/test_judge_push_smoke.py	out-gap	宿主 runner 未接入总入口；2026-11-01 试跑**绿**，可直接接入
 tools/test_wifi_qr_decode.py	out-gap	独立测试脚本，未被总入口调用
-tools/test_zip_reader.py	out-gap	独立测试脚本，未被总入口调用
 tools/time_service_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/vertical_number_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/vertical_punctuation_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
-tools/vocab_wiring_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/wallpaper_cache_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
+tools/run_tier1_first_red.sh	out-ok	Tier 1 先红验证工具（19 条各打掉一条断言必须见红）。要改产品源码再回滚，只适合接入批/复验时跑，不适合常驻门禁；日常门禁只跑「跑得起来」那一半
