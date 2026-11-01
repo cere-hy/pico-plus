@@ -546,6 +546,12 @@ static bool try_load_saved_sd_font(bool allow_probe) {
 // existing cover/avatar quiesce so that the slowest user sets the beat.
 #define PUSH_QUIESCE_MS 2000u
 #define SD_PROBE_RETRY_GAP_US (8LL * 1000000)
+// 26.9.31a：三次快速重试之后的看门狗节拍。**永不放弃**——「卡在位、没挂上」这个状态
+// 只有重启才能出，从这一版起不存在。10 s 三次，之后 60 s 一次，稳态每分钟留一行痕。
+// 26.9.31a: watchdog cadence after the three fast retries. Never give up: "card present,
+// nothing mounted" must stop being a reboot-only state. 10 s three times, then once a minute.
+#define SD_WD_FAST_US (10LL * 1000000)
+#define SD_WD_SLOW_US (60LL * 1000000)
 
 // 先停文件使用者，再换字体；此处只观察挂载，不卸载也不重新挂载。
 // Stop file consumers before font fallback; observe mounting without unmounting or remounting.
@@ -636,13 +642,40 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
                 s_release_pending = false;
                 // 三拍终态①：卸卷完成 → 解冻。/ Terminal state 1: released, thaw.
                 push_sink_thaw("unmount done (latch)");
-            } else if (++s_release_tries >= SD_PROBE_RETRY_MAX) {
-                s_release_pending = false;
-                push_sink_quiesce_hold("release latch exhausted: unmount failed",
-                                           PUSH_HOLD_WHY_RELEASE);
-                ESP_LOGE(TAG, "sd: release gave up (%s)", esp_err_to_name(s_last_release));
-            } else {
+            } else if (s_release_tries < SD_PROBE_RETRY_MAX) {
+                ++s_release_tries;
                 s_next_release_us = now + 1000000;
+            } else {
+                // ---- 合流裁决点 1（31a 永不放弃 × 31b 三拍终态）--------------------
+                // 两边说的是两件事，分开办：
+                //   · **卸载动作**永不放弃（31a）。26.9.29 在这里 `s_release_pending=false`
+                //     之后 `card` 永远非空、`mount_card()` 每次以 `stale card` 拒绝——
+                //     「插回不认卡、只能重启」的第二个入口。卸载失败 = 卷还挂着，
+                //     唯一出路是继续卸，10 s 一拍，永不停。
+                //   · **push 冻结**必须在跨过 fast 档那一刻留痕（31b），否则就是
+                //     「无限静默冻结」——三拍要的是「说得出为什么还冻着」，不是「冻着就行」。
+                //     hold 是**留痕**不是终态：卸载一成功，上面的 `push_sink_thaw()` 照常解冻。
+                // 与 31b 的差别只有一处，且是**放宽**：`s_release_pending` 不再置 false。
+                // 理由：31b 置 false 是「放弃卸载」，31a 已证明放弃卸载才是那个死锁；
+                // 而「无限冻结」的代价由 hold 留痕 + 每 6 次重复一句承担。
+                //
+                // Merged ruling 1: two different things. The **unmount** never gives up
+                // (31a: giving up strands `card` and every later mount is refused with
+                // `stale card`). The **push freeze** gets its mark at the moment it crosses
+                // the fast tier (31b: a freeze that cannot say why is the silent-freeze
+                // failure the three-beat exists to prevent). `hold` is a mark, not a
+                // terminal state; the thaw above still fires on success.
+                if (s_release_tries == SD_PROBE_RETRY_MAX) {
+                    push_sink_quiesce_hold("release latch exhausted: unmount failed",
+                                           PUSH_HOLD_WHY_RELEASE);
+                    ESP_LOGE(TAG, "sd: release gave up fast retries (%s), now retrying every 10 s",
+                             esp_err_to_name(s_last_release));
+                }
+                ++s_release_tries;
+                if ((s_release_tries % 6u) == 0u)
+                    ESP_LOGE(TAG, "sd: release still failing (%s), retrying every 10 s",
+                             esp_err_to_name(s_last_release));
+                s_next_release_us = now + SD_WD_FAST_US;
             }
         }
         return false;
@@ -825,24 +858,36 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (gained) push_sink_thaw("remount edge");
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
 
-    // ---- R3-c：挂载失败后自愈（有上限、有间隔，不刷屏）----------------------
-    // 「卡在、但挂载失败」是 26.9.15 的第二种形状：IOE/I2C 晚就绪时第一次探测必然失败，
-    // 失败后 `probe_state` 落到 2，再没有任何人重试，直到用户插拔。
-    // "Card present, mount failed" is the second shape: when IOE/I2C comes up late the
-    // first probe is bound to fail, probe_state lands on 2, and nobody ever retries until
-    // the user re-seats the card.
-    // `!lost` 是必须的：刚丢卡（*mounted 由真变假）时应当走下面的 on_media_lost，
-    // 而不是在这里提前 return 把它跳过去。
-    // `!lost` is required: a card that just went away must reach on_media_lost below,
-    // not be short-circuited by a silent retry.
-    if (!ready && !lost && !*invalidated && info.present && err != ESP_ERR_NOT_FOUND &&
-        s_retries < SD_PROBE_RETRY_MAX) {
+    // ---- 26.9.31a P0-1(e)：看门狗 --------------------------------------------
+    // 三次快速重试（8 s 间隔）之后**不再撒手**，改 10 s ×3、之后 60 s 一次的周期重试，
+    // 永不停止。「卡在位、没挂上」从这一版起不再是只能重启的状态。
+    //
+    // 同时删掉 26.9.29 的 `!*invalidated` 前置条件：锁存 + 卡在位正是最需要 remount 的那
+    // 一拍（先卸载、再清闩、再探测），26.9.29 反而把它挡在门外——那是环④。
+    // 判据仍保留 `!lost`：刚丢卡那一步必须落到 on_media_lost，不能在这里被静默重试吞掉。
+    // 26.9.31a P0-1(e): after the three fast retries the ladder becomes a watchdog - 10 s
+    // three times, then once a minute, forever. "Present, nothing mounted" stops being a
+    // reboot-only state. The `!*invalidated` guard is gone: latched + present is exactly the
+    // tick that needs remount (release, clear, probe); 26.9.29 blocked it. `!lost` stays.
+    if (!ready && !lost && info.present && err != ESP_ERR_NOT_FOUND &&
+        err != ESP_ERR_NOT_FINISHED) {
         const int64_t now = esp_timer_get_time();
         if (now >= s_next_retry_us) {
+            const bool fast = s_retries < SD_PROBE_RETRY_MAX;
+            const bool wd_speaks = fast || s_retries <= SD_PROBE_RETRY_MAX + 3 ||
+                                   (s_retries % 30u) == 0u;
             ++s_retries;
-            s_next_retry_us = now + SD_PROBE_RETRY_GAP_US;
-            ESP_LOGW(TAG, "sd: remount %u/%u after err=%s", (unsigned)s_retries,
-                     (unsigned)SD_PROBE_RETRY_MAX, esp_err_to_name(err));
+            s_next_retry_us = now + (fast ? SD_PROBE_RETRY_GAP_US
+                                          : (s_retries <= SD_PROBE_RETRY_MAX + 3
+                                                 ? SD_WD_FAST_US : SD_WD_SLOW_US));
+            if (fast) {
+                ESP_LOGW(TAG, "sd: remount %u/%u after err=%s", (unsigned)s_retries,
+                         (unsigned)SD_PROBE_RETRY_MAX, esp_err_to_name(err));
+            } else if (wd_speaks) {
+                ESP_LOGE(TAG,
+                         "sd: watchdog remount #%u after err=%s (present=1 mounted=0 invalidated=%d)",
+                         (unsigned)s_retries, esp_err_to_name(err), (int)*invalidated);
+            }
             pico_bootbb_note(PICO_BOOTBB_NOTE_SD_PROBE, (uint8_t)s_retries,
                              (uint16_t)((unsigned)err & 0xFFFFu));
             (void)read_pico_sd_remount();

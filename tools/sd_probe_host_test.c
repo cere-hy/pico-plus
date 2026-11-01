@@ -20,7 +20,9 @@ static bool detect_failure;
 static int mount_calls, unmount_calls, test_fail_above_khz;
 static int task_creations;
 static esp_err_t test_mount_error = ESP_ERR_TIMEOUT;
-static int clock_history[64], delays, idle_delays;
+// 26.9.31a：S3 的 20 轮 × 4 档降速 = 80 次挂载，原来的 64 格装不下。
+// 26.9.31a: S3 runs 20 rounds x 4 clock steps = 80 mounts; 64 slots no longer fit.
+static int clock_history[512], delays, idle_delays;
 static int idle_urge_at;   // 见 vTaskDelay / see vTaskDelay
 static uint64_t test_total=1024*512,test_free=768*512;
 static esp_err_t test_info_error=ESP_OK;
@@ -79,11 +81,26 @@ esp_err_t sdmmc_read_sectors(sdmmc_card_t *c,void *buffer,size_t start,size_t co
     return ESP_OK;
 }
 bool read_pico_sd_present(void) { return test_present; }
+// 26.9.31a：CD 弹跳注入。`flap_from` 起的 `flap_len` 次采样返回 absent，
+// 其余按 `test_present`。去抖用例靠它精确控制「第几次采样抖」。
+// 26.9.31a: CD bounce injection - `flap_len` samples starting at `flap_from` report absent.
+static int detect_calls, flap_from = -1, flap_len;
 esp_err_t read_pico_sd_detect(bool* present) {
+    ++detect_calls;
     if (detect_failure) return ESP_ERR_TIMEOUT;
+    if (flap_from > 0 && detect_calls >= flap_from && detect_calls < flap_from + flap_len) {
+        *present = false;
+        return ESP_OK;
+    }
     *present = test_present;
     return ESP_OK;
 }
+// 26.9.31a：`mount_card()` 每次挂载前显式 host_init（幂等，driver sdmmc_host.c:78-83）。
+// 这里只数次数——「每次 mount 前都 init 过」是裁决 4 要求的状态机不变式。
+// 26.9.31a: mount_card() calls host_init before every mount (idempotent). Count the calls:
+// "initialised before every mount" is the state-machine invariant ruling 4 asked for.
+static int host_inits;
+esp_err_t sdmmc_host_init(void) { ++host_inits; return ESP_OK; }
 const char* esp_err_to_name(esp_err_t err) { (void)err; return "test"; }
 BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
                        void* arg, int priority, void* handle) {
@@ -128,7 +145,7 @@ esp_err_t esp_vfs_fat_sdmmc_mount(const char* path, const sdmmc_host_t* host,
                                   const esp_vfs_fat_sdmmc_mount_config_t* config,
                                   sdmmc_card_t** out) {
     (void)path; (void)host; (void)slot; (void)config;
-    assert(mount_calls < 64);
+    assert(mount_calls < 512);
     clock_history[mount_calls++] = host->max_freq_khz;
     assert(test_present);
     assert(!config->format_if_mount_failed);
@@ -354,6 +371,16 @@ int main(void) {
     assert(read_pico_sd_watch_io(&io_fails, &io_ms) == ESP_ERR_NOT_FOUND);
     assert(io_fails == 8 && io_ms >= 2000 && io_ms < 3000);
     // 判死之后快照必须是「CD 说在、卷不可用」——present 不改，它说的是另一个事实。
+    // 判死的返回码是契约里的「这个卷没了」（NOT_FOUND）。**注意它不决定看门狗入口**：
+    // 紧接着的 get_info() 会走 observe_media_locked()，锁存期把快照重写成
+    // `{present=1, mounted=0, error=INVALID_STATE}`（实测 259）——app_loop 收到的是
+    // INVALID_STATE，兜底分支的 `err != NOT_FOUND` 照样放行。
+    // 这一点合流时差点判错：曾据「NOT_FOUND 会关掉看门狗」去改码，实测才发现
+    // 真正漂的是 app_loop 的宿主桩（桩喂 NOT_FOUND、真件给 INVALID_STATE，§13.12a）。
+    // The death code is the contract's "this volume is gone" (NOT_FOUND). It does NOT
+    // decide the watchdog door: the next get_info() rewrites the snapshot to
+    // {present=1, mounted=0, error=INVALID_STATE} while latched (measured 259), and
+    // app_loop's fallback passes on INVALID_STATE. The real drift was in the host stub.
     assert(read_pico_sd_get_info(&info) != ESP_OK && info.present && !info.mounted);
 
     // (b) 墙钟才是判据：卡比 8 次慢时，3 s 一到照样判死。这一条若只按次数写，
@@ -400,6 +427,97 @@ int main(void) {
     test_read_error = ESP_ERR_TIMEOUT;
     test_raw_error = false;
 
-    puts("sd_probe: empty boot/insertion, checked CD, bounded settle/fallback, CMD6 busy, OOM, no format suggestion, 256 GiB, release-without-probe, P1-1 I/O-dead (8-fast / 3s-wall / reset-on-success / timeout-only) passed");
+    // 合流顺序：P1-1 先、31a 的 S1–S4 后。理由是状态自足性——S1–S4 每一段都自己
+    // 设定 `media_invalidated` / `probe_state` / `cached_info`，放最后最安全；
+    // P1-1 那段要的是「已经挂上、CD 恒 present」的干净起点，正好接着上一条用例的尾态。
+    // Merge order: P1-1 first, then 31a's S1-S4. Each S-block sets its own latch/probe
+    // state, so it belongs last; P1-1 needs the clean "mounted, CD pinned" start.
+    // ===== 26.9.31a S1–S4：物理拔卡死锁的四个不变式 ==========================
+    // 现场（91855 ms 那次）：首发挂载失败 + 探测窗口里 CD 抖一次 absent →
+    // `media_invalidated` 焊死 → 之后每次兜底都只拿到同一句 INVALID_STATE，
+    // 插回也不认卡，只能重启。四条用例分别咬住：去抖、锁存判据、上升沿、发布自洽。
+    // 26.9.31a S1-S4: the four invariants behind the field deadlock. First mount fails,
+    // CD bounces once inside the probe window, the latch welds shut, every fallback then
+    // gets the same INVALID_STATE, and reinsertion changes nothing until a reboot.
+    {
+        // 合流接线（必须在前）：上面 P1-1 那段收尾时卷**还挂着**（card != NULL）。
+        // 而 S2 测的是「上升沿清闩」，31a 的清闩条件里明写 `card == NULL`——
+        // 残留句柄在时不清闩是**对的**（先 remount、再清），所以这里要先把卡拔掉、
+        // 卸干净，让 S1–S4 从「无卡」这个真实起点开始。
+        // 不这么做，红的是「残留句柄」而不是「上升沿」——两条完全不同的话。
+        // Merge wiring: P1-1 ends with the volume still mounted. S2 tests the rising edge,
+        // whose condition explicitly requires `card == NULL`; a stale handle correctly
+        // blocks the clear. Start S1-S4 from the real "no card" state or the red would be
+        // about the leftover handle, not about the rising edge.
+        test_present = false;
+        test_raw_error = false;
+        assert(read_pico_sd_remount() == ESP_ERR_NOT_FOUND && card == NULL);
+
+        // --- S1(a)：单次弹跳不是判决（去抖） ---
+        test_present = true;
+        bool seen = false;
+        flap_from = detect_calls + 2; flap_len = 1;
+        assert(sd_present_stable(&seen) == ESP_ERR_INVALID_STATE);   // M125：退化成单采样则这里变 OK
+        flap_from = -1;
+        assert(sd_present_stable(&seen) == ESP_OK && seen);
+
+        // --- S1(b)：只有「已挂载的卡消失」才配叫失效 ---
+        // 探测窗口里（probe_state == 1）的一次 absent 只是 CD 在弹，不是卡走了。
+        // 26.9.29 的 `|| probe_state == 1` 就是本条的反面（M123）。
+        media_invalidated = false;
+        probe_state = 1;
+        cached_info.mounted = false;
+        cached_info.present = true;
+        observe_media_locked(false);
+        assert(!media_invalidated);
+        // 已挂载的卡消失：必须锁存，且快照落成「卡不在」。
+        probe_state = 2;
+        cached_info.mounted = true;
+        cached_info.present = true;
+        observe_media_locked(false);
+        assert(media_invalidated && !cached_info.mounted && !cached_info.present);
+
+        // --- S2：上升沿清锁存 ---
+        // 用户把卡插回去是人的意图，不许被旧闩否决。构造「上一拍无卡 + 闩为真」。
+        media_invalidated = true;
+        probe_state = 2;
+        cached_info.present = false;
+        cached_info.mounted = false;
+        test_present = true;
+        read_pico_sd_info_t s2 = {0};
+        (void)read_pico_sd_get_info(&s2);                 // 上升沿在这里被观察
+        assert(!media_invalidated);                       // M124：删掉上升沿清闩则这里红
+        const int tasks_before = task_creations;
+        assert(read_pico_sd_start_probe() == ESP_ERR_NOT_FINISHED);
+        assert(task_creations == tasks_before + 1);       // 真的建了探测任务，不是只改了状态
+
+        // --- S3：连续 20 轮「CD 抖 + 挂载失败」不许中毒 ---
+        // 判据不是「这一轮能挂上」，而是「永远还有下一次」——S26 现场要的就是这一条。
+        test_fail_above_khz = 1;                          // 每一档都失败
+        test_mount_error = ESP_ERR_TIMEOUT;
+        for (int round = 0; round < 20; ++round) {
+            test_present = true;
+            flap_from = detect_calls + 1; flap_len = 1;
+            read_pico_sd_info_t s3 = {0};
+            (void)read_pico_sd_get_info(&s3);
+            flap_from = -1;
+            assert(read_pico_sd_remount() == ESP_ERR_NOT_FINISHED);
+            assert(read_pico_sd_start_probe() != ESP_ERR_INVALID_STATE);  // 不再吐旧闩错误
+        }
+
+        // --- S4：锁存期内一次真实挂载的发布不许被抹成未挂载 ---
+        // 环③：26.9.29 的 `if (!present || media_invalidated) memset(...)` 让
+        // 「挂载成功」和「界面宣布无卡」同时成立。
+        media_invalidated = true;
+        read_pico_sd_info_t s4 = { .present = true, .mounted = true, .error = ESP_OK };
+        publish_info(&s4);
+        assert(!media_invalidated);
+        read_pico_sd_info_t s4b = {0};
+        assert(read_pico_sd_get_info(&s4b) == ESP_OK && s4b.mounted && s4b.present);
+        test_fail_above_khz = 0;
+    }
+
+    puts("sd_probe: empty boot/insertion, checked CD, bounded settle/fallback, CMD6 busy, OOM, no format suggestion, 256 GiB, release-without-probe, P1-1 I/O-dead (8-fast / 3s-wall / reset-on-success / timeout-only), 31a S1-S4 (debounce / latch scope / rising edge / publish coherence) passed");
+
     return 0;
 }

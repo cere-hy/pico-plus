@@ -19,6 +19,7 @@
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -69,13 +70,69 @@ static uint32_t s_io_next_ms;    // 下次允许探测的时刻（0 = 立刻）
 // moving the heap base. A byte-identical symbol set to 26.9.21 is the only
 // construction-safe form.
 
+// ---- 26.9.31a：CD 采样去抖 --------------------------------------------------
+// 现场 344796 ms 那次 `present=0` 与同一秒里的 `sdmmc_read_blocks failed (0x107)`
+// 是**同一次拔卡**：CD 引脚在一次插拔里会弹跳几十毫秒。26.9.29 拿单次采样当判决，
+// 于是 `mount_card()` 的第一档（40 MHz）见到一次 absent 就 `return NOT_FOUND`，
+// 后面 20/10 MHz 三档一次都没走（现场只有 `probe 1`，没有 2/3/4），并且在探测窗口里
+// 把 `media_invalidated` 焊死。**单次采样不是判决**，这是本病的第一个环。
+//
+// 现在：连续 3 次一致才算数；中途不一致就交出 `ESP_ERR_INVALID_STATE` ——「还不知道」，
+// 由 I/O 去判。CD 快、I/O 准，双信源，谁也不许单独否掉对方。
+// 4 ms 的采样窗用 `esp_rom_delay_us()` 忙等而不是 `vTaskDelay()`：100 Hz tick 下
+// `pdMS_TO_TICKS(2)` 等于 0，退化成「三连读」——去抖就没了。
+// 26.9.31a: CD sampling is debounced. The 344796 ms `present=0` in the field log and the
+// 0x107 read failure one second later are the SAME pull: the CD line bounces for tens of
+// milliseconds. 26.9.29 treated one sample as a verdict, so mount_card()'s first clock
+// step (40 MHz) returned NOT_FOUND on it and the 20/10 MHz steps never ran, while the latch
+// was welded shut inside the probe window. One sample is not a verdict.
+// Three consecutive agreeing samples are required; a disagreement yields INVALID_STATE
+// ("no verdict yet") and the I/O path decides. CD is fast, I/O is authoritative.
+#define SD_CD_SAMPLES        3
+#define SD_CD_SAMPLE_GAP_US  2000
+#define SD_CD_WINDOW_US      12000
+static esp_err_t sd_present_stable(bool* present) {
+    bool first = false;
+    esp_err_t err = read_pico_sd_detect(&first);
+    if (err != ESP_OK) return err;
+    int agree = 1;
+    const int64_t t0 = esp_timer_get_time();
+    while (agree < SD_CD_SAMPLES && (esp_timer_get_time() - t0) < SD_CD_WINDOW_US) {
+        esp_rom_delay_us(SD_CD_SAMPLE_GAP_US);
+        bool again = false;
+        err = read_pico_sd_detect(&again);
+        if (err != ESP_OK) return err;
+        if (again != first) return ESP_ERR_INVALID_STATE;
+        ++agree;
+    }
+    *present = first;
+    return ESP_OK;
+}
+
 // 失效只影响快照，消费者释放句柄前不得卸载卡。/ Invalidation changes snapshots only; consumers must close handles before unmount.
 static void observe_media_locked(bool present) {
     bool inserted = present && !cached_info.present;
-    if (!present && (cached_info.mounted || probe_state == 1)) media_invalidated = true;
-    // 首次开机无卡时没有文件句柄；后插卡可重新探测。
-    // A card inserted after an empty boot has no stale handles and can be probed.
-    if (inserted && probe_state == 2 && !media_invalidated && !cached_info.mounted) {
+    // 26.9.31a：**只有「已挂载的卡消失」才配叫失效**。26.9.29 的条件是
+    // `!present && (cached_info.mounted || probe_state == 1)`，第二项把「探测窗口里
+    // 的一次 absent」也算成失效 —— 首发挂载失败 + CD 抖一下 = 永久锁存（现场 344796）。
+    // 这个闩的含义是「卡正在被拔」，不是「卡永远不可信」。
+    // 26.9.31a: only a MOUNTED card disappearing counts as invalidation. The old second
+    // clause (`probe_state == 1`) turned "one absent sample during probing" into a permanent
+    // latch - first mount fails, CD bounces once, and the device is dead until reboot. The
+    // latch means "a card is being pulled", not "cards are never trustworthy again".
+    if (!present && cached_info.mounted) media_invalidated = true;
+    // 26.9.31a：上升沿清锁存 —— 用户把卡插回去是**人的意图**，不许被旧闩否决。
+    // 只在「没有任何已发布挂载」时清闩：卷还挂着的话必须先走 remount（先收句柄、再卸载）。
+    // 26.9.31a: a rising edge clears the latch - reinsertion is a human intent and must not
+    // be vetoed by an old latch. Only while nothing is published as mounted: a still-mounted
+    // volume has to go through remount first (close handles, then unmount).
+    if (inserted && media_invalidated && !cached_info.mounted && card == NULL) {
+        media_invalidated = false;
+        probe_state = 0;
+        cached_info.error = ESP_ERR_INVALID_STATE;
+    } else if (inserted && probe_state == 2 && !media_invalidated && !cached_info.mounted) {
+        // 首次开机无卡时没有文件句柄；后插卡可重新探测。
+        // A card inserted after an empty boot has no stale handles and can be probed.
         probe_state = 0;
         cached_info.error = ESP_ERR_INVALID_STATE;
     }
@@ -89,9 +146,16 @@ static void observe_media_locked(bool present) {
 
 static void publish_info(const read_pico_sd_info_t* info) {
     bool present = false;
-    esp_err_t detect_err = read_pico_sd_detect(&present);
+    esp_err_t detect_err = sd_present_stable(&present);
     portENTER_CRITICAL(&state_lock);
     cached_info = *info;
+    // 26.9.31a：**一次真实成功的挂载就是握手完成的证据**。闩的语义是「卡正在被拔」，
+    // 卷都挂上了这句话已经不成立；26.9.29 在这里被 `!present || media_invalidated` 抹成
+    // 未挂载 ——「挂载成功」与「界面宣布无卡」同时成立，这就是环③。
+    // 26.9.31a: a real successful mount is proof the handshake is over. The latch means
+    // "a card is being pulled"; once the volume is mounted that sentence is false. 26.9.29
+    // let the latch overwrite the publish, so "mounted" and "no card" were true at once.
+    if (info->mounted && info->present && info->error == ESP_OK) media_invalidated = false;
     // 已经确认的拔卡失效不会被后续通信错误或探测成功覆盖。
     // A confirmed removal latch survives later detection faults and probe success.
     if (detect_err == ESP_OK || media_invalidated)
@@ -452,9 +516,35 @@ static esp_err_t mount_card(bool format_if_failed) {
     // Settle/retry high speed before lowering clocks; CMD6 busy may return INVALID_STATE and must retry.
     const int clocks[] = {SDMMC_FREQ_HIGHSPEED, SDMMC_FREQ_HIGHSPEED, 20000, 10000};
     esp_err_t err = ESP_FAIL;
+    // 26.9.31a（裁决 4 的状态机完整性）：每次 mount 前显式 `sdmmc_host_init()`。
+    // 读码事实（driver 源码）：
+    //   · `sdmmc_host_init()` **幂等** —— `if (s_ctlr) return ESP_OK;`
+    //     `esp_driver_sdmmc/legacy/src/sdmmc_host.c:78-83`
+    //   · `sdmmc_host_deinit()` **不幂等** —— 第二次调用时两个 slot 已被置 NULL，
+    //     `sd_host_del_controller(NULL)` 经 `SD_HOST_ARG_CHECK` 返回 `ESP_ERR_INVALID_ARG`
+    //     （`sdmmc_host.c:173-189` + `esp_driver_sd_intf/sd_host.c:65-71`、`:19-24`）。
+    //     它不会二次释放，但会报错，且 `s_ctlr` 已被清空。
+    //   · 于是 deinit 之后**必须**重新 init 才能 `init_slot`
+    //     （`sdmmc_host.c:146` 的 add_slot 直接用 `s_ctlr`）。
+    // 「复位」在这里的语义是「回到已知初始态」，所以每次挂载前都先确保 init 过；
+    // 卷还挂着时绝不 deinit —— VFS 仍持有 card 与 pdrv，那是悬空句柄。
+    // 26.9.31a (ruling 4): call sdmmc_host_init() before every mount. Source facts:
+    // init is idempotent (`if (s_ctlr) return ESP_OK`, sdmmc_host.c:78-83); deinit is NOT
+    // (second call hits sd_host_del_controller(NULL) -> ESP_ERR_INVALID_ARG; no double free,
+    // but it errors and s_ctlr is already NULL); after deinit init_slot needs a fresh init.
+    // "Reset" means "back to a known state", so ensure init before mounting; never deinit
+    // while the volume is mounted - VFS still holds card and pdrv.
+    {
+        const esp_err_t host_err = sdmmc_host_init();
+        if (host_err != ESP_OK) ESP_LOGW(TAG, "host init before mount: %s", esp_err_to_name(host_err));
+    }
     for (size_t attempt = 0; attempt < sizeof(clocks) / sizeof(clocks[0]); ++attempt) {
         bool present = false;
-        esp_err_t detect_err = read_pico_sd_detect(&present);
+        // 26.9.31a：去抖后的 CD。**一次 absent 只说明「还不知道」**——26.9.29 在这里
+        // 直接 `return ESP_ERR_NOT_FOUND`，把三档降速全跳过（现场只有 `probe 1`）。
+        // 26.9.31a: debounced CD. One absent sample only means "no verdict yet";
+        // 26.9.29 returned NOT_FOUND from here and skipped all three lower clock steps.
+        esp_err_t detect_err = sd_present_stable(&present);
         if (detect_err == ESP_OK && !present) return ESP_ERR_NOT_FOUND;
         if (detect_err != ESP_OK) ESP_LOGW(TAG, "SD detect unavailable: %s; try card I/O", esp_err_to_name(detect_err));
         host.max_freq_khz = clocks[attempt];
@@ -622,6 +712,23 @@ esp_err_t read_pico_sd_watch_io(uint8_t *fail_count, uint16_t *elapsed_ms) {
     // 为什么**不改 present**：CD 说在，那是它的事实；I/O 说的是「卷不可用」。两个事实
     // 各自保留，拼一起才是完整现场——把 present 改成 false 等于替 CD 撒谎，
     // 下一个看日志的人会以为是槽位开关坏了。
+    //
+    // 码用 NOT_FOUND 是 31b 的契约（「这个卷没了」），**但它不决定看门狗入口**：
+    // 下一次 `get_info()` 会走 `observe_media_locked()`，那里在锁存期把快照整体重写成
+    // `{present=1, mounted=0, error=INVALID_STATE}`（31a 环③的修法，实测 259）。
+    // app_loop 拿到的是 INVALID_STATE，兜底分支的 `err != NOT_FOUND` 照样放行。
+    //
+    // 这一点合流时差点判错：曾据「NOT_FOUND 会关掉看门狗」改了码，实测才发现
+    // 真正的偏差在**宿主桩**——桩返回 NOT_FOUND，真件返回 INVALID_STATE，
+    // 于是「判死之后还有人碰这张卡」这条路径在宿主侧从来没被测到（§13.12a 靶子为假）。
+    // 桩已按真件改正，码保持原样。
+    //
+    // NOT_FOUND is the 31b contract for "the volume is gone", and it does NOT decide the
+    // watchdog door: the next get_info() runs observe_media_locked(), which rewrites the
+    // snapshot to {present=1, mounted=0, error=INVALID_STATE} while latched (measured 259).
+    // The merge nearly "fixed" the wrong thing: the real drift was in the host stub, which
+    // returned NOT_FOUND where the component returns INVALID_STATE - so "someone still
+    // touches this card after death" was never exercised on the host side.
     media_invalidated = true;
     cached_info.mounted = false;
     cached_info.error = ESP_ERR_NOT_FOUND;
@@ -639,6 +746,15 @@ static esp_err_t close_card(void) {
         esp_err_t err = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, card);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "unmount %s", esp_err_to_name(err));
+            // 26.9.31a：卸载失败留痕（stage 4 = 卸载带结果，bit7=0 即失败）。**不在这里
+            // 硬 deinit**：`esp_vfs_fat_sdcard_unmount()` 失败时 VFS 仍注册着 pdrv、`card`
+            // 仍有效，deinit 会把它们变成悬空句柄——比不卸载更糟。复位手段是
+            // 「补卸载闩锁（app_loop）+ 每次 mount 前的 host_init」这两条，不是这一锤子。
+            // 26.9.31a: a failed unmount is recorded (stage 4, bit7=0 = failure). Never hard
+            // deinit here: VFS still has the pdrv registered and card is still valid, so
+            // deinit would turn both into dangling handles. The cure is the release latch in
+            // app_loop plus host_init before every mount.
+            pico_bootbb_note(PICO_BOOTBB_NOTE_SD_STAGE, (uint8_t)4u, SD_STAGE_MS());
             return err;
         }
         card = NULL;
@@ -760,13 +876,35 @@ static void probe_task(void* arg) {
 
 esp_err_t read_pico_sd_start_probe(void) {
     bool present = true;
-    esp_err_t detect_err = read_pico_sd_detect(&present);
+    esp_err_t detect_err = sd_present_stable(&present);
     portENTER_CRITICAL(&state_lock);
     if (detect_err == ESP_OK) observe_media_locked(present);
     esp_err_t err = ESP_OK;
+    bool recovered = false;
     if (probe_state == 1) err = ESP_ERR_NOT_FINISHED;
-    else if (media_invalidated) err = cached_info.error;
-    else if (probe_state == 2) err = cached_info.mounted ? ESP_OK :
+    else if (media_invalidated) {
+        // 26.9.31a：锁存但卡在位 → **不再吐旧错误**。26.9.29 这里是
+        // `err = cached_info.error`（恒 INVALID_STATE），而 app_loop 的兜底分支恰恰靠
+        // `err == INVALID_STATE` 触发 —— 每次兜底都只换来同一句 `probe start failed`，
+        // 探测任务一次都没建（现场 382146 那条无限重复，就这样到关机）。
+        // 卡在位、且没有残留句柄（`card == NULL`）= 可以真探一次；有残留时仍交给
+        // remount：先卸卷、再清闩，顺序不能倒。
+        // 26.9.31a: latched but the card is present -> stop returning the stale error.
+        // 26.9.29 returned cached_info.error (always INVALID_STATE), and app_loop's fallback
+        // fires exactly on INVALID_STATE - so every fallback produced the same
+        // `probe start failed` and no probe was ever created. Present + no stale handle
+        // (card == NULL) means a real probe; with a stale handle remount must go first.
+        if (!present || card != NULL) {
+            err = cached_info.error;
+        } else {
+            media_invalidated = false;
+            memset(&cached_info, 0, sizeof(cached_info));
+            cached_info.present = true;
+            cached_info.error = ESP_ERR_NOT_FINISHED;
+            probe_state = 1;
+            recovered = true;
+        }
+    } else if (probe_state == 2) err = cached_info.mounted ? ESP_OK :
         cached_info.error != ESP_OK ? cached_info.error : ESP_FAIL;
     else if (!present) {
         probe_state = 2;
@@ -780,6 +918,7 @@ esp_err_t read_pico_sd_start_probe(void) {
     bool start = err == ESP_OK && probe_state == 1;
     portEXIT_CRITICAL(&state_lock);
     if (!start) return err;
+    if (recovered) ESP_LOGW(TAG, "sd: latch cleared by probe (card present, no stale handle)");
     // 26.9.20 S12/D4：时间原点在**发起探测的那一刻**取，之后所有 sd-stage 的 `at=`
     // 都是「距此刻多少毫秒」。这样 `at=343` 就是 343 ms，不再是回绕后的 11,557。
     // Take the origin the instant a probe is launched; every sd-stage `at=` is then
@@ -807,7 +946,7 @@ esp_err_t read_pico_sd_start_probe(void) {
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info) {
     if (info == NULL) return ESP_ERR_INVALID_ARG;
     bool present = false;
-    esp_err_t detect_err = read_pico_sd_detect(&present);
+    esp_err_t detect_err = sd_present_stable(&present);
     portENTER_CRITICAL(&state_lock);
     if (detect_err == ESP_OK) observe_media_locked(present);
     *info = cached_info;

@@ -253,12 +253,34 @@ int ttf_font_open_builtin(void) {assert(media_lost>0);builtin_opens++;sd_font=fo
 // P1-1：判死之后，快照必须是「卡在（CD 的事实）、卷不可用（I/O 的事实）」。
 // 桩复刻这条契约，不复制判据本身——计数与墙钟的真身在 sd_probe_host_test。
 static bool io_dead;
+// 26.9.31a P0-1(e)：硬错误（超时等）走看门狗；INVALID_STATE 仍走兜底探测，
+// 两条路必须分开测——把它们混成一个码，「看门狗在不在」就测不出来。
+// 26.9.31a: hard errors (timeouts) exercise the watchdog; INVALID_STATE still goes through
+// the fallback probe. Keep them distinct or the watchdog can never be observed here.
+static bool sd_hard_error;
 int read_pico_sd_get_info(read_pico_sd_info_t*i) {
-    if (io_dead) { i->present = true; i->mounted = false; fprintf(stderr,"GI step=%d DEAD\n",step); return ESP_ERR_NOT_FOUND; }
+    // 合流后两条桩语义叠在同一函数上，判序有意义：**判死优先**。
+    // I/O 判死那一刻，CD 的事实（present=true）与卷的事实（mounted=false）同时成立，
+    // 后面那些「按步表取值」的分支说的都是判死之前的稳态。31a 的 sd_hard_error
+    // 只影响「卡在位、没挂载」那一条返回值，两者不争同一个分支。
+    // Merged: the I/O-death stub wins. At the death tick both facts hold (CD present,
+    // volume gone); sd_hard_error only changes the "present but unmounted" return.
+    // 合流修正（§13.12a 靶子为假）：旧桩这里 `return ESP_ERR_NOT_FOUND`，而真件在判死后
+    // 返回的是 **INVALID_STATE**——`observe_media_locked()` 在锁存期把快照重写成
+    // `{present=1, mounted=0, error=INVALID_STATE}`（sd_probe 实测 259）。
+    // 差一个码的后果：`app_loop` 的兜底分支写 `err != ESP_ERR_NOT_FOUND`，
+    // 桩喂 NOT_FOUND 时它不进兜底，于是「判死之后看门狗还来不来」这条路径
+    // 在宿主侧从来没被走到过。桩按真件改正，那条路径才第一次被测到。
+    // The old stub returned NOT_FOUND where the component returns INVALID_STATE
+    // (observe_media_locked rewrites the snapshot while latched). app_loop's fallback
+    // tests `err != ESP_ERR_NOT_FOUND`, so the stub skipped it and "does the watchdog
+    // still touch the card after death" was never exercised on the host side.
+    if (io_dead) { i->present = true; i->mounted = false; return ESP_ERR_INVALID_STATE; }
     i->present = media_test ? present_steps[step] : font_due;
     i->mounted = media_test ? mounted_steps[step] : font_due;
     if (!i->present) return ESP_ERR_NOT_FOUND;
-    return i->mounted ? ESP_OK : ESP_ERR_INVALID_STATE;
+    if (i->mounted) return ESP_OK;
+    return sd_hard_error ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;
 }
 int read_pico_sd_start_probe(void) {probes++;return ESP_ERR_NOT_FINISHED;}
 // S26-4：摘抄挂载让行的接线取证。**只看边沿**——插卡那一拍叫一次，之后稳定挂载
@@ -278,7 +300,10 @@ int read_pico_sd_start_probe(void) {probes++;return ESP_ERR_NOT_FINISHED;}
 static int excerpt_mount_calls, excerpt_mount_step, excerpt_yield_rearms;
 static uint32_t excerpt_mount_at, excerpt_yield_epoch;
 // 组件侧代号桩：按拍查表，用例用它表达「第 N 拍挂载，之后在位」。
-static uint32_t epoch_steps[8];
+// 32 格：P1-1 那条用例要 16 拍（跨看门狗 8 s 档），8 格装不下——扩窗时 ASAN 当场
+// 报了 global-buffer-overflow，这是「改测试窗口忘了改桩数组」的现成教材。
+// 32 slots: the P1-1 case now runs 16 ticks to reach the watchdog's 8 s rung.
+static uint32_t epoch_steps[32];
 uint32_t read_pico_sd_mount_epoch(void) {return media_test ? epoch_steps[step] : 0u;}
 // P1-1 接线：①每拍都被调（计数）；②第 `io_dead_after` 次调用返回一次 NOT_FOUND，
 // 此后 get_info 落成「卡在、卷不可用」。两次失败之间的真实节流不在这里复刻。
@@ -388,11 +413,11 @@ static void reset(void) {
     main_fast=main_water=false;shelf_exit_arms=0;idle_minutes=0;idle_locks=before_locks=lock_feedback_calls=lock_badges=wake_clean_requests=0;feedback_enabled=false;online_busy=false;
     nav_arms=nav_draws=nav_full_arms=nav_area_draws=0;nav_armed=NULL;
     main_source_visible=main_target_visible=true;
-    media_test=sd_font=saved_sd_font=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
+    media_test=sd_font=saved_sd_font=false;sd_hard_error=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
     quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;
     excerpt_mount_calls=excerpt_mount_step=excerpt_yield_rearms=0;excerpt_mount_at=excerpt_yield_epoch=0;
     io_dead=false;io_watch_calls=0;io_dead_after=-1;cover_discards=0;
-    for(int ei=0;ei<8;++ei) epoch_steps[ei]=0;
+    for(int ei=0;ei<32;++ei) epoch_steps[ei]=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
     long_keys=0;
     landscape_renders=0;host_rotation=EPD_ROT_INVERTED_PORTRAIT;tap_x0=tap_y0=tap_x=tap_y=-1;
@@ -629,6 +654,7 @@ int main(void) {
     present_steps[2]=present_steps[3]=true;mounted_steps[3]=true;
     first.on_media_lost=lost;first.on_media_ready=ready;
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
+    // 合流：thaw_calls>=2 是 31b 三拍的判据（边沿一次 + 卸载成功一次），保留。
     assert(media_lost==1&&remounts==1&&probes>=1&&media_ready>=1&&thaw_calls>=2);
     // 31b 第 1 条：三拍顺序。quiesce 必须在 remount 之前（采样为 0 次 remount），
     // 卸载成功后解冻一次。顺序反了就是「先抽走卷、再问别人停没停」。
@@ -643,13 +669,30 @@ int main(void) {
     // （组件把 mounted 落成 0，get_info 立刻反映），三拍照常，且只报一次——
     // 若判死只写进一个没人读的标志，真机上就是「卡拔了、阅读器还在读一张没了的卡」。
     // P1-1: CD says present, I/O says gone. The same tick must reach lost, exactly once.
-    reset();media_test=true;time_step=600000;
+    reset();media_test=true;time_step=1000000;
     present_steps[0]=mounted_steps[0]=true;
     first.on_media_lost=lost;
-    add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);
+    // 16 拍 × 1 s：判死在第 1 拍，之后要跨过看门狗第一档 8 s 才看得见第二次 remount。
+    // 4 拍只能看见 lost 那一拍——**断言写成 ==1 的时候，这条路径本来就不在窗口里**。
+    // 16 ticks x 1 s: death lands on tick 1; the watchdog's first rung is 8 s away,
+    // so a 4-tick window could only ever see the lost tick.
+    for(int i=0;i<16;i++)add(0,0,0,0);
     io_dead_after=3;   // 第 0 拍 poll_media 被调两次（初始化 + 首拍），第 1 拍才判死
     run();
-    assert(media_lost==1&&remounts==1&&io_watch_calls>=4);
+    // `remounts>=2` 是收紧：第 1 次是 lost 那拍的三拍，第 2 次起是看门狗接手。
+    // 它咬的不是「码是多少」，而是「判死之后还有没有人碰这张卡」——
+    // 桩按真件返回 INVALID_STATE 之后这条才第一次可测（旧桩喂 NOT_FOUND，
+    // 兜底分支直接跳过，断言写成 ==1 也永远绿）。
+    // >=2 is tighter: beat 1 is the lost tick, beat 2+ is the watchdog. The assertion is
+    // not about which code; it is about whether anyone still touches the card after death.
+    // **看门狗在 app_loop 侧叫 `start_probe`，不叫 `remount`**（实测：14 次 probe / 1 次 remount）。
+    // remount 只在 lost 那条路上，此后每一拍走的是兜底探测——组件内部再决定「真探一次」
+    // 还是「先卸卷」。所以判据是 `probes>=2`：判死之后还有人在碰这张卡。
+    // 上一版把判据写成 remounts，是把两条不同的路当成一条（推断当事实第 3 次）。
+    // The watchdog on the app side is start_probe, not remount (measured: 14 vs 1).
+    // remount belongs to the lost tick; every tick after goes through the fallback probe.
+    // So the criterion is probes>=2: after death, someone still touches the card.
+    assert(media_lost==1&&remounts==1&&probes>=2&&io_watch_calls>=4);
     // B42：插拔边沿走的是 discard（作废旧封面），不是 quiesce(0)（宣布收口却不等）。
     assert(cover_discards>=1);
 
@@ -663,6 +706,20 @@ int main(void) {
     quiesce_ok=false;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(media_lost==1&&quiesce_calls>=1&&remounts==0&&thaw_calls==0);
+    // 26.9.31a P0-1(e)：看门狗永不放弃。三次快速重试（8 s 间隔）用完后必须继续重试，
+    // 26.9.29 的「上限 3 次」在这里恰好停在 3 次——之后除了重启，再没有人碰这张卡。
+    // 32 steps × 12 s：前三次 8 s 间隔，之后转 10 s 看门狗节拍。
+    // 26.9.31a P0-1(e): the watchdog never gives up. After the three fast retries (8 s
+    // apart) it keeps going; 26.9.29's "cap 3" stops dead at three and nothing touches the
+    // card again until a reboot. 32 steps x 12 s: three fast, then the 10 s watchdog.
+    //
+    // 合流注意：`sd_hard_error`（TIMEOUT）是必须的。走 INVALID_STATE 会落到兜底探测
+    // 分支，那条路 31b 加了三拍门（`!*invalidated` 之外还有 quiesce），测的就不是
+    // 看门狗节拍了。这正是 31a 那条注释说的「两条路必须分开测」，合流后依然成立。
+    reset();media_test=true;sd_hard_error=true;time_step=12000000;
+    for(int i=0;i<32;i++)present_steps[i]=true;
+    add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
+    assert(remounts>=5);
     reset();idle_minutes=1;time_step=60000000;first.on_before_lock=before_lock;
     add(0,0,0,0);add(0,0,0,0);run();
     assert(idle_locks==1&&before_locks==1&&!push_cancel_calls); // Real scheduler flushes before automatic lock. 自动锁屏（manual=false）从不取消武装（gen18 豁免）；武装期自动锁屏另被 idle_blocked 整体阻断，见下方 gen21 守门。

@@ -8,6 +8,7 @@ typedef int esp_err_t;
 #define ESP_ERR_NOT_FINISHED 1
 #define ESP_ERR_INVALID_STATE 2
 #define ESP_ERR_NOT_FOUND 0x105   // 26.9.16 R3：无卡时 read_pico_sd_get_info 的错误码
+#define ESP_ERR_TIMEOUT 0x107     // 26.9.31a：看门狗用例要一个「非 INVALID_STATE」的硬错误
 const char* esp_err_to_name(int err);
 typedef void* cst836u_handle_t;
 typedef void* sc7a20h_handle_t;
