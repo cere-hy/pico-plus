@@ -56,16 +56,19 @@
 
 #include "app.h"
 
-/// 词与释义的截断上限。释义按字节存：0x08 重组上限 1024B，留余量给截断保护。
-/// Truncation caps. The definition is stored in bytes: the 0x08 reassembly
-/// cap is 1024B, with headroom for the truncation guard.
+/// 词与释义的截断上限。释义按字节存，**按协议传输槽同数**——详解/情景/选段
+/// 三个视图共用这一具会话缓冲，段落解析（bit2）也要完整落进来，任何低于传输槽
+/// 的取值都会让答案在最后一跳缩水。
+/// Truncation caps. The definition is stored in bytes and matches the transport
+/// slot: the detail, scene and passage views share this one session buffer, and a
+/// passage answer must land whole - anything under the slot shrinks it at the last hop.
 #define AI_READER_WORD_MAX 48
-#define AI_READER_DEF_MAX 1200
+#define AI_READER_DEF_MAX 8192
 #define AI_READER_TITLE_MAX 96
 
-/// 页表上限。1024B 释义按最坏情况（全 ASCII、每行 20 字）也就几十页。
-/// Page-map cap. A 1024B definition in the worst case (all ASCII, 20 chars
-/// per line) is a few dozen pages.
+/// 页表上限。8,192B 释义按最坏情况（全 ASCII、每行 20 字）约 400 行 ≈ 25 页，
+/// 64 页仍有一倍余量。/ Page map: 8,192B worst case is ~400 lines ~= 25 pages;
+/// 64 still doubles it.
 #define AI_READER_MAX_PAGES 64
 
 /// 来源书页快照句柄：关闭详解时校验并重呈现原书当前页；会话期间原书状态

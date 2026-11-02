@@ -2193,7 +2193,28 @@ public class MainActivity extends Activity {
                             uiLog("选段失败：" + r.error + "（不回帧）");
                             return;
                         }
-                        uiLog("选段：" + context.length() + " 字 → " + r.text.length() + " 字");
+                        // 26.11.3-C2：产出比判据的**机器可读**行。审计定的判据是
+                        // 「def 字节 / 输入字节 ≥ 3×（英文）/ ≥ 2×（中文）」，所以这里
+                        // 必须同时打出字节数——只打字符数时，中英混排的比值会失真，
+                        // 而这次事故正是「字」这个单位把 883→305 的萎缩减成了 0.35×。
+                        // 26.11.3-C2: the machine-readable line behind the output-ratio
+                        // criterion (>= 3x for English, >= 2x for Chinese, in BYTES).
+                        // Characters alone distort a mixed CJK/Latin ratio - and "chars"
+                        // is exactly the unit that hid 883 -> 305 as 0.35x.
+                        final int inChars = context.length();
+                        final int inBytes = context.getBytes(UTF8).length;
+                        final int outChars = r.text.length();
+                        final int outBytes = r.text.getBytes(UTF8).length;
+                        uiLog("选段：" + inChars + " 字 / " + inBytes + " B → "
+                                + outChars + " 字 / " + outBytes + " B"
+                                + "（truncated=" + (r.truncated ? 1 : 0) + "）");
+                        if (r.truncated) {
+                            // 撞帽必须喊出来：省略号不解释自己，日志必须解释。
+                            // Hitting the cap must be said out loud - an ellipsis does
+                            // not explain itself, the log has to.
+                            uiLog("选段被截断：输出超过 " + AiClient.EXCERPT_DEF_MAX_BYTES
+                                    + " B 上限（复测卡「输出顶到上限」档照此判读）");
+                        }
                         sendAiResult(word, r.text);
                     }
                 });

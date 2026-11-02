@@ -265,14 +265,33 @@ typedef struct {
 /* AI lookup frames (gen26, 0x06/0x07 + STATUS 0x17). */
 
 /// 单词 / 释义文本上限（UTF-8 字节，含结尾 0）。/ Word and definition text caps.
-#define PUSH_AI_WORD_MAX 64u  ///< 单词上限 / word cap
-#define PUSH_AI_DEF_MAX  1200u ///< gen26.6.4：释义槽 768→1200，承接 APK 1152B 帽（8 句例句+搭配）；仍受 0x08 重组器(4096B)与 ai_reader(1200B) 兜住 / def slot 768->1200 for the APK 1152B cap
-// gen26.6.4 契约（编译期钉死）：释义槽必须容下 1152B 的 APK 帽余量，缩回旧的 768 会让
+#define PUSH_AI_WORD_MAX 64u ///< 单词上限 / word cap
+
+// 26.11.3-C2（B 路线拆槽）：缓冲尺寸必须跟着它装的**东西**走，不跟最大的那个家伙走。
+// 26.11.3-D 之前只有一个 DEF_MAX，于是「结果槽 / 卡片缓存 / 弹卡段缓冲 / 生词批槽」
+// 四类语义完全不同的缓冲共用一个数——把段落抬到 8192 就等于让 8 条词义缓存各白占
+// 7 KB（55,936 B，见交付件内存账）。拆成两条之后每一条都有自己的上限，谁也不替谁
+// 说谎：纸条尺寸 = 它要装的内容的上界。
+//
+// 26.11.3-C2 (the B-route slot split): a buffer is sized by what it HOLDS, not by the
+// largest of its neighbours. Before this there was one DEF_MAX and four semantically
+// different buffers shared it, so widening passages to 8192 would have made eight
+// word-definition cache entries each waste 7 KB. Two budgets now: each buffer states
+// its own ceiling and nobody lies for anybody else.
+#define PUSH_AI_CARD_MAX 1200u ///< 词义路径上限：卡片 / 预取缓存 / 弹卡段缓冲 / 生词批槽，承接 APK 1152B 帽 / word-path cap (cards, cache, popup segments, vocab batch)
+#define PUSH_AI_DEF_MAX  8192u ///< 传输 / 显示槽：段落解析（bit2）也走这条槽，8192 ≈ 2,700 汉字，同时是 0x08 重组器与 ai_reader 的共同上界 / transport and display slot, passages included
+
+// gen26.6.4 契约（编译期钉死）：词义路径必须容下 1152B 的 APK 帽余量，缩回旧的 768 会让
 // 新预算下的长释义在协议层被截断。任何缩槽改动在此编译失败——常量族的有牙护栏。
-// gen26.6.4 contract (pinned at compile time): the def slot must hold the 1152B APK
+// gen26.6.4 contract (pinned at compile time): the word path must hold the APK's 1152B
 // cap; shrinking back to 768 truncates the new budget at the protocol layer.
-_Static_assert(PUSH_AI_DEF_MAX >= 1200u,
-               "gen26.6.4: PUSH_AI_DEF_MAX must stay >= 1200 (APK 1152B cap)");
+_Static_assert(PUSH_AI_CARD_MAX >= 1200u,
+               "gen26.6.4: PUSH_AI_CARD_MAX must stay >= 1200 (APK 1152B cap)");
+// 26.11.3-C2：槽 ≥ 卡片是**语义**要求（词义也要走同一条结果槽），不是余量裕度。
+// 26.11.3-C2: slot >= card is a semantic requirement (word answers ride the same slot),
+// not a headroom figure.
+_Static_assert(PUSH_AI_DEF_MAX >= PUSH_AI_CARD_MAX,
+               "26.11.3-C2: the result slot must hold a card-sized answer too");
 
 /// AI_QUERY（0x06）CTRL 载荷：手机→设备，触发离线队列回流或即时查询。
 /// AI_QUERY (0x06) CTRL payload: phone to device, flush the offline queue or ask now.
@@ -283,7 +302,12 @@ typedef struct {
 /// AI_RESULT（0x07）CTRL 载荷：手机→设备，单词 + 释义。/ AI_RESULT (0x07): word + definition.
 typedef struct {
     char word[PUSH_AI_WORD_MAX]; ///< 单词 / the word
-    char def[PUSH_AI_DEF_MAX];   ///< 释义文本（UTF-8，NUL 结尾）/ the definition, NUL-terminated
+    // 26.11.3-C2：0x07 **只载线格式**（def ≤169B，见 PUSH_AI_DEF_WIRE_MAX），本槽因此
+    // 按词义预算尺寸化、不跟传输槽膨胀——8192 会让这具静态解码目标白占 7 KB。
+    // 26.11.3-C2: the 0x07 frame carries wire-format text only (def <= 169B), so this
+    // slot is sized by the word-path budget and does NOT follow the transport slot -
+    // doing so would waste 7 KB on a static decode target.
+    char def[PUSH_AI_CARD_MAX]; ///< 释义文本（UTF-8，NUL 结尾）/ the definition, NUL-terminated
 } push_ai_result_t;
 
 /// 编 AI_QUERY 帧：out 至少 `PUSH_AI_QUERY_MAX` 字节，返回写入字节数（0 表示 cap 不够）。
@@ -336,9 +360,13 @@ _Static_assert(PUSH_AI_RESULT_WIRE_LEN == 241u,
 _Static_assert(PUSH_AI_DEF_WIRE_MAX == 170u,
                "0x07 wire def slot is frozen at 170B (169 + NUL)");
 // 容量必须容得下一条线格式释义（两链唯一合法的交汇点：容量 ≥ 线格式）。
+// 26.11.3-C2：交汇点钉在**词义路径**上——0x07 的解码目标就是 push_ai_result_t，
+// 它装的东西恒为线格式，故这一条对着 CARD 断言，不对着传输槽。
 // The only legal contact between the chains: capacity must hold a wire-sized def.
-_Static_assert(PUSH_AI_DEF_MAX >= PUSH_AI_DEF_WIRE_MAX,
-               "gen26.6.1: the buffer slot must hold a wire-sized definition");
+// 26.11.3-C2: the contact is pinned at the WORD path - the 0x07 decode target is
+// push_ai_result_t and it only ever holds wire-format text, so this asserts CARD.
+_Static_assert(PUSH_AI_CARD_MAX >= PUSH_AI_DEF_WIRE_MAX,
+               "gen26.6.1: the card slot must hold a wire-sized definition");
 
 /* ---- AI 语境帧（gen26.5，0x17/0x06 扩上下文）---- */
 /* AI contextual frames (gen26.5, 0x17/0x06 with context). */

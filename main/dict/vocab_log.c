@@ -90,15 +90,17 @@ static const char* TAG = "vocab";
 #define VOCAB_AI_BATCH_MAX 64
 #endif
 #ifndef VOCAB_AI_DEF_MAX
-#define VOCAB_AI_DEF_MAX 1200 ///< gen26.6.4：批内 def 槽随 PUSH_AI_DEF_MAX 同源加宽（768→1200），承接 APK 1152B 帽
+#define VOCAB_AI_DEF_MAX 1200 ///< gen26.6.4：批内 def 槽随词义预算同源加宽（768→1200），承接 APK 1152B 帽
 #endif
-// 与设备释义槽同源：批内 def 槽不得窄于协议槽，否则同一条释义在落库时被截断
-// （生词本内容与卡面不一致）。缩槽在此编译失败。
-// Shares the device def slot: the batch slot must not be narrower than the
-// protocol slot, or the same definition is truncated on the way into the
-// vocabulary book (its content would disagree with the card). A shrink fails here.
-_Static_assert(VOCAB_AI_DEF_MAX >= PUSH_AI_DEF_MAX,
-               "gen26.6 length chain: the batch def slot must hold any protocol-sized definition");
+// 与**词义预算**同源（26.11.3-C2 起不再对着传输槽）：生词批里落的永远是「这个词的
+// 释义」，段落答案从不入批（见 app_loop 认领分支）。所以它跟 CARD_MAX 对齐即可；
+// 对着 DEF_MAX 会在段落抬到 8192 时白占 7 KB，且让「批槽必须同源」这条断言失去含义。
+// Shares the WORD budget (no longer the transport slot, as of 26.11.3-C2): the batch
+// only ever holds "this word's definition" - passage answers never enter it (see the
+// claim branch in app_loop). Aligning to CARD_MAX is the honest rule; aligning to
+// DEF_MAX would waste 7 KB once passages reach 8192 and empty the assertion of meaning.
+_Static_assert(VOCAB_AI_DEF_MAX >= PUSH_AI_CARD_MAX,
+               "gen26.6 length chain: the batch def slot must hold any card-sized definition");
 
 #define VOCAB_HEADER "# read-pico vocab.txt — 列：word<TAB>时间<TAB>书名<TAB>原句<TAB>释义"
 #define VOCAB_INDEX_MAX 4096u

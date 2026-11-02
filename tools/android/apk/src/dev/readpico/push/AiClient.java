@@ -58,8 +58,42 @@ public final class AiClient {
      */
     public static final int SCENE_CHAR_LIMIT = 340;
 
+    /**
+     * 26.11.3-C2：整段解析（bit2）的输出字节上限——**独立于 DEF_MAX_BYTES**。
+     *
+     * 段落和词义不是一个尺度：一条词义 1 KB 就够，一篇逐句对照的段落解析 5-6 KB
+     * 也装不满。用一个数管两件事，要么词义被砍，要么段落装不下。8192 = 样本上界
+     * 6.5 KB + 25% 余量（≈2,700 汉字），与设备槽 PUSH_AI_DEF_MAX 同数——跨端四点
+     * 一致由 check_excerpt.py 的 B72 咬牙。
+     * The passage answer's byte cap, independent of DEF_MAX_BYTES. A definition needs
+     * 1 KB; a sentence-by-sentence passage analysis fills 5-6 KB. 8192 = the 6.5 KB
+     * sample ceiling plus 25% headroom (~2,700 CJK chars), equal to the device slot
+     * PUSH_AI_DEF_MAX; the four-point cross-end agreement is bitten by B72.
+     */
+    public static final int EXCERPT_DEF_MAX_BYTES = 8192;
+
+    /** 整段解析请求的 max_tokens。显式传，不吃服务端默认——默认值是别人的常量，
+     * 换服务商就换了一个上限，而我们的链路是按 8192 B 建的。 */
+    public static final int EXCERPT_MAX_TOKENS = 8192;
+
+    /** max_tokens 被端点拒绝（400）时的回退档：有些 OpenAI 兼容端点默认模型上限
+     * 就是 4096，硬要 8192 会被整条拒掉。回退一次，并在日志里说清是哪一档。 */
+    public static final int EXCERPT_MAX_TOKENS_FALLBACK = 4096;
+
     /** 连接与读取超时（毫秒）：LLM 秒级返回，15s 足够且不让用户干等。 */
     public static final int DEFAULT_TIMEOUT_MS = 15000;
+
+    /**
+     * 26.11.3-C2（审计第一刀：HTTP 超时）：整段解析的读取超时必须单独给。
+     * 15 s 是给「8-10 s 生成一条词义」配的；2,000 字的段落要 40-70 s，仍用 15 s
+     * 就是**随机掐死长输出**——模型还在写，客户端已经超时，用户看到「请求超时」。
+     * 120 s = 生成上界 70 s + 回传余量 + 25%，且高于设备侧 90 s 等待窗（设备先放手）。
+     * The passage read timeout is its own figure. 15 s was sized for a 1 KB definition
+     * that takes 8-10 s; a 2,000-character analysis takes 40-70 s, and 15 s kills it at
+     * random. 120 s = 70 s generation ceiling + slack, and above the device's 90 s
+     * window so the device still gives up first.
+     */
+    public static final int EXCERPT_TIMEOUT_MS = 120000;
 
     /**
      * 默认用户提示模板（M1.2 ① Prompt 自定义）。占位符 {word} 在渲染时被实际
@@ -109,19 +143,33 @@ public final class AiClient {
         public final String text;
         /** 失败原因（给用户看的短句）；成功时为 null。/ short user-facing reason on failure. */
         public final String error;
+        /**
+         * 26.11.3-C2：本次输出是否**撞上字节帽被砍**（末尾补了「…」）。
+         * 它不再是内部细节——复测卡的判据要读它：「满输入档」要求 truncated=0，
+         * 一旦为 1 必须在日志里报出来，不许静默。
+         * Whether this answer hit the byte cap and was cut (an ellipsis was appended).
+         * No longer an internal detail: the acceptance card reads it, and truncated=1
+         * must be reported in the log - never silent.
+         */
+        public final boolean truncated;
 
-        private Result(boolean ok, String text, String error) {
+        private Result(boolean ok, String text, String error, boolean truncated) {
             this.ok = ok;
             this.text = text;
             this.error = error;
+            this.truncated = truncated;
         }
 
         static Result ok(String text) {
-            return new Result(true, text, null);
+            return new Result(true, text, null, false);
+        }
+
+        static Result ok(String text, boolean truncated) {
+            return new Result(true, text, null, truncated);
         }
 
         static Result fail(String error) {
-            return new Result(false, null, error);
+            return new Result(false, null, error, false);
         }
     }
 
@@ -242,15 +290,34 @@ public final class AiClient {
         if (cfg.apiKey == null || cfg.apiKey.trim().length() == 0) {
             return Result.fail("未配置 API key");
         }
-        Result raw = fetch(cfg, buildExcerptRequest(cfg, context));
+        // 26.11.3-C2 三笔，逐笔对应一条审计：
+        //   ① 读取超时单独给 120 s（DEFAULT_TIMEOUT_MS 的 15 s 会把长输出掐死）；
+        //   ② max_tokens 显式 8192，被 400 拒了就退到 4096 重试一次（端点上限不同）；
+        //   ③ 字节帽用 EXCERPT_DEF_MAX_BYTES，并把「是否被砍」如实回报。
+        // 26.11.3-C2, three items, one per audit finding: its own 120 s read timeout,
+        // an explicit max_tokens (with one 4096 retry when the endpoint refuses 8192),
+        // and the passage byte cap with the truncation flag reported instead of hidden.
+        Result raw = fetch(cfg, buildExcerptRequest(cfg, context, EXCERPT_MAX_TOKENS),
+                           EXCERPT_TIMEOUT_MS);
+        if (!raw.ok && raw.error != null && raw.error.contains("HTTP 400")) {
+            // 端点不认 8192（部分 OpenAI 兼容服务把 max_tokens 钉在模型上限 4096）。
+            // 回退一次，日志由调用方打：「这一篇是 4096 档」比「短了」有意义。
+            // The endpoint rejects 8192 (some OpenAI-compatible servers pin max_tokens
+            // to a 4096 model ceiling). Retry once at 4096; the caller logs which tier
+            // was used, which beats a bare "it came out short".
+            raw = fetch(cfg, buildExcerptRequest(cfg, context, EXCERPT_MAX_TOKENS_FALLBACK),
+                        EXCERPT_TIMEOUT_MS);
+        }
         if (!raw.ok) {
             return raw;
         }
-        String text = fitUtf8(cleanupScene(raw.text), DEF_MAX_BYTES);
+        String cleaned = cleanupScene(raw.text);
+        boolean cut = utf8Len(cleaned) > EXCERPT_DEF_MAX_BYTES;
+        String text = fitUtf8(cleaned, EXCERPT_DEF_MAX_BYTES);
         if (text.trim().isEmpty()) {
             return Result.fail("模型返回空解析");
         }
-        return Result.ok(text);
+        return Result.ok(text, cut);
     }
 
     /**
@@ -262,6 +329,18 @@ public final class AiClient {
      * cleanup while HTTP and error mapping are identical; two copies would drift.
      */
     private static Result fetch(Config cfg, String bodyJson) {
+        return fetch(cfg, bodyJson, 0);
+    }
+
+    /**
+     * 同上，但**单独指定超时**（0 = 用 cfg.timeoutMs）。
+     * 26.11.3-C2：整段解析要 40-70 s，词卡 8-10 s——一条链路两种时间尺度，超时
+     * 必须能分开给；共用一个 15 s 就是让长输出随机死。
+     * Same round trip with an explicit timeout (0 = cfg.timeoutMs). A passage takes
+     * 40-70 s and a word card 8-10 s: one link, two time scales, so the timeout must
+     * be passable per call - a shared 15 s kills long answers at random.
+     */
+    private static Result fetch(Config cfg, String bodyJson, int timeoutOverrideMs) {
         HttpURLConnection conn = null;
         try {
             String base = (cfg.baseUrl == null || cfg.baseUrl.trim().isEmpty())
@@ -274,8 +353,9 @@ public final class AiClient {
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Authorization", "Bearer " + cfg.apiKey.trim());
-            conn.setConnectTimeout(cfg.timeoutMs);
-            conn.setReadTimeout(cfg.timeoutMs);
+            final int tmo = timeoutOverrideMs > 0 ? timeoutOverrideMs : cfg.timeoutMs;
+            conn.setConnectTimeout(tmo);
+            conn.setReadTimeout(tmo);
             conn.setDoOutput(true);
             conn.setInstanceFollowRedirects(false);
 
@@ -435,26 +515,60 @@ public final class AiClient {
      * renaming needs no protocol change - but the count must stay four.
      */
     static String excerptSystemPrompt() {
-        return "你是阅读辅助工具。用户给的是一段选文，不是单词。"
-                + "只依据这段文字作答，不得引入原文以外的信息，不得编造作者意图。"
-                + "输出纯文本，不用 Markdown、不用星号井号。"
-                + "严格按四节输出，每节以【】标题起行："
-                + "【段意】这段在说什么（1-2 句，说事，不复述原文）"
-                + "【脉络】这段怎么推进（不超过 3 条，每条一句）"
-                + "【关键表达】挑 2-3 处值得注意的说法，说明它在句中的作用（不要只给词义）"
-                + "【作用】这段在上下文里承担什么（转场/铺垫/解释/收束）"
-                + "总字数不超过 " + SCENE_CHAR_LIMIT + " 字，每节不超过 3 行。";
+        return "你是阅读辅助工具。用户给的是一段选文（多为英文小说或非虚构），不是单词。\n"
+                + "只依据这段文字作答：不得引入原文以外的信息，不得编造作者意图或后续情节。\n"
+                + "输出纯文本，不用 Markdown、不用星号井号。节与节之间空一行。\n"
+                + "严格按下面五节输出，每节以【】标题起行；节内用 1. 2. 3. 分层。\n"
+                + "\n"
+                + "【段意】\n"
+                + "3-8 句。说清：谁、在什么处境、发生了什么、为什么、结果如何；有转折或因果要写出来。\n"
+                + "不要复述原句，用你自己的话。宁可写长，不要概括成一句。\n"
+                + "\n"
+                + "【脉络】\n"
+                + "按文本推进顺序分点，4-8 点，每点一行，格式：\n"
+                + "1.〔开头几个词 …〕→ 这一层说了什么、起了什么作用\n"
+                + "点与点之间要能看出推进（起因→发展→转折→收束），不要并列罗列。\n"
+                + "\n"
+                + "【原文对照】\n"
+                + "仅当选文是英文时输出这一节；中文选文整节跳过。\n"
+                + "逐句列出，每句两行：第一行英文原句，第二行中译；句与句之间空一行。\n"
+                + "必须覆盖选文全部句子，不得挑着译、不得合并句子。译文要通顺，保留语气与停顿。\n"
+                + "只有一种例外：选文长到逐句对照放不下时，改为**按段对照**（每段首句原文 + 该段大意），\n"
+                + "并在本节末尾单独一行写「（长文模式：按段对照）」。\n"
+                + "无论如何都不许悄悄少译几句——省略必须自己说出来，读者有权知道。\n"
+                + "\n"
+                + "【关键表达】\n"
+                + "挑 5-8 处（选文短于 300 字节则 3-4 处）。每处格式：\n"
+                + "`原文片段` —— 字面义；在此处的功能（刻画了什么、暗示了什么、与上下文怎么呼应）。\n"
+                + "不要只给词典释义；要说明作者为什么这么写。\n"
+                + "\n"
+                + "【作用】\n"
+                + "2-4 句。这段在整章/整本书里承担什么：转场、铺垫、交代背景、制造悬念、收束情绪…；\n"
+                + "对后文可能有什么影响（只依据本段能推出的，不猜情节）。\n"
+                + "\n"
+                + "篇幅：不设总字数上限。内容多就写长，读者翻页不是问题。\n"
+                + "判断标准：读者读完这五节，不用回看原文也能讲清这段写了什么、怎么写的。\n"
+                + "禁止：一句话概括、只列关键词、把原文抄一遍当段意。";
     }
 
-    /** 整段解析请求体：system 恒为 excerptSystemPrompt()，user 只有选文。 */
-    static String buildExcerptRequest(Config cfg, String context) {
+    /** 整段解析请求体：system 恒为 excerptSystemPrompt()，user 只有选文。
+     * 26.11.3-C2：**显式带 max_tokens**——不传就吃服务端默认，而默认值是别人的
+     * 常量：换服务商、换模型就换了上限，我们这条按 8192 B 建出来的链路会莫名其妙
+     * 短一截。传了才知道自己买的是多少。 */
+    static String buildExcerptRequest(Config cfg, String context, int maxTokens) {
         String model = (cfg.model == null || cfg.model.trim().isEmpty())
                 ? DEFAULT_MODEL : cfg.model.trim();
         String userContent = fitUtf8("【选文】\n" + context, SCENE_CONTEXT_MAX_BYTES);
         return "{\"model\":" + jsonString(model)
-                + ",\"temperature\":0,\"stream\":false,\"messages\":["
+                + ",\"temperature\":0,\"stream\":false"
+                + ",\"max_tokens\":" + maxTokens + ",\"messages\":["
                 + "{\"role\":\"system\",\"content\":" + jsonString(excerptSystemPrompt()) + "},"
                 + "{\"role\":\"user\",\"content\":" + jsonString(userContent) + "}]}";
+    }
+
+    /** 兼容旧签名（宿主测试与既有调用方）：走默认档 8192。 */
+    static String buildExcerptRequest(Config cfg, String context) {
+        return buildExcerptRequest(cfg, context, EXCERPT_MAX_TOKENS);
     }
 
     /**

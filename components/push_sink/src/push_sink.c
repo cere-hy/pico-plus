@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "esp_log.h"
+#include "esp_attr.h" // EXT_RAM_BSS_ATTR：26.11.3-C2 起长文本槽落 PSRAM
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -300,7 +301,11 @@ static struct {
     bool commit_live;
     bool ai_def;        // gen26：一条释义待展示（块 4 卡片框架入口）/ a definition pending display (block 4 card entry)
     char ai_word[PUSH_AI_WORD_MAX];    // 待展示单词 / the word to show
-    char ai_def_text[PUSH_AI_DEF_MAX]; // 待展示释义 / the definition to show
+    // 待展示释义**不在本结构里**（26.11.3-C2）：它装的是 8 KB 级的段落答案，会把这具
+    // 内部 RAM 结构整个撑大 7 KB，而内部 bss 只剩 112 B。见 s_ui_ai_def_text。
+    // The pending definition is NOT here (26.11.3-C2): it holds kilobyte-scale passage
+    // answers and would grow this internal-RAM struct by 7 KB with 112 B of bss left.
+    // See s_ui_ai_def_text.
 } s_ui;
 
 static bool (*s_dict_probe)(void); // 词典可用性探针 / the dictionary-availability probe
@@ -337,21 +342,42 @@ static uint32_t s_apk_caps;
 // Is the device-side context source ready? (Step6 registers the book_id/pos
 // collector.) While false, 0x18 never advertises CAP_AI_CONTEXT - no false claims.
 static bool s_ai_ctx_ready;
+// 待展示释义槽（26.11.3-C2）：移出 s_ui、落 PSRAM 的**唯一理由**是尺寸——8,192 B
+// 在内部 RAM 无处安放。读写仍在 s_ui_lock 的临界区内，两条路径（写 ai_surface、
+// 读 push_sink_take_ai_def）语义与从前逐字等价，变的只有它躺在哪块内存里。
+// 临界区变长的代价要说清：8 KB memcpy 期间中断关闭约 0.2 ms，占 7.5 ms 连接间隔的
+// 3%——可接受，但它是这次搬家唯一的时序代价，记在交付件而不是埋在代码里。
+// The pending-definition slot (26.11.3-C2): moved out of s_ui and into PSRAM for one
+// reason - size; 8,192 B has nowhere to live in internal RAM. Reads and writes still
+// happen inside the s_ui_lock critical section, so both paths are word-for-word what
+// they were; only the address space changed. The cost of the longer critical section
+// is stated rather than buried: ~0.2 ms with interrupts off during the 8 KB copy, 3%
+// of a 7.5 ms connection interval - acceptable, and it is the only timing price.
+static EXT_RAM_BSS_ATTR char s_ui_ai_def_text[PUSH_AI_DEF_MAX];
+
 // gen26.5 Step7：0x08 分帧重组器（纯逻辑模块，宿主有断言；设备侧只管喂帧与取结果）。
-// gen26.5 Step7: the 0x08 reassembler (pure module with host assertions; the
-// device side only feeds frames and takes the result).
-static ai_segasm_t s_ai_segasm;
+// 26.11.3-C2：整具搬 PSRAM——它内嵌 8,192 B 缓冲，与上面同一笔账。
+// gen26.5 Step7: the 0x08 reassembler (pure module with host assertions; the device
+// side only feeds frames and takes the result). 26.11.3-C2: the whole struct lives in
+// PSRAM - it embeds an 8,192 B buffer, same ledger as above.
+static EXT_RAM_BSS_ATTR ai_segasm_t s_ai_segasm;
 
 // 预取释义缓存（块 3）：最近回流的释义，点词命中即秒出卡，不挤空口。
+// 26.11.3-C2：按**词义**预算尺寸化（PUSH_AI_CARD_MAX），不跟传输槽走。它只服务
+// 「点词秒出卡」一条路径，装的东西恒为一条词义；跟到 8192 就是 8 条 × 7 KB 的谎。
 // Prefetch cache (block 3): recent definitions; a tap on a cached word renders
-// instantly without touching the radio.
+// instantly without touching the radio. 26.11.3-C2: sized by the WORD budget
+// (PUSH_AI_CARD_MAX), not the transport slot - it only ever feeds the instant
+// word card, so following the slot would be eight 7 KB lies.
 #define AI_CACHE_N 8u
 typedef struct {
     char word[PUSH_AI_WORD_MAX];
-    char def[PUSH_AI_DEF_MAX];
+    char def[PUSH_AI_CARD_MAX];
     bool used;
 } ai_cache_t;
 static ai_cache_t s_ai_cache[AI_CACHE_N];
+_Static_assert(sizeof(s_ai_cache) < 16u * 1024u,
+               "26.11.3-C2: the prefetch cache must stay a word-sized cache");
 static uint8_t s_ai_cache_next;
 
 /* ---- 小助手 / Small helpers ---- */
@@ -1550,7 +1576,7 @@ static void ai_surface(const char *word, const char *def) {
     portENTER_CRITICAL(&s_ui_lock);
     s_ui.ai_def = true;
     ai_str_put(s_ui.ai_word, sizeof(s_ui.ai_word), word);
-    ai_str_put(s_ui.ai_def_text, sizeof(s_ui.ai_def_text), def);
+    ai_str_put(s_ui_ai_def_text, sizeof(s_ui_ai_def_text), def);
     portEXIT_CRITICAL(&s_ui_lock);
 }
 
@@ -1797,7 +1823,7 @@ bool push_sink_take_ai_def(char *word, size_t wcap, char *def, size_t dcap) {
         s_ui.ai_def = false;
         got = true;
         ai_str_put(word, wcap, s_ui.ai_word);
-        ai_str_put(def, dcap, s_ui.ai_def_text);
+        ai_str_put(def, dcap, s_ui_ai_def_text);
     }
     portEXIT_CRITICAL(&s_ui_lock);
     return got;

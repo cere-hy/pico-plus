@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h" // 26.11.3-C2：EXT_RAM_BSS_ATTR（会话缓冲落 PSRAM）
 #include "esp_log.h"
 #include "push_proto.h"
 #include "scene_req.h" // 释义长度上限链：详解缓冲必须容下协议槽 / length chain: detail buffer >= protocol slot
@@ -61,7 +62,15 @@ typedef struct {
     bool quote_tail_cut; // 右侧省略 / trailing ellipsis
 } ai_reader_session_t;
 
-static ai_reader_session_t s_session;
+// 26.11.3-C2：整具会话落 PSRAM。它内嵌 8,192 B 的释义缓冲 + 384 B 引用条，
+// 内部 RAM 只剩 112 B 装不下；且它只在「打开会话」期间有意义，放外部内存等于
+// 把常驻成本从开着书就付，改成想读详解才付。memset/strlen 的语义一字未改。
+// 26.11.3-C2: the whole session lives in PSRAM. It embeds an 8,192 B definition
+// buffer plus a 384 B quote strip, which internal RAM (112 B free) cannot hold; and
+// it only matters while a session is open, so external memory turns a cost paid for
+// as long as a book is open into one paid when a detail view is asked for. memset
+// and strlen semantics are unchanged.
+static EXT_RAM_BSS_ATTR ai_reader_session_t s_session;
 
 /* ---------- 版心几何（M3-B）/ Body geometry (M3-B) ---------- */
 

@@ -1342,6 +1342,184 @@ def check_b68_cross_end_bit2():
 
 
 
+def _one_int(src, pattern):
+    """从源码里取一个整型常量；取不到返回 None。/ One integer constant, or None."""
+    m = re.search(pattern, src)
+    return int(m.group(1)) if m else None
+
+
+def check_b72_gate_ladder():
+    """26.11.3-C2（审计裁定：**门梯表**）：六道门必须同一条链，且长缓冲必须落 PSRAM。
+
+    为什么这条是牙而不是文档：8192 只在**每一跳都不低于它**时才是真门。任何一跳缩回去，
+    答案就在那一跳被无声砍断，而日志上看不出来（这正是 1152 时代的形态，只是更隐蔽）。
+    故这条咬三件事：
+      ① 序关系：CARD_MAX ≤ DEF_MAX ≤ SEGASM_MAX，且 READER_DEF_MAX ≥ DEF_MAX；
+      ② 跨端同数：APK EXCERPT_DEF_MAX_BYTES == 设备 PUSH_AI_DEF_MAX；
+      ③ 搬家属性的**在场**：四个长缓冲必须带 EXT_RAM_BSS_ATTR——有人把槽改大却忘了
+         搬家，内部 RAM（只剩 112 B）会当场爆，而那是在真机上才炸的错误类型。
+
+    The gate ladder: 8192 is a real ceiling only if NO rung sits below it. This tooth bites
+    the ordering, the cross-end equality, and the presence of the PSRAM attribute on every
+    long buffer - a widened slot that forgot to move blows internal RAM on hardware.
+    """
+    proto_p = ROOT / "components/push_sink/include/push_proto.h"
+    seg_p = ROOT / "components/push_sink/include/ai_segasm.h"
+    reader_h = ROOT / "main/apps/ai_reader.h"
+    apk_ai = ROOT / "tools/android/apk/src/dev/readpico/push/AiClient.java"
+    for f in (proto_p, seg_p, reader_h, apk_ai):
+        if not f.exists():
+            bad("B72 %s is missing: the gate ladder cannot be checked" % f.relative_to(ROOT))
+            return
+
+    proto = strip_comments(proto_p.read_text())
+    seg = strip_comments(seg_p.read_text())
+    reader = strip_comments(reader_h.read_text())
+    jai = apk_ai.read_text()
+
+    card = _one_int(proto, r"#define\s+PUSH_AI_CARD_MAX\s+(\d+)u")
+    slot = _one_int(proto, r"#define\s+PUSH_AI_DEF_MAX\s+(\d+)u")
+    segasm = _one_int(seg, r"#define\s+AI_SEGASM_MAX\s+(\d+)u")
+    rdef = _one_int(reader, r"#define\s+AI_READER_DEF_MAX\s+(\d+)")
+    apk_cap = _one_int(jai, r"EXCERPT_DEF_MAX_BYTES\s*=\s*(\d+)")
+    if None in (card, slot, segasm, rdef, apk_cap):
+        bad("B72 one of the five ladder constants is gone (card=%s slot=%s segasm=%s reader=%s apk=%s)"
+            % (card, slot, segasm, rdef, apk_cap))
+        return
+    if card > slot:
+        bad("B72 ladder inverted: PUSH_AI_CARD_MAX(%d) > PUSH_AI_DEF_MAX(%d)" % (card, slot))
+    if segasm < slot:
+        bad("B72 the reassembler is narrower than the slot (%d < %d): an answer would be cut "
+            "mid-sentence with no notice at all - worse than the 1152-era ellipsis"
+            % (segasm, slot))
+    if rdef < slot:
+        bad("B72 AI_READER_DEF_MAX(%d) < PUSH_AI_DEF_MAX(%d): the last hop shrinks the answer"
+            % (rdef, slot))
+    if slot < 8192:
+        bad("B72 the transport slot fell back to %d (< 8192): the ladder's top rung is the one "
+            "the acceptance card measures, so lowering it silently lowers every claim below it"
+            % slot)
+    if apk_cap != slot:
+        bad("B72 cross-end mismatch: APK EXCERPT_DEF_MAX_BYTES=%d vs device PUSH_AI_DEF_MAX=%d "
+            "- one end would truncate what the other happily produced" % (apk_cap, slot))
+    if not re.search(r"\"max_tokens\"\s*:\s*\"\s*\+\s*maxTokens", jai) and \
+            "max_tokens" not in jai:
+        bad("B72 the passage request carries no explicit max_tokens: the server default is "
+            "somebody else's constant, and the link is built for 8192 bytes")
+
+    # ③ 搬家属地在场。/ The PSRAM attribute must be on every long buffer.
+    movers = [
+        ("components/push_sink/src/push_sink.c", r"EXT_RAM_BSS_ATTR\s+char\s+s_ui_ai_def_text"),
+        ("components/push_sink/src/push_sink.c", r"EXT_RAM_BSS_ATTR\s+ai_segasm_t\s+s_ai_segasm"),
+        ("main/app/app_loop.c", r"EXT_RAM_BSS_ATTR\s+char\s+ai_def\s*\["),
+        ("main/apps/ai_reader.c", r"EXT_RAM_BSS_ATTR\s+ai_reader_session_t\s+s_session"),
+    ]
+    for rel, pat in movers:
+        f = ROOT / rel
+        if not f.exists():
+            bad("B72 %s is missing" % rel)
+            continue
+        if not re.search(pat, f.read_text()):
+            bad("B72 %s: a long buffer lost EXT_RAM_BSS_ATTR - internal bss has 112 B left, "
+                "so it would blow up on hardware, not on the host" % rel)
+
+    # 等待窗：设备 90 s、APK 120 s，且设备先放弃。/ Wait windows: 90 s device, 120 s APK.
+    book = (ROOT / "main/apps/app_book.c").read_text()
+    dev_wait = _one_int(book, r"#define\s+EXCERPT_REQ_TIMEOUT_MS\s+(\d+)")
+    apk_wait = _one_int(jai, r"EXCERPT_TIMEOUT_MS\s*=\s*(\d+)")
+    if dev_wait is None or dev_wait < 90000:
+        bad("B72 device passage wait window is %s (< 90000): the device would expire first and "
+            "the returning 0x08 would be claimed by nobody" % dev_wait)
+    if apk_wait is None or apk_wait < 120000:
+        bad("B72 APK passage read timeout is %s (< 120000): a 40-70 s generation would be cut "
+            "at random" % apk_wait)
+    if dev_wait is not None and apk_wait is not None and dev_wait >= apk_wait:
+        bad("B72 the device wait (%d) must stay under the APK timeout (%d), or a dead request "
+            "parks forever on the device" % (dev_wait, apk_wait))
+
+    # 词义路径不许跟着段落一起长。/ The word path must NOT grow with the passage path.
+    popup = (ROOT / "main/apps/dict_popup.c").read_text()
+    if not re.search(r"#define\s+DICT_POPUP_AI_SEG\s+\(\s*PUSH_AI_CARD_MAX\s*\+\s*1u?\s*\)", popup):
+        bad("B72 DICT_POPUP_AI_SEG must derive from PUSH_AI_CARD_MAX: following the transport "
+            "slot borrows 8 KB of PSRAM for every word card")
+    sink = (ROOT / "components/push_sink/src/push_sink.c").read_text()
+    if not re.search(r"char\s+def\[\s*PUSH_AI_CARD_MAX\s*\]\s*;\s*\n\s*bool\s+used", sink):
+        bad("B72 the prefetch cache entry must be sized by PUSH_AI_CARD_MAX (eight 7 KB lies "
+            "is exactly the cost this split exists to avoid)")
+
+
+def check_b73_prompt_budget():
+    """26.11.3-C2：**「敷衍」的判据化**——提示词里不许再有字数帽，词卡的不许被顺手拆掉。
+
+    「太敷衍」过去没法咬：字数在系统提示里是一个自然语言约束，读代码的人看得见、工具
+    看不见。这条把它变成断言：
+      ① 段落模板**不得出现**「不超过 N 字 / 不超过 N 行」这类硬帽；
+      ② 段落模板**必须**明写「不设总字数上限」——否则「删掉帽」和「忘写要求」长得一样；
+      ③ 段落模板**不得引用 SCENE_CHAR_LIMIT**（词卡的常量）——这正是 26.11.3-C 的形态；
+      ④ 词卡模板**必须仍然**带 SCENE_CHAR_LIMIT 的硬帽（防拆常量时顺手改坏词卡）。
+
+    Turning "it feels lazy" into a static fact: no character cap in the passage template, the
+    phrase "no total limit" present, no reference to the word card's constant, and the word
+    template still capped - so removing the cap cannot quietly uncap the word card too.
+    """
+    jai = (ROOT / "tools/android/apk/src/dev/readpico/push/AiClient.java").read_text()
+    exc = _body_of(jai, r"static\s+String\s+excerptSystemPrompt\s*\(\s*\)")
+    word = _body_of(jai, r"static\s+String\s+sceneSystemPrompt\s*\(\s*\)")
+    if not exc:
+        bad("B73 AiClient.excerptSystemPrompt() is missing")
+        return
+    if not word:
+        bad("B73 AiClient.sceneSystemPrompt() is missing")
+        return
+    if re.search(r"不超过\s*\d+\s*[字行]", exc):
+        bad("B73 the passage prompt still carries a numeric length cap (不超过 N 字/行): that "
+            "single clause is what compressed a 1000-byte passage into 305 characters")
+    if "不设总字数上限" not in exc:
+        bad("B73 the passage prompt must say 不设总字数上限 in so many words: a missing cap and "
+            "a forgotten requirement look identical to a reader")
+    if "SCENE_CHAR_LIMIT" in exc:
+        bad("B73 the passage prompt still references SCENE_CHAR_LIMIT: the word card's budget "
+            "leaking into passage mode is the 26.11.3-C failure shape")
+    for need in ("原文对照", "中译"):
+        if need not in exc:
+            bad("B73 the passage prompt no longer asks for %s: the sentence-by-sentence "
+                "comparison section is the whole point of the long answer" % need)
+    if "长文模式" not in exc:
+        bad("B73 the passage prompt has no 长文模式 escape hatch: an over-long selection must "
+            "degrade by declaration, never by silently dropping sentences")
+    if "SCENE_CHAR_LIMIT" not in word:
+        bad("B73 the word-scene prompt lost its SCENE_CHAR_LIMIT cap - the split must not "
+            "uncap the word card by accident (that is the regression this tooth exists for)")
+
+
+def check_b74_ratio_receipt():
+    """26.11.3-C2：产出比判据的**机器-readable 载体**必须在场。
+
+    判据是「def 字节 / 输入字节 ≥ 3×（英文）/ ≥ 2×（中文）」。判据要有地方读——APK 日志
+    必须同时打**字节**（字符数会掩盖中英混排的萎缩，883→305 就是这么被读成「还行」的），
+    并且必须把 truncated 报出来。缺任何一项，判据就退回成「看截图」。
+
+    The output-ratio criterion needs a machine-readable carrier: the APK log must print BYTES
+    (character counts hide mixed-script shrinkage) and the truncation flag. Without them the
+    criterion degrades back into reading screenshots.
+    """
+    jmain = (ROOT / "tools/android/apk/src/dev/readpico/push/MainActivity.java").read_text()
+    jai = (ROOT / "tools/android/apk/src/dev/readpico/push/AiClient.java").read_text()
+    if "outBytes" not in jmain or "inBytes" not in jmain:
+        bad("B74 the passage log line no longer prints input/output BYTES: the ratio criterion "
+            "would have nothing to read")
+    if "truncated=" not in jmain:
+        bad("B74 the passage log line no longer reports truncated=: a cut answer would be "
+            "indistinguishable from a short one")
+    if not re.search(r"public\s+final\s+boolean\s+truncated", jai):
+        bad("B74 AiClient.Result has no truncated field: the APK cannot say whether the cap bit")
+    if not re.search(r"Result\.ok\(\s*text\s*,\s*cut\s*\)", jai):
+        bad("B74 AiClient.excerpt() no longer reports the truncation flag it computed")
+    if "EXCERPT_DEF_MAX_BYTES" not in jai:
+        bad("B74 the passage byte cap has no name of its own - one constant cannot govern both "
+            "a 1 KB word card and an 8 KB passage analysis")
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -1364,6 +1542,9 @@ def main():
     check_b64_ai_receipts()
     check_b66_excerpt_route()
     check_b68_cross_end_bit2()
+    check_b72_gate_ladder()
+    check_b73_prompt_budget()
+    check_b74_ratio_receipt()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -1374,7 +1555,8 @@ def main():
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
           "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat + "
-          "B57 excerpt backoff + B58 mount epoch + B64 AI receipts/B62 banner + B66 excerpt route + B68 cross-end bit2 - all PASS")
+          "B57 excerpt backoff + B58 mount epoch + B64 AI receipts/B62 banner + B66 excerpt route + "
+          "B68 cross-end bit2 + B72 gate ladder + B73 prompt budget + B74 ratio receipt - all PASS")
     return 0
 
 

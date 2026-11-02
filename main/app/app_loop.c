@@ -54,6 +54,7 @@
 #include "display.h"
 #include "e0470_epaper_waveform.h"
 #include "esp_app_desc.h" // 26.9.7：每行日志的版本短码（esp_app_get_description）
+#include "esp_attr.h"      // 26.11.3-C2：EXT_RAM_BSS_ATTR（段落接收槽落 PSRAM）
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -1224,10 +1225,17 @@ void app_loop_run(const app_loop_config_t* config) {
             // gen26.6.4：静态化。PUSH_AI_DEF_MAX 768→1200 若留在栈上会把 12KB 主任务
             // 栈再压 +432B；栈溢出的排障成本远高于 1.2KB 静态内存。单线程主循环、无
             // 重入，static 安全。
+            // 26.11.3-C2：8,193 B 静态也不行了——内部 bss 只剩 112 B，这具接收槽
+            // 落 PSRAM。它装的是任意长度的答案（词义 ≤1152 B，段落 ≤8192 B），
+            // 按传输槽尺寸化是这里唯一诚实的尺寸。
             // gen26.6.4: static, not stack - widening DEF_MAX to 1200 would add +432B
             // to the 12KB main-task stack; a stack overflow costs far more than 1.2KB
             // of .bss. The main loop is single-threaded and non-reentrant.
-            static char ai_def[PUSH_AI_DEF_MAX + 1];
+            // 26.11.3-C2: 8,193 B static no longer fits either - internal bss had 112 B
+            // left, so this receive slot lives in PSRAM. It holds an answer of any
+            // length (word <= 1152 B, passage <= 8192 B); the transport slot is the
+            // only honest size for it.
+            static EXT_RAM_BSS_ATTR char ai_def[PUSH_AI_DEF_MAX + 1];
             if (push_sink_take_ai_def(ai_word, sizeof(ai_word), ai_def, sizeof(ai_def))) {
                 // M3-B：情景答案**先认领**。0x08 帧没有情景标记（协议零改动），
                 // 待命态按「词 + 发起页 + 期限」三重匹配认领；认领成功就只开情景

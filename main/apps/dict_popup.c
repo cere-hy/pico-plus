@@ -53,22 +53,29 @@ static const char* TAG = "dict";
 #define DICT_POPUP_SAVE_H 52
 #define DICT_POPUP_SAVE_PX 26
 #define DICT_POPUP_SUMMARY_LINES 3
-// gen26 AI 释义段缓冲：**由协议槽派生**（PUSH_AI_DEF_MAX + 1）。段间按 \n 切分后
-// 任何单段都短于协议槽，故本缓冲必容得下整段——不是「凑一个够大的数」，而是
-// 长度上限链的一环（SEG > DEF_MAX）。gen26.6 D3 把 DEF_MAX 从 170 放宽到 768 时，
-// 旧的硬编码 192 没有跟着动，导致 >191B 的单段被静默截断；改成派生后这类漂移
-// 不再可能发生。
+// gen26 AI 释义段缓冲：**由词义预算派生**（PUSH_AI_CARD_MAX + 1，26.11.3-C2 起）。
+// 段间按 \n 切分后任何单段都短于词义预算，故本缓冲必容得下整段——不是「凑一个
+// 够大的数」，而是长度上限链的一环（SEG > CARD_MAX）。gen26.6 D3 把上限从 170 放宽
+// 到 768 时，旧的硬编码 192 没有跟着动，导致 >191B 的单段被静默截断；改成派生后
+// 这类漂移不再可能发生。
 // 缓冲放 PSRAM（show_def 内分配），不占 8KB 主栈。
-// gen26 AI def segment buffer: **derived from the protocol slot** (PUSH_AI_DEF_MAX
-// + 1). Any \n-separated segment is shorter than the protocol slot, so this buffer
-// always holds a whole segment - not "a number big enough", but one link of the
-// length chain (SEG > DEF_MAX). When gen26.6 D3 widened DEF_MAX from 170 to 768,
-// the hard-coded 192 did not follow, silently truncating segments over 191B;
+// gen26 AI def segment buffer: **derived from the word budget** (PUSH_AI_CARD_MAX + 1
+// since 26.11.3-C2). Any \n-separated segment is shorter than that budget, so this
+// buffer always holds a whole segment - not "a number big enough", but one link of
+// the length chain (SEG > CARD_MAX). When gen26.6 D3 widened the cap from 170 to
+// 768, the hard-coded 192 did not follow, silently truncating segments over 191B;
 // deriving it makes that drift impossible.
 // The buffer lives in PSRAM (allocated inside show_def), off the 8KB main stack.
-#define DICT_POPUP_AI_SEG (PUSH_AI_DEF_MAX + 1u)
-_Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_DEF_MAX,
-               "gen26.6 length chain: the segment buffer must hold any protocol-sized definition");
+// 26.11.3-C2：派生源由传输槽改成**词义预算**（PUSH_AI_CARD_MAX）。本缓冲服务的是
+// 词卡（弹卡按 \n 切段），它永远不会见到段落答案——段落走 ai_reader 的会话缓冲。
+// 跟着传输槽派生会让每次弹卡都从 PSRAM 借 8 KB，而它装的东西 < 1.2 KB。
+// 26.11.3-C2: derived from the WORD budget, not the transport slot. This buffer
+// serves the word card (segments split on \n) and never sees a passage - passages
+// go to the ai_reader session buffer. Deriving from the slot would borrow 8 KB of
+// PSRAM for every card that holds under 1.2 KB.
+#define DICT_POPUP_AI_SEG (PUSH_AI_CARD_MAX + 1u)
+_Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_CARD_MAX,
+               "gen26.6 length chain: the segment buffer must hold any card-sized definition");
 
 // gen26.6.2：「……」详解入口的热区边长 = max(96, 行高x2)。三个点本身太小手指按不到
 // （真机实测：按不到、按下去还被判 MISSED 关卡）——视觉保留三个点，热区按这个边长
@@ -105,8 +112,8 @@ _Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_DEF_MAX,
 // body keeps just the "……" mark); with one entry the other half stays empty.
 #define DICT_POPUP_BAR_H 48
 #define DICT_POPUP_BAR_RULE_W 2
-_Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_DEF_MAX,
-               "gen26.6 length chain: the segment buffer must hold any protocol-sized definition");
+_Static_assert(DICT_POPUP_AI_SEG > PUSH_AI_CARD_MAX,
+               "gen26.6 length chain: the segment buffer must hold any card-sized definition");
 // gen26.3 ④ 查询态文案：一词一行的真实状态提示，不是占位假卡。/ gen26.3
 // query-state text: a one-line real status, not a placeholder fake card.
 #define DICT_POPUP_PENDING_TEXT "AI 查询中…"
@@ -750,10 +757,10 @@ bool dict_popup_show_def(const char* word, const char* def) {
     while (*p && !s_truncated) {
         const char* nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        // 协议上限（PUSH_AI_DEF_MAX=768）保证单段必小于 seg；此处钳制纯防御。
+        // 词义预算（PUSH_AI_CARD_MAX=1200）保证单段必小于 seg；此处钳制纯防御。
         // 钳位必须落在字符边界上：从中间砍断一个多字节序列，折行器的 utf8_step
         // 会信引导字节踩着 NUL 走过去（ASan 在 300 字段用例上实证过这个越界）。
-        // The protocol cap (PUSH_AI_DEF_MAX=768) guarantees every segment fits in
+        // The word budget (PUSH_AI_CARD_MAX=1200) guarantees every segment fits in
         // seg; the clamp is pure defence. It must land on a character boundary:
         // cutting a multibyte sequence in half makes the wrapper's utf8_step step
         // over the NUL (ASan proved this overflow on a 300-char segment).

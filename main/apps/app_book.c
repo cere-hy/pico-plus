@@ -461,6 +461,19 @@ static scene_req_t s_scene_req;
 /// longer, so the APK gives up first.
 #define SCENE_REQ_TIMEOUT_MS 16000
 
+/// 26.11.3-C2（审计第三刀：设备侧等待窗）：**整段解析的窗口不能被词卡的窗口管着**。
+/// 词卡是 8-10 s 生成，16 s 够；段落是 2,000+ 字、40-70 s 生成 + 50 帧回传，仍在
+/// 16 s 上等的后果是**设备先超时销号、0x08 回来无人认领**——用户等到一篇完整解析却
+/// 落在空处，比慢更糟。窗口按「生成上界 + 回传上界 + 余量」算：70 + 3 + 17 = 90 s。
+/// 90 s 与 APK 的 120 s 读取超时同向（设备先放弃，杜绝僵尸态）。
+/// 26.11.3-C2 (audit knife 3, the device-side wait window): the passage window must
+/// not be governed by the word-card window. A word answer takes 8-10 s, so 16 s is
+/// fine; a passage is 2,000+ characters - 40-70 s to generate plus 50 frames back -
+/// and waiting 16 s means the DEVICE expires first and the returning 0x08 is claimed
+/// by nobody. The window is generation + return + slack: 70 + 3 + 17 = 90 s, which
+/// sits under the APK's 120 s read timeout so the device still gives up first.
+#define EXCERPT_REQ_TIMEOUT_MS 90000
+
 static size_t s_selected_toc = SIZE_MAX;
 static bool s_toc_jump_open, s_toc_jump_drag;
 static int s_toc_jump_percent;
@@ -480,6 +493,13 @@ static uint32_t s_recent_days[30];
 static bool s_recent_days_valid;
 static char s_reader_notice[64];
 static int64_t s_reader_notice_until;
+// 26.11.3-C2 等待期提示：整段解析发出后补的第二条气泡。「AI 已发」只回答
+// 「发出去了吗」，2 s 后自然消失；40-70 s 的安静期需要一句「还在算」，
+// 否则用户以为死机。0 = 无待发。
+// 26.11.3-C2 wait notice: the second toast after a passage request. "AI 已发"
+// answers "did it go out" and expires in 2 s; the 40-70 s of silence needs one
+// "still working" line or the wait reads as a hang. 0 = nothing scheduled.
+static int64_t s_ai_wait_notice_at_ms;
 static int s_bookmark_page;
 static bool s_bookmark_edit, s_bookmark_delete_confirm, s_bookmark_delete_error;
 static uint32_t s_bookmark_selected;
@@ -9166,7 +9186,8 @@ static app_redraw_t boxsel_ai_send(void) {
     // originating state can route it; the clock is the same one scene_req_claim uses.
     if (ok) {
         scene_req_arm_excerpt(&s_scene_req, word, 0, (uint8_t)strnlen(word, sizeof(word)),
-                              s_boxsel.page, esp_timer_get_time() / 1000 + SCENE_REQ_TIMEOUT_MS);
+                              s_boxsel.page,
+                              esp_timer_get_time() / 1000 + EXCERPT_REQ_TIMEOUT_MS);
     } else {
         scene_req_disarm(&s_scene_req); // 没发出去就不该等 / nothing sent, nothing to wait for
     }
@@ -9176,6 +9197,12 @@ static app_redraw_t boxsel_ai_send(void) {
     // The receipt says sent or not and goes to the toast: full-screen reading paints no
     // footer band, so a hint-only receipt is invisible (the 26.11.1 trap).
     const char *receipt = ok ? "AI 已发" : "未发送";
+    // 26.11.3-C2：发出去了就排一条等待期气泡（2.2 s 后，等「AI 已发」退场）。
+    // 排了不一定会响：tick 到点时会再确认「这条整段请求还挂着」。
+    // 26.11.3-C2: on a successful send, schedule the wait notice 2.2 s out (after
+    // "AI 已发" has cleared). Scheduling is not showing: the tick re-checks that the
+    // passage request is still armed before anything is painted.
+    if (ok) s_ai_wait_notice_at_ms = esp_timer_get_time() / 1000 + 2200;
     excerpt_hint_set(receipt, ok ? EXCERPT_HINT_INFO : EXCERPT_HINT_ALERT);
     reader_notice_set(receipt, 2000);
     ESP_LOGI(TAG, "boxsel: ai send page=%u len=%u copy=%u word=\"%s\" flags=0x%02x ok=%d",
@@ -9906,9 +9933,15 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     // M3-B: expire the scene request. No answer means disarm; the card degrades
     // through the existing pending timeout, and this only owns `armed`, so a
     // request can never sit waiting forever.
+    // 26.11.3-C2：日志不再打印常量。两条路径（词 16 s / 段落 90 s）各有窗口，
+    // 打印单一常量等于对其中一条撒谎；改报「哪条路径 + 到期时刻」。
+    // 26.11.3-C2: the log no longer prints the constant. Two paths have two windows
+    // (word 16 s, passage 90 s), so a single figure would lie about one of them; it
+    // reports the path and the expiry instant instead.
     if (scene_req_expire(&s_scene_req, ctx->now_ms)) {
-        ESP_LOGW(TAG, "scene timeout: word=\"%s\" after %dms", s_scene_req.word,
-                 SCENE_REQ_TIMEOUT_MS);
+        ESP_LOGW(TAG, "scene timeout: word=\"%s\" excerpt=%d deadline=%lldms",
+                 s_scene_req.word, (int)s_scene_req.excerpt,
+                 (long long)s_scene_req.deadline_ms);
     }
     // gen18（18-a 自动切回）：读手机推来的虚拟书时，sink 在后台保活；手机宽限内
     // 直接再发（COOLDOWN→RECEIVING）时，自动切回传书页接客——它的泵现成，进度/状态/
@@ -10030,6 +10063,25 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
             // they turn detail pages, never the source book.
             if (ai_reader_active()) return ai_reader_turn(ble_dir);
             return turn_page(ctx, ble_dir);
+        }
+    }
+    // 26.11.3-C2 等待期提示：到点且「整段请求仍挂着」才画。答案到了就销号
+    // （scene_req_claim 已 armed=false），这条自然不响——不用另写清理。
+    // 判据（复测卡）：等待期阅读可继续（只刷气泡区域，不重排正文）、卡到即弹、
+    // 无假死（90 s 内必有一边落地：答案或超时日志）。
+    // 26.11.3-C2 wait notice: paint only if the passage request is still armed when
+    // the timer fires. A delivered answer disarms it, so this simply never fires and
+    // needs no separate cleanup. Acceptance: reading stays usable (only the toast
+    // region refreshes, the body is not re-typeset), the card pops on arrival, and
+    // the wait never fakes life - within 90 s either the answer or the timeout lands.
+    if (s_ai_wait_notice_at_ms && ctx->now_ms >= s_ai_wait_notice_at_ms) {
+        s_ai_wait_notice_at_ms = 0;
+        if (s_view == READING && s_scene_req.armed && s_scene_req.excerpt) {
+            reader_notice_set("AI 解析中 · 最长约 1 分钟", 4000);
+            render(ctx, ctx->fb);
+            s_area = reader_notice_area();
+            s_mode = MODE_GL16;
+            return APP_REDRAW_AREA;
         }
     }
     if (s_reader_notice[0] && ctx->now_ms >= s_reader_notice_until) {
