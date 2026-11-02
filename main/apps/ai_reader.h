@@ -157,6 +157,15 @@ bool ai_reader_open_scene(const char* word, const char* text,
                           const char* quote, size_t quote_word_off, size_t quote_word_len,
                           const ai_reader_source_t* source);
 
+/// 打开**整段选文**会话（bit2）：title 是「选段」，quote 是整段选文（不做句界
+/// 取景、不高亮词——引用条就从选段抬头开始铺，装不下的尾部由 tail_cut 标出）。
+/// 与词条共用同一套会话/版面，差别只在取景与标题：段落分析也是四节正文。
+/// Open a whole-passage session (bit2): the title is 选段 and the strip holds the
+/// selection itself - no sentence extraction, no word highlight, with the tail cut
+/// flagged. Same session and layout as the word case; only framing and title differ.
+bool ai_reader_open_excerpt(const char* title, const char* text, const char* quote,
+                            const ai_reader_source_t* source);
+
 /// 当前形态；无会话时为 DEF。/ Current form; DEF when no session is active.
 ai_reader_mode_t ai_reader_mode(void);
 

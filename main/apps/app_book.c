@@ -1177,17 +1177,26 @@ bool app_book_scene_def_ready(const char* word, const char* def) {
     src.page = reader_visual_index(s_page);      // 视觉页号（页脚展示）/ visual page for the footer
     src.page_start_offset = s_page;              // 逻辑页索引（锚点兜底）/ logical page index
     copy_text(src.title, sizeof(src.title), s_book_title[0] ? s_book_title : s_title);
-    if (!ai_reader_open_scene(s_scene_req.word, def, s_scene_ctx,
-                              s_scene_req.word_off, s_scene_req.word_len, &src)) {
+    // 26.11.3-C：整段请求开「选段」视图（整段引用条、不高亮词）；点词请求照旧开词条
+    // 情景视图。分流的依据只有发起时记下的 excerpt 位——0x08 自己没有这个标记。
+    // A passage request opens the 选段 view (whole-selection strip, no word highlight);
+    // a word request opens the word scene view. Only the mark recorded at send time can
+    // tell them apart: the 0x08 frame itself carries no such bit.
+    const bool excerpt = s_scene_req.excerpt;
+    const bool opened = excerpt
+        ? ai_reader_open_excerpt("选段", def, s_scene_ctx, &src)
+        : ai_reader_open_scene(s_scene_req.word, def, s_scene_ctx,
+                               s_scene_req.word_off, s_scene_req.word_len, &src);
+    if (!opened) {
         return false;
     }
     dict_popup_reset();
     s_reader_panel = READER_PANEL_NONE;
     ai_reader_set_scene_saved(vocab_log_contains(s_scene_req.word));
     invalidate_prep();
-    ESP_LOGI(TAG, "scene view opened: word=\"%s\" def=%u quote=%u off=%u",
+    ESP_LOGI(TAG, "scene view opened: word=\"%s\" def=%u quote=%u off=%u excerpt=%d",
              s_scene_req.word, (unsigned)strlen(def), (unsigned)strlen(s_scene_ctx),
-             (unsigned)s_scene_req.word_off);
+             (unsigned)s_scene_req.word_off, (int)excerpt);
     return true;
 }
 
@@ -9056,12 +9065,43 @@ static void excerpt_first_word(const char *s, char *out, size_t cap) {
     out[w] = '\0';
 }
 
+/// 26.11.3-C 形态判的阈值：≤32 B 且无空白 = 一个词（点词路径），否则 = 一段话。
+/// 32 B 够放下英文最长单词（不含连字符组合的极端造词），也够放下一个中文词。
+/// Threshold for the shape test: <= 32 B and no whitespace means "one word" (tap-word
+/// path); anything else is a passage. 32 B holds the longest English word and a CJK term.
+#define BOXSEL_WORD_MAX 32
+
+/// 选段里有没有空白（空格/制表/换行）——「一个词」的形态判据。
+/// Whether the selection contains whitespace - the "one word" shape test.
+static bool boxsel_has_space(const char* s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return true;
+    }
+    return false;
+}
+
 // 「AI解析」：复用 0x1A（零新帧），bit2 = PUSH_SCENE_FLAG_EXCERPT 分流到整段解析。
 // 三条纪律与「存摘抄」同源：点击只发一次、每个分支都 EXIT、提示只来自本次调用的返回值。
-// Send the excerpt as one 0x1A with bit2 set. Same three rules as save: one send per click,
-// every branch exits, and the receipt comes from this call's return value.
+//
+// 26.11.3-C 四笔（全部由 26.11.3-B 真机档② FAIL 照出来，逐笔都有日志证据）：
+//   ① 上下文改用 s_scene_ctx（1025 B）：旧的 768 B 框选缓冲把 879/925 B 的段落砍到
+//      767，用户拿到的是「半段被当成整段」的答案；
+//   ② 拒发门判在**复制之前**：先复制再判，门就成了装饰品，>1024 的选段永远先被截断；
+//   ③ 发出去必须 arm（scene_req_arm_excerpt）：只发不 arm，0x08 回来无人认领，答案
+//      落成词卡——「情境释义」变成「单词卡」的第二个原因；
+//   ④ 选段形态判：≤32 B 且无空白 = 一个词，走点词等价路径（0x17 + 词卡），不发 0x1A。
+//
+// Send the excerpt as one 0x1A with bit2 set. Four lessons from the 26.11.3-B hardware
+// failure: the context buffer must be the protocol's 1025 (not a 768 box-select buffer),
+// the over-cap refusal must run BEFORE the copy, a send must arm the scene state or its
+// answer lands as a word card, and a single-word selection goes down the tap-word path.
 static app_redraw_t boxsel_ai_send(void) {
-    char *const text = s_boxsel_text;
+    // 26.11.3-C：整段请求的上下文就装在 s_scene_ctx 里——点词路径用的是同一个缓冲，
+    // 语义相同（「这一份要发出去的上下文」），不同源只会多一份迟早漂开的拷贝。
+    // The passage request lives in s_scene_ctx: the tap-word path uses the same buffer
+    // for the same meaning (the context about to go out); a second copy would drift.
+    char *const text = s_scene_ctx;
     const size_t len = box_select_length(&s_boxsel);
 
     // 26.11.4 裁决（审计三笔之一）：**> PUSH_SCENE_CTX_MAX 的选区拒发**，不静默截到 1024。
@@ -9069,7 +9109,6 @@ static app_redraw_t boxsel_ai_send(void) {
     // 用户拿到的是一份「看起来完整」的错误答案。拒发 + 明说，比发一份残缺的强。
     // A selection over the protocol cap is REFUSED, never silently cut to 1024: a truncated
     // question gets an answer about the wrong half, and the user cannot tell the difference.
-    // 768..1024 仍走设备缓冲截断（bit0 明示），但回执当场说「已按上限发送」，不静默。
     if (len > PUSH_SCENE_CTX_MAX) {
         reader_notice_set("选段过长 · 请缩小范围", 2000);
         excerpt_hint_set("选段过长 · 请缩小范围", EXCERPT_HINT_ALERT);
@@ -9078,49 +9117,69 @@ static app_redraw_t boxsel_ai_send(void) {
         return boxsel_exit(BOXSEL_EXIT_AI);
     }
 
-    size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(s_boxsel_text));
-    bool cut = false;
-    if (!n && len && s_text && s_boxsel.off_end <= s_text_len) {
-        // 选区超过 768B 的静态缓冲：按整字符截断，绝不让半个汉字上车。
-        // Over the 768 B buffer: cut on a character boundary, never mid-glyph.
-        const size_t head = utf8_prefix_len(s_text + s_boxsel.off_start,
-                                            len < sizeof(s_boxsel_text) - 1 ? len
-                                                : sizeof(s_boxsel_text) - 1);
-        if (head) {
-            memcpy(text, s_text + s_boxsel.off_start, head);
-            text[head] = '\0';
-            n = head;
-        }
-        cut = true;
-    } else if (n && len > n) {
-        cut = true;
-    }
+    const size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text,
+                                          sizeof(s_scene_ctx));
     if (!n) {
+        // 过了上面那道门还能复制失败，只可能是选区与页文本对不上（翻页/重排）。
+        // Reaching here means the selection no longer matches the page text.
         ESP_LOGI(TAG, "boxsel: ai nothing to send page=%u len=%u", (unsigned)s_boxsel.page, (unsigned)len);
         excerpt_hint_set("无选中文本", EXCERPT_HINT_ALERT);
         return boxsel_exit(BOXSEL_EXIT_AI);
     }
 
+    // ④ 形态判（26.11.3-C 裁决，行为变更已申报）：一个词就按点词那条路走。
+    // 框选一个词的用户要的是词卡，不是「整段」四节——发 0x1A 会让手机端按段落解析
+    // 一个词，答案里三个小节只能编。这里省下的不只是一次误发，还有一次误解。
+    // A single word goes down the tap-word path: that user wants a word card, and asking
+    // the phone for a four-section passage analysis of one token only invites invention.
+    if (n <= BOXSEL_WORD_MAX && !boxsel_has_space(text, n)) {
+        char wbuf[PUSH_SCENE_WORD_MAX];
+        copy_text(wbuf, sizeof(wbuf), text);
+        // 单词路径不开情景视图：先撤掉可能还挂着的情景待命，免得旧单被这张卡认领。
+        // No scene view on the word path: drop any pending scene request first so an
+        // older request cannot claim this answer.
+        scene_req_disarm(&s_scene_req);
+        push_sink_ai_tap_word_ctx(wbuf, book_id_from_path(s_path), s_boxsel.off_start);
+        if (push_sink_ai_enabled() && dict_popup_show_pending(wbuf)) {
+            s_reader_panel = READER_PANEL_DICT;
+        } else {
+            dict_popup_reset();
+            s_reader_panel = READER_PANEL_NONE;
+        }
+        ESP_LOGI(TAG, "boxsel: ai word path page=%u len=%u word=\"%s\"",
+                 (unsigned)s_boxsel.page, (unsigned)len, wbuf);
+        invalidate_prep();
+        return boxsel_exit(BOXSEL_EXIT_AI);
+    }
+
     char word[PUSH_SCENE_WORD_MAX];
     excerpt_first_word(text, word, sizeof(word));
-    const uint8_t flags = (uint8_t)(PUSH_SCENE_FLAG_EXCERPT |
-                                    (cut ? PUSH_SCENE_FLAG_CTX_TRUNCATED : 0u));
+    // 本地不再有任何截断 → bit0 恒为 0；协议上界由上面那道门守，回执不必再分档。
+    // No local truncation survives, so bit0 is always 0 and the receipt has one form.
+    const uint8_t flags = (uint8_t)PUSH_SCENE_FLAG_EXCERPT;
     // word 恒为 ctx 的前缀 → word_off = 0（登记簿 docs/PROTOCOL.md 里写死这条语义）。
     // word is always a prefix of ctx, hence word_off = 0 (fixed in docs/PROTOCOL.md).
     const bool ok = push_sink_ai_scene_send(word, text, n, 0, flags);
+    // ③ 发出去就 arm：0x08 回流没有「这是段落答案」的位（协议零改动），只有发起时的
+    // 记忆能把它分到「选段」视图而不是词卡。时钟与 scene_req_claim 同源（esp_timer ms）。
+    // Arm on send: the returning 0x08 carries no "this is a passage" bit, so only the
+    // originating state can route it; the clock is the same one scene_req_claim uses.
+    if (ok) {
+        scene_req_arm_excerpt(&s_scene_req, word, 0, (uint8_t)strnlen(word, sizeof(word)),
+                              s_boxsel.page, esp_timer_get_time() / 1000 + SCENE_REQ_TIMEOUT_MS);
+    } else {
+        scene_req_disarm(&s_scene_req); // 没发出去就不该等 / nothing sent, nothing to wait for
+    }
     // 回执只报「发了/没发」：四条前置门（AI 开关 / 情景开关 / APK 能力 / 链路订阅）
     // 里哪条没过，这个 API 不告诉我们——猜一条写上去就是撒谎。
-    // The receipt says sent or not; the API does not tell us which of the four gates failed,
-    // and naming a guessed cause would be a lie.
-    // 26.11.4：回执必须上**顶部气泡**。全屏阅读不画页脚带，只写 hint 槽等于没写
-    // （26.11.1 「已存 ✓」踩过同一个坑）。被 768 B 缓冲截过的不许冒充「AI 已发」。
-    // The receipt goes to the toast: full-screen reading paints no footer band, so a hint-only
-    // receipt is invisible (the same trap as 26.11.1's "已存 ✓"). A buffer-cut send says so.
-    const char *receipt = ok ? (cut ? "已按上限发送" : "AI 已发") : "未发送";
+    // 26.11.4：回执必须上**顶部气泡**。全屏阅读不画页脚带，只写 hint 槽等于没写。
+    // The receipt says sent or not and goes to the toast: full-screen reading paints no
+    // footer band, so a hint-only receipt is invisible (the 26.11.1 trap).
+    const char *receipt = ok ? "AI 已发" : "未发送";
     excerpt_hint_set(receipt, ok ? EXCERPT_HINT_INFO : EXCERPT_HINT_ALERT);
     reader_notice_set(receipt, 2000);
-    ESP_LOGI(TAG, "boxsel: ai send page=%u len=%u copy=%u cut=%d word=\"%s\" flags=0x%02x ok=%d",
-             (unsigned)s_boxsel.page, (unsigned)len, (unsigned)n, (int)cut, word,
+    ESP_LOGI(TAG, "boxsel: ai send page=%u len=%u copy=%u word=\"%s\" flags=0x%02x ok=%d",
+             (unsigned)s_boxsel.page, (unsigned)len, (unsigned)n, word,
              (unsigned)flags, (int)ok);
     return boxsel_exit(BOXSEL_EXIT_AI);
 }

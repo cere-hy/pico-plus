@@ -36,6 +36,8 @@ extern "C" {
 /// The pending state. armed means "0x1A went out, waiting for one 0x08".
 typedef struct {
     bool armed;
+    /// 整段选文（bit2）：答案open「选段」视图而不是词卡。/ whole passage (bit2).
+    bool excerpt;
     char word[SCENE_REQ_WORD_MAX]; ///< 关联键：被点词 / correlation: the tapped word
     uint16_t word_off;             ///< 词在上下文里的偏移（引用条高亮用）/ offset inside the context
     uint8_t word_len;              ///< 词字节长 / word length in bytes
@@ -48,6 +50,18 @@ typedef struct {
 /// state - without a word there is nothing to correlate against.
 void scene_req_arm(scene_req_t* r, const char* word, uint16_t word_off, uint8_t word_len,
                    size_t page, int64_t deadline_ms);
+
+/// 置位（整段选文，bit2）：与 scene_req_arm 同一套关联键，多一个 excerpt 标记。
+/// 多这一个标记是因为**回流的 0x08 没有「这是段落答案」的位**（协议零改动），
+/// 设备只能靠发起时的记忆决定开「选段」标题 + 整段引用条，还是开词卡式视图。
+/// 26.11.3-C：摘抄路径此前既不 arm 也不填上下文，答案认领不上，落成词卡——
+/// 这条路径存在的理由就是让「发了必须有人认」覆盖到整段请求。
+/// Arm for a whole-passage request (bit2). Same correlation key as scene_req_arm
+/// plus an excerpt mark, because the returning 0x08 carries no "this is a passage"
+/// bit: only the originating state can decide between the "选段" view and the word
+/// card. 26.11.3-C: the excerpt path armed nothing and its answer landed as a card.
+void scene_req_arm_excerpt(scene_req_t* r, const char* word, uint16_t word_off,
+                           uint8_t word_len, size_t page, int64_t deadline_ms);
 
 /// 认领一条回流答案。返回 true 表示「这是我的，且已消费」——**成功即销号**，
 /// 同一条答案不可能既开视图又落卡。

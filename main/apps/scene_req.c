@@ -37,6 +37,16 @@ void scene_req_arm(scene_req_t* r, const char* word, uint16_t word_off, uint8_t 
     r->armed = true;
 }
 
+void scene_req_arm_excerpt(scene_req_t* r, const char* word, uint16_t word_off,
+                           uint8_t word_len, size_t page, int64_t deadline_ms) {
+    // 先走同一条置位路径（词为空就是不置位），再打标记——两条置位路径只有一个
+    // 差别，分开写两份 memset 迟早在字段上漂开。
+    // Reuse the one arming path (an empty word stays disarmed) and only then set the
+    // mark: two separate memsets would drift on fields sooner or later.
+    scene_req_arm(r, word, word_off, word_len, page, deadline_ms);
+    if (r && r->armed) r->excerpt = true;
+}
+
 void scene_req_disarm(scene_req_t* r) {
     if (!r) return;
     r->armed = false;

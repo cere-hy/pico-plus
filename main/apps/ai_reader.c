@@ -340,12 +340,19 @@ size_t ai_reader_quote_sentence(const char* ctx, size_t ctx_len,
                                     out_off, out_len, fallback);
 }
 
-bool ai_reader_open_scene(const char* word, const char* text,
-                          const char* quote, size_t quote_word_off, size_t quote_word_len,
-                          const ai_reader_source_t* source) {
-    if (!word || !*word || !text || !*text) return false;
+// 情景会话的唯一打开路径（词条 / 整段共用）。whole_quote 决定引用条取景：
+// 词条按「含该词的整句」取，整段就整段铺（头部装不下的部分用 tail_cut 标出来，
+// 不假装引用完整）。
+// The single scene-opening path shared by the word case and the passage case.
+// whole_quote picks the framing: a word gets its sentence, a passage gets the
+// passage (head-truncated when it exceeds the strip, flagged via tail_cut rather
+// than pretending the quote is complete).
+static bool open_scene_common(const char* title, const char* text,
+                              const char* quote, size_t quote_word_off, size_t quote_word_len,
+                              bool whole_quote, const ai_reader_source_t* source) {
+    if (!title || !*title || !text || !*text) return false;
     memset(&s_session, 0, sizeof(s_session));
-    copy_bounded(s_session.word, sizeof(s_session.word), word);
+    copy_bounded(s_session.word, sizeof(s_session.word), title);
     copy_bounded(s_session.def, sizeof(s_session.def), text);
     s_session.def_len = strlen(s_session.def);
     s_session.mode = AI_READER_MODE_SCENE;
@@ -361,18 +368,26 @@ bool ai_reader_open_scene(const char* word, const char* text,
         const size_t qn = strlen(quote);
         size_t off = 0, len = 0;
         bool fb = false;
-        (void)ai_reader_quote_sentence(quote, qn, quote_word_off, quote_word_len,
-                                       AI_READER_QUOTE_MAX / 3, &off, &len, &fb);
+        if (whole_quote) {
+            len = qn;
+            if (len > sizeof(s_session.quote) - 1) len = sizeof(s_session.quote) - 1;
+        } else {
+            (void)ai_reader_quote_sentence(quote, qn, quote_word_off, quote_word_len,
+                                           AI_READER_QUOTE_MAX / 3, &off, &len, &fb);
+        }
         if (len > sizeof(s_session.quote) - 1) len = sizeof(s_session.quote) - 1;
         memcpy(s_session.quote, quote + off, len);
         s_session.quote[len] = 0;
         s_session.quote_len = len;
-        s_session.quote_fallback = fb;
+        s_session.quote_fallback = whole_quote ? false : fb;
         // 词偏移换算到「句子内」；原词偏移可能落在句子之前（截断），钳到 [0,len]。
+        // 整段引用不高亮单个词（word_len=0），这里锚点没有呈现意义。
         // Re-base the word offset into the sentence; clamp when the cut moved it out.
-        s_session.quote_word_off = quote_word_off > off ? quote_word_off - off : 0;
+        // A whole-passage quote highlights nothing (word_len = 0): the anchor has no
+        // meaning on a strip that already starts at the selection head.
+        s_session.quote_word_off = whole_quote ? 0 : (quote_word_off > off ? quote_word_off - off : 0);
         if (s_session.quote_word_off > len) s_session.quote_word_off = len;
-        s_session.quote_word_len = quote_word_len;
+        s_session.quote_word_len = whole_quote ? 0 : quote_word_len;
         if (s_session.quote_word_len > len - s_session.quote_word_off)
             s_session.quote_word_len = len - s_session.quote_word_off;
         s_session.quote_head_cut = off > 0;
@@ -380,6 +395,21 @@ bool ai_reader_open_scene(const char* word, const char* text,
     }
     s_session.active = true;
     return true;
+}
+
+bool ai_reader_open_scene(const char* word, const char* text,
+                          const char* quote, size_t quote_word_off, size_t quote_word_len,
+                          const ai_reader_source_t* source) {
+    return open_scene_common(word, text, quote, quote_word_off, quote_word_len,
+                             false, source);
+}
+
+bool ai_reader_open_excerpt(const char* title, const char* text, const char* quote,
+                            const ai_reader_source_t* source) {
+    // 整段模式：标题是「选段」，引用条整段铺，不取句、不高亮词。
+    // Passage mode: the title is 选段, the strip holds the selection itself, with no
+    // sentence extraction and no word highlight.
+    return open_scene_common(title, text, quote, 0, 0, true, source);
 }
 
 EpdRect ai_reader_scene_save_rect(void) {    const EpdRect zero = {0, 0, 0, 0};
