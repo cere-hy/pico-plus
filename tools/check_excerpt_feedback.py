@@ -112,7 +112,12 @@ def main() -> int:
                 tail = code[m.end():]
                 end = tail.find("break;")
                 case_ok = tail[:end] if end >= 0 else tail
-                if "copy_text(s_reader_notice" not in case_ok:
+                # 26.11.4：气泡有了统一写入口 `reader_notice_set()`（它顺手打 show 日志），
+                # 判据从「字面 copy_text」升到「两个入口二选一」——两者都不是 = 没写。
+                # Since 26.11.4 the toast has a single writer; either form proves a write,
+                # and neither form proves there is none.
+                bubbles = ("reader_notice_set(" in case_ok) or ("copy_text(s_reader_notice" in case_ok)
+                if not bubbles:
                     # 注意：判据必须是「写入调用」本身。只查 `s_reader_notice` 子串会
                     # 被 `s_reader_notice_until = ...` 骗过——过期时间戳还在，字没了。
                     problems.append(
@@ -188,7 +193,7 @@ def main() -> int:
             print("excerpt-feedback: FAIL — " + p, file=sys.stderr)
         return 1
 
-    print("excerpt-feedback: PASS — enqueue speaks via s_reader_notice; "
+    print("excerpt-feedback: PASS — enqueue speaks via the toast writer; "
           "footer baseline is cross-tick; flush receipts hit the toast; "
           "notice geometry is computed, not hardcoded")
     return 0

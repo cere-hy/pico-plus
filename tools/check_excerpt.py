@@ -87,6 +87,7 @@ EVENT_PATH_FUNCS = (
 PROTO_REGISTRY = ROOT / "docs/PROTOCOL.md"
 SDKCONFIG = ROOT / "sdkconfig"
 APP_BOOK = ROOT / "main/apps/app_book.c"
+APP_LOOP = ROOT / "main/app/app_loop.c"
 
 # 凭证的判据是**真值**，不是「这行写得像登记过」：联调日期要 4-2-2 的数字，
 # APK 版本要 vX.Y.Z。占位词（待联调 / TBD / ——）一律不认。
@@ -1177,6 +1178,54 @@ def check_b58_mount_epoch():
             break
 
 
+def check_b64_ai_receipts():
+    """26.11.4 B 线（AI 键点亮）的四条回执契约。
+
+    ① 拒发门先于发送：>1024 B 的选区**不发帧**。落在发送之后等于「先砍到 1024 再问」，
+       答案会指着被砍掉的那半段说话，而用户看不出来。
+    ② 拒发必须带文案：拒发 + 一个不说话的气泡 = 静默丢弃。
+    ③ 回执必须上**顶部气泡**：全屏阅读不画页脚带，只写 hint 槽等于没写（26.11.1 的坑）。
+    ④ B63 show/hide 两头留痕 + B62 启动横幅带 ELF 指纹：视觉子句与版本归因都得有日志。
+    """
+    if not APP_BOOK.exists():
+        return
+    src = strip_comments(APP_BOOK.read_text(errors="replace"))
+    body = _body_of(src, r"static\s+app_redraw_t\s+boxsel_ai_send\s*\(")
+    if not body:
+        bad("B64 boxsel_ai_send() not found - the AI send path is exactly what this tooth guards")
+        return
+
+    gate = re.search(r"len\s*>\s*PUSH_SCENE_CTX_MAX", body)
+    send = body.find("push_sink_ai_scene_send(")
+    if not gate:
+        bad("B64 the >PUSH_SCENE_CTX_MAX refusal gate is gone: an oversized selection would be "
+            "cut to 1024 and answered as if it were complete")
+    elif send < 0 or gate.start() > send:
+        bad("B64 the refusal gate sits after push_sink_ai_scene_send(): it must refuse BEFORE "
+            "anything goes on the air")
+
+    if "选段过长 · 请缩小范围" not in body:
+        bad("B64 the refusal toast text is missing: refusing without saying why is a silent drop")
+
+    if "reader_notice_set(receipt" not in body:
+        bad("B64 the AI receipt never reaches the toast: a hint-only receipt is invisible in "
+            "full-screen reading (the 26.11.1 trap)")
+
+    setter = _body_of(src, r"static\s+void\s+reader_notice_set\s*\(")
+    if not setter or "notice: show" not in setter:
+        bad("B64 reader_notice_set() carries no `notice: show` log - the visual clause loses "
+            "its evidence again")
+    if "notice: hide" not in src:
+        bad("B64 the toast expiry branch carries no `notice: hide` log")
+
+    if APP_LOOP.exists():
+        run_body = _body_of(strip_comments(APP_LOOP.read_text(errors="replace")),
+                            r"void\s+app_loop_run\s*\(")
+        if "app_elf_sha256" not in run_body or "build: ver=" not in run_body:
+            bad("B62 the boot banner lost the ELF fingerprint: a version string alone cannot "
+                "tell two builds apart (26.11.3 moved the bin hash with the version unchanged)")
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -1196,6 +1245,7 @@ def main():
     check_b56_three_beat_wiring()
     check_b57_excerpt_backoff()
     check_b58_mount_epoch()
+    check_b64_ai_receipts()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -1206,7 +1256,7 @@ def main():
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
           "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat + "
-          "B57 excerpt backoff + B58 mount epoch - all PASS")
+          "B57 excerpt backoff + B58 mount epoch + B64 AI receipts/B62 banner - all PASS")
     return 0
 
 
