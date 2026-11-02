@@ -493,7 +493,12 @@ def main() -> int:
     # page A's analysis onto page B; (3) app_loop must ask the scene path BEFORE the
     # vocabulary batch - reversed, the 340-char four-section text lands in the
     # vocabulary book as a "definition", exactly the ruling's content boundary.
-    arm_points = book.count('scene_req_arm(&s_scene_req')
+    # 26.11.3-C：整段路径用 scene_req_arm_excerpt（同一置位路径 + excerpt 标记），
+    # 计数必须两种都算，否则「发得比 arm 多」会被误判成漏 arm。
+    # The passage path arms through scene_req_arm_excerpt; count both forms or the check
+    # misreads a legitimate second pair as a missing arm.
+    arm_points = (book.count('scene_req_arm(&s_scene_req')
+                  + book.count('scene_req_arm_excerpt(&s_scene_req'))
     send_points = book.count('push_sink_ai_scene_send(')
     disarm_points = book.count('scene_req_disarm(&s_scene_req)')
     if send_points == 0:

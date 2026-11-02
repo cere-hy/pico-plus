@@ -40,7 +40,7 @@ TARGETS = [
      "const uint8_t *elf = esp_app_get_description()->app_elf_sha256;",
      "const uint8_t *elf = (const uint8_t *)\"000000000000\";"),
     ("bit2 凭证被撤（B33）", PROTO,
-     "| 2026-11-02 | v1.6.2 |", "| 待联调 | 待定 |"),
+     "| 2026-11-02（三点一致，源码级） | v1.6.3 |", "| 待联调 | 待定 |"),
 ]
 
 

@@ -1226,6 +1226,122 @@ def check_b64_ai_receipts():
                 "tell two builds apart (26.11.3 moved the bin hash with the version unchanged)")
 
 
+def check_b66_excerpt_route():
+    """26.11.3-C：整段上行这条路的四条形状判据（每一条都对应真机上摔过的一跤）。
+
+    ① **拒发门在复制之前**：先复制再判，>1024 的选段永远先被截断，那道审计裁决就成了
+       装饰品（26.11.3-B 的 768 B 缓冲正是这么把门变成不可达代码的）。
+    ② **上下文缓冲就是协议上限 + 1**：768 B 的框选缓冲把 879/925 B 的段落砍到 767，
+       而回执还写着「已按上限发送」——上限明明是本地缓冲。缓冲与协议必须同源。
+    ③ **发出去必须 arm**：只发不 arm，0x08 回来无人认领，答案落成词卡（档② 的第二个
+       原因，日志 `dict: ai def` 就是证据）。
+    ④ **形态判在发送之前**：一个词（≤32 B 无空白）走点词路径，不发 0x1A。
+
+    Four shape rules for the passage uplink, each one a fall the hardware already took:
+    refuse before copying, the buffer is the protocol cap + 1, arm on send, and a
+    single-word selection takes the tap-word path instead of a 0x1A.
+    """
+    if not APP_BOOK.exists():
+        return
+    src = strip_comments(APP_BOOK.read_text(errors="replace"))
+    body = _body_of(src, r"static\s+app_redraw_t\s+boxsel_ai_send\s*\(")
+    if not body:
+        bad("B66 boxsel_ai_send() not found - the passage uplink is what this tooth guards")
+        return
+
+    gate = body.find("PUSH_SCENE_CTX_MAX")
+    copy = body.find("box_select_copy_text(")
+    send = body.find("push_sink_ai_scene_send(")
+    if gate < 0:
+        bad("B66 the >PUSH_SCENE_CTX_MAX refusal gate is gone")
+    elif copy < 0 or gate > copy:
+        bad("B66 the refusal gate runs AFTER box_select_copy_text(): once the selection has "
+            "been copied into a smaller buffer the gate can never fire (the 768 B dead code)")
+    if "sizeof(s_scene_ctx)" not in body:
+        bad("B66 the passage context is not copied into s_scene_ctx: a box-select-sized "
+            "buffer silently cuts 879/925 B paragraphs to 767 B (26.11.3-B log `copy=767 cut=1`)")
+    if not re.search(r"s_scene_ctx\s*\[\s*PUSH_SCENE_CTX_MAX\s*\+\s*1\s*\]", src):
+        bad("B66 s_scene_ctx is not declared as PUSH_SCENE_CTX_MAX + 1: buffer and protocol "
+            "must share one source or the cap drifts again")
+
+    arm = body.find("scene_req_arm_excerpt(&s_scene_req")
+    if send < 0:
+        bad("B66 no push_sink_ai_scene_send() in the passage path")
+    elif arm < 0 or arm < send:
+        bad("B66 the 0x1A send does not arm the scene state: the answer is claimed by nobody "
+            "and lands as a word card instead of the 选段 view (26.11.3-B档②)")
+
+    word_test = body.find("BOXSEL_WORD_MAX")
+    tap = body.find("push_sink_ai_tap_word_ctx(")
+    if word_test < 0 or tap < 0:
+        bad("B66 the single-word shape test is gone: a one-word selection would be sent as a "
+            "passage and the phone would invent three sections about one token")
+    elif word_test > send:
+        bad("B66 the single-word shape test runs after the 0x1A send: by then the frame is "
+            "already on the air")
+
+
+def check_b68_cross_end_bit2():
+    """26.11.3-C：**跨端启用门**（事前那道门，不是事后牙）。
+
+    协议位的病根是「声明了、单端实现了、就当它存在了」。这条牙把三点一致变成可执行：
+    ① 设备宏 `PUSH_SCENE_FLAG_EXCERPT (1u << N)`；② APK 常量 `SCENE_FLAG_EXCERPT = 1 << N`
+    （**N 必须相等**）+ 分派分支 + 段落提示词；③ 登记簿的行（由 B33 咬）。缺一条，位就是
+    单端的，真机就会静默降级成另一种功能——26.11.3-B 花了整整一轮才看清这件事。
+
+    The cross-end enable gate: device macro, APK constant (same shift count), APK dispatch
+    and prompt must all exist before the bit counts as enabled. One-sided bits degrade
+    silently into a different feature, which is exactly what cost 26.11.3-B a round.
+    """
+    dev = ROOT / "components/push_sink/include/push_proto.h"
+    apk_dir = ROOT / "tools/android/apk/src/dev/readpico/push"
+    jproto, jmain, jai = apk_dir / "PushProto.java", apk_dir / "MainActivity.java", apk_dir / "AiClient.java"
+    for f in (dev, jproto, jmain, jai):
+        if not f.exists():
+            bad("B68 %s is missing: the cross-end gate cannot be checked" % f.relative_to(ROOT))
+            return
+
+    m_dev = re.search(r"#define\s+PUSH_SCENE_FLAG_EXCERPT\s+\(1u\s*<<\s*(\d+)\)", dev.read_text())
+    if not m_dev:
+        bad("B68 the device macro PUSH_SCENE_FLAG_EXCERPT (1u << N) is gone")
+        return
+    m_apk = re.search(r"SCENE_FLAG_EXCERPT\s*=\s*1\s*<<\s*(\d+)", jproto.read_text())
+    if not m_apk:
+        bad("B68 APK PushProto has no SCENE_FLAG_EXCERPT: the device has been sending bit2 "
+            "since 26.9.26 and v1.6.2 dropped it on the floor (26.11.3-B档② FAIL)")
+        return
+    if m_dev.group(1) != m_apk.group(1):
+        bad("B68 bit2 shift disagrees across ends: device 1<<%s vs APK 1<<%s"
+            % (m_dev.group(1), m_apk.group(1)))
+    if not re.search(r"SCENE_FLAG_KNOWN\s*=[^;]*SCENE_FLAG_EXCERPT", jproto.read_text(), re.S):
+        bad("B68 SCENE_FLAG_KNOWN does not include SCENE_FLAG_EXCERPT: an unknown-bit WARN "
+            "would fire on the one bit the APK now handles")
+
+    main_src = jmain.read_text()
+    # 咬**分派形状**而不是两个字符串同时在场：`if (false) { onExcerptRequest(…) }` 里两个
+    # 名字都还在，只有形状能证明「bit2 帧真的走段落路」。
+    # Bite the dispatch shape, not mere presence: a dead `if (false)` branch still contains
+    # both names and would prove nothing.
+    if not re.search(r"if\s*\(\s*scene\.excerpt\(\)\s*\)\s*\{\s*onExcerptRequest\(", main_src):
+        bad("B68 APK MainActivity has no `if (scene.excerpt()) { onExcerptRequest(...) }` "
+            "dispatch: a bit2 frame would still go down the word-card path")
+    if "AiClient.excerpt(" not in main_src:
+        bad("B68 APK MainActivity never calls AiClient.excerpt(): the passage prompt is dead code")
+
+    ai_src = jai.read_text()
+    exc_body = _body_of(ai_src, r"static\s+String\s+excerptSystemPrompt\s*\(\s*\)")
+    word_body = _body_of(ai_src, r"static\s+String\s+sceneSystemPrompt\s*\(\s*\)")
+    if not exc_body:
+        bad("B68 AiClient.excerptSystemPrompt() is missing: bit2 would reuse the word prompt")
+    elif "该词" in exc_body:
+        bad("B68 the excerpt prompt says 该词: sharing the word template's wording is exactly "
+            "how a passage gets answered as one token (bite the excerpt template, not the word one)")
+    if not word_body or "该词" not in word_body:
+        bad("B68 the word-scene prompt no longer says 该词 - the tooth above may be biting the "
+            "wrong template, so it proves nothing")
+
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -1246,6 +1362,8 @@ def main():
     check_b57_excerpt_backoff()
     check_b58_mount_epoch()
     check_b64_ai_receipts()
+    check_b66_excerpt_route()
+    check_b68_cross_end_bit2()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -1256,7 +1374,7 @@ def main():
           "B37 receipt class + B38 path vocabulary + B41 commit hand-off + "
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
           "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat + "
-          "B57 excerpt backoff + B58 mount epoch + B64 AI receipts/B62 banner - all PASS")
+          "B57 excerpt backoff + B58 mount epoch + B64 AI receipts/B62 banner + B66 excerpt route + B68 cross-end bit2 - all PASS")
     return 0
 
 
