@@ -46,7 +46,30 @@ public final class SceneReassembler {
         public boolean sentenceFallback() {
             return (flags & PushProto.SCENE_FLAG_SENTENCE_FALLBACK) != 0;
         }
+
+        /** 整段选文（bit2）：word 只是锚点，回答要走段落四节。
+         *  Whole passage (bit2): word is only the anchor; answer with four sections. */
+        public boolean excerpt() {
+            return (flags & PushProto.SCENE_FLAG_EXCERPT) != 0;
+        }
     }
+
+    /**
+     * 未知 flags 位的喊话口。本类保持零 android 依赖（宿主可测），所以不直接
+     * Log；App 启动时把 android.util.Log 挂进来，宿主上保持 null = 静默。
+     * 26.11.3-C 的病根就是「对端收到未知位却一声不吭」，这一行 WARN 是防复发。
+     *
+     * Where unknown flag bits get shouted about. This class stays android-free so it
+     * can run on the host, so it does not call Log directly: the app installs
+     * android.util.Log at startup and the host leaves it null. The 26.11.3-C bug was
+     * exactly "the peer received unknown bits and said nothing".
+     */
+    public interface FlagSink {
+        void onUnknownFlags(int flags);
+    }
+
+    /** 由 App 安装；null = 静默（宿主）。/ Installed by the app; null = silent (host). */
+    public static volatile FlagSink flagSink;
 
     private final byte[] buf = new byte[PushProto.SCENE_CTX_MAX];
     private int len;
@@ -102,6 +125,14 @@ public final class SceneReassembler {
             word = new String(frame, 8, wl, StandardCharsets.UTF_8);
             wordOffset = getU16(frame, 8 + wl);
             flags = frame[10 + wl] & 0xFF;
+            // 未知位当面喊：对端发了本版本不认识的语义，别等到真机结果不对才发现。
+            // Shout about unknown bits now: the peer asked for semantics this build
+            // does not know, and silence is what made 26.11.3-C hard to see.
+            final int unknown = flags & ~PushProto.SCENE_FLAG_KNOWN;
+            if (unknown != 0) {
+                final FlagSink sink = flagSink;
+                if (sink != null) sink.onUnknownFlags(unknown);
+            }
             ctxOff = 11 + wl;
             ctxLen = payload - (4 + wl);
         }

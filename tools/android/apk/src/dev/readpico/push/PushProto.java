@@ -108,6 +108,24 @@ public final class PushProto {
     public static final int SCENE_MAX_FRAMES = 5;
     public static final int SCENE_FLAG_CTX_TRUNCATED = 1 << 0;
     public static final int SCENE_FLAG_SENTENCE_FALLBACK = 1 << 1;
+    /**
+     * 26.11.3-C：整段摘抄解析。置位时 word 只是「段首词锚点」，ctx 是整段待解析
+     * 选文——回答走段落四节（段意/脉络/关键表达/作用），不是单词卡。
+     *
+     * 这个常量在 v1.6.2 里**根本不存在**：设备从 26.9.26 起一直在发 bit2，APK 读
+     * 到 flags 却按未知位丢掉，于是把整段当背景、拿首词当查询词，回了五张词卡
+     * （26.11.3-B 真机档② FAIL 的根因）。补上它不是新功能，是把协议的另一半补齐。
+     *
+     * Bit2 means "the ctx is a whole passage": word is the leading anchor only, and
+     * the answer is a four-section passage analysis. v1.6.2 had no such constant -
+     * the device has been setting bit2 since 26.9.26 and the APK silently dropped
+     * it, answering a word card from the passage's first token.
+     */
+    public static final int SCENE_FLAG_EXCERPT = 1 << 2;
+    /** 已知位全集：收到之外的位打 WARN（对端盲区第一时间喊出来）。
+     * All known bits; anything outside this mask raises a WARN at parse time. */
+    public static final int SCENE_FLAG_KNOWN =
+            SCENE_FLAG_CTX_TRUNCATED | SCENE_FLAG_SENTENCE_FALLBACK | SCENE_FLAG_EXCERPT;
     // gen26.5（M2）帧长：带上下文的查询与分帧。gen26.5 (M2) frame sizes.
     public static final int AI_CTX_QUERY_MAX = 4 + 1 + AI_WORD_MAX + 4 + 4;  // 0x06 带上下文 = 77
     public static final int AI_STATUS_CTX_QUERY_LEN = 1 + 1 + AI_WORD_MAX + 4 + 4; // 0x17 带上下文体 = 74

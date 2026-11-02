@@ -221,6 +221,39 @@ public final class AiClient {
     }
 
     /**
+     * 26.11.3-C：整段选文解析（bit2）。与 scene() 走同一条 HTTP 与同一套清洗，
+     * 差别只在「问什么」：scene 问「这个词在此句中的含义」，excerpt 问「这段在
+     * 说什么」。分成两个方法而不是给 scene 加参数，是因为提示词与校验条件都不
+     * 同（段落的 ctx 是主对象、word 只是锚点，允许空词），合在一起就会长出
+     * if (excerpt) 的岔路。
+     *
+     * Whole-passage analysis (bit2). Same HTTP path and cleanup as scene(); the only
+     * difference is the question. Kept as a separate method (not a boolean) because
+     * both the prompt and the validation differ: here ctx is the subject and word is
+     * only an anchor, so an empty word is fine.
+     */
+    public static Result excerpt(Config cfg, String context) {
+        if (cfg == null) {
+            return Result.fail("未配置");
+        }
+        if (context == null || context.trim().length() == 0) {
+            return Result.fail("选文为空");
+        }
+        if (cfg.apiKey == null || cfg.apiKey.trim().length() == 0) {
+            return Result.fail("未配置 API key");
+        }
+        Result raw = fetch(cfg, buildExcerptRequest(cfg, context));
+        if (!raw.ok) {
+            return raw;
+        }
+        String text = fitUtf8(cleanupScene(raw.text), DEF_MAX_BYTES);
+        if (text.trim().isEmpty()) {
+            return Result.fail("模型返回空解析");
+        }
+        return Result.ok(text);
+    }
+
+    /**
      * 一次 chat/completions 往返，返回**未清洗**的正文（失败时 result.ok=false）。
      * 抽出来的理由：两条业务（释义 / 情景）的差异全在提示词与清洗，HTTP 与
      * 错误归类完全一致；让它们各写一遍只会让错误文案慢慢漂开。
@@ -386,6 +419,43 @@ public final class AiClient {
 
     /** 情景 user 内容上限：设备上下文 1024B + 提示标签余量。/ Scene user cap: 1024B context plus labels. */
     static final int SCENE_CONTEXT_MAX_BYTES = 1200;
+
+    /**
+     * 26.11.3-C：整段解析的四节 system 提示。**第二条段落级提示词**，与
+     * sceneSystemPrompt() 并列且互不复用——两条提示的取景对象不同（词 vs 段），
+     * 共用措辞会让「该词」之类的字眼漂进段落模式，正是这次翻车的样子。
+     *
+     * 四节换了名字也换了含义：段意/脉络/关键表达/作用。设备端只按行渲染不认标题，
+     * 所以改名不需要协议改动；但**节的个数必须仍是四节**，卡面版面按四块算。
+     *
+     * The passage-level system prompt, sibling to sceneSystemPrompt() and deliberately
+     * not sharing wording with it - shared phrasing is how "that word" leaks into
+     * passage mode, which is exactly what broke. Four sections, new names: gist /
+     * flow / notable expressions / role. The device renders lines, not headers, so
+     * renaming needs no protocol change - but the count must stay four.
+     */
+    static String excerptSystemPrompt() {
+        return "你是阅读辅助工具。用户给的是一段选文，不是单词。"
+                + "只依据这段文字作答，不得引入原文以外的信息，不得编造作者意图。"
+                + "输出纯文本，不用 Markdown、不用星号井号。"
+                + "严格按四节输出，每节以【】标题起行："
+                + "【段意】这段在说什么（1-2 句，说事，不复述原文）"
+                + "【脉络】这段怎么推进（不超过 3 条，每条一句）"
+                + "【关键表达】挑 2-3 处值得注意的说法，说明它在句中的作用（不要只给词义）"
+                + "【作用】这段在上下文里承担什么（转场/铺垫/解释/收束）"
+                + "总字数不超过 " + SCENE_CHAR_LIMIT + " 字，每节不超过 3 行。";
+    }
+
+    /** 整段解析请求体：system 恒为 excerptSystemPrompt()，user 只有选文。 */
+    static String buildExcerptRequest(Config cfg, String context) {
+        String model = (cfg.model == null || cfg.model.trim().isEmpty())
+                ? DEFAULT_MODEL : cfg.model.trim();
+        String userContent = fitUtf8("【选文】\n" + context, SCENE_CONTEXT_MAX_BYTES);
+        return "{\"model\":" + jsonString(model)
+                + ",\"temperature\":0,\"stream\":false,\"messages\":["
+                + "{\"role\":\"system\",\"content\":" + jsonString(excerptSystemPrompt()) + "},"
+                + "{\"role\":\"user\",\"content\":" + jsonString(userContent) + "}]}";
+    }
 
     /**
      * 情景输出清洗：与 cleanup() 的关键差别是**保留换行**——四节靠换行分节，

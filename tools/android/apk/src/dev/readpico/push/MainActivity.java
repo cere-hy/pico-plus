@@ -426,6 +426,17 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // 26.11.3-C：把未知 flags 位的喊话口挂上 android.util.Log。重组器本身零
+        // android 依赖（宿主可测），所以它不直接 Log——这一行是它和日志之间的桥。
+        // Bridge the reassembler's unknown-flag shout to android.util.Log (the class
+        // itself stays android-free so it can run on the host).
+        SceneReassembler.flagSink = new SceneReassembler.FlagSink() {
+            @Override
+            public void onUnknownFlags(int flags) {
+                android.util.Log.w("PicoPush", "scene: unknown flag bits 0x"
+                        + Integer.toHexString(flags) + " (this build ignores them)");
+            }
+        };
         // setTheme 必须在 super.onCreate 之前：快捷方式用透明无界面主题，
         // 用户看不到任何窗口，只有 Toast。/ setTheme must precede super.onCreate:
         // the shortcut uses a translucent no-display theme so only a Toast shows.
@@ -1910,7 +1921,8 @@ public class MainActivity extends Activity {
             if (scene != null) {
                 int bytes = scene.context.getBytes(StandardCharsets.UTF_8).length;
                 uiLog("收到情景上下文：" + scene.word + "（" + bytes + " 字节，偏移 "
-                        + scene.wordOffset + (scene.truncated() ? "，已截断" : "")
+                        + scene.wordOffset + (scene.excerpt() ? "，整段" : "")
+                        + (scene.truncated() ? "，已截断" : "")
                         + (scene.sentenceFallback() ? "，句界回退" : "") + "）");
                 // M3-B：链路验完就干活——四节分析请求，结果走 0x08 回帧（word 原样
                 // 回填，设备靠它认领）。失败不回帧：设备 16s 期限自己降级，
@@ -1920,7 +1932,15 @@ public class MainActivity extends Activity {
                 // how the device claims it). No frame on failure: the device's 16s
                 // deadline degrades the card by itself, and placeholder apologies
                 // never reach the body.
-                onSceneRequest(scene.word, scene.context);
+                // 26.11.3-C：bit2 = 整段选文。v1.6.2 没有这个分支，把段落当「单词 +
+                // 背景」解析了五张词卡（设备侧一直在发 0x04）。分派这一行就是修复本身。
+                // bit2 = whole passage. v1.6.2 had no such branch and answered word
+                // cards for passages the device had flagged 0x04 all along.
+                if (scene.excerpt()) {
+                    onExcerptRequest(scene.word, scene.context);
+                } else {
+                    onSceneRequest(scene.word, scene.context);
+                }
             }
         }
     }
@@ -2144,6 +2164,36 @@ public class MainActivity extends Activity {
                             return;
                         }
                         uiLog("情景：" + word + " 共 " + r.text.length() + " 字");
+                        sendAiResult(word, r.text);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /**
+     * 26.11.3-C：整段选文的四节解析（bit2）。与 onSceneRequest 并列、不合并：
+     * 问的对象不同（段 vs 词），失败日志的措辞不同，回帧时回填的 word 也不同
+     * （段落模式回填的 word 只是设备认领用的锚点，不是卡面标题）。
+     *
+     * Four-section passage analysis (bit2). Sibling to onSceneRequest, not merged:
+     * different subject (passage vs word), different failure wording, and the word
+     * echoed back is only the device's claim anchor, not a card title.
+     */
+    private void onExcerptRequest(final String word, final String context) {
+        uiLog("选段请求：" + context.length() + " 字（锚点 " + word + "）");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final AiClient.Result r = AiClient.excerpt(aiConfig(), context);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!r.ok) {
+                            uiLog("选段失败：" + r.error + "（不回帧）");
+                            return;
+                        }
+                        uiLog("选段：" + context.length() + " 字 → " + r.text.length() + " 字");
                         sendAiResult(word, r.text);
                     }
                 });
