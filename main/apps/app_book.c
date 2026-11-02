@@ -8765,7 +8765,11 @@ static app_redraw_t paint_control(app_ctx_t* ctx, EpdRect rect) {
     // 副本不同步正是本批两个缺陷的共同病根（绘制 16 / 命中 388 / 断言漏写）。
     // Repaint small header buttons alone rather than every cover; other decorations retain
     // their path. 26.11.3: no more raw literals here - a fourth copy of the same boxes is
-    // exactly how this batch's two defects were born.
+    // exactly how the two defects of this batch were born.
+    // 注意：这里的注释不许出现撇号——ui_refresh_feedback_host_test.py 的 function()
+    // 按引号配平提取函数体，注释里的 ' 会把后面整段吞成字符串（26.11.3 咬过一次）。
+    // Note: no apostrophes in this comment - the host test extracts function bodies with a
+    // quote-aware brace matcher, and a stray ' swallows the rest of the file.
     const EpdRect ex_btn = shelf_excerpt_rect();
     const EpdRect mg_btn = shelf_manage_rect();
     const EpdRect im_btn = shelf_import_rect();

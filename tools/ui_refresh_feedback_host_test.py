@@ -205,6 +205,12 @@ static enum EpdDrawError update_display_fast_page(void *hl){(void)hl;return reco
 static enum EpdDrawError update_display_mode_diff(void *hl,enum EpdDrawMode mode){(void)hl;return record(READER,mode,(EpdRect){0});}
 static enum EpdDrawError update_display_water_turn(void *hl,EpdRect area,int dir){(void)hl;(void)dir;assert(test_tick_us==E0470_TURN_FAST_TICK_US);return record(WATER,MODE_GL16,area);}
 '''
+# 26.11.3：产品里的按钮矩形改由 getter 给出（坐标只许一个来源），桩必须同源取，
+# 不许在本文件里再抄一份坐标——抄一份就正是那批缺陷的病根。
+# 26.11.3: the product hands out button rects via getters (a single source), so the
+# stub pulls the same functions; copying coordinates here is exactly the old disease.
+for _rect_fn in ("shelf_excerpt_rect", "shelf_manage_rect", "shelf_import_rect"):
+    shelf += function("main/apps/app_book.c", _rect_fn) + "\n"
 shelf += function("main/apps/app_book.c", "paint_control") + "\n"
 # 词典弹层：翻页时会关闭它，这里只需空实现。/ Dictionary popup: turns close it; a no-op suffices here.
 shelf += "static void dict_popup_reset(void){}\n"
