@@ -9,8 +9,56 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 
 
+def blank_comments(src):
+    """把注释换成等长空格（保留换行），字符串/字面量原样。
+
+    切片前必须做：产品注释里有撇号（"the reader's ..."），而按引号配对的大括号
+    计数器会把撇号当字符字面量开头，一路吞到下一个撇号，于是把 `}` 数漏、切出
+    半个函数——症状是编译期一堆「defined but not used」。26.11.5 就栽在这里。
+    Comment blanking before slicing: product comments contain apostrophes, and a
+    quote-aware brace counter reads one as a char literal and swallows braces,
+    yielding half a function ("defined but not used" at compile time).
+    """
+    out = []
+    i, n = 0, len(src)
+    state = None  # None | 'line' | 'block' | 'str' | 'chr'
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if state is None:
+            if c == "/" and nxt == "/":
+                state = "line"; out.append("  "); i += 2; continue
+            if c == "/" and nxt == "*":
+                state = "block"; out.append("  "); i += 2; continue
+            if c == '"':
+                state = "str"
+            elif c == "'":
+                state = "chr"
+            out.append(c); i += 1; continue
+        if state == "line":
+            if c == "\n":
+                state = None; out.append(c)
+            else:
+                out.append(" ")
+            i += 1; continue
+        if state == "block":
+            if c == "*" and nxt == "/":
+                state = None; out.append("  "); i += 2; continue
+            out.append(c if c == "\n" else " ")
+            i += 1; continue
+        if c == "\\":
+            out.append(c)
+            if nxt:
+                out.append(nxt)
+            i += 2; continue
+        if (state == "str" and c == '"') or (state == "chr" and c == "'"):
+            state = None
+        out.append(c); i += 1
+    return "".join(out)
+
+
 def function(path, name):
-    text = (root / path).read_text()
+    text = blank_comments((root / path).read_text())
     match = re.search(r"^(?:static )?[^\n]+\b" + name + r"\([^;{}]*?\)\s*\{", text, re.M)
     assert match, name
     start, at, depth, quote, escape = match.start(), match.end(), 1, None, False
@@ -56,7 +104,11 @@ enum EpdDrawError {EPD_DRAW_SUCCESS,EPD_DRAW_ERROR};
 #define SHELF_BOOK_LIFT_PX 16
 #define portMAX_DELAY 0
 static const int E0470_WAVEFORM=0,E0470_FULL_WAVEFORM=1,E0470_FOLLOW_WAVEFORM=2,E0470_TEXTTURN_WAVEFORM=3,E0470_SOFT_TEXTTURN_WAVEFORM=4;
-static const int* display_reader_text_waveform(void){return &E0470_SOFT_TEXTTURN_WAVEFORM;}
+// 26.11.5：present() 不再引用 display_reader_text_waveform（正文翻页改用整区全像素
+// GC16），这个桩随之删除；两个 TEXTTURN 常量保留，用在下方的「翻页不得再用它」断言里。
+// 26.11.5: present() no longer references display_reader_text_waveform (turns use a
+// full-pixel GC16 over the area), so the stub goes; both TEXTTURN constants stay for
+// the "turns must not use them any more" assertion below.
 static const char *TAG="test";
 static int s_view,s_presented_view,s_reader_panel,s_pressed_control,s_reader_slider;
 static bool s_shelf_page_pending,s_shelf_feedback_pending,s_reader_cleanup,s_reader_image_refresh_pending,s_toolbar,s_clear_confirm;
@@ -264,7 +316,11 @@ int main(void){
  s_reader_fullscreen=false;assert(paint_control(&ctx,(EpdRect){500,90,90,54})==APP_REDRAW_AREA&&!s_shelf_feedback_pending);
  assert(present(&ctx,APP_REDRAW_AREA)&&route==AREA&&pushed_mode==MODE_DU);
  assert(paint_control(&ctx,row_rect(0))==APP_REDRAW_AREA);s_view=READING;
- assert(present(&ctx,APP_REDRAW_AREA)&&route==READER&&!s_shelf_feedback_pending);
+ // 26.11.5 刀 A 重签：跨视图进阅读不再是 READER 整屏差分，而是 FULL 整屏 GC16。
+ // 旧断言咬的是「差分」——正是残影的成因；新断言咬「整屏全刷」，改回去必红。
+ // 26.11.5 cut A re-sign: crossing into the reader is FULL/GC16, not a screen-wide
+ // differential. The old assertion bit the differential - the cause of the ghost.
+ assert(present(&ctx,APP_REDRAW_AREA)&&route==FULL&&pushed_mode==MODE_GC16&&!s_shelf_feedback_pending);
  s_view=s_presented_view=SHELF;paint_control(&ctx,row_rect(0));
  assert(present(&ctx,APP_REDRAW_FULL)&&route==FULL&&pushed_mode==MODE_GC16&&!s_shelf_feedback_pending);
  puts("PASS: 80 cover lift/cancel feedbacks use one grayscale differential, preserve the union and never force cleanup; buttons, view transitions and manual refresh retain their paths");
@@ -273,7 +329,12 @@ int main(void){
  s_view=s_presented_view=READING;s_text="text";s_reader_panel=READER_PANEL_NONE;
  s_area=reader_area();s_mode=MODE_GL16;s_reader_turn_pending=s_reader_footer_pending=true;
  trace_count=0;assert(present(&ctx,APP_REDRAW_AREA));
- assert(trace_count==2&&trace_route[0]==DIFF&&trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_SOFT_TEXTTURN_WAVEFORM);
+ // 26.11.5 刀 B 重签：正文翻页 = 区域全像素 GC16（LOCAL_FULL/MODE_GC16/E0470_WAVEFORM）。
+ // 旧断言是 DIFF/GL16/SOFT_TEXTTURN——37 帧 467 ms 却不擦底；新的是 36 帧 452 ms 擦底。
+ // 26.11.5 cut B re-sign: a body turn is a full-pixel GC16 over the area. The old one
+ // was DIFF/GL16/SOFT_TEXTTURN: 37 frames at 467 ms and no white reset.
+ assert(trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
+ assert(trace_wave[0]!=E0470_SOFT_TEXTTURN_WAVEFORM&&trace_wave[0]!=E0470_TEXTTURN_WAVEFORM);
  assert(trace_area[0].y==reader_area().y&&trace_area[0].height==reader_area().height);
  assert(trace_route[1]==AREA&&trace_mode[1]==MODE_DU&&trace_wave[1]==E0470_FOLLOW_WAVEFORM);
  assert(trace_area[1].y==progress_rect().y&&!s_reader_turn_pending);
@@ -297,7 +358,9 @@ int main(void){
  // reuses the same flag, so this block also covers resume's first-screen base
  // and "turns after restore keep their cadence".
  s_reader_cleanup=false;s_open_full_once=false;trace_count=0;
- assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&route==READER);
+ // 26.11.5：阅读视图的整页出口本身就是整屏 GC16，故这里 route==FULL（原 READER）。
+ // 26.11.5: the reader's whole-page exit IS a screen-wide GC16 now, so route==FULL.
+ assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&route==FULL&&pushed_mode==MODE_GC16);
  s_open_full_once=true;trace_count=0;
  assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&route==FULL&&pushed_mode==MODE_GC16&&!s_open_full_once);
  // gen25.1：resume 序列——首屏一次 GC16 后，下一帧翻页仍走 READER 差分
@@ -305,18 +368,26 @@ int main(void){
  // one-time first-screen GC16, the next turn still takes the READER
  // differential (zero cadence change, the gen24.4 red line).
  s_open_full_once=false;s_reader_turn_pending=true;trace_count=0;
- assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&route==READER);
+ // 26.11.5：resume 之后的第一帧翻页也是整屏 GC16——「首屏打底 + 后续差分」那套
+ // 节拍优化随刀 B 一起退场：翻页本来就该清底。
+ // 26.11.5: the first turn after a resume is a screen-wide GC16 too - the old
+ // "one base then differential" cadence retired with cut B.
+ assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&route==FULL);
  s_reader_fullscreen=false;s_reader_turn_pending=true;s_reader_image_refresh_pending=true;
  trace_count=0;assert(present(&ctx,APP_REDRAW_AREA));
  assert(trace_count==1&&route==AREA&&pushed_mode==MODE_GC16&&trace_wave[0]==E0470_FULL_WAVEFORM);
+ // 26.11.5 裁决 (c)：水波纹是显式选择，动画之后必须补一次整屏 GC16（约 0.9 s/页）。
+ // 旧断言只认一次 WATER——那条路径正是「选了动效就接受残影」。改回去必红。
+ // Ruling (c): choosing the ripple accepts a closing screen-wide GC16 (~0.9 s/turn).
+ // The old assertion accepted a single WATER push - i.e. animation with ghosting.
  s_reader_turn_pending=s_water_turn_pending=true;trace_count=0;
- assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==1&&route==WATER);
+ assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==WATER&&trace_route[1]==FULL&&pushed_mode==MODE_GC16);
  // 翻页标志已消费，下一次设置绘制不能误走翻页差分。
  // The consumed turn flag must not affect the next settings repaint.
  s_reader_panel=99;trace_count=0;
  assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==1&&route==AREA&&pushed_mode==MODE_GL16&&trace_wave[0]==E0470_WAVEFORM);
  s_reader_panel=READER_PANEL_NONE;s_reader_fullscreen=true;s_reader_turn_pending=true;trace_count=0;
- assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==DIFF&&trace_route[1]==DIFF&&trace_wave[0]==E0470_SOFT_TEXTTURN_WAVEFORM&&trace_wave[1]==E0470_WAVEFORM);
+ assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_route[1]==DIFF&&trace_wave[0]==E0470_WAVEFORM&&trace_wave[1]==E0470_WAVEFORM);
  // 快水波仅接管实际动画输出；成功、失败及全屏都恢复主页节拍，优先级分支不改节拍。
  // Fast ripple scopes pacing to actual animation output; success, failure and full screen restore main pacing, while priority branches never change it.
  for(int full=0;full<2;++full)for(int error=0;error<2;++error){
@@ -362,12 +433,17 @@ int main(void){
    app_redraw_t redraw=turn_page(&ctx,1);
    bool eligible=hidden||(from==0&&to==0);
    assert(s_reader_fullscreen && s_reader_panel==READER_PANEL_NONE);
-   if (!full) {assert(redraw==APP_REDRAW_PAGE&&!s_reader_turn_pending);trace_count=0;present(&ctx,redraw);assert(trace_route[0]==(to&&!hidden?WHOLE:READER));continue;}
+   // 26.11.5：非全屏的整页翻页也不再是 READER 差分，而是 FULL 整屏 GC16
+   //（图片页仍走 WHOLE/GC16 的灰度路径，比它早）。
+   // 26.11.5: a plain whole-page turn is FULL/GC16 now, not a READER differential
+   // (image pages still take the earlier WHOLE/GC16 gray path).
+   if (!full) {assert(redraw==APP_REDRAW_PAGE&&!s_reader_turn_pending);trace_count=0;present(&ctx,redraw);assert(trace_route[0]==(to&&!hidden?WHOLE:FULL));continue;}
    assert(redraw==APP_REDRAW_AREA&&s_reader_turn_pending==eligible);
    trace_count=0;present(&ctx,redraw);
-   if(eligible)assert(trace_route[0]==DIFF&&trace_wave[0]==E0470_SOFT_TEXTTURN_WAVEFORM);
+   // 26.11.5 刀 B：纯文字翻页走 LOCAL_FULL/GC16（原 DIFF/SOFT_TEXTTURN）。
+   if(eligible)assert(trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
    else if(to)assert(trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_FULL_WAVEFORM);
-   else assert(trace_wave[0]==E0470_WAVEFORM&&trace_route[0]==(full?DIFF:AREA));
+   else assert(trace_wave[0]==E0470_WAVEFORM&&trace_route[0]==(full?LOCAL_FULL:AREA));
    assert(!s_reader_turn_pending&&s_reader_text_frame==(hidden||to==0));
  }
  s_reader_fullscreen=true;test_hide_images=false;

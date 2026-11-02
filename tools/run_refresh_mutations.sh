@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 mindreset
+# SPDX-License-Identifier: Apache-2.0
+#
+# 26.11.5「残影四刀 + 插卡死锁」三颗牙（B77 / B78 / B79）的先红验证。
+# First-red sweep for the three teeth added in 26.11.5.
+#
+# 为什么单独一个脚本：靶点横跨三处——阅读页的刷新出口（app_book.c）、三拍判据
+# （push_session.c，纯函数，宿主用例也在咬）、插拔边沿的序关系与对称义务
+# （app_loop.c）。塞进别的变异脚本会让「哪一侧被改脏」读不出来。
+# Why its own script: the targets span three places - the reader's refresh exits, the
+# quiesce predicate (a pure function also covered by the host test), and the hotplug
+# edge's order + symmetry obligation.
+#
+# 判定：**每刀都必须被指定的检查单独擒住**。存活 = 牙有洞；锚点漂移（不存在或
+# 不唯一）= 直接判失败——「变异没植进去、检查照过」是最危险的假绿。
+# Every knife must be caught by its designated check; a drifted anchor is an outright
+# failure ("the mutation never landed, the check still passed" is the worst green).
+#
+# 串行纪律：与其他变异脚本共用工作区，不得并发。
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+FILES=(
+    main/apps/app_book.c
+    components/push_sink/src/push_session.c
+    main/app/app_loop.c
+)
+
+BACKUPS=()
+snapshot() {
+    BACKUPS=()
+    for f in "${FILES[@]}"; do
+        b=$(mktemp); cp "$f" "$b"; BACKUPS+=("$b")
+    done
+}
+restore() {
+    local i=0
+    for f in "${FILES[@]}"; do cp "${BACKUPS[$i]}" "$f"; rm -f "${BACKUPS[$i]}"; i=$((i + 1)); done
+}
+trap restore EXIT
+snapshot
+
+FAILED=0
+CAUGHT=0
+
+mutate() {
+    local name="$1" file="$2" old="$3" new="$4" rc=0
+    OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF' || rc=$?
+import os, pathlib
+p = pathlib.Path(os.environ['FILE'])
+s = p.read_text(encoding='utf-8')
+old, new = os.environ['OLD'], os.environ['NEW']
+n = s.count(old)
+if n == 0:
+    raise SystemExit(3)
+if n > 1:
+    raise SystemExit(4)
+p.write_text(s.replace(old, new, 1), encoding='utf-8')
+EOF
+    if [ "$rc" -eq 3 ]; then echo "TARGET MISSING: $name"; FAILED=1; return 1
+    elif [ "$rc" -eq 4 ]; then echo "TARGET AMBIGUOUS: $name"; FAILED=1; return 1
+    elif [ "$rc" -ne 0 ]; then echo "MUTATE ERROR: $name ($rc)"; FAILED=1; return 1
+    fi
+    return 0
+}
+
+# run_mutation <名字> <说明> <检查命令...>。检查必须变红，否则判存活。
+run_mutation() {
+    local name="$1" desc="$2"; shift 2
+    if "$@" >/dev/null 2>&1; then
+        echo "SURVIVED: $name $desc"; FAILED=1
+    else
+        echo "caught: $name $desc"; CAUGHT=$((CAUGHT + 1))
+    fi
+    restore; snapshot
+}
+
+if ! python3 tools/check_refresh_ghost.py >/dev/null 2>&1; then
+    echo "BASELINE RED: check_refresh_ghost.py fails before any mutation"
+    exit 1
+fi
+if ! python3 tools/check_hotplug.py >/dev/null 2>&1; then
+    echo "BASELINE RED: check_hotplug.py fails before any mutation"
+    exit 1
+fi
+if ! bash tools/run_push_sink_host_tests.sh >/dev/null 2>&1; then
+    echo "BASELINE RED: push_sink host test fails before any mutation"
+    exit 1
+fi
+
+# ---- R1：阅读整页出口退回整屏差分（残影原路）--------------------------------
+mutate "R1" main/apps/app_book.c \
+    '        // every bit of the old ink.
+        err = update_display_full(ctx->hl);' \
+    '        // every bit of the old ink.
+        err = update_display_mode_diff(ctx->hl, MODE_GL16);' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R1" "reader whole-page exit back to a screen-wide differential" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R2：正文翻页退回差分（刀 B 的整区全像素被拆）--------------------------
+mutate "R2" main/apps/app_book.c \
+    '        } else if (s_reader_turn_pending) {
+            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' \
+    '        } else if (s_reader_turn_pending) {
+            err = update_display_area_diff_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, s_area);' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R2" "body turn back to a differential (GC16 under the driver is still diff)" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R3：视图边沿不再升档（开书第一屏又带旧墨）------------------------------
+mutate "R3" main/apps/app_book.c \
+    '    if (s_presented_view != (int)s_view &&
+        (s_view == READING || s_presented_view == READING))
+        redraw = APP_REDRAW_FULL;' \
+    '    if (s_presented_view != (int)s_view &&
+        (s_view == READING || s_presented_view == READING))
+        redraw = APP_REDRAW_PAGE;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R3" "view edge downgraded to PAGE: the first screen keeps the shelf's ink" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R4：页脚小面积被卷进快刷之外（反向判据）--------------------------------
+mutate "R4" main/apps/app_book.c \
+    'MODE_DU, progress_rect()));' \
+    'MODE_GL16, progress_rect()));' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R4" "footer strip lost its DU fast path (a 42 px band on the page cadence)" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R5：三拍判据退回「等于 IDLE」（26.11.4 的死锁原形）---------------------
+mutate "R5" components/push_sink/src/push_session.c \
+    '    const bool mid_transfer = state >= PUSH_STATE_RECEIVING && state <= PUSH_STATE_PROCESSING;
+    return !mid_transfer && !pending_arm && live_files == 0u;' \
+    '    return state == PUSH_STATE_IDLE && !pending_arm && live_files == 0u;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R5" "quiesce predicate reverted to state == IDLE (the never-unmount deadlock)" \
+    python3 tools/check_hotplug.py
+
+# ---- R6：丢掉窗口上界（COOLDOWN 又被当成在传）-------------------------------
+mutate "R6" components/push_sink/src/push_session.c \
+    'state >= PUSH_STATE_RECEIVING && state <= PUSH_STATE_PROCESSING;' \
+    'state >= PUSH_STATE_RECEIVING;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R6" "window upper bound dropped: COOLDOWN (post-push grace) counts as transferring" \
+    python3 tools/check_hotplug.py
+
+# ---- R7：丢掉「待武装」合取（静态牙看不见，靠宿主用例咬）-------------------
+mutate "R7" components/push_sink/src/push_session.c \
+    'return !mid_transfer && !pending_arm && live_files == 0u;' \
+    'return !mid_transfer && live_files == 0u;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R7" "pending-arm conjunct dropped (host truth table must bite what the static tooth cannot)" \
+    bash tools/run_push_sink_host_tests.sh
+
+# ---- R8：拔卡不再收链路（写向不存在的卷）------------------------------------
+mutate "R8" main/app/app_loop.c \
+    '    push_sink_detach_media("card removed");
+' \
+    '' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R8" "detach removed: the link outlives the medium" \
+    python3 tools/check_hotplug.py
+
+# ---- R9：插回不再还可连性（修成「认卡但连不上」）----------------------------
+mutate "R9" main/app/app_loop.c \
+    '        (void)push_sink_resume_after_media();
+' \
+    '' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R9" "reattach no longer repays connectivity: card works, phone never reconnects" \
+    python3 tools/check_hotplug.py
+
+echo
+echo "refresh mutations: ${CAUGHT}/9 caught, FAILED=${FAILED}"
+[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 9 ]

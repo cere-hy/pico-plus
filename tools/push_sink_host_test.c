@@ -1573,6 +1573,73 @@ static void test_tts_plan(void) {
     printf("tts plan: budget 233, utf8-safe split, empty=1 frame, exact-fit edges ok\n");
 }
 
+/* ---- 26.11.5：三拍判据与「拔卡时手机还连着」 ---- */
+
+// B77 的真值表。原判据 `state == PUSH_STATE_IDLE` 把「连着」当「没停」，于是
+// APK 常驻的那台机器上拔卡永远不卸载。这一组的每一行都对应一个真机形状。
+static void test_quiesce_predicate(void) {
+    s_case = "quiesce-predicate";
+    // 26.11.4 现场：手机连着（CONNECTED）、没在传、零文件 -> 第 1 拍就必须放行。
+    CHECK(push_quiesce_idle(PUSH_STATE_CONNECTED, false, 0));
+    // 其余「握着链路或倒计时、不握介质」的状态同样放行。
+    CHECK(push_quiesce_idle(PUSH_STATE_IDLE, false, 0));
+    CHECK(push_quiesce_idle(PUSH_STATE_ARMED, false, 0));
+    CHECK(push_quiesce_idle(PUSH_STATE_WINDOW, false, 0));
+    CHECK(push_quiesce_idle(PUSH_STATE_COOLDOWN, false, 0));
+    // 真在传输：仍然等（放宽不能放到数据路径上）。
+    CHECK(!push_quiesce_idle(PUSH_STATE_RECEIVING, false, 0));
+    CHECK(!push_quiesce_idle(PUSH_STATE_PROCESSING, false, 0));
+    // 任何状态 + 还开着一个 FILE* 都不许放行（B51：只数 .part 会漏掉 verify 读句柄）。
+    for (int st = PUSH_STATE_IDLE; st <= PUSH_STATE_COOLDOWN; ++st)
+        CHECK(!push_quiesce_idle((push_state_t)st, false, 1u));
+    // 待武装 = 入口还开着，不算停。
+    CHECK(!push_quiesce_idle(PUSH_STATE_IDLE, true, 0));
+    CHECK(!push_quiesce_idle(PUSH_STATE_CONNECTED, true, 0));
+    printf("quiesce predicate: link!=medium, transfer still waits, any FILE* still waits\n");
+}
+
+// 最危险的一档（审计点 3）：**传输中拔卡**。RECEIVING、.part 开着、手机正发包。
+// detach 的两拍必须把它收拾到 IDLE：DISCONNECT 回窗口（.part 关、簿记存），
+// 再 CANCEL 收摊（不带 DROP——卡已不在，删 .part 只会换来一串 EIO）。
+// 收完之后 files 归零，三拍必须成功；半成品簿记保留，插回后照常重挂。
+static void test_media_detach_mid_transfer(void) {
+    s_case = "media-detach-mid-transfer";
+    push_session_init(&s_sess);
+    CHECK(feed_arm(0x1234, 60000, 5000, 1000) == PUSH_ACT_ADV_ON);
+    CHECK(feed(PUSH_EVT_ADV_UP) == 0);
+    CHECK(feed(PUSH_EVT_CONNECT) == 0);
+    push_begin_t b = make_begin(4096, 0x1234);
+    CHECK(feed_begin(&b) & PUSH_ACT_READY);
+    CHECK(feed_data(0, 128) & PUSH_ACT_APPEND);
+    CHECK(s_sess.state == PUSH_STATE_RECEIVING);
+    CHECK(s_sess.has_part);
+
+    // detach 第一拍：DISCONNECT -> 窗口。
+    CHECK(feed(PUSH_EVT_DISCONNECT) == 0);
+    CHECK(s_sess.state == PUSH_STATE_WINDOW);
+    // detach 第二拍：CANCEL -> IDLE（只有 ADV_OFF，没有 DROP）。
+    const uint32_t act = feed(PUSH_EVT_CANCEL);
+    CHECK(act == PUSH_ACT_ADV_OFF);
+    CHECK(!(act & PUSH_ACT_DROP));
+    CHECK(s_sess.state == PUSH_STATE_IDLE);
+    // 会话收干净了：三拍必须放行。
+    CHECK(push_quiesce_idle(s_sess.state, false, 0));
+    // 簿记还在（.part 在卡上），插回后 probe/remount 照常处理。
+    CHECK(s_sess.has_part);
+
+    // 对照：手机连着但**没在传**时拔卡，一拍就够（26.11.4 的那条路径）。
+    push_session_init(&s_sess);
+    CHECK(feed_arm(0x1234, 60000, 5000, 1000) == PUSH_ACT_ADV_ON);
+    CHECK(feed(PUSH_EVT_ADV_UP) == 0);
+    CHECK(feed(PUSH_EVT_CONNECT) == 0);
+    CHECK(feed(PUSH_EVT_DISCONNECT) == 0);
+    CHECK(s_sess.state == PUSH_STATE_WINDOW);
+    CHECK(push_quiesce_idle(s_sess.state, false, 0));
+    CHECK(feed(PUSH_EVT_CANCEL) == PUSH_ACT_ADV_OFF);
+    CHECK(s_sess.state == PUSH_STATE_IDLE);
+    printf("media detach: mid-transfer and connected-idle both settle to IDLE in two beats\n");
+}
+
 int main(void) {
     test_crc32();
     test_ctrl_header();
@@ -1596,6 +1663,8 @@ int main(void) {
     // packet (16g), 3 = slot cannot take it -> false/CANCEL+ERR (16i).
     test_part_retry_clean();
     test_part_owed_giveup();
+    test_quiesce_predicate();
+    test_media_detach_mid_transfer();
     test_teeth();
     printf("push_sink_host_test: %d checks, %d red\n", s_checks, s_red);
     return s_red == 0 ? 0 : 1;

@@ -169,6 +169,10 @@ static int cover_discards;  // B42：插拔边沿作废封面代次的次数 / h
 // Three-beat controls. Ordering is sampled at call time, not asked afterwards -
 // afterwards cannot tell before from after (same discipline as commit 4's abort).
 static int quiesce_calls, thaw_calls, hold_calls, remounts_before_quiesce;
+// 26.11.5：介质离开/插回次数（桩在文件后段，计数声明须在前）。
+// 26.11.5: media detach/reattach counters (the stubs live further down).
+static unsigned detach_calls, resume_calls;
+static bool resume_ok = true;
 static bool quiesce_ok;
 // 2026-11-01 批复条件③：在第 N 拍「关掉那个永不关的 FILE*」（quiesce 转为成功）。
 // 负值 = 本用例不恢复。/ Resume point for the never-closing-FILE* case.
@@ -419,6 +423,7 @@ static void reset(void) {
     main_source_visible=main_target_visible=true;
     media_test=sd_font=saved_sd_font=false;sd_hard_error=false;media_lost=media_ready=builtin_opens=font_opens=probes=0;remounts=0;loss_step=-1;
     quiesce_calls=thaw_calls=hold_calls=0;remounts_before_quiesce=-1;quiesce_ok=true;release_resume_step=-1;
+    detach_calls=resume_calls=0;resume_ok=true;
     excerpt_mount_calls=excerpt_mount_step=excerpt_yield_rearms=0;excerpt_mount_at=excerpt_yield_epoch=0;
     io_dead=false;io_watch_calls=0;io_dead_after=-1;cover_discards=0;
     for(int ei=0;ei<32;++ei) epoch_steps[ei]=0;
@@ -660,6 +665,10 @@ int main(void) {
     add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);add(0,0,0,0);run();
     // 合流：thaw_calls>=2 是 31b 三拍的判据（边沿一次 + 卸载成功一次），保留。
     assert(media_lost==1&&remounts==1&&probes>=1&&media_ready>=1&&thaw_calls>=2);
+    // 26.11.5：拔卡那一拍收一次链路（detach），插回那一拍还一次可连性（resume）。
+    // 这两条断言咬的是**对称**：只断不还，手机再也连不上（31a 家族第三入口）。
+    // 26.11.5: one detach on removal, one reattach on insertion - symmetry is the point.
+    assert(detach_calls==1&&resume_calls>=1);
     // 31b 第 1 条：三拍顺序。quiesce 必须在 remount 之前（采样为 0 次 remount），
     // 卸载成功后解冻一次。顺序反了就是「先抽走卷、再问别人停没停」。
     // Three-beat order: quiesce precedes remount (sampled: zero remounts so far),
@@ -1195,6 +1204,12 @@ void push_sink_quiesce_hold(const char *why, push_hold_why_t why_code) {
     (void)why_code; // 桩只看次数；原因码由结构牙 B56 咬 / count only; the code is held by B56
     ++hold_calls;
 }
+// 26.11.5：介质离开/插回这一对。桩只记次数——「谁先谁后」由结构牙 B78 咬，
+// 「断了就还」由真机第 4 档咬；宿主这里只要链接过得去、调用次数可数。
+// 26.11.5: the media detach/reattach pair. The stub counts calls only - the order is
+// held by B78 and "cut then repay" by field step 4; the host just needs to link.
+void push_sink_detach_media(const char *why) { (void)why; ++detach_calls; }
+bool push_sink_resume_after_media(void) { ++resume_calls; return resume_ok; }
 bool push_sink_frozen(void) { return false; }
 unsigned push_sink_live_files(void) { return 0; }
 bool push_sink_take_freeze_timeout(unsigned *frozen_ms) { (void)frozen_ms; return false; }
