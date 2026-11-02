@@ -539,6 +539,13 @@ static size_t visible_start(size_t off, size_t limit) {
 // use (0 vertically: a column has no bottom margin to hang into).
 // 行缓冲按实际UTF-8长度增长，包含零宽字符的长行仍可安全扩容；失败保留原指针。
 // Grow by actual UTF-8 line bytes, including long zero-width runs; failed growth keeps the old allocation.
+// 26.11.4：take_line 的按词断行要判「这一格是不是词内字符」，而 word_char 定义在
+// 文件后半（点词命中的那一套）。前置声明比把定义搬上来安全——搬动会连带它的注释与
+// 调用点，而这里只需要一个原型。
+// take_line's word wrapping needs to know whether a byte is word-internal; word_char
+// lives further down. A forward declaration is safer than moving the definition.
+static bool word_char(unsigned char c);
+
 static bool line_append(size_t at, const char *text, size_t bytes) {
     if (at > s_len || bytes > s_len - at) return false;
     size_t need = at + bytes + 1;
@@ -615,6 +622,15 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
     int64_t width = 0;
     int64_t last_width = 0;
     int glyph_count = 0;
+    // 26.11.4 西文按词断行用的两个游标：当前词的起点（源码偏移）与该处已达的行宽。
+    // `word_start > visible_off` 才有退的余地；等于行首说明这个词比整行还长，只能硬切。
+    // 没有这两个游标就只能「断在哪算哪」，英文行尾会切在词中间（`informa-` / `tion`）。
+    // Two cursors for word-boundary wrapping: where the current word starts and the
+    // width already used there. Without them the break lands wherever the glyph budget
+    // runs out, which is how English lines end mid-word today.
+    size_t word_start = visible_off;
+    int64_t word_start_width = 0;
+    bool line_has_space = false;
     s_line[0] = 0;
     *paragraph_end = false;
     while (end < limit && s_text[end] != '\r' && s_text[end] != '\n') {
@@ -635,6 +651,25 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         if (candidate < 0) return false;
         if (candidate > available) {
             if (end == visible_off) return false;
+            // 26.11.4 西文按词断行（主刀）：断点落在**词中间**且本行已经装过空格时，
+            // 退到词首整词换行。三个条件缺一不可——
+            //   · 当前字是词内字符、且前一个字节也是（否则断点本来就落在词外）；
+            //   · 本行有空格可退（否则一个比行宽还长的词会退到死循环，必须保持硬切）；
+            //   · 词首不在行首（同上，`word_start == visible_off` 时无处可退）。
+            // 回退保留词前的空格在行尾：宽度因此是精确的（含那一个空格），下一行
+            // 从词首起排，行首不会多出空格——这正是「行首空格」那一项的病根。
+            // Word-boundary wrapping: back off to the word start when the break lands
+            // inside a word, the line already holds a space, and the word does not
+            // start the line. The space stays at the end of the line so the reported
+            // width stays exact and the next line begins at the word, never with a space.
+            if (word_char((unsigned char)s_text[end]) && end > visible_off &&
+                word_char((unsigned char)s_text[end - 1]) && line_has_space &&
+                word_start > visible_off && word_start < end) {
+                end = word_start;
+                s_line[end - visible_off] = 0;
+                width = word_start_width;
+                break;
+            }
             // 优先让行尾正文对齐，再允许右标点小幅悬挂到留白；超出安全宽度才回退前一字。
             // Align the text edge first, hang a closing mark slightly into the margin, then roll back only if needed.
             if (prohibited_line_start(cp)) {
@@ -686,8 +721,18 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         ++glyph_count;
         last_start = end;
         last_cp = cp;
+        if (cp == ' ') line_has_space = true;
         if (!line_append(end - visible_off, glyph, n)) return false;
         end += n;
+        // 词首游标：当前字是词内字符、而它的前一个字节不是——这一格就是词的起点，
+        // 此刻的 width 正好是「到词首为止」的宽度，退回来时直接用它。
+        // Word-start cursor: this glyph begins a word, and `width` is already the exact
+        // width up to that point, so backing off needs no recomputation.
+        if (word_char((unsigned char)s_text[end - 1]) &&
+            (end == visible_off + n || !word_char((unsigned char)s_text[end - n - 1]))) {
+            word_start = end - n;
+            word_start_width = last_width;
+        }
     }
     line_runs_build(block, visible_off, end);
     *line_width = (int)width;

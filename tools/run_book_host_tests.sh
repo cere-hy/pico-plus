@@ -56,6 +56,12 @@ fi
 gcc "${flags[@]}" -Itools/html_text_stubs tools/html_text_host_test.c main/book/html_text.c -o build/book-tests/html
 build/book-tests/html
 
+# 26.11.4：西文按词断行的黄金向量（当前版 vs HEAD 版逐行对照）。
+# 放在书籍宿主这一组的末尾：它测的是排版，改动也只落在 book_layout.c。
+# 26.11.4: the word-wrap golden vector (current vs HEAD). It tests layout, so it
+# belongs to this group.
+python3 tools/book_wrap_golden.py
+
 # 登记条数入眼（与 run_book_management_tests.sh 末尾同一口径）。
 # Print the tolerated count, same convention as the management runner.
 echo "known-failures: ${KNOWN_HITS} tolerated (run_book_host_tests.sh; registry: tools/KNOWN_FAILURES.md §7)"
