@@ -187,3 +187,12 @@ CONFIG_BOOK_PREP_STACK_PSRAM=y
 # The table cannot name the owner, but the task list can: a stack is "stack + adjacent TCB",
 # and heap_caps_get_allocated_size(pxStackBase) gives its real block size. Read-only.
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+
+# 26.11.4 B 线：AI 键点亮（框选动作栏「AI解析」从灰变亮）。放进 defaults 是必须的——
+# sdkconfig 本身被 .gitignore 排除，只改本地 sdkconfig 的话，仓库里就没有「这一版是开着的」
+# 这个事实，别人 clone 出来一编又是灰键。开关的凭证与复测义务见 docs/PROTOCOL.md §五
+# （bit2 行日期/版本 + 联调 FAIL 即回滚 n），B33 牙照旧咬住。
+# 26.11.4 B line: turn the box-selection AI key on. This belongs in defaults because
+# sdkconfig itself is gitignored - a local-only flip would leave no trace in the repo and
+# the next clone would build a greyed key again. Credentials live in docs/PROTOCOL.md §5.
+CONFIG_PICO_EXCERPT_AI_SEND=y

@@ -1072,6 +1072,28 @@ bool app_poll_main_navigation(app_ctx_t *ctx) {
 }
 
 void app_loop_run(const app_loop_config_t* config) {
+    // B62 启动版本戳横幅（26.11.4）。短码 `[113]` 只回答「版本号」，不回答「这一次构建」：
+    // 26.11.3 实测同一版本号、只动 3 行注释，bin 就从 68be9ff5 变成 193b51c2，短码一声不响，
+    // 版本归因只能靠「按钮字号已归一」这种行为反推。app_elf_sha256 是构建产物自带的
+    // 32 B 指纹，同源同选项必同、任一字节变必异；打前 6 字节（12 hex），与交付件的
+    // 「bin sha256 ↔ elf sha 前 12」对照表同桌对账。局部缓冲，不加静态量（Δbss 0）。
+    // B62 boot banner: the short code answers "which version", never "which build". On
+    // 26.11.3 a 3-line comment edit moved the bin hash with the version unchanged, and the
+    // only way to attribute it was to infer from behaviour. The ELF sha256 is carried by
+    // the build itself; six bytes (12 hex) is enough to tell two builds apart on one line.
+    // 注意：这里**不许**打 __DATE__/__TIME__。首版打了编译时间，三树当场三异哈希
+    // （体积一模一样）——时间戳进 .rodata 就等于把「同一份源码」变成三个不同的二进制，
+    // 可复现性当场作废。版本归因靠 version + elf 指纹，不靠「几点编的」。
+    // No __DATE__/__TIME__ here: the first cut printed them and the three trees produced
+    // three different hashes at identical sizes. A timestamp in .rodata turns one source
+    // into three binaries; identity comes from version + ELF fingerprint, not from the clock.
+    {
+        char elf_hex[13];
+        const uint8_t *elf = esp_app_get_description()->app_elf_sha256;
+        for (int i = 0; i < 6; ++i) snprintf(elf_hex + i * 2, 3, "%02x", elf[i]);
+        ESP_LOGI(TAG, "build: ver=%s elf=%s", esp_app_get_description()->version, elf_hex);
+    }
+
     s_presented_main = NULL;
     const app_desc_t* current = config->first_app != NULL
         ? config->first_app

@@ -2070,6 +2070,17 @@ static EpdRect reader_notice_area(void) {
     return (EpdRect){(ui_w() - 248) / 2 - 10, 150, 268, 68};
 }
 
+/// 气泡的唯一写入口（26.11.4 B63：show/hide 各一行 log）。
+/// 26.11.1 的教训是「视觉子句无日志出证」——用户说看见了、日志里一个字都没有，
+/// 复盘只能靠记忆。show 在这里、hide 在主 tick 的擦除分支，两头都带方向与原文。
+/// The single writer for the toast (26.11.4 B63: one log line on show AND on hide).
+/// 26.11.1's lesson: a visual clause with no log trail can only be replayed from memory.
+static void reader_notice_set(const char *text, uint32_t ms) {
+    copy_text(s_reader_notice, sizeof(s_reader_notice), text);
+    s_reader_notice_until = esp_timer_get_time() / 1000 + ms;
+    ESP_LOGI(TAG, "notice: show \"%s\" %u ms", text, (unsigned)ms);
+}
+
 /// 回执的唯一可靠载体是**顶部气泡**。26.11.1 实测（toast 回执）：当前产品的全部
 /// 开书入口都落 `s_requested_fullscreen = true`（281 行静态默认 + 各调用方全传 true），
 /// 全屏不画页脚带——挂在页脚的「已存 ✓」= 构造上不可见。气泡在到期时由主 tick
@@ -2078,8 +2089,7 @@ static EpdRect reader_notice_area(void) {
 /// path lands full-screen, and the full-screen reader never paints the footer band.
 static bool excerpt_notice(app_ctx_t *ctx, const char *text) {
     if (s_view != READING || !s_text) return false;
-    copy_text(s_reader_notice, sizeof(s_reader_notice), text);
-    s_reader_notice_until = esp_timer_get_time() / 1000 + 2000;
+    reader_notice_set(text, 2000);
     // 先整帧重画进气泡，再只推气泡区域——照主 tick 擦除分支的既有范式。
     // Render with the toast in, then drive only the toast region - the expiry path's pattern.
     render(ctx, ctx->fb);
@@ -9053,6 +9063,21 @@ static void excerpt_first_word(const char *s, char *out, size_t cap) {
 static app_redraw_t boxsel_ai_send(void) {
     char *const text = s_boxsel_text;
     const size_t len = box_select_length(&s_boxsel);
+
+    // 26.11.4 裁决（审计三笔之一）：**> PUSH_SCENE_CTX_MAX 的选区拒发**，不静默截到 1024。
+    // 1024 是协议上界；把两屏文字悄悄砍掉一半再问 AI，答案会指着被砍掉的那段说话——
+    // 用户拿到的是一份「看起来完整」的错误答案。拒发 + 明说，比发一份残缺的强。
+    // A selection over the protocol cap is REFUSED, never silently cut to 1024: a truncated
+    // question gets an answer about the wrong half, and the user cannot tell the difference.
+    // 768..1024 仍走设备缓冲截断（bit0 明示），但回执当场说「已按上限发送」，不静默。
+    if (len > PUSH_SCENE_CTX_MAX) {
+        reader_notice_set("选段过长 · 请缩小范围", 2000);
+        excerpt_hint_set("选段过长 · 请缩小范围", EXCERPT_HINT_ALERT);
+        ESP_LOGW(TAG, "boxsel: ai refused page=%u len=%u over ctx max=%u",
+                 (unsigned)s_boxsel.page, (unsigned)len, (unsigned)PUSH_SCENE_CTX_MAX);
+        return boxsel_exit(BOXSEL_EXIT_AI);
+    }
+
     size_t n = box_select_copy_text(&s_boxsel, s_text, s_text_len, text, sizeof(s_boxsel_text));
     bool cut = false;
     if (!n && len && s_text && s_boxsel.off_end <= s_text_len) {
@@ -9087,7 +9112,13 @@ static app_redraw_t boxsel_ai_send(void) {
     // 里哪条没过，这个 API 不告诉我们——猜一条写上去就是撒谎。
     // The receipt says sent or not; the API does not tell us which of the four gates failed,
     // and naming a guessed cause would be a lie.
-    excerpt_hint_set(ok ? "AI 已发" : "未发送", ok ? EXCERPT_HINT_INFO : EXCERPT_HINT_ALERT);
+    // 26.11.4：回执必须上**顶部气泡**。全屏阅读不画页脚带，只写 hint 槽等于没写
+    // （26.11.1 「已存 ✓」踩过同一个坑）。被 768 B 缓冲截过的不许冒充「AI 已发」。
+    // The receipt goes to the toast: full-screen reading paints no footer band, so a hint-only
+    // receipt is invisible (the same trap as 26.11.1's "已存 ✓"). A buffer-cut send says so.
+    const char *receipt = ok ? (cut ? "已按上限发送" : "AI 已发") : "未发送";
+    excerpt_hint_set(receipt, ok ? EXCERPT_HINT_INFO : EXCERPT_HINT_ALERT);
+    reader_notice_set(receipt, 2000);
     ESP_LOGI(TAG, "boxsel: ai send page=%u len=%u copy=%u cut=%d word=\"%s\" flags=0x%02x ok=%d",
              (unsigned)s_boxsel.page, (unsigned)len, (unsigned)n, (int)cut, word,
              (unsigned)flags, (int)ok);
@@ -9164,8 +9195,7 @@ static app_redraw_t boxsel_action(int which) {
             {
                 char toast[64];
                 snprintf(toast, sizeof(toast), "已入队 · 待落盘 %u", excerpt_store_pending());
-                copy_text(s_reader_notice, sizeof(s_reader_notice), toast);
-                s_reader_notice_until = esp_timer_get_time() / 1000 + 2000;
+                reader_notice_set(toast, 2000);
             }
             if (cut_by_line || truncated) excerpt_hint_set("[截] 已按上限摘录", EXCERPT_HINT_ALERT);
             break;
@@ -9944,6 +9974,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         }
     }
     if (s_reader_notice[0] && ctx->now_ms >= s_reader_notice_until) {
+        ESP_LOGI(TAG, "notice: hide \"%s\"", s_reader_notice); // B63：show/hide 两头留痕
         s_reader_notice[0] = 0;
         if (s_view == READING) {
             // 区域刷新不会自动重绘帧缓冲；先移除提示，再只更新提示所在区域。
