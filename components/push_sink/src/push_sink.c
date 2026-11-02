@@ -2431,17 +2431,27 @@ bool push_sink_quiesce(unsigned timeout_ms) {
     // BLE stack delivers while we wait hits the three guards.
     for (;;) {
         lock();
-        const bool idle = (s_sess.state == PUSH_STATE_IDLE) && !s_pending_arm;
         const int state = (int)s_sess.state;
         const int pending = (int)s_pending_arm;
+        const bool pending_arm = s_pending_arm;
         unlock();
+        // 两把锁各管各的：会话状态在 s_lock 下读，FILE* 计数在 s_ui_lock 下读。
+        // 先各自取值、再合成判据——判据本身是纯函数（B77 咬它），不跨锁。
+        // Two locks, two readings: session state under s_lock, FILE* count under
+        // s_ui_lock; they are combined afterwards by a pure predicate (B77).
         portENTER_CRITICAL(&s_ui_lock);
         const unsigned files = live_files_locked();
         portEXIT_CRITICAL(&s_ui_lock);
+        // 26.11.5：判据搬进 push_session.c 的纯函数，宿主测试可全边覆盖。
+        // 「在传」按枚举序 = >= RECEIVING；CONNECTED 只握着链路，不握介质。
+        // 26.11.5: the predicate moved into a pure function so the host test can cover
+        // every edge. "Mid-transfer" is enum-ordered (>= RECEIVING); CONNECTED holds
+        // a link, not the medium.
+        const bool idle = push_quiesce_idle((push_state_t)state, pending_arm, files);
 
         const uint32_t waited = ms_now() - started;
-        if (idle && files == 0) {
-            ESP_LOGI(TAG, "quiesce ok in %u ms (state=0 files=0)", (unsigned)waited);
+        if (idle) {
+            ESP_LOGI(TAG, "quiesce ok in %u ms (state=%d files=%u)", (unsigned)waited, state, files);
             return true;
         }
         if (waited >= timeout_ms) {
@@ -2461,6 +2471,91 @@ void push_sink_thaw(const char *why) {
     portEXIT_CRITICAL(&s_ui_lock);
     if (was) ESP_LOGI(TAG, "thaw: %s", why ? why : "?");
 }
+
+/* ---- 26.11.5 介质离开 / 插回：链路的所有权与对称义务 ---- */
+// 谁拥有链路，谁负责断；断了就要负责把它接回来。
+// Whoever owns the link owns cutting it - and owns reconnecting it.
+//
+// 场景（26.11.4 真机）：手机 APK 常驻、BLE 长连，用户拔卡。手机还连着，
+// 于是 quiesce 的原判据（state == IDLE）永远不成立——判据本身在 26.11.5 已修
+// （push_quiesce_idle），但只放行卸载还不够：卷走了，这个会话再收到 BEGIN 就会
+// 往不存在的介质里写。所以要当场把链路与广播一起收掉，语义也干净：「卡走了，
+// 这个会话没有意义了」。
+// The 26.11.4 field scene: a resident APK keeps the link up while the user pulls
+// the card, so the old quiesce predicate never held (fixed in 26.11.5). Letting the
+// unmount through is still not enough - with the volume gone, a later BEGIN would
+// write into nothing. So the link and the advertisement are dropped together.
+//
+// 顺序：先让状态机走 DISCONNECT（关 .part、回窗口、存 NVS 簿记），再 CANCEL 到
+// IDLE（停下广播），最后 terminate 链路。**不能只发 DISCONNECT**：会话停在 WINDOW，
+// 真机的 GAP 断连回调会按「state != IDLE」把广播重新拉起来，手机立刻能再连上一个
+// 正在被卸载的卷——那是把故障挪个位置，不是修。
+// Order: DISCONNECT first (closes .part, returns to the window, saves the NVS
+// bookkeeping), then CANCEL to IDLE (advertising off), then terminate the link.
+// DISCONNECT alone is not enough: the session would sit in WINDOW and the real GAP
+// disconnect callback would restart advertising for a volume that is being unmounted.
+static bool s_media_detached; // 我们断过链，插回时要还一次可连性 / we cut it, we owe a reconnect
+
+void push_sink_detach_media(const char *why) {
+    ensure_init();
+    lock();
+    const uint16_t handle = s_conn_handle;
+    const bool live = handle != BLE_HS_CONN_HANDLE_NONE || s_sess.state != PUSH_STATE_IDLE;
+    if (live) s_media_detached = true;
+    // 与真机 GAP 断连回调同一套清扫，只是由我们主动发起。
+    // The same sweep the real GAP disconnect does, only initiated by us.
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_status_subscribed = false;
+    s_apk_caps = 0u;
+    ai_segasm_reset(&s_ai_segasm);
+    notify_retry_cancel();
+    exec_actions(push_session_event(&s_sess, PUSH_EVT_DISCONNECT, NULL));
+    // 断连即存档：.part 已逐包落盘，簿记对齐到这一刻（同 DISCONNECT 回调）。
+    // Checkpoint on drop: the partial is flushed per packet, bookkeeping aligns here.
+    if (s_sess.has_part) nvs_save_session();
+    // 回不到 IDLE 就再推一拍 CANCEL——**不带 DROP**：卡已不在，删 .part 只会换来
+    // 一串 EIO；.part 留在卡上，插回后 probe/remount 照常处理。
+    // A second beat to IDLE, without DROP: the card is gone, removing .part only buys
+    // EIO noise; the partial stays on the card and the remount handles it.
+    if (s_sess.state != PUSH_STATE_IDLE) exec_actions(push_session_event(&s_sess, PUSH_EVT_CANCEL, NULL));
+    adv_stop();
+    const int state_after = (int)s_sess.state;
+    unlock();
+    if (handle != BLE_HS_CONN_HANDLE_NONE) {
+        // 0x13 = remote user terminated connection（同 ble_page_turner 的用法）。
+        const int rc = ble_gap_terminate(handle, 0x13);
+        ESP_LOGW(TAG, "detach media: link terminated rc=%d state=%d (%s)", rc, state_after,
+                 why ? why : "?");
+    } else {
+        ESP_LOGI(TAG, "detach media: no live link, session=%d (%s)", state_after, why ? why : "?");
+    }
+}
+
+bool push_sink_resume_after_media(void) {
+    ensure_init();
+    lock();
+    const bool owed = s_media_detached;
+    s_media_detached = false;
+    const push_state_t st = s_sess.state;
+    const bool pending = s_pending_arm;
+    const bool stack = s_stack_up;
+    if (owed && stack && st != PUSH_STATE_IDLE && !ble_gap_adv_active()) adv_start();
+    unlock();
+    if (!owed) return false;
+    if (st == PUSH_STATE_IDLE && !pending) {
+        // 会话已经收官（窗口到期或被取消）：重开一个默认窗口，手机才连得回来。
+        // 用与传书页进场相同的窗口长度，语义是「恢复被我们打断的那一回合」。
+        // The round already closed (window expired or cancelled): reopen a default
+        // window so the phone can reconnect - same length as the transfer page's
+        // entry window, since this restores the round we interrupted.
+        const esp_err_t err = push_sink_arm(0, PUSH_WINDOW_DEFAULT_MS);
+        ESP_LOGI(TAG, "re-arm after media: %s", esp_err_to_name(err));
+        return err == ESP_OK;
+    }
+    ESP_LOGI(TAG, "re-arm after media: session=%d still live, advertising restored", (int)st);
+    return true;
+}
+
 
 void push_sink_quiesce_hold(const char *why, push_hold_why_t why_code) {
     portENTER_CRITICAL(&s_ui_lock);

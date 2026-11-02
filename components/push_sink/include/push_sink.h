@@ -188,6 +188,37 @@ bool push_sink_quiesce(unsigned timeout_ms);
 /// Thaw, called by the app after observing a terminal state. Idempotent.
 void push_sink_thaw(const char *why);
 
+/* ---- 介质离开 / 插回：链路的所有权与对称义务（26.11.5） ---- */
+
+/// 介质要走时，由 push_sink 自己把链路与广播一起收掉。**必须在 `push_sink_quiesce()`
+/// 之前调用**（序关系由 B78 咬住）：只放行卸载而不收链路，手机下一次 BEGIN 会写向
+/// 一个不存在的卷；只发 DISCONNECT 而不落到 IDLE，GAP 回调又会按「state != IDLE」
+/// 把广播重新拉起来，等于把故障挪了个位置。
+///
+/// 收尾顺序写死：DISCONNECT（关 `.part`、存 NVS 簿记）→ CANCEL 到 IDLE（广播停）→
+/// `ble_gap_terminate`。返回后 `push_sink_state()` 为 IDLE。
+///
+/// 代价（R1 申报）：拔卡瞬间正在等的 AI 回流（0x08）再也回不来，走既有超时口径
+/// 诚实报「未收到」，不出假卡。罕见、可重试、失败诚实。
+/// Cut the link and the advertisement when the medium goes, **before** the quiesce
+/// call (B78 pins the order). Returns with the session machine in IDLE.
+/// Cost: an in-flight AI reply (0x08) is lost and surfaces through the existing
+/// timeout path as "not received" - rare, retryable, honest.
+void push_sink_detach_media(const char *why);
+
+/// 插回边沿：把上一次 `push_sink_detach_media()` 欠下的**可连性**还回去。
+///
+/// 没有它，detach 会把「插回不认卡」修成「插回认卡但手机再也连不上」——31a 家族
+/// 的第三个入口（同一个终点、又一个入口）。会话还活着就把广播找回来；已经收官
+/// （窗口到期/被取消）就按默认窗口重新武装。
+///
+/// 只在真的断过链时动作（内部欠账标志），所以正常插卡不会平白开一个接收窗口。
+/// The reattach edge repays the connectivity the detach took away. Without it,
+/// "the card is not recognised" would become "the card works but the phone can
+/// never connect again" - the third entrance to the same 31a dead end. Only acts
+/// when a detach actually happened, so a normal insert opens no window.
+bool push_sink_resume_after_media(void);
+
 /// hold 的原因码：写进黑匣子 `PICO_BOOTBB_NOTE_PUSH_HOLD` 的 `a` 字段。
 /// **数值是账本的一部分**（日志里只出现数字），改语义必须先改这里。
 /// 为什么要码：串口日志会丢，会话一结束就只剩黑匣子里那 3 个字节；没有原因码，

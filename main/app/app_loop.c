@@ -798,6 +798,14 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
             ESP_LOGW(TAG, "sd: remount edge clears the release latch");
         }
         push_sink_thaw("remount edge");
+        // 26.11.5：拔卡那一刻我们断过链，这一拍把**可连性**还回去。漏掉它，
+        // 「插回不认卡」就变成「插回认卡、手机再也连不上」——31a 家族的第三个入口。
+        // 只在真的断过链时动作（push_sink 内部欠账标志），正常插卡不会平白开窗口。
+        // 26.11.5: we cut the link when the card left, so this edge repays the
+        // connectivity. Skipping it turns "card not recognised" into "card works,
+        // phone can never connect again" - the third 31a entrance. Only acts when a
+        // detach really happened.
+        (void)push_sink_resume_after_media();
     }
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
 
@@ -951,6 +959,15 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     // 放在字体切换之后：字体必须切，否则阅读器画不出来，与 push 停不停无关。
     // The stop/gather beats. push must reach idle+zero-FILE* before REMOVE, or the
     // volume is pulled out from under an open .part (the 26.9.16 shape).
+    //
+    // 26.11.5：先由 push_sink 自己把链路收掉，再走三拍。手机常驻时（APK 长连）
+    // 用户拔卡，链路还活着——只放行卸载而不收链路，手机下一次 BEGIN 会写向一个
+    // 不存在的卷。顺序是硬的：detach 在前、quiesce 在后（B78 咬这条序）。
+    // 26.11.5: push_sink drops the link first, then the three beats run. With a
+    // resident APK the link is still up when the card leaves; letting the unmount
+    // through without cutting it would send the next BEGIN into a missing volume.
+    // The order is hard: detach before quiesce (B78 bites it).
+    push_sink_detach_media("card removed");
     if (!push_sink_quiesce(PUSH_QUIESCE_MS)) {
         // 没停：不卸卷，保留 invalidated，交给下面的闩锁。冻结保持（仍在三拍区间）。
         // Not stopped: leave the volume alone; the latch retries. The freeze stays.
