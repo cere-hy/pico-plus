@@ -639,6 +639,13 @@ bool app_book_request_open(const char* path) {
     copy_text(s_requested_open, sizeof(s_requested_open), path);
     s_requested_open_home = false;
     s_requested_fullscreen = true;
+    // 26.11.5：这里**不**无条件置 s_open_full_once。开书首屏的整屏 GC16 由 present 的
+    // 视图边沿判据负责（书架/文件页/首页卡/推送五条入口都跨视图，边沿一定成立）；
+    // 在这里再置一次只会让「同视图重绘」也白付一次全刷，而边沿判据比「每次开书都多刷」
+    // 更准。gen25 的推送首开标记照旧按条件消费。
+    // 26.11.5: no unconditional s_open_full_once here - present's view-edge rule already
+    // covers every entry (all five cross a view), and a blanket flag would charge an extra
+    // full refresh to same-view repaints. The gen25 push first-open flag is unchanged.
     // gen25：让路收官留下的推送内容首开标记在这里消费——B 的第一次手动打开
     // 也享受一次整屏 GC16，避免「被让路推来的书第一次打开有残影」。
     // Gen25: the yield finale's first-open flag is consumed here - B's first
@@ -3418,7 +3425,13 @@ static void draw_reading_settings(uint8_t* fb) {
     // 值循环卡片取设置值，标题与子面板卡片取值都来自行表。
     // Cycling cards read the settings; titles and the sub-page card's value come from the table.
     draw_reading_card(fb, 0, s_reading_rows[0].title, interval, true);
-    draw_reading_card(fb, 1, s_reading_rows[1].title, app_settings_reader_turn_effect() ? "水波纹" : "普通", true);
+    // 26.11.5 裁决 (c)：水波纹是显式选择，**代价亮在门口**——开启即接受「动画 +
+    // 收尾整屏 GC16」的单次约 0.9 s，不许用户翻两页自己发现。默认关：清晰是默认。
+    // Ruling (c): the ripple is an explicit choice and its cost is stated at the door -
+    // choosing it accepts ~0.9 s per turn (animation + closing screen-wide GC16).
+    // Off by default: clarity is the default.
+    draw_reading_card(fb, 1, s_reading_rows[1].title,
+                      app_settings_reader_turn_effect() ? "水波纹 0.9秒/页" : "普通（全刷）", true);
     draw_reading_card(fb, 2, s_reading_rows[2].title, app_settings_reader_vertical_turn() ? "上下翻页" : "左右翻页", false);
     draw_reading_card(fb, 4, s_reading_rows[4].title, s_reading_rows[4].detail, false);
     for (int i = 0; i < reading_row_count(); ++i)
@@ -5059,6 +5072,24 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     }
     if (redraw == APP_REDRAW_NONE || redraw == APP_REDRAW_DONE || ctx->request_app) return true;
     if (s_presented_view != (int)s_view && redraw == APP_REDRAW_AREA) redraw = APP_REDRAW_PAGE;
+    // 26.11.5 刀 A：跨视图**进出阅读**一律整屏 GC16。
+    //
+    // 判据是视图边沿，不是「用户点了哪个按钮」——书架、文件页、首页卡、推送、
+    // resume 五条入口一次全覆盖。26.11.4 真机照片里的那层叠影正是这条：旧页的
+    // 字形留在第一屏上，因为进阅读走的是差分（只驱动变化像素），旧墨没人擦。
+    //
+    // 只用 AREA/PAGE 进来的这一层之前是 PAGE（整屏差分 GL16，37 帧），比整屏
+    // GC16（36 帧）还贵 15 ms 却不擦底——本批把它换成 FULL，不是「为清晰变慢」。
+    // 26.11.5 cut A: crossing into or out of the reader is a screen-wide GC16.
+    // The predicate is the view edge, not which button was tapped, so all five
+    // entry paths are covered at once. The 26.11.4 photo is exactly this: the old
+    // page's glyphs stay on the first screen because entering the reader went
+    // through a differential (changed pixels only) with nobody wiping the old ink.
+    // That path used to be PAGE (screen-wide GL16 diff, 37 frames) - 15 ms more
+    // expensive than a full GC16 (36 frames) and still without a white reset.
+    if (s_presented_view != (int)s_view &&
+        (s_view == READING || s_presented_view == READING))
+        redraw = APP_REDRAW_FULL;
     if ((s_view == SHELF || s_view == MANAGE) &&
         !(redraw == APP_REDRAW_AREA && (s_shelf_feedback_pending || s_cover_batch_present_pending))) {
         prepare_covers(ctx);
@@ -5117,16 +5148,49 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         // Explicitly select fast pacing per turn and restore afterward, without leaking reader timing into main-page ripple.
         const int prior_tick = s_water_turn_pending ? e0470_page_turn_tick_us() : 0;
         if (s_water_turn_pending) e0470_page_turn_set_tick_us(E0470_TURN_FAST_TICK_US);
-        // 翻页动画与页脚刷新独立：全屏没有页脚，仍使用用户选择的水波纹。
-        // The turn effect is independent of the footer: full-screen turns still use the selected water effect.
-        err = s_water_turn_pending
-            ? update_display_water_turn(ctx->hl, s_area, s_water_turn_dir)
-            // 普通翻页与全屏阅读都只驱动变化像素；设置面板等局部绘制保留原路径。
-            // Ordinary turns and full-screen reading drive changed pixels only; other local UI keeps its path.
-            : (s_reader_fullscreen || s_reader_turn_pending) && s_mode == MODE_GL16
-                ? update_display_area_diff_with(ctx->hl,
-                    s_reader_turn_pending ? display_reader_text_waveform() : &E0470_WAVEFORM, s_mode, s_area)
-                : update_display_area_with(ctx->hl, &E0470_WAVEFORM, s_mode, s_area);
+        // 26.11.5 刀 B：正文翻页 = **区域全像素 GC16**。
+        //
+        // 原路径是 `update_display_area_diff_with(TEXTTURN, GL16)`：只驱动变化
+        // 像素、没有一次白底复位。帧数账把它钉死了——GL16 37 帧 467 ms，GC16
+        // 36 帧 452 ms，「差分省时间」在这块屏上是伪命题（epdiy 的差分只跳过
+        // 未变化像素的波形脉冲，扫描照样全屏走）。代价是每页都在付全刷的钱却
+        // 买不到白底，页页积灰。
+        //
+        // 必须显式 `_area_full`：驱动层在 GC16 模式下 `epd_hl_update_area` 仍是
+        // 差分的，只有 `_area_full` 让未变化像素也走一遍波形——这是刀 B 成败的
+        // 一半，也是 B79 咬的第二口。
+        // 26.11.5 cut B: a body page turn is a full-pixel GC16 over the text area.
+        // The old path drove changed pixels only (TEXTTURN/GL16) with no white
+        // reset; the frame accounting settles it - GL16 is 37 frames/467 ms vs
+        // GC16 36 frames/452 ms, so "diff is cheaper" is false on this panel.
+        // It must be `_area_full`: under GC16 the driver's `epd_hl_update_area`
+        // is still differential, and only `_area_full` runs unchanged pixels
+        // through the waveform too - half of what makes cut B work (B79 bites it).
+        if (s_water_turn_pending) {
+            err = update_display_water_turn(ctx->hl, s_area, s_water_turn_dir);
+            // 26.11.5 裁决 (c)：水波纹是**显式选择**，开启即接受「动画 + 收尾整屏
+            // GC16」的代价（单次约 0.9 s），设置页写明。默认关——清晰是默认。
+            // 只对真翻页补，菜单/气泡的 AREA 不动。
+            // Ruling (c): the ripple is an explicit choice, and choosing it accepts
+            // "animation + a closing screen-wide GC16" (~0.9 s per turn), stated in
+            // settings. Off by default: clarity is the default. Only real turns.
+            if (err == EPD_DRAW_SUCCESS && s_reader_turn_pending) err = update_display_full(ctx->hl);
+        } else if (s_reader_turn_pending) {
+            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);
+        } else if (s_reader_fullscreen && s_mode == MODE_GL16 &&
+                   s_area.height * 5 >= reader_area().height * 3) {
+            // 全屏沉浸下**正文大小**的重绘同样按整页处理（面积 ≥ 正文高 60%，照刀 D
+            // 的面积判据，不按「这次是哪个功能」判）。典型是「上一页有插图、这一页
+            // 纯文字」：新页没有图片，灰度路径不触发，只驱动变化像素就会把上一页的
+            // 灰阶图像留在原地。
+            // A body-sized repaint in immersive mode is a whole page too (area >= 60% of
+            // the body height, per cut D's area rule rather than "which feature is this").
+            // The classic case: previous page had an image, this one is text - no gray
+            // path fires, and a differential would leave the old image's grays in place.
+            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);
+        } else {
+            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, s_mode, s_area);
+        }
         if (s_water_turn_pending) e0470_page_turn_set_tick_us(prior_tick);
         if (s_reader_fullscreen && err == EPD_DRAW_SUCCESS) {
             // 百分比不变时差分直接跳过；变化时只驱动最底部的少量像素。
@@ -5142,9 +5206,21 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             ESP_LOGI(TAG, "reader regions body_h=%d footer=diff pct=%u", s_area.height, percent(s_page));
         }
     }
-    else err = s_view == READING
-        ? update_display_mode_diff(ctx->hl, APP_PAGE_REFRESH_MODE)
-        : update_display_fast_page(ctx->hl);
+    else if (s_view == READING) {
+        // 26.11.5 刀 B/C：阅读视图的**整页出口**一律整屏 GC16（36 帧）。
+        //
+        // 这条出口承接：开书首屏（未跨视图边沿的那种，比如同视图换书）、跳章/
+        // 跳页、以及 AI 解析页的翻页（`ai_reader_turn()` 返回 PAGE 就走这里）。
+        // 原来这里是 `update_display_mode_diff(GL16)`——整屏差分，旧墨全留。
+        // 26.11.5 cuts B/C: every whole-page exit of the reader view is a
+        // screen-wide GC16 (36 frames). It carries the first screen of an open
+        // that never crossed a view edge, chapter/page jumps, and AI detail page
+        // turns (ai_reader_turn() returns PAGE and lands here). It used to be
+        // update_display_mode_diff(GL16) - a screen-wide differential that kept
+        // every bit of the old ink.
+        err = update_display_full(ctx->hl);
+    }
+    else err = update_display_fast_page(ctx->hl);
     int64_t displayed = esp_timer_get_time();
     reader_prefetch_end(prep);
     if (redraw == APP_REDRAW_AREA && s_mode == MODE_DU &&

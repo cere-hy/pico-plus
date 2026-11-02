@@ -16,7 +16,7 @@
  15 text_box         x=371  y=708  w=256  h=26   px=23  align=0 inv=0 icon=0   gray=0   text=-
  16 text_box         x=371  y=708  w=0    h=0    px=23  align=0 inv=0 icon=0   gray=0   text=翻页效果
  17 text_box         x=371  y=740  w=222  h=30   px=26  align=0 inv=0 icon=0   gray=0   text=-
- 18 text_box         x=371  y=740  w=0    h=0    px=26  align=0 inv=0 icon=0   gray=0   text=普通
+ 18 text_box         x=371  y=740  w=0    h=0    px=26  align=0 inv=0 icon=0   gray=0   text=普通（全刷）
  19 icon             x=622  y=759  w=0    h=0    px=26  align=0 inv=0 icon=98  gray=56  text=-
  20 fill_round_rect  x=36   y=788  w=298  h=76   px=20  align=0 inv=0 icon=0   gray=255 text=-
  21 control_frame    x=36   y=788  w=298  h=76   px=20  align=0 inv=0 icon=0   gray=104 text=-
