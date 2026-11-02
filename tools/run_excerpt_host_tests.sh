@@ -31,3 +31,9 @@ bash "$(dirname "$0")/run_excerpt_ai_golden.sh"
 # 26.9.29: the IO contract tests (device-identical ff.c on a RAM disk). The stub layer tests
 # logic; this layer tests the contract the stubs can never see.
 bash "$(dirname "$0")/run_excerpt_io_contract.sh"
+
+# 26.11.4：段落解析的切节函数（三态 + 四条边界 + 旧节序）。
+# 纯函数、零依赖——输入的字节就是全部上下文，因此这一层不需要桩。
+# 26.11.4: the section cutter (three states, four edges, old section order). Pure
+# functions with no dependencies: the input bytes are the whole context.
+bash "$(dirname "$0")/run_excerpt_section.sh"

@@ -1520,6 +1520,141 @@ def check_b74_ratio_receipt():
             "a 1 KB word card and an 8 KB passage analysis")
 
 
+
+def check_b75_section_contract():
+    """26.11.4：**节标记是跨端契约，节序只是呈现约定**。
+
+    这条牙咬三件事，对应裁定的三层：
+      ① 设备侧的标记字符串与 APK 模板**逐字节相同**——设备硬编码一个 APK 侧自由
+         改名的字符串，就是第二处 bit2 事故（对方改名，我方静默断链）；
+      ② APK 模板里【原文对照】排在【段意】之前（26.11.5 的节序调整），但**只断言
+         存在性 + 序关系**，不断言整段模板文本——模板措辞是 APK 的自由，不是契约；
+      ③ 设备切割函数**不得**依赖节序：源码里不许出现「按行号取第 N 节」这类写法，
+         判据是 `excerpt_section.c` 里只有标记定位、没有位置常量。
+
+    为什么 ② 要有牙：节序是 26.11.5 唯一的需求，也是最容易被下一次改模板顺手
+    改回去的东西；而改回去没有功能损坏（只是对照又跑到第三屏），没人会发现。
+    The marker is a contract; the order is a presentation choice - and the order needs
+    a tooth precisely because reverting it breaks nothing visible.
+    """
+    sect_h = ROOT / "main/book/excerpt_section.h"
+    sect_c = ROOT / "main/book/excerpt_section.c"
+    jai = ROOT / "tools/android/apk/src/dev/readpico/push/AiClient.java"
+    for f in (sect_h, sect_c, jai):
+        if not f.exists():
+            bad("B75 %s is missing: the section contract cannot be checked" % f.relative_to(ROOT))
+            return
+
+    hsrc = sect_h.read_text()
+    m = re.search(r'#define\s+EXCERPT_SECTION_MARKER\s+"([^"]+)"', hsrc)
+    if not m:
+        bad("B75 the device has no EXCERPT_SECTION_MARKER constant - the marker would be a "
+            "bare literal in .c, invisible to this tooth")
+        return
+    marker = m.group(1)
+    if marker != "【原文对照】":
+        bad("B75 the device marker changed to %r: it is a protocol constant, so a change here "
+            "must be a protocol change (and the APK must move in the same commit)" % marker)
+
+    jsrc = jai.read_text()
+    exc = _body_of(jsrc, r"static\s+String\s+excerptSystemPrompt\s*\(\s*\)")
+    if not exc:
+        bad("B75 AiClient.excerptSystemPrompt() is missing")
+        return
+    if marker not in exc:
+        bad("B75 the APK template no longer emits the device's marker %s - the cut would fail "
+            "on every English passage, silently" % marker)
+        return
+    # ② 序关系：对照在段意之前。/ The comparison section precedes 段意.
+    pos_cmp = exc.find(marker)
+    pos_sense = exc.find("【段意】")
+    if pos_sense < 0:
+        bad("B75 the APK template lost 【段意】: the order assertion has nothing to compare")
+        return
+    if pos_cmp > pos_sense:
+        bad("B75 【原文对照】 must come BEFORE 【段意】 (26.11.5 moved it to the head: the "
+            "reader should see the original and the translation on the first screen)")
+    # 节标记在模板里只出现一次：重复会让设备取到错的那一节。
+    if exc.count(marker) != 1:
+        bad("B75 the APK template mentions %s %d times: the device takes the first match, so a "
+            "second mention (e.g. \"不要输出【原文对照】\") would be taken as the section head"
+            % (marker, exc.count(marker)))
+
+    # ③ 切割不依赖节序：源码里不许有「第 N 节」这类位置判据。
+    csrc = strip_comments(sect_c.read_text())
+    if re.search(r"\b(section_index|nth_section|SECTION_ORDER|第[一二三四五]节)", csrc):
+        bad("B75 excerpt_section.c appears to locate by section POSITION: the cut must find the "
+            "marker, never count sections - position coupling is what would force a device "
+            "rebuild every time the APK reorders its answer")
+    if "EXCERPT_SECTION_MARKER" not in csrc:
+        bad("B75 excerpt_section.c does not use the marker constant")
+
+
+def check_b76_save_dispatch():
+    """26.11.4：段落视图的保存**必须分流**，词卡路径**必须不动**。
+
+    这条咬的是「死键」的根：同一个 chip 位置，词卡存生词、段落存摘抄。第一版把两者
+    接到同一个函数上，真机日志留下 6 次 `scene save "选段": not in dictionary` ——
+    能按、永远不成功，而且没有任何报错。
+
+    三条：
+      ① 分派函数同时引用两条路径（`scene_save_passage` 与 `scene_save_word`）；
+      ② 词卡路径**仍**走 `vocab_log_save`（词义进生词本是正常路径，牙不许咬错面）；
+      ③ 段落路径**必须**调 `excerpt_store_enqueue` 与 `excerpt_section_pick`，
+         且失败分支给出气泡（诚实失败）。
+    """
+    book = (ROOT / "main/apps/app_book.c").read_text()
+    csrc = strip_comments(book)
+    if "ai_reader_is_excerpt" not in csrc:
+        bad("B76 app_book never asks whether the session is a passage: one chip would keep "
+            "serving two different meanings (the dead-key shape)")
+    m = re.search(r"static\s+app_redraw_t\s+scene_save\s*\(\s*void\s*\)\s*\{(.*?)\n\}", csrc, re.S)
+    if not m:
+        bad("B76 scene_save() dispatcher is missing")
+        return
+    body = m.group(1)
+    for need in ("scene_save_passage", "scene_save_word"):
+        if need not in body:
+            bad("B76 the dispatcher no longer reaches %s(): one of the two meanings is orphaned"
+                % need)
+    if "vocab_log_save" not in csrc:
+        bad("B76 the word card's save no longer uses vocab_log_save: the split must not change "
+            "what a word card writes")
+    pm = re.search(r"static\s+app_redraw_t\s+scene_save_passage\s*\(\s*void\s*\)\s*\{(.*?)\n\}",
+                   csrc, re.S)
+    if not pm:
+        bad("B76 scene_save_passage() is missing")
+        return
+    pbody = pm.group(1)
+    # 带左括号匹配：`excerpt_section_pick_unused(...)` 这类改名不算「还在调」——
+    # 26.11.4 的 S6 变异就靠这个前缀差活过一次，是牙松，不是变异弱。
+    # Match the call, not the prefix: a rename to *_unused is not "still calling it".
+    for need in ("excerpt_section_pick(", "excerpt_store_enqueue("):
+        if need not in pbody:
+            bad("B76 scene_save_passage() does not call %s...) - the passage path would let the "
+                "whole answer through, or write nothing at all" % need)
+    # 诚实失败要逐分支咬：整个文件里有这个字符串不够——删掉 NO_MARKER 那一处、
+    # 只留 EMPTY 那一处，用户遇到「英文答案没有对照节」时仍然一声不响。
+    # Bite per branch, not per file: leaving only the EMPTY branch would still be silent
+    # for the exact case this batch exists for.
+    for branch, label in (("NO_MARKER", "an English answer without the section"),
+                          ("EMPTY", "an empty section")):
+        # 分支体止于 4 空格缩进的右括号（else-if 与外层 if 同级）；内层 if 的
+        # 8 空格右括号不会提前截断。
+        # The branch ends at a 4-space brace; inner blocks use 8 and do not cut it short.
+        m2 = re.search(r"st == EXCERPT_SECTION_%s\)\s*\{(.*?)\n    \}" % branch, pbody, re.S)
+        if not m2:
+            bad("B76 the EXCERPT_SECTION_%s branch is gone or reshaped: %s would take an "
+                "unhandled path" % (branch, label))
+        elif '"无对照可存"' not in m2.group(1):
+            # 咬具体文案而不是「有没有气泡」：分支里另有「无可存内容」那一句，
+            # 只查 reader_notice_set( 会让删掉本条文案的变异存活（S7 就是这么活的）。
+            # Bite the wording, not "some toast": the branch has a second message, so
+            # checking reader_notice_set( alone lets a deleted message survive.
+            bad("B76 the EXCERPT_SECTION_%s branch no longer says 无对照可存 (%s): a silent "
+                "failure is how the first dead key survived six taps" % (branch, label))
+
+
 def main():
     check_b32_module_boundary()
     check_b33_credential_lock()
@@ -1545,6 +1680,8 @@ def main():
     check_b72_gate_ladder()
     check_b73_prompt_budget()
     check_b74_ratio_receipt()
+    check_b75_section_contract()
+    check_b76_save_dispatch()
     if failures:
         for f in failures:
             print("FAIL: " + f)
@@ -1556,7 +1693,8 @@ def main():
           "B46 reader hold + B47 commit ticket + B40 silent writes + "
           "B49 commit dance + B50 bak order + B54 offline reader + B55/B56 three-beat + "
           "B57 excerpt backoff + B58 mount epoch + B64 AI receipts/B62 banner + B66 excerpt route + "
-          "B68 cross-end bit2 + B72 gate ladder + B73 prompt budget + B74 ratio receipt - all PASS")
+          "B68 cross-end bit2 + B72 gate ladder + B73 prompt budget + B74 ratio receipt + "
+          "B75 section contract + B76 save dispatch - all PASS")
     return 0
 
 
