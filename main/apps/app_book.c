@@ -275,6 +275,23 @@ static book_view_t s_view;
 static int s_presented_view = -1;
 static bool s_reader_image_refresh_pending;
 static bool s_reader_turn_pending;
+// 26.11.6：这一拍是不是「页码前进」（正文翻页 / AI 解析页翻页）。
+// 由调用侧显式置位，present 不靠几何猜——翻页的面积永远等于正文区，没有几何签名。
+// 忘置位时兜底是整屏 full：灰账安全、闪账爆炸，所以宿主真值表逐条枚举 READING 的
+// 每一条 PAGE 路径，断言各自落的分支，不许有路径靠兜底活着。
+// 26.11.6: is this frame a page advance (body turn or AI detail turn)? The caller sets
+// it explicitly; present never guesses from geometry - a turn's area always equals the
+// body, so there is no geometric signature. Forgetting it falls back to a full refresh
+// (ghost-safe, flash-hostile), which is why the host truth table enumerates every
+// READING PAGE path and asserts the branch each one lands in.
+static bool s_reader_body_turn;
+// 26.11.6 T3：上一页有灰阶内容、这一页没有 —— 正文区整区清底一次。
+// Last frame carried grayscale, this one does not: clean the body area once.
+static bool s_reader_clear_from_image;
+// T3 的「上一页」不能在翻页后从 s_page 反推（它已经变了），所以翻页开始时先记下来。
+// The "previous page" for T3 cannot be recovered from s_page after the turn, so the
+// turn records it before advancing.
+static bool s_reader_frame_had_image;
 // 只记录成功推屏的纯正文基准，避免跨章或退出插图时误用文字波形。
 // Track only successfully presented text-only bodies, protecting chapter and image transitions.
 static bool s_reader_text_frame;
@@ -5135,6 +5152,7 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     // GC16 wipes the old base, so the first page is pure black on pure white.
     else if (redraw == APP_REDRAW_FULL || s_reader_cleanup || s_open_full_once) {
         s_open_full_once = false;
+        s_turns = 0;                        // 不变式：任何整屏清底后计数归零
         err = update_display_full(ctx->hl);
     }
     else if (redraw == APP_REDRAW_AREA && s_view == SHELF && s_shelf_feedback_pending) {
@@ -5148,24 +5166,11 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         // Explicitly select fast pacing per turn and restore afterward, without leaking reader timing into main-page ripple.
         const int prior_tick = s_water_turn_pending ? e0470_page_turn_tick_us() : 0;
         if (s_water_turn_pending) e0470_page_turn_set_tick_us(E0470_TURN_FAST_TICK_US);
-        // 26.11.5 刀 B：正文翻页 = **区域全像素 GC16**。
-        //
-        // 原路径是 `update_display_area_diff_with(TEXTTURN, GL16)`：只驱动变化
-        // 像素、没有一次白底复位。帧数账把它钉死了——GL16 37 帧 467 ms，GC16
-        // 36 帧 452 ms，「差分省时间」在这块屏上是伪命题（epdiy 的差分只跳过
-        // 未变化像素的波形脉冲，扫描照样全屏走）。代价是每页都在付全刷的钱却
-        // 买不到白底，页页积灰。
-        //
-        // 必须显式 `_area_full`：驱动层在 GC16 模式下 `epd_hl_update_area` 仍是
-        // 差分的，只有 `_area_full` 让未变化像素也走一遍波形——这是刀 B 成败的
-        // 一半，也是 B79 咬的第二口。
-        // 26.11.5 cut B: a body page turn is a full-pixel GC16 over the text area.
-        // The old path drove changed pixels only (TEXTTURN/GL16) with no white
-        // reset; the frame accounting settles it - GL16 is 37 frames/467 ms vs
-        // GC16 36 frames/452 ms, so "diff is cheaper" is false on this panel.
-        // It must be `_area_full`: under GC16 the driver's `epd_hl_update_area`
-        // is still differential, and only `_area_full` runs unchanged pixels
-        // through the waveform too - half of what makes cut B work (B79 bites it).
+        // 26.11.5 cut B 曾以「差分也不省时间」为由把这里换成 `_area_full` + GC16；
+        // 26.11.6 撤回，理由见下方 T0 分支的整段说明。历史保留一行，免得下一次
+        // 有人翻到旧结论又把它改回去。
+        // 26.11.5 cut B swapped this for `_area_full` + GC16 citing "diff is not
+        // cheaper"; 26.11.6 reverts it - see the T0 branch below for why.
         if (s_water_turn_pending) {
             err = update_display_water_turn(ctx->hl, s_area, s_water_turn_dir);
             // 26.11.5 裁决 (c)：水波纹是**显式选择**，开启即接受「动画 + 收尾整屏
@@ -5175,19 +5180,37 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             // "animation + a closing screen-wide GC16" (~0.9 s per turn), stated in
             // settings. Off by default: clarity is the default. Only real turns.
             if (err == EPD_DRAW_SUCCESS && s_reader_turn_pending) err = update_display_full(ctx->hl);
+        } else if (s_reader_clear_from_image) {
+            // 26.11.6 T3：上一页有灰阶、这一页纯文字 —— 正文区整区清一次。
+            //
+            // 判据是「灰阶内容离开了」，不是面积。面积在翻页上恒真（翻页的脏区
+            // 永远等于正文区），26.11.5 就是被这个恒真判据带着把所有翻页都判成
+            // 了「该整页重绘」。灰阶残影比文字难消，所以这一档值得一次区清；
+            // 图 → 图不触发，有图页是少数。
+            // 26.11.6 T3: the previous frame carried grayscale, this one is text only,
+            // so clean the whole body area once. The predicate is "grayscale left",
+            // not area - area is vacuously true for any turn, which is exactly how
+            // 26.11.5 ended up treating every turn as a whole-page repaint.
+            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());
         } else if (s_reader_turn_pending) {
-            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);
-        } else if (s_reader_fullscreen && s_mode == MODE_GL16 &&
-                   s_area.height * 5 >= reader_area().height * 3) {
-            // 全屏沉浸下**正文大小**的重绘同样按整页处理（面积 ≥ 正文高 60%，照刀 D
-            // 的面积判据，不按「这次是哪个功能」判）。典型是「上一页有插图、这一页
-            // 纯文字」：新页没有图片，灰度路径不触发，只驱动变化像素就会把上一页的
-            // 灰阶图像留在原地。
-            // A body-sized repaint in immersive mode is a whole page too (area >= 60% of
-            // the body height, per cut D's area rule rather than "which feature is this").
-            // The classic case: previous page had an image, this one is text - no gray
-            // path fires, and a differential would leave the old image's grays in place.
-            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);
+            // 26.11.6 T0：正文翻页回到**局刷**——TEXTTURN / GL16 / 差分。
+            //
+            // 26.11.5 的刀 B 曾把这里换成 `_area_full` + GC16，理由是「差分也不
+            // 省时间」。那笔账只量了时间：两代真机日志的翻页耗时是 466 ms（差分）
+            // 对 468 ms（全像素），差 2 ms。**全刷的代价不是时间，是闪**——全像素
+            // 让整块正文区走「黑→白→目标」，每页一次闪黑闪白；差分只驱动变化的
+            // 字，九成白底纹丝不动。秒表量不出这一栏，所以它被当成了零成本。
+            //
+            // 残影不靠每页擦底：T1 每 N 页整屏清，T3 灰阶离开清，T2 大动作清。
+            // 26.11.6 T0: body turns are back to a local refresh - TEXTTURN / GL16 /
+            // differential. Cut B swapped this for `_area_full` + GC16 because
+            // "diff is not cheaper"; that accounting only measured time (466 ms vs
+            // 468 ms across two generations, 2 ms apart). A full refresh's cost is
+            // not time, it is the flash: every pixel walks black -> white -> target.
+            // A differential drives only the changing glyphs; nine tenths of the
+            // white stays put. A stopwatch cannot see that column, so it read as free.
+            err = update_display_area_diff_with(ctx->hl, display_reader_text_waveform(),
+                                                MODE_GL16, s_area);
         } else {
             err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, s_mode, s_area);
         }
@@ -5207,18 +5230,28 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         }
     }
     else if (s_view == READING) {
-        // 26.11.5 刀 B/C：阅读视图的**整页出口**一律整屏 GC16（36 帧）。
+        // 26.11.6：阅读视图的整页出口拆成两路。
         //
-        // 这条出口承接：开书首屏（未跨视图边沿的那种，比如同视图换书）、跳章/
-        // 跳页、以及 AI 解析页的翻页（`ai_reader_turn()` 返回 PAGE 就走这里）。
-        // 原来这里是 `update_display_mode_diff(GL16)`——整屏差分，旧墨全留。
-        // 26.11.5 cuts B/C: every whole-page exit of the reader view is a
-        // screen-wide GC16 (36 frames). It carries the first screen of an open
-        // that never crossed a view edge, chapter/page jumps, and AI detail page
-        // turns (ai_reader_turn() returns PAGE and lands here). It used to be
-        // update_display_mode_diff(GL16) - a screen-wide differential that kept
-        // every bit of the old ink.
-        err = update_display_full(ctx->hl);
+        //   页码前进（AI 解析页翻页）→ 正文区差分，和正文翻页同一档；
+        //   进入 / 跳章 / 跳页 / 换书 → 整屏 GC16（T2）。
+        //
+        // 26.11.5 把两路并成一条整屏 GC16（刀 C），AI 页每翻一页闪一次——那是
+        // 第二个闪源。判据用 `s_reader_body_turn`，由调用侧显式置位：这里没有
+        // 几何签名可猜，翻页的脏区永远等于正文区。
+        // 26.11.6: the reader's whole-page exit splits in two - page advances (AI detail
+        // turns) use the body differential, while entering a book, chapter/page jumps
+        // and book switches stay screen-wide GC16. 26.11.5 merged both into one full
+        // refresh (cut C), so every AI page flashed; that was the second flash source.
+        if (s_reader_cleanup) {
+            s_turns = 0;                    // 不变式：整屏清底后计数归零
+            err = update_display_full(ctx->hl);
+        } else if (s_reader_body_turn) {
+            err = update_display_area_diff_with(ctx->hl, display_reader_text_waveform(),
+                                                MODE_GL16, reader_area());
+        } else {
+            s_turns = 0;                    // T2 同为整屏清底，不变式一致
+            err = update_display_full(ctx->hl);
+        }
     }
     else err = update_display_fast_page(ctx->hl);
     int64_t displayed = esp_timer_get_time();
@@ -5251,6 +5284,10 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     s_shelf_feedback_pending = false;
     s_cover_batch_present_pending = false;
     s_reader_turn_pending = false;
+    s_reader_body_turn = false;
+    s_reader_clear_from_image = false;
+    s_reader_frame_had_image = err == EPD_DRAW_SUCCESS && s_view == READING && s_text &&
+        book_layout_page_image_count(s_page) > 0;
     s_mode = MODE_GL16;
     return true;
 }
@@ -6928,6 +6965,44 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     return APP_REDRAW_PAGE;
 }
 
+// 26.11.6 T1：阅读页**每一次页码前进**都从这里过账——正文翻页、AI 解析页翻页、
+// 全屏翻页。返回 true 表示这一拍该整屏清底，且计数已经归零。
+//
+// 为什么要有这个函数：26.11.5 之前 `s_turns` 只在 turn_page() 里自增，AI 页翻页、
+// 跳页、全屏翻页都不经过它，于是「每 N 页清底」从来没数过那些路径——现成的旋钮
+// 转不动，用户看到的「设置是 5 却没生效」就是这条路。
+//
+// 不变式：**任何整屏清底（T1/T2）之后 s_turns == 0**，于是「距上次整屏清底 ≤ N 页」
+// 全局成立，不需要逐案记。T3 是区清，不归零（页脚带没清，账照常记）。
+// Invariant: every screen-wide cleanup (T1/T2) resets s_turns, so "<= N pages since the
+// last screen-wide cleanup" holds globally. T3 is area-only and does not reset.
+static bool reader_note_turn(void) {
+    const uint8_t full_pages = app_settings_reader_full_pages();
+    if (!full_pages) { s_turns = 0; return false; }   // 「不强制」= 永不因计数清底
+    if (++s_turns < full_pages) return false;
+    s_turns = 0;
+    return true;
+}
+
+// 26.11.6：AI 解析页翻页也要过账、也要走局刷。
+//
+// 26.11.5 的刀 C 让 `ai_reader_turn()` 返回 PAGE，落进「阅读视图整页出口」的整屏
+// GC16——于是 AI 页每翻一页闪一次，这是第二个闪源。这里显式标记「这是一次页码
+// 前进」并过账，present 据此走正文区差分；**进入 / 退出** AI 页仍由 s_ai_def_full
+// 走整屏全刷（大动作，保留）。
+// 26.11.6: AI detail page turns count and use the local refresh too. Cut C routed
+// ai_reader_turn()'s PAGE into the reader's whole-page GC16, so every detail page
+// flashed - the second source. Here we mark the frame as a page advance and book it;
+// entering/leaving the detail view still goes through s_ai_def_full (a big action).
+static app_redraw_t reader_ai_turn(int dir) {
+    const int before = ai_reader_page();
+    app_redraw_t result = ai_reader_turn(dir);
+    if (result != APP_REDRAW_PAGE || ai_reader_page() == before) return result;
+    s_reader_body_turn = true;
+    if (reader_note_turn()) s_reader_cleanup = true;
+    return result;
+}
+
 static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     if (!s_text || s_clear_confirm) return APP_REDRAW_NONE;
     // 页面图片表可能随跨章加载替换，旧页资格以实际成功显示的画面为准。
@@ -6939,6 +7014,13 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
         s_reader_panel = READER_PANEL_NONE;
     }
     bool changed = true;
+    // 26.11.6：跨章要强制整屏清底（用户裁决：换章节全刷），计数随之归零。
+    // 26.11.6: a chapter crossing forces a screen-wide cleanup, and the counter resets.
+    const size_t chapter_before = s_chapter;
+    // T3 的上一页资格必须取「上一次成功呈现的帧」，不能读 s_page——它马上要变，
+    // 而且翻页失败时根本不会变。/ T3 reads the last successfully presented frame,
+    // not s_page: it is about to move, and on a failed turn it does not move at all.
+    const bool page_had_image = s_reader_frame_had_image;
     // 翻页语义视觉页化：一次翻页跨过整个视觉页（双栏时一次两栏）；跨章分支不变。
     // Turns advance by visual pages: one turn crosses a whole visual page (both columns
     // when two-column); the cross-chapter branches are unchanged.
@@ -6967,11 +7049,11 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     s_last_turn_ms = s_stats_activity_ms = ctx->now_ms;
     ++s_stats_pending_turns;
     ++s_session_turns;
-    uint8_t full_pages = app_settings_reader_full_pages();
-    if (full_pages) ++s_turns;
-    else s_turns = 0;
-    s_reader_cleanup = full_pages > 0 && s_turns >= full_pages;
-    if (s_reader_cleanup) s_turns = 0;
+    // 26.11.6 T1：所有页码前进共用一本账（正文、跨章、跳页）；跨章额外强制清底。
+    // 26.11.6 T1: every page advance shares one counter; a chapter crossing also forces cleanup.
+    const bool chapter_changed = s_chapter != chapter_before;
+    s_reader_cleanup = reader_note_turn() || chapter_changed;
+    if (chapter_changed) s_turns = 0;
     if (s_unsaved < 8) ++s_unsaved;
     if (s_unsaved >= 8 && !s_save_failed) save_progress();
     ESP_LOGI(TAG, "turn chapter=%u page=%u/%u pct=%u", (unsigned)s_chapter, (unsigned)reader_visual_index(s_page) + 1, (unsigned)reader_visual_count(), percent(s_page));
@@ -6980,6 +7062,12 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     app_redraw_t redraw = paint_reading(ctx, MODE_GL16);
     s_reader_turn_pending = !chrome_changed && redraw == APP_REDRAW_AREA && from_text_frame &&
         book_layout_page_image_count(s_page) == 0 && !app_settings_book_background_path()[0];
+    // 26.11.6 T3：图 → 文字才算「灰阶离开」。图 → 图不触发（用户裁决），
+    // 那一点边缘残留由 T1 的窗口兜底。
+    // 26.11.6 T3: only image -> text is "grayscale left". Image -> image does not fire
+    // (ruled); its edge residue is covered by the T1 window.
+    s_reader_clear_from_image = !s_reader_cleanup && page_had_image &&
+        book_layout_page_image_count(s_page) == 0;
     s_water_turn_pending = !chrome_changed && redraw == APP_REDRAW_AREA && !s_reader_cleanup &&
                            app_settings_reader_turn_effect() == 1 && from_text_frame &&
                            book_layout_page_image_count(s_page) == 0 && !app_settings_book_background_path()[0];
@@ -9623,7 +9711,7 @@ static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) 
                                                      app_settings_reader_vertical_turn());
         if (direction) {
             ctx->user_activity = true;
-            return ai_reader_turn(direction);
+            return reader_ai_turn(direction);
         }
         // M3-B：情景卡的「存生词 ›」是覆盖层上唯一可点的区域；其余点击/长按一律
         // 不穿透（铁律①不变）。详解态没有 chip，矩形为零，这里自然不命中。
@@ -9854,7 +9942,7 @@ static app_redraw_t on_key_impl(app_ctx_t* ctx, int key) {
     // and settings panels are unreachable under the overlay.
     if (s_view == READING && ai_reader_active()) {
         if (key == UI_KEY_1 || key == UI_KEY_3) {
-            return ai_reader_turn(key == UI_KEY_1 ? -1 : 1);
+            return reader_ai_turn(key == UI_KEY_1 ? -1 : 1);
         }
         if (key == UI_KEY_2) return ai_reader_close_full();
         return APP_REDRAW_NONE;
@@ -9915,7 +10003,7 @@ static app_redraw_t on_power_short(app_ctx_t* ctx) {
     // path - pressed means pressed, never an exit).
     if (s_view == READING && ai_reader_active()) {
         if (!app_settings_reader_power_turn()) return APP_REDRAW_NONE;
-        app_redraw_t result = ai_reader_turn(1);
+        app_redraw_t result = reader_ai_turn(1);
         return result == APP_REDRAW_NONE ? APP_REDRAW_DONE : result;
     }
     if (s_view != READING || !s_text || s_clear_confirm ||
@@ -10236,7 +10324,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
             // M2 Step9 铁律①：BLE 遥控器翻页在详解态同样隔离——翻详解页，
             // 不到原书。/ M2 Step9 law 1: BLE remote turns are isolated too -
             // they turn detail pages, never the source book.
-            if (ai_reader_active()) return ai_reader_turn(ble_dir);
+            if (ai_reader_active()) return reader_ai_turn(ble_dir);
             return turn_page(ctx, ble_dir);
         }
     }
