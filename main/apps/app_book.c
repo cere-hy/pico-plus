@@ -183,6 +183,8 @@ static app_redraw_t boxsel_exit(boxsel_exit_t why);
 #include "settings.h"
 #include "book/book_reader_input.h"
 #include "book/excerpt_store.h"   // 26.9.26 S26-2：摘抄落盘（只剩入队 API 可用，见 B32'）/ excerpt storage (enqueue API only, see B32-prime)
+#include "book/excerpt_section.h" // 26.11.4：段落解析切节（只取【原文对照】）/ section cut for passage answers
+#include "esp_attr.h"              // 26.11.4：EXT_RAM_BSS_ATTR（切节缓冲落 PSRAM）
 #include "ttf_font.h"
 #include "ui_kit.h"
 #include "ui_text_input.h"
@@ -8888,6 +8890,103 @@ static app_redraw_t scene_save_word(void) {
     return ok ? APP_REDRAW_PAGE : APP_REDRAW_NONE;
 }
 
+// ===================== 26.11.4 段落视图：存摘抄 =====================
+// 同一个 chip、两种语义：词卡存「词 + 词典释义」进生词本（上面那个函数，一字未改），
+// 段落存【原文对照】一节进摘抄本。第一版把段落也接到 scene_save_word 上，于是
+// 真机日志里留下 6 次 `scene save "选段": not in dictionary` —— 按钮能按、永远不成功。
+// One chip, two meanings: the card saves a word to the vocabulary book (unchanged
+// above); a passage saves its 原文对照 section to the excerpt book.
+
+/// 选段是不是中文。模板规定**只有英文选文**才出【原文对照】节，所以「没有这一节」
+/// 有两义：中文选段的正常形态，或英文模板坏了。按选段语言分流，不猜——猜错的代价
+/// 是给一篇没存下的段落亮「已存 ✓」。
+/// Whether the selection is Chinese. Only English selections carry the section, so a
+/// missing section is either normal (Chinese) or a broken template (English).
+static bool excerpt_is_mostly_cjk(const char *s) {
+    size_t cjk = 0, latin = 0;
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; ++p) {
+        if (*p >= 0xE4 && *p <= 0xE9) ++cjk;                                  // CJK 首字节
+        else if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) ++latin;
+    }
+    return cjk > 0 && cjk >= latin;
+}
+
+/// 切节缓冲：正文帽 700 B（摘抄行的正文预算，不是行帽 1024——行里还有书名与前缀）。
+/// 放 PSRAM：内部 bss 只剩 8,720 B，为一个按钮的临时串吃 701 B 不值。
+/// The cut buffer is the excerpt body budget (700 B) and lives in PSRAM: 701 B of
+/// internal bss for one button's scratch string is a bad trade.
+static EXT_RAM_BSS_ATTR char s_passage_line[EXCERPT_TEXT_MAX + 1u];
+
+static app_redraw_t scene_save_passage(void) {
+    const char *def = ai_reader_def();
+    const char *quote = ai_reader_excerpt_text();
+    if (!def || !*def) return APP_REDRAW_NONE;
+
+    size_t n = 0;
+    bool cut = false;
+    const excerpt_section_status_t st =
+        excerpt_section_pick(def, strlen(def), s_passage_line, sizeof(s_passage_line), &n, &cut);
+    const char *body = s_passage_line;
+
+    if (st == EXCERPT_SECTION_NO_MARKER) {
+        if (!excerpt_is_mostly_cjk(quote)) {
+            // 英文选文本该有对照节：模板坏了，或模型没听话。**诚实失败**——
+            // 宁可说「无对照可存」，也不把一篇没有对照的答案存成摘抄。
+            // An English selection should have carried the section: the template is
+            // broken or the model ignored it. Fail loudly instead of saving a lie.
+            reader_notice_set("无对照可存", 2000);
+            ESP_LOGW(TAG, "scene save: no %s in an essay-length answer (def %u B, quote %u B)",
+                     EXCERPT_SECTION_MARKER, (unsigned)strlen(def), (unsigned)strlen(quote));
+            return APP_REDRAW_PAGE;
+        }
+        // 中文选段：模板不出对照节，兜底存选段原文（天然 ≤1,024 B，落盘按 700 截）。
+        // Chinese selection: save the passage itself, the template never had a section.
+        body = quote;
+        n = strlen(body);
+        cut = false;
+        if (!n) {
+            reader_notice_set("无可存内容", 2000);
+            return APP_REDRAW_PAGE;
+        }
+    } else if (st == EXCERPT_SECTION_EMPTY) {
+        reader_notice_set("无对照可存", 2000);
+        ESP_LOGW(TAG, "scene save: %s is present but empty", EXCERPT_SECTION_MARKER);
+        return APP_REDRAW_PAGE;
+    }
+
+    const ai_reader_source_t *src = ai_reader_source();
+    bool cut_by_line = false;
+    const excerpt_status_t q = excerpt_store_enqueue(
+        s_book_title[0] ? s_book_title : (src && src->title[0] ? src->title : "未知"),
+        src ? src->page : (size_t)reader_visual_index(s_page), book_now_unix(), body, &cut_by_line);
+    switch (q) {
+        case EXCERPT_OK:
+            ai_reader_set_scene_saved(true);
+            ESP_LOGI(TAG, "scene save excerpt: %s %u B (cut=%d, row_cut=%d) pending=%u",
+                     body == s_passage_line ? "section" : "original", (unsigned)n, (int)cut,
+                     (int)cut_by_line, excerpt_store_pending());
+            return APP_REDRAW_PAGE;
+        case EXCERPT_FULL:
+            reader_notice_set("摘抄待落盘已满 · 请稍候", 2500);
+            ESP_LOGW(TAG, "scene save excerpt: queue full (%u)", excerpt_store_pending());
+            return APP_REDRAW_PAGE;
+        case EXCERPT_NO_MEM:
+            reader_notice_set("内存不足 · 未存", 2000);
+            return APP_REDRAW_PAGE;
+        case EXCERPT_EMPTY:
+        default:
+            reader_notice_set("无可存内容", 2000);
+            return APP_REDRAW_PAGE;
+    }
+}
+
+/// 情景卡 / 段落卡的保存动作分派。词卡语义不动（R1 纪律：行为变化只发生在新路径上）。
+/// The save dispatcher. The word card's behaviour is untouched: the change is only
+/// on the new path.
+static app_redraw_t scene_save(void) {
+    return ai_reader_is_excerpt() ? scene_save_passage() : scene_save_word();
+}
+
 
 // ============================ M5-A 框选（单页 · 两次点按） ============================
 // 不变量：单页内选定；反色只在 book_layout 的 draw_page 那一次游走里发生；所有退出都走
@@ -9457,7 +9556,7 @@ static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) 
         // The detail view has no chip, so its rect is zero and never hits.
         if (ev->type == UI_GESTURE_TAP && ai_reader_mode() == AI_READER_MODE_SCENE) {
             const EpdRect chip = ai_reader_scene_save_rect();
-            if (chip.width > 0 && ui_rect_hit(chip, ev->x0, ev->y0)) return scene_save_word();
+            if (chip.width > 0 && ui_rect_hit(chip, ev->x0, ev->y0)) return scene_save();
         }
         return APP_REDRAW_NONE;
     }

@@ -126,6 +126,7 @@ idf_component_register(
         "book/book_layout.c"
         "book/book_select.c"
         "book/excerpt_store.c"
+        "book/excerpt_section.c"
         "book/book_id.c"
         "book/gbk.c"
         "dict/dict_lookup.c"

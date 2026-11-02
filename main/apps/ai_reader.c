@@ -39,6 +39,11 @@ _Static_assert(AI_READER_DEF_MAX >= PUSH_AI_DEF_MAX,
 
 /* ---------- 会话状态 / The session state ---------- */
 
+/// 整段选文副本上限：与推送上下文槽同数（PUSH_SCENE_CTX_MAX = 1024）。多留一格
+/// 给 NUL。会话结构整体在 PSRAM，这 1 KB 不占内部 RAM。
+/// Same ceiling as the push context slot, plus a NUL. The session lives in PSRAM.
+#define AI_READER_EXCERPT_MAX 1024u
+
 typedef struct {
     bool active;
     ai_reader_mode_t mode;
@@ -60,7 +65,21 @@ typedef struct {
     bool quote_fallback;
     bool quote_head_cut; // 左侧省略（句子被截断）/ leading ellipsis
     bool quote_tail_cut; // 右侧省略 / trailing ellipsis
+    // 26.11.4：整段会话的选段全文。引用条 `quote` 只有 384B（词卡的取景尺寸），
+    // 而一段英文选文 900B 起——中文兜底「存选段原文」若从引用条拿，存进去的是
+    // 被砍掉三分之二的段落。1065B 与 PUSH_SCENE_CTX_MAX 同数（静态断言在 open 处）。
+    // The passage's full selection. The strip is 384 B (sized for a word card); a
+    // 900 B paragraph read back from it would be two-thirds gone.
+    bool excerpt;
+    char excerpt_quote[AI_READER_EXCERPT_MAX + 1u];
 } ai_reader_session_t;
+
+// 选段副本必须装得下推送上下文槽的**全部**内容：它是「原文兜底」的唯一来源，
+// 比槽小一字节就意味着某段选文存进摘抄本时已经缺了一角。
+// The copy must hold the whole context slot: it is the only source for the original
+// fallback, and one byte short means a selection lands in the book already clipped.
+_Static_assert(AI_READER_EXCERPT_MAX >= PUSH_SCENE_CTX_MAX,
+               "26.11.4: the passage copy must hold the full context slot");
 
 // 26.11.3-C2：整具会话落 PSRAM。它内嵌 8,192 B 的释义缓冲 + 384 B 引用条，
 // 内部 RAM 只剩 112 B 装不下；且它只在「打开会话」期间有意义，放外部内存等于
@@ -418,7 +437,22 @@ bool ai_reader_open_excerpt(const char* title, const char* text, const char* quo
     // 整段模式：标题是「选段」，引用条整段铺，不取句、不高亮词。
     // Passage mode: the title is 选段, the strip holds the selection itself, with no
     // sentence extraction and no word highlight.
-    return open_scene_common(title, text, quote, 0, 0, true, source);
+    if (!open_scene_common(title, text, quote, 0, 0, true, source)) return false;
+    // 全文另存一份：引用条已被截到 384B（那是词卡的取景尺寸），摘抄的中文兜底
+    // 必须拿到完整选段，否则「存选段原文」存进去的是残段。
+    // Keep the whole selection: the strip was cut to 384 B (a word card's framing),
+    // and the Chinese fallback must save the passage, not two-thirds of it.
+    s_session.excerpt = true;
+    copy_bounded(s_session.excerpt_quote, sizeof(s_session.excerpt_quote), quote ? quote : "");
+    return true;
+}
+
+bool ai_reader_is_excerpt(void) { return s_session.active && s_session.excerpt; }
+
+const char* ai_reader_def(void) { return s_session.active ? s_session.def : ""; }
+
+const char* ai_reader_excerpt_text(void) {
+    return (s_session.active && s_session.excerpt) ? s_session.excerpt_quote : "";
 }
 
 EpdRect ai_reader_scene_save_rect(void) {    const EpdRect zero = {0, 0, 0, 0};
@@ -665,7 +699,14 @@ static void scene_render(uint8_t* fb) {
         ui_hairline(fb, chip.y + chip.height - 1, chip.x, chip.width, 0x60);
         ui_fill_rect_fast((EpdRect){chip.x, chip.y, 1, chip.height}, 0x60, fb);
         ui_fill_rect_fast((EpdRect){chip.x + chip.width - 1, chip.y, 1, chip.height}, 0x60, fb);
-        const char* chip_text = s_scene_saved ? "已存 ✓" : "存生词 ›";
+        // 26.11.4：段落视图的同一个 chip 是「存摘抄」，不是「存生词」——词义进
+        // 生词本，段落进摘抄本，两件事。位置与宽度都不变（两串同为 3 个汉字），
+        // 只有落点不同。
+        // The same chip saves a passage to the excerpt book, not a word to the
+        // vocabulary book. Same slot, same width, different destination.
+        const char* chip_text = s_scene_saved
+                                    ? "已存 ✓"
+                                    : (s_session.excerpt ? "存摘抄 ›" : "存生词 ›");
         ui_text_fixed_vc(fb, chip.x + chip.width / 2, foot_cy, 24, chip_text,
                          EPD_DRAW_ALIGN_CENTER, false);
     }

@@ -672,14 +672,22 @@ bool excerpt_store_render_view(unsigned *out_count) {
         ok = wr >= 0 && cl == 0;
     } else if (ok) {
         char line[EXCERPT_LINE_MAX];
-        ok = fprintf(out, "第1章\n\n") >= 0;
-        // 首行注明（定案：超 4,000 条只渲染最近的）。/ The cap note, as ruled.
-        if (ok && total > EXCERPT_VIEW_MAX_RECORDS)
+        // 26.11.4：**容器节有料才写，且不占章号**。
+        //
+        // 旧形态无论有没有内容都先写一个「第1章」，接着数据章又从「第1章」起算——
+        // 目录里两个第 1 章，而那条空身容器在真机上就是一页空白（基线照片即此）。
+        // 编号属于数据，说明属于容器：容器节只在真有说明（超量注明 / 待落盘）时出现，
+        // 且不写「第N章」，于是数据章恒定从第 1 章起、永不撞号。
+        // The container section is written only when it has something to say, and it
+        // takes no chapter number. The old shape always emitted 第1章 and then numbered
+        // the data chapters from 1 as well: two of them, plus a blank page on hardware.
+        const unsigned pend = excerpt_store_pending();
+        const bool has_note = total > EXCERPT_VIEW_MAX_RECORDS;
+        if (ok && has_note)
             ok = fprintf(out, "（共 %u 条，仅显示最近 %u 条）\n\n", (unsigned)total,
                          (unsigned)EXCERPT_VIEW_MAX_RECORDS) >= 0;
         // P1-2：待落盘节置顶——只读窥队列，不复制、不出队。
         // P1-2: the pending section on top, peeked read-only.
-        const unsigned pend = excerpt_store_pending();
         if (ok && pend) {
             ok = fprintf(out, "〔待落盘 %u 条 · 插卡后自动保存〕\n\n", pend) >= 0;
             for (unsigned i = 0; ok && i < pend; ++i) {

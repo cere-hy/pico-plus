@@ -228,6 +228,28 @@ int ai_reader_page_count(void);
 const char* ai_reader_word(void);
 const ai_reader_source_t* ai_reader_source(void);
 
+/// 26.11.4：本会话是不是**整段选文**（bit2）会话。/ Whether this is a passage session.
+///
+/// 为什么需要它：段落视图的保存动作与词卡不是一回事——词卡存「词 + 词典释义」进
+/// 生词本，段落存「对照那一节」进摘抄本。同一个 chip 位置，两种语义；不区分就会
+/// 让第二个死键长出来（第一版的「存生词」在段落页点了 6 次、0 次落库）。
+/// Why it exists: saving a card and saving a passage are different acts in the same
+/// chip slot. Not distinguishing them is exactly how the dead key was born.
+bool ai_reader_is_excerpt(void);
+
+/// 会话里的解析正文全文（详解/情景/选段通用，NUL 结尾）。整段视图的「存摘抄」
+/// 要在这里面找【原文对照】一节，所以它必须整篇给出，不是分页后的可见片段。
+/// The whole answer text of the session. The passage view's save looks for the
+/// 原文对照 section inside it, so it needs the full text, not the current page.
+const char* ai_reader_def(void);
+
+/// 整段会话的**选段原文全文**（非整段会话返回空串）。引用条只有 384B，装不下
+/// 一段 963B 的英文；摘抄的中文兜底要存原文，读的就是这里。
+/// The full selection of a passage session (empty otherwise). The strip buffer is
+/// 384 B and cannot hold a 963 B English paragraph; the Chinese fallback saves the
+/// original, and this is where it reads from.
+const char* ai_reader_excerpt_text(void);
+
 /// 详解页的排版样式：**全部取自当前阅读正文**，不另立一套度量。
 /// 字号 = 阅读设置字号；行距 = 字号 × 行距% / 100（与 book_layout 同一公式）；
 /// left/width = 正文版心（body_rect，已按整字格收齐）。app_book 每次绘制前注入。
