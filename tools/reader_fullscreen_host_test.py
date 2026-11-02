@@ -32,6 +32,8 @@ static void *s_blocks;
 static int s_px=48,s_reader_panel=READER_PANEL_NONE,s_reader_slider=-1,s_view=READING;
 #define s_toolbar (s_reader_panel!=READER_PANEL_NONE)
 static bool s_reader_fullscreen,s_clear_confirm,s_reader_text_frame,s_reader_turn_pending;
+/* 26.11.6：四层刷新的两个新静态量（T3 的触发与「上一帧有图」记录）。 */
+static bool s_reader_clear_from_image,s_reader_frame_had_image;
 static bool s_water_turn_pending,s_reader_cleanup,draw_locked,load_failed;
 static int s_water_turn_dir;
 static unsigned s_stats_pending_turns,s_session_turns,s_turns,s_unsaved;
@@ -120,7 +122,7 @@ unit += '#define PUSH_DIR "/sdcard/.readpico"\n'
 unit += '#define PUSH_TEXT_PATH PUSH_DIR "/push.txt"\n'
 unit += 'static bool s_open_full_once, s_push_first_open_once;\n'
 for name in ('app_book_request_open', 'app_book_request_open_from_home', 'app_book_request_resume',
-             'toggle_reader_fullscreen', 'reader_turn_chrome', 'turn_page'):
+             'toggle_reader_fullscreen', 'reader_turn_chrome', 'reader_note_turn', 'turn_page'):
     unit += function(name, BOOK) + '\n'
 unit += r'''
 static void reset(bool full,bool tools,size_t page,size_t chapter){
@@ -129,6 +131,7 @@ static void reset(bool full,bool tools,size_t page,size_t chapter){
  reflows=paints=saves=s_stats_pending_turns=s_session_turns=s_turns=s_unsaved=0;
  failed_reflows=0;load_failed=false;full_pages=0;s_reader_text_frame=true;
  s_reader_turn_pending=s_water_turn_pending=s_reader_cleanup=false;s_jump_offset=0;
+ s_reader_clear_from_image=s_reader_frame_had_image=false;
 }
 int main(void){
  app_ctx_t ctx={.now_ms=1000};

@@ -103,12 +103,12 @@ enum EpdDrawError {EPD_DRAW_SUCCESS,EPD_DRAW_ERROR};
 #define APP_PAGE_REFRESH_MODE MODE_GL16
 #define SHELF_BOOK_LIFT_PX 16
 #define portMAX_DELAY 0
-static const int E0470_WAVEFORM=0,E0470_FULL_WAVEFORM=1,E0470_FOLLOW_WAVEFORM=2,E0470_TEXTTURN_WAVEFORM=3,E0470_SOFT_TEXTTURN_WAVEFORM=4;
-// 26.11.5：present() 不再引用 display_reader_text_waveform（正文翻页改用整区全像素
-// GC16），这个桩随之删除；两个 TEXTTURN 常量保留，用在下方的「翻页不得再用它」断言里。
-// 26.11.5: present() no longer references display_reader_text_waveform (turns use a
-// full-pixel GC16 over the area), so the stub goes; both TEXTTURN constants stay for
-// the "turns must not use them any more" assertion below.
+static const int E0470_WAVEFORM=0,E0470_FULL_WAVEFORM=1,E0470_FOLLOW_WAVEFORM=2,E0470_TEXTTURN_WAVEFORM=3;
+// 26.11.6：T0 重新引用 display_reader_text_waveform，桩见下方；SOFT 常量随旧断言
+// 一起退场（产品只在初始化失败时回退到 TEXTTURN，harness 不模拟那条分支）。
+// 26.11.6: T0 references display_reader_text_waveform again (stub below); the SOFT
+// constant left with the old assertion - the product only falls back to TEXTTURN when
+// table construction fails, which this harness does not simulate.
 static const char *TAG="test";
 static int s_view,s_presented_view,s_reader_panel,s_pressed_control,s_reader_slider;
 static bool s_shelf_page_pending,s_shelf_feedback_pending,s_reader_cleanup,s_reader_image_refresh_pending,s_toolbar,s_clear_confirm;
@@ -116,6 +116,9 @@ static bool s_shelf_page_pending,s_shelf_feedback_pending,s_reader_cleanup,s_rea
 // Gen24.4: the push finale's one-shot full-refresh flag (consumed by app_book.c's present).
 static bool s_open_full_once;
 static bool s_reader_fullscreen,s_water_turn_pending,s_reader_footer_pending,s_reader_turn_pending,s_reader_text_frame;
+// 26.11.6：四层刷新的三个新静态量 + AI 页呈现游标，必须逐个镜像（切片式 harness 的老规矩）。
+// 26.11.6: the three new statics for the four-tier refresh plus the AI page cursor.
+static bool s_reader_body_turn,s_reader_clear_from_image,s_reader_frame_had_image;
 // 26.9.27 S26-4：present() 里新增的「页脚已重绘待刷」闩（S26-2 引入）。
 // 切片式 harness 的每条静态量都必须在这里镜像，否则被切出来的函数一引用就编译不过——
 // 这正是这个 harness 自 S26-2 起静默红灯的原因。s_excerpt_footer_pending 的语义由
@@ -255,6 +258,18 @@ static enum EpdDrawError update_display_with(void *hl,const int *wave,enum EpdDr
 static enum EpdDrawError update_display_full(void *hl){(void)hl;return record(FULL,MODE_GC16,(EpdRect){0});}
 static enum EpdDrawError update_display_fast_page(void *hl){(void)hl;return record(FAST,MODE_GL16,(EpdRect){0});}
 static enum EpdDrawError update_display_mode_diff(void *hl,enum EpdDrawMode mode){(void)hl;return record(READER,mode,(EpdRect){0});}
+// 26.11.6：T0 用回 TEXTTURN 表；桩只回一个可解引用的常量指针。
+// 26.11.6: T0 uses the TEXTTURN table again; the stub returns a dereferenceable constant.
+static const int *display_reader_text_waveform(void){return &E0470_TEXTTURN_WAVEFORM;}
+// 26.11.6：AI 解析页翻页的过账路径要单独测，所以把 ai_reader_* 也桩进来。
+// 26.11.6: stub the AI reader so its turn bookkeeping can be tested in isolation.
+static int test_ai_page,test_ai_count;
+static int ai_reader_page(void){return test_ai_page;}
+static app_redraw_t ai_reader_turn(int dir){
+  const int next=test_ai_page+(dir<0?-1:1);
+  if(next<0||next>=test_ai_count)return APP_REDRAW_NONE;
+  test_ai_page=next;return APP_REDRAW_PAGE;
+}
 static enum EpdDrawError update_display_water_turn(void *hl,EpdRect area,int dir){(void)hl;(void)dir;assert(test_tick_us==E0470_TURN_FAST_TICK_US);return record(WATER,MODE_GL16,area);}
 '''
 # 26.11.3：产品里的按钮矩形改由 getter 给出（坐标只许一个来源），桩必须同源取，
@@ -271,6 +286,8 @@ shelf += "static void dict_popup_reset(void){}\n"
 # into present: take the product's real teardown (it returns at once when started is false,
 # like the old shim) and keep the existing semaphore doubles referenced.
 shelf += function("main/apps/app_book.c", "reader_prefetch_end") + "\n"
+shelf += function("main/apps/app_book.c", "reader_note_turn") + "\n"
+shelf += function("main/apps/app_book.c", "reader_ai_turn") + "\n"
 for name in ("present", "paint_reading", "reader_turn_chrome", "turn_page"):
     shelf += function("main/apps/app_book.c", name) + "\n"
 shelf += r'''
@@ -329,12 +346,13 @@ int main(void){
  s_view=s_presented_view=READING;s_text="text";s_reader_panel=READER_PANEL_NONE;
  s_area=reader_area();s_mode=MODE_GL16;s_reader_turn_pending=s_reader_footer_pending=true;
  trace_count=0;assert(present(&ctx,APP_REDRAW_AREA));
- // 26.11.5 刀 B 重签：正文翻页 = 区域全像素 GC16（LOCAL_FULL/MODE_GC16/E0470_WAVEFORM）。
- // 旧断言是 DIFF/GL16/SOFT_TEXTTURN——37 帧 467 ms 却不擦底；新的是 36 帧 452 ms 擦底。
- // 26.11.5 cut B re-sign: a body turn is a full-pixel GC16 over the area. The old one
- // was DIFF/GL16/SOFT_TEXTTURN: 37 frames at 467 ms and no white reset.
- assert(trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
- assert(trace_wave[0]!=E0470_SOFT_TEXTTURN_WAVEFORM&&trace_wave[0]!=E0470_TEXTTURN_WAVEFORM);
+ // 26.11.6 T0 重签：正文翻页回到局刷——DIFF / GL16 / TEXTTURN。
+ // 26.11.5 刀 B 的 LOCAL_FULL/GC16 是「每页闪黑闪白」的来源，已撤回；时间账上两者
+ // 只差 2 ms（466 vs 468），差别全在闪，所以这条断言咬的是刷法而不是耗时。
+ // 26.11.6 T0: body turns are back to DIFF/GL16/TEXTTURN. Cut B's full-pixel GC16 was
+ // the per-page flash; the two are 2 ms apart on the clock, so the tooth asserts the
+ // refresh kind, not the duration.
+ assert(trace_count==2&&trace_route[0]==DIFF&&trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_TEXTTURN_WAVEFORM);
  assert(trace_area[0].y==reader_area().y&&trace_area[0].height==reader_area().height);
  assert(trace_route[1]==AREA&&trace_mode[1]==MODE_DU&&trace_wave[1]==E0470_FOLLOW_WAVEFORM);
  assert(trace_area[1].y==progress_rect().y&&!s_reader_turn_pending);
@@ -368,11 +386,12 @@ int main(void){
  // one-time first-screen GC16, the next turn still takes the READER
  // differential (zero cadence change, the gen24.4 red line).
  s_open_full_once=false;s_reader_turn_pending=true;trace_count=0;
- // 26.11.5：resume 之后的第一帧翻页也是整屏 GC16——「首屏打底 + 后续差分」那套
- // 节拍优化随刀 B 一起退场：翻页本来就该清底。
- // 26.11.5: the first turn after a resume is a screen-wide GC16 too - the old
- // "one base then differential" cadence retired with cut B.
- assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&route==FULL);
+ // 26.11.6：resume 首屏打底之后，普通翻页立刻回到局刷差分（首屏那次 GC16 已把
+ // 旧墨擦干净，后续翻页不该再付闪的代价）。
+ // 26.11.6: after resume's base GC16 the next turn is a local differential again -
+ // the base already wiped the old ink, so later turns must not pay the flash.
+ // 全屏下这一拍是「正文差分 + 进度条差分」两条，所以计数是 2 而不是 1。
+ assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==DIFF&&trace_route[1]==DIFF&&trace_wave[0]==E0470_TEXTTURN_WAVEFORM);
  s_reader_fullscreen=false;s_reader_turn_pending=true;s_reader_image_refresh_pending=true;
  trace_count=0;assert(present(&ctx,APP_REDRAW_AREA));
  assert(trace_count==1&&route==AREA&&pushed_mode==MODE_GC16&&trace_wave[0]==E0470_FULL_WAVEFORM);
@@ -387,7 +406,10 @@ int main(void){
  s_reader_panel=99;trace_count=0;
  assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==1&&route==AREA&&pushed_mode==MODE_GL16&&trace_wave[0]==E0470_WAVEFORM);
  s_reader_panel=READER_PANEL_NONE;s_reader_fullscreen=true;s_reader_turn_pending=true;trace_count=0;
- assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_route[1]==DIFF&&trace_wave[0]==E0470_WAVEFORM&&trace_wave[1]==E0470_WAVEFORM);
+ // 26.11.6：全屏翻页同样是局刷，进度条单独走一条小差分（两条都是 DIFF）。
+ // 26.11.6: immersive turns are local too; the progress strip is its own small
+ // differential, so both traces are DIFF.
+ assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==DIFF&&trace_route[1]==DIFF&&trace_wave[0]==E0470_TEXTTURN_WAVEFORM&&trace_wave[1]==E0470_WAVEFORM);
  // 快水波仅接管实际动画输出；成功、失败及全屏都恢复主页节拍，优先级分支不改节拍。
  // Fast ripple scopes pacing to actual animation output; success, failure and full screen restore main pacing, while priority branches never change it.
  for(int full=0;full<2;++full)for(int error=0;error<2;++error){
@@ -440,10 +462,10 @@ int main(void){
    if (!full) {assert(redraw==APP_REDRAW_PAGE&&!s_reader_turn_pending);trace_count=0;present(&ctx,redraw);assert(trace_route[0]==(to&&!hidden?WHOLE:FULL));continue;}
    assert(redraw==APP_REDRAW_AREA&&s_reader_turn_pending==eligible);
    trace_count=0;present(&ctx,redraw);
-   // 26.11.5 刀 B：纯文字翻页走 LOCAL_FULL/GC16（原 DIFF/SOFT_TEXTTURN）。
-   if(eligible)assert(trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
+   // 26.11.6：纯文字翻页走 T0 差分；图 → 有图走灰度路径；图 → 文字走 T3 区清。
+   if(eligible)assert(trace_route[0]==DIFF&&trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_TEXTTURN_WAVEFORM);
    else if(to)assert(trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_FULL_WAVEFORM);
-   else assert(trace_wave[0]==E0470_WAVEFORM&&trace_route[0]==(full?LOCAL_FULL:AREA));
+   else assert(trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
    assert(!s_reader_turn_pending&&s_reader_text_frame==(hidden||to==0));
  }
  s_reader_fullscreen=true;test_hide_images=false;
@@ -455,7 +477,11 @@ int main(void){
    app_redraw_t redraw=turn_page(&ctx,dir);
    assert(s_chapter==(unsigned)new&&s_reader_turn_pending==(from==0&&to==0));
    trace_count=0;present(&ctx,redraw);
-   assert((trace_wave[0]!=E0470_TEXTTURN_WAVEFORM&&trace_wave[0]!=E0470_SOFT_TEXTTURN_WAVEFORM)||(from==0&&to==0));
+   // 26.11.6：跨章一律清底（用户裁决「换章节全刷」），且计数归零。
+   // 有图的跨章仍先走灰度整屏路径（它比清底分支更早，图片质量优先），那也是整屏。
+   if(from==0&&to==0)assert(trace_route[0]==FULL);
+   else assert(trace_route[0]==WHOLE||trace_route[0]==FULL||trace_route[0]==READER);
+   assert(s_turns==0);
  }
  // 失败推屏、面板及离开阅读会失效旧基准；下一次正常绘制后恢复。
  // Failed presents, panels and leaving reading invalidate history; a successful body restores it.
@@ -481,7 +507,40 @@ int main(void){
  test_full_pages=0;test_effect=0;s_page=0;test_types[0][0]=1;test_image.gray=NULL;
  trace_count=0;present(&ctx,paint_reading(&ctx,MODE_GL16));assert(!s_reader_text_frame);
  assert(turn_page(&ctx,1)==APP_REDRAW_AREA&&!s_reader_turn_pending);
+ // ---- 谓词完备性（26.11.6 批注①）：READING 的每一条 PAGE 路径 ----
+ // 兜底是 FULL：灰账安全、闪账爆炸。所以每条路径都要显式证明落到哪一边，
+ // 不许有路径靠「反正兜底是 full」活着。
+ s_view=s_presented_view=READING;s_reader_panel=READER_PANEL_NONE;s_reader_fullscreen=false;
+ s_reader_footer_pending=false;s_water_turn_pending=false;s_reader_clear_from_image=false;
+ s_reader_image_refresh_pending=false;
+ struct{const char*name;bool body;bool clean;int want;} pc[]={
+   {"enter / same-view book switch",false,false,FULL},
+   {"chapter or page jump",         false,false,FULL},
+   {"font / margin / background",   false,false,FULL},
+   {"AI detail page turn",          true, false,DIFF},
+   {"periodic cleanup",             false,true, FULL},
+   {"cleanup on an AI turn",        true, true, FULL},
+ };
+ for(unsigned i=0;i<sizeof(pc)/sizeof(pc[0]);++i){
+   s_reader_body_turn=pc[i].body;s_reader_cleanup=pc[i].clean;s_turns=7;trace_count=0;
+   assert(present(&ctx,APP_REDRAW_PAGE));
+   assert(trace_count==1&&trace_route[0]==pc[i].want);
+   if(pc[i].want==FULL)assert(s_turns==0);
+   assert(!s_reader_body_turn&&!s_reader_cleanup);
+ }
+ // ---- AI 页翻页过账（裁决②）：连翻 N 页，第 N 拍清底，边界不过账 ----
+ test_full_pages=5;s_turns=0;test_ai_page=0;test_ai_count=10;s_reader_cleanup=false;
+ for(int i=1;i<=5;++i){
+   assert(reader_ai_turn(1)==APP_REDRAW_PAGE&&s_reader_body_turn);
+   assert(s_reader_cleanup==(i==5));
+   if(i<5)assert(s_turns==(unsigned)i);else assert(s_turns==0);
+   s_reader_body_turn=false;s_reader_cleanup=false;
+ }
+ test_ai_page=test_ai_count-1;s_turns=3;
+ assert(reader_ai_turn(1)==APP_REDRAW_NONE&&!s_reader_body_turn&&s_turns==3);
+ test_full_pages=0;
  puts("PASS: 36 text/mixed/image/hidden/full-screen combinations, 18 bidirectional chapter transitions, failed image/display/load guards and actual cleanup/water turns");
+ puts("PASS: every READING PAGE path lands on an explicit branch (6 predicates, no reliance on the FULL fallback), and AI page turns book into the same counter");
 }
 '''
 

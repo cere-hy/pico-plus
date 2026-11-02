@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: 2026 mindreset
 # SPDX-License-Identifier: Apache-2.0
 #
-# 26.11.5「残影四刀 + 插卡死锁」三颗牙（B77 / B78 / B79）的先红验证。
-# First-red sweep for the three teeth added in 26.11.5.
+# 26.11.4~26.11.6 的刷新与插卡牙（B77 / B78 / B79 / B80）的先红验证。
+# 26.11.6 把 B79b 从「翻页必须全刷」反转成「翻页必须局刷」——变的不是牙，是判据
+# （时间账 -> 闪账/灰账）。R2 就是那次反转的反向探针。
+# First-red sweep for B77/B78/B79/B80. 26.11.6 inverted B79b (a turn must be a local
+# refresh, not a full one): the tooth did not change, the criterion did.
 #
 # 为什么单独一个脚本：靶点横跨三处——阅读页的刷新出口（app_book.c）、三拍判据
 # （push_session.c，纯函数，宿主用例也在咬）、插拔边沿的序关系与对称义务
@@ -91,20 +94,18 @@ fi
 
 # ---- R1：阅读整页出口退回整屏差分（残影原路）--------------------------------
 mutate "R1" main/apps/app_book.c \
-    '        // every bit of the old ink.
-        err = update_display_full(ctx->hl);' \
-    '        // every bit of the old ink.
-        err = update_display_mode_diff(ctx->hl, MODE_GL16);' || true
+    '            s_turns = 0;                    // T2 同为整屏清底，不变式一致
+            err = update_display_full(ctx->hl);' \
+    '            err = update_display_mode_diff(ctx->hl, MODE_GL16);' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R1" "reader whole-page exit back to a screen-wide differential" \
     python3 tools/check_refresh_ghost.py
 
-# ---- R2：正文翻页退回差分（刀 B 的整区全像素被拆）--------------------------
+# ---- R2：正文翻页退回整区全像素（26.11.5 的每页闪）------------------------
 mutate "R2" main/apps/app_book.c \
-    '        } else if (s_reader_turn_pending) {
-            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' \
-    '        } else if (s_reader_turn_pending) {
-            err = update_display_area_diff_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, s_area);' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R2" "body turn back to a differential (GC16 under the driver is still diff)" \
+    '            err = update_display_area_diff_with(ctx->hl, display_reader_text_waveform(),
+                                                MODE_GL16, s_area);' \
+    '            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R2" "body turn back to a full-pixel GC16: the per-page flash (26.11.5's defect)" \
     python3 tools/check_refresh_ghost.py
 
 # ---- R3：视图边沿不再升档（开书第一屏又带旧墨）------------------------------
@@ -124,6 +125,30 @@ mutate "R4" main/apps/app_book.c \
     'MODE_GL16, progress_rect()));' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R4" "footer strip lost its DU fast path (a 42 px band on the page cadence)" \
     python3 tools/check_refresh_ghost.py
+
+# ---- R10：AI 页翻页不再标「页码前进」（落回整页全刷）------------------------
+mutate "R10" main/apps/app_book.c \
+    '    s_reader_body_turn = true;
+    if (reader_note_turn()) s_reader_cleanup = true;' \
+    '    if (reader_note_turn()) s_reader_cleanup = true;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R10" "AI page turns stop marking the frame: they fall into the whole-page GC16" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R11：跨章不再强制清底（用户明文要求的「换章节全刷」）--------------------
+mutate "R11" main/apps/app_book.c \
+    '    const bool chapter_changed = s_chapter != chapter_before;
+    s_reader_cleanup = reader_note_turn() || chapter_changed;' \
+    '    const bool chapter_changed = s_chapter != chapter_before;
+    s_reader_cleanup = reader_note_turn();' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R11" "chapter crossing no longer forces cleanup (the ruled 'new chapter = full refresh')" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R12：计数器不自增（静态牙看不见，靠宿主真值表咬）----------------------
+mutate "R12" main/apps/app_book.c \
+    '    if (++s_turns < full_pages) return false;' \
+    '    if (s_turns < full_pages) return false;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R12" "counter never increments: 'every N pages' silently dies (host truth table must bite)" \
+    python3 tools/ui_refresh_feedback_host_test.py
 
 # ---- R5：三拍判据退回「等于 IDLE」（26.11.4 的死锁原形）---------------------
 mutate "R5" components/push_sink/src/push_session.c \
@@ -164,5 +189,5 @@ mutate "R9" main/app/app_loop.c \
     python3 tools/check_hotplug.py
 
 echo
-echo "refresh mutations: ${CAUGHT}/9 caught, FAILED=${FAILED}"
-[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 9 ]
+echo "refresh mutations: ${CAUGHT}/12 caught, FAILED=${FAILED}"
+[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 12 ]
