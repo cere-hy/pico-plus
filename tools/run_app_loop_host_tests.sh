@@ -23,3 +23,8 @@ cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined
 python3 tools/lock_feedback_host_test.py
 
 python3 tools/power_dialog_host_test.py
+
+# 判决行（契约）：只有全绿才走到这里（set -e）；门禁按它断言「跑到底了」，不是「跑了」。
+# Verdict line (a contract): reached only when everything passed; the gate asserts it to tell
+# "finished" from "truncated".
+echo "JUDGEMENT: APP_LOOP PASS"

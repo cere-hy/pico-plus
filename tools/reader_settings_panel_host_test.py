@@ -538,6 +538,10 @@ def main():
         # Digest is red (draw stream diverged from the frozen value): this is a
         # stop-and-report anomaly, but the behavior rc is still scene info and must
         # be surfaced too — do not swap "behavior-masked-digest" for "digest-masked-behavior".
+        # 判决行（契约）：稳定前缀 + 两个值一行到齐，人能读、牙能 grep。
+        # 26.11.5 的教训：只打业务散文的失败步骤，在关键字扫描里等于不存在。
+        # Verdict line (a contract): stable prefix plus both values, greppable.
+        print('PANEL_STREAM: CHANGED golden=%s now=%s' % (golden.split('=', 1)[-1], digest))
         print('reader settings panel draw stream CHANGED: golden %s, now %s' % (golden, digest))
         print('--- current stream (run with --regen only after an intentional panel change) ---')
         print(stream)
@@ -549,9 +553,11 @@ def main():
     # Digest passed; if the C unit still exited non-zero (behavior / on-screen case
     # failed), surface it now instead of letting it mask the digest comparison.
     if rc != 0:
+        print('PANEL_STREAM: DIGEST-OK/BEHAVIOR-FAIL digest=%s' % digest)
         print('reader_settings_panel: digest OK (%s) but behavior/on-screen case FAILED' % digest)
         print(err)
         raise SystemExit(1)
+    print('PANEL_STREAM: OK digest=%s' % digest)
     print('reader_settings_panel: PASS (%s)' % digest)
 
 

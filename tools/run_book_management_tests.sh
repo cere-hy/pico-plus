@@ -208,3 +208,10 @@ python3 tools/ui_refresh_feedback_host_test.py
 # Print this runner's own count. The nested book_host runner prints its 1 first, so the
 # lines carry the runner name to keep 1 and 4 from being misread as a mismatch.
 echo "known-failures: ${KNOWN_HITS} tolerated (run_book_management_tests.sh; registry: tools/KNOWN_FAILURES.md §7)"
+
+# 判决行（契约，不是注释）：**只有全绿才会走到这一行**（set -e），而门禁按这一行断言
+# 「runner 跑到底了」。少了它，一个被截断的 runner 与一个真跑完的 runner 在日志里长得一样
+# ——26.11.5 那次 92 s 的半截账就是这么骗过三遍关键字扫描的。
+# Verdict line (a contract, not a comment): only reached when everything above passed, so
+# the gate can tell "finished" from "truncated" - those two look identical in a log.
+echo "JUDGEMENT: BOOK_MGMT PASS tolerated=${KNOWN_HITS}"

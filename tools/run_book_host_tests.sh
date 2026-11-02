@@ -65,3 +65,10 @@ python3 tools/book_wrap_golden.py
 # 登记条数入眼（与 run_book_management_tests.sh 末尾同一口径）。
 # Print the tolerated count, same convention as the management runner.
 echo "known-failures: ${KNOWN_HITS} tolerated (run_book_host_tests.sh; registry: tools/KNOWN_FAILURES.md §7)"
+
+# 判决行（契约，不是注释）：**只有全绿才会走到这一行**（set -e），而门禁按这一行断言
+# 「runner 跑到底了」。少了它，一个被截断的 runner 与一个真跑完的 runner 在日志里长得一样
+# ——26.11.5 那次 92 s 的半截账就是这么骗过三遍关键字扫描的。
+# Verdict line (a contract, not a comment): only reached when everything above passed, so
+# the gate can tell "finished" from "truncated" - those two look identical in a log.
+echo "JUDGEMENT: BOOK_HOST PASS tolerated=${KNOWN_HITS}"

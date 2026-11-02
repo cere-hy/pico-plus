@@ -27,3 +27,8 @@ gcc -std=c11 -D_POSIX_C_SOURCE=200809L -DPUSH_PART_HOST_TEST -Wall -Wextra -Werr
     components/push_sink/src/push_tts.c \
     -o /tmp/push_sink_test
 /tmp/push_sink_test
+
+# 判决行（契约）：只有全绿才走到这里（set -e）；门禁按它断言「跑到底了」，不是「跑了」。
+# Verdict line (a contract): reached only when everything passed; the gate asserts it to tell
+# "finished" from "truncated".
+echo "JUDGEMENT: PUSH_SINK PASS"
