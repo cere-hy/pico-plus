@@ -64,6 +64,12 @@ python3 tools/check_excerpt_feedback.py
 # Structural teeth for 26.11.2: the sanitize fold on enqueue, tmp-then-rename with the
 # render cap, the zero-dequeue peek, and the mutually-exclusive shelf hit rectangles.
 python3 tools/check_excerpt_view.py
+# 26.11.3 真机两缺陷的结构牙：三按钮字号恒等、文案放得下（字节级实测字宽）、
+# 分类感应区零重叠 + 按钮优先守卫、边界 332/333 归属互换。带十向负向自检。
+# Structural teeth for the two field defects: one font size across the buttons, a label
+# that actually fits (width measured off the ttf), a zero-overlap sensing rect with a
+# button-first guard, and the 332/333 boundary ownership. Ten self-kill mutations.
+python3 tools/check_shelf_header_hit.py
 bash tools/run_book_host_tests.sh
 python3 tools/test_book_epub.py
 mkdir -p build/book-tests/settings-card

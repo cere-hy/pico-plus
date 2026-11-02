@@ -1710,18 +1710,44 @@ static EpdRect shelf_import_rect(void) { return (EpdRect){551, 94, 97, 54}; }
 // P0-5 entrance A: the excerpt button plus compile-time mutual exclusion of the three
 // header hit rectangles. Change the layout, change these asserts.
 static EpdRect shelf_excerpt_rect(void) { return (EpdRect){333, 94, 97, 54}; }
+/// 26.11.3：分类下拉的**感应区**（点标题/箭头弹菜单），不是弹开后的菜单框。
+/// 它曾是匿名裸字面量 `{24,79,388,74}`——右界 412 默默盖住摘抄按钮 81.4% 面积，
+/// 26 天无人发现，因为那块在加按钮前本就是没人点的空白。提成命名矩形 + 右界 333
+/// （零重叠），让"谁盖住谁"能被断言看见。
+/// 26.11.3: the dropdown's SENSING rect (tap the title/chevron), not the opened menu.
+/// It used to be an anonymous `{24,79,388,74}` whose right edge at 412 silently ate
+/// 81.4% of the excerpt button. Named now, right edge pinned to 333: zero overlap.
+static EpdRect shelf_category_tap_rect(void) { return (EpdRect){24, 79, 309, 74}; }
 _Static_assert(36 + 230 + 27 == 293, "P0-5: dropdown arrow must start right after the 230px title budget");
 _Static_assert(333 > 319, "P0-5: excerpt button must clear the dropdown arrow (293..319)");
 _Static_assert(333 + 97 <= 442, "P0-5: excerpt button must not overlap the manage button (442..)");
-/// P1-2（26.11.2）：队列非空时按钮就是全局出口的徽标——「摘抄·待N」，N>9 收敛为 9+。
+// 26.11.3：跨矩形关系——原来缺的就是这一条。感应区右界必须让开按钮左界（零重叠，
+// 不设缓冲：留余量等于留重叠，手感问题归行为层不归几何层）。
+// 26.11.3: the cross-rectangle relation that was missing. The sensing rect's right edge
+// must clear the button's left edge - zero overlap, no fudge margin.
+_Static_assert(24 + 309 <= 333, "26.11.3: category sensing rect must not reach the excerpt button");
+_Static_assert(36 + 230 + 27 + 26 <= 333, "26.11.3: dropdown arrow at full title budget stays left of the button");
+/// 26.11.3 第三层：命中优先级不变式。几何会腐烂（有人在上面几条断言之外再动一手），
+/// 但"按钮永远优先"这条路由层的不变式兜底。
+/// Third layer: the routing invariant. Geometry can rot; "buttons always win" cannot.
+static bool shelf_header_button_hit(int x, int y) {
+    return ui_rect_hit(shelf_excerpt_rect(), x, y) || ui_rect_hit(shelf_manage_rect(), x, y)
+        || ui_rect_hit(shelf_import_rect(), x, y);
+}
+/// P1-2（26.11.2）：队列非空时按钮就是全局出口的徽标——「摘抄 N」，N 是待落盘真值。
 /// 缓冲由调用方给（栈上）——本批 bss 目标 0，不许为一行标签长静态量。
-/// P1-2: with a non-empty queue the button doubles as the badge "pending N" (9+
-/// clamped). The buffer is the caller's (on stack) - this batch targets zero .bss.
+/// 26.11.3：三个按钮共用一个字号，所以文案必须放得下——全角间隔符 20px 会让
+/// 「摘抄·10」溢出 73px 可用宽，改空格分隔；队列封顶 EXCERPT_QUEUE_MAX，真值永远
+/// 有两位数位置，「9+」收敛分支随之删除（少一个特例）。
+/// P1-2 (26.11.2): a non-empty queue turns the button into the global exit badge
+/// "excerpt N". 26.11.3: one font size across the three buttons means the label must
+/// fit - a full-width separator pushes "excerpt 10" past the 73px budget, so a space
+/// it is; the queue caps at EXCERPT_QUEUE_MAX, the true count always fits, and the
+/// "9+" clamp branch goes away with it.
 static const char *shelf_excerpt_label(char *buf, size_t cap) {
     const unsigned n = excerpt_store_pending();
     if (!n) copy_text(buf, cap, "摘抄");
-    else if (n > 9) copy_text(buf, cap, "摘抄·待9+");
-    else snprintf(buf, cap, "摘抄·待%u", n);
+    else snprintf(buf, cap, "摘抄 %u", n);
     return buf;
 }
 static void draw_shelf_header_button(uint8_t *fb, EpdRect r, int id, const char *label, int font) {
@@ -4906,7 +4932,7 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
     ui_draw_icon(fb,36+title_width+27,120,26,
                  s_category_menu ? UI_ICON_CHEVRON_UP : UI_ICON_CHEVRON_DOWN,UI_GRAY_BLACK);
     char excerpt_label[24];
-    draw_shelf_header_button(fb, shelf_excerpt_rect(), 118, shelf_excerpt_label(excerpt_label, sizeof(excerpt_label)), 16);
+    draw_shelf_header_button(fb, shelf_excerpt_rect(), 118, shelf_excerpt_label(excerpt_label, sizeof(excerpt_label)), 20);
     draw_shelf_header_button(fb, shelf_manage_rect(), 114, "管理", 20);
     draw_shelf_header_button(fb, shelf_import_rect(), 115, "+ 导入", 20);
     if (s_message[0] || s_shelf_warning[0])
@@ -8647,7 +8673,12 @@ static void book_on_media_ready(app_ctx_t* ctx) {
 }
 // 控件编号仅用于保持按下与抬起命中同一个目标。/ IDs pair a press with release on the same control.
 static int control_at(app_ctx_t* ctx, uint16_t x, uint16_t y, EpdRect* rect) {
-    if (s_view==SHELF && (s_category_menu || ui_rect_hit((EpdRect){24,79,388,74},x,y))) return -1;
+    // 26.11.3：这里也曾是同一个匿名框的副本——按下落在这块就拿不到控件号，
+    // 于是按钮"按下去没反应、抬起来去弹菜单"。同一个盒子两个副本，一起收口。
+    // 26.11.3: this was the same anonymous box's second copy - a press landing here got
+    // no control id, so the button "pressed nothing, released into the dropdown".
+    if (s_view==SHELF && (s_category_menu ||
+        (ui_rect_hit(shelf_category_tap_rect(),x,y) && !shelf_header_button_hit(x,y)))) return -1;
     if (s_view == BULK) return bulk_control_at(ctx, x, y, rect);
     if (s_view == MANAGE) {
         *rect = manage_back_rect();
@@ -8730,15 +8761,22 @@ static app_redraw_t paint_control(app_ctx_t* ctx, EpdRect rect) {
         }
     }
     // 小按钮反馈只重画按钮，不重新绘制全部封面；其余装饰沿用原绘制路径。
-    // Repaint small header buttons alone rather than every cover; other decorations retain their path.
-    if (s_view == SHELF && !memcmp(&rect, &(EpdRect){333,94,97,54}, sizeof(rect))) {
+    // 26.11.3：三处矩形不再各写一份裸字面量——这是同一个盒子的第 4 个副本，
+    // 副本不同步正是本批两个缺陷的共同病根（绘制 16 / 命中 388 / 断言漏写）。
+    // Repaint small header buttons alone rather than every cover; other decorations retain
+    // their path. 26.11.3: no more raw literals here - a fourth copy of the same boxes is
+    // exactly how this batch's two defects were born.
+    const EpdRect ex_btn = shelf_excerpt_rect();
+    const EpdRect mg_btn = shelf_manage_rect();
+    const EpdRect im_btn = shelf_import_rect();
+    if (s_view == SHELF && !memcmp(&rect, &ex_btn, sizeof(rect))) {
         char excerpt_label[24];
         draw_shelf_header_button(ctx->fb, rect, 118,
-                                 shelf_excerpt_label(excerpt_label, sizeof(excerpt_label)), 16);
+                                 shelf_excerpt_label(excerpt_label, sizeof(excerpt_label)), 20);
     }
-    else if (s_view == SHELF && !memcmp(&rect, &(EpdRect){442,94,97,54}, sizeof(rect)))
+    else if (s_view == SHELF && !memcmp(&rect, &mg_btn, sizeof(rect)))
         draw_shelf_header_button(ctx->fb, rect, 114, "管理", 20);
-    else if (s_view == SHELF && !memcmp(&rect, &(EpdRect){551,94,97,54}, sizeof(rect)))
+    else if (s_view == SHELF && !memcmp(&rect, &im_btn, sizeof(rect)))
         draw_shelf_header_button(ctx->fb, rect, 115, "+ 导入", 20);
     else render(ctx, ctx->fb);
     s_mode = MODE_DU;
@@ -9303,7 +9341,14 @@ static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) 
         }
         return APP_REDRAW_NONE;
     }
-    if (s_view==SHELF && (s_category_menu || ui_rect_hit((EpdRect){24,79,388,74},ev->x0,ev->y0)))
+    // 26.11.3：感应区收口到 shelf_category_tap_rect()（右界 333 零重叠），再加一层
+    // 按钮优先守卫——几何被别人改坏时，点击按钮也绝不落进分类手势。注意是收窄
+    // 条件让事件继续往下流到 action_at，不是在这里 return NONE（那会把点击吃掉）。
+    // 26.11.3: the sensing rect is named and stops at 333, plus a button-first guard so a
+    // future geometry edit cannot hand button taps to the dropdown. Narrowing the
+    // condition (not returning NONE) keeps the tap flowing to action_at.
+    if (s_view==SHELF && (s_category_menu ||
+        (ui_rect_hit(shelf_category_tap_rect(),ev->x0,ev->y0) && !shelf_header_button_hit(ev->x0,ev->y0))))
         return shelf_category_gesture(ctx,ev);
     if (s_view == READING && (s_reader_panel == READER_PANEL_BACKGROUND ||
         s_reader_panel == READER_PANEL_BACKGROUND_PREVIEW) &&

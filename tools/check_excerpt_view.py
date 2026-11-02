@@ -134,7 +134,7 @@ def check_all(store_src: str, app_src: str):
 
     # ---- 徽标：渲染处必须用 shelf_excerpt_label（P1-2 全局出口的可见面）----
     if "shelf_excerpt_label(" not in strip_comments(app_src):
-        errs.append("P1-2: shelf_excerpt_label（摘抄·待N 徽标）不存在")
+        errs.append("P1-2: shelf_excerpt_label（摘抄徽标）不存在")
     return errs
 
 
