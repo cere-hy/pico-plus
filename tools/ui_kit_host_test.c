@@ -53,10 +53,11 @@ void ui_font_measure_line_px(int px, const char *text, int *above, int *below) {
 void ttf_measure_line_px(int px, const char *text, int *above, int *below) {
     (void)text; *above = px * 2 / 3; *below = px / 3;
 }
-void ui_font_draw_text_px(uint8_t *fb, int x, int baseline, int px, const char *text,
-                          enum EpdFontFlags align, uint8_t fg, uint8_t bg, bool bw) {
-    (void)fb; (void)x; (void)px; (void)text; (void)align; (void)fg; (void)bg; (void)bw;
+int ui_font_draw_text_px(uint8_t *fb, int x, int baseline, int px, const char *text,
+                         enum EpdFontFlags align, uint8_t fg, uint8_t bg, bool bw) {
+    (void)fb; (void)px; (void)text; (void)align; (void)fg; (void)bg; (void)bw;
     painted_ttf = false; painted_baseline = baseline;
+    return x;
 }
 void ttf_draw_text_px(uint8_t *fb, int x, int baseline, int px, const char *text,
                       enum EpdFontFlags align, uint8_t fg, uint8_t bg) {

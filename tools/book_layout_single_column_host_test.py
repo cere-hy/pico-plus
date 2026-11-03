@@ -424,6 +424,8 @@ def run_c(unit):
                         '-I' + str(ROOT / 'tools' / 'book_source_host_stubs'),
                         '-I' + str(ROOT / 'main' / 'book'),
                         str(work / 'test.c'), str(ROOT / 'main' / 'book' / 'book_layout.c'),
+                        str(ROOT / 'main' / 'book' / 'hyphen.c'),
+                        str(ROOT / 'main' / 'book' / 'hyph_en_us_data.c'),
                         '-o', str(work / 'test')], check=True)
         proc = subprocess.run([str(work / 'test')], check=True, capture_output=True, text=True)
         return proc.stdout

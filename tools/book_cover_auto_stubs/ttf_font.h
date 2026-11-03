@@ -1,4 +1,6 @@
 #pragma once
+/* 与真实头共用同一份对齐计划（单源；桩头不许把规则抄一遍）。 */
+#include "../../main/font/ttf_justify.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include "epdiy.h"

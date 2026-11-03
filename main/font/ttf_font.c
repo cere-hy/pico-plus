@@ -2606,11 +2606,11 @@ void ttf_draw_text(
     ttf_draw_text_px(framebuffer, x, y, size_to_px(size), text, align, fg, bg);
 }
 
-void ttf_draw_text_px(
+int ttf_draw_text_px(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
 ) {
-    if (!font_ready || framebuffer == NULL || text == NULL) return;
+    if (!font_ready || framebuffer == NULL || text == NULL) return x;
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
 
@@ -2642,6 +2642,7 @@ void ttf_draw_text_px(
         }
         cursor_x += glyph->advance_x;
     }
+    return cursor_x;
 }
 
 bool ttf_text_mask_px(uint8_t *mask, unsigned width, unsigned height, int x,
@@ -2670,15 +2671,14 @@ bool ttf_text_mask_px(uint8_t *mask, unsigned width, unsigned height, int x,
     return true;
 }
 
-void ttf_draw_text_px_spaced(
+int ttf_draw_text_px_spaced(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, uint8_t fg, uint8_t bg
 ) {
     if (!tracking_px) {
-        ttf_draw_text_px(framebuffer, x, y, pixel_height, text, EPD_DRAW_ALIGN_LEFT, fg, bg);
-        return;
+        return ttf_draw_text_px(framebuffer, x, y, pixel_height, text, EPD_DRAW_ALIGN_LEFT, fg, bg);
     }
-    if (!font_ready || framebuffer == NULL || text == NULL) return;
+    if (!font_ready || framebuffer == NULL || text == NULL) return x;
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
     int cursor_x = x;
@@ -2702,6 +2702,7 @@ void ttf_draw_text_px_spaced(
         cursor_x += glyph->advance_x;
         if (*cursor) cursor_x += tracking_px;
     }
+    return cursor_x;
 }
 
 // 竖排里要转 90° 的字符：拉丁字母数字、括号、横向的破折号与波浪号、弯引号与省略号。
@@ -2961,9 +2962,8 @@ int ttf_draw_text_px_vertical(
     return cell;
 }
 
-static bool cjk_spacing_point(uint32_t cp) {
-    return (cp >= 0x2e80 && cp <= 0xffef) || (cp >= 0x2018 && cp <= 0x201d);
-}
+// 汉字间隙判据已收进 ttf_font.h（ttf_cjk_gap_point），绘制/命中/门 1 共用一份。
+// The CJK gap predicate now lives in ttf_font.h and is shared by draw, hit-test and gate 1.
 
 // 竖排列高：与 ttf_draw_text_px_vertical 的推进一致，不落墨，供排版预留位置。
 // Vertical column height: the same advance ttf_draw_text_px_vertical produces, without inking,
@@ -2982,36 +2982,29 @@ int ttf_vertical_text_height_px(int pixel_height, const char* text, int tracking
     return total;
 }
 
-void ttf_draw_text_px_fitted(
+int ttf_draw_text_px_fitted(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, int target_width, uint8_t fg, uint8_t bg
 ) {
-    if (!font_ready || !framebuffer || !text || !*text) return;
+    if (!font_ready || !framebuffer || !text || !*text) return x;
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
-    int glyph_count = 0, cjk_gaps = 0;
-    const char* cursor = text;
-    uint32_t previous = 0;
-    while (*cursor) {
-        uint32_t cp = decode_utf8(&cursor);
-        if (glyph_count && (cjk_spacing_point(previous) || cjk_spacing_point(cp))) ++cjk_gaps;
-        previous = cp;
-        ++glyph_count;
+
+    // 分配计划来自 ttf_font.h 的**唯一一份**实现：绘制、点词命中、宿主门三处共用。
+    // natural 含 tracking——少这一项，用户一开字距预算就系统性错算。
+    // The plan lives once in ttf_font.h and is shared by drawing, hit-testing and the host
+    // gate. `natural` includes tracking; omitting it makes a non-zero setting misfit.
+    int glyphs = 0;
+    for (const char *p = text; *p;) { (void)ttf_plan_cp(&p); ++glyphs; }
+    const int natural = measure_width(pixel_height, text) + tracking_px * (glyphs - 1);
+    ttf_justify_t plan;
+    ttf_justify_plan(text, natural, target_width, pixel_height, &plan);
+    if (!plan.fitted) {
+        return ttf_draw_text_px_spaced(framebuffer, x, y, pixel_height, text, tracking_px, fg, bg);
     }
-    int gaps = glyph_count - 1;
-    int natural = measure_width(pixel_height, text) + tracking_px * gaps;
-    int delta = target_width - natural;
-    bool compress = delta < 0;
-    int adjustable = compress ? gaps : cjk_gaps;
-    if (adjustable < 2 || (compress && -delta > adjustable * 3) ||
-        (!compress && delta > adjustable * 12)) {
-        ttf_draw_text_px_spaced(framebuffer, x, y, pixel_height, text, tracking_px, fg, bg);
-        return;
-    }
-    int quotient = delta / adjustable;
-    int remainder = delta % adjustable;
+
     int adjusted = 0, cursor_x = x;
-    cursor = text;
+    const char *cursor = text;
     while (*cursor) {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
@@ -3031,15 +3024,20 @@ void ttf_draw_text_px_fitted(
             const char* peek = cursor;
             uint32_t next = decode_utf8(&peek);
             cursor_x += tracking_px;
-            if (compress || cjk_spacing_point(cp) || cjk_spacing_point(next)) {
-                int step = quotient;
-                if (remainder > 0 && adjusted < remainder) ++step;
-                if (remainder < 0 && adjusted < -remainder) --step;
+            // 与计划同一个间隙判据：西文只在词间空格上摊，汉字在汉字相邻处摊；
+            // 压缩时每个间隙都参与（字距压缩本来就是逐字收紧）。
+            // Same gap predicate as the plan: word spaces for Latin, CJK adjacency for
+            // CJK; compression touches every gap.
+            if (plan.compress || ttf_justify_gap(cp, next)) {
+                int step = plan.step;
+                if (plan.remainder > 0 && adjusted < plan.remainder) ++step;
+                if (plan.remainder < 0 && adjusted < -plan.remainder) --step;
                 cursor_x += step;
                 ++adjusted;
             }
         }
     }
+    return cursor_x;
 }
 
 void ttf_draw_text_px_bw(

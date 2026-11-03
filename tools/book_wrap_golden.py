@@ -28,6 +28,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 LAYOUT = ROOT / "main/book/book_layout.c"
 
 STUBS = r'''
+#include "hyphen.h"
+static bool s_vertical; /* 宿主单元恒横排 */
 /* ---- 宿主桩：等宽字体 + 无块表 + 无禁则 ---- */
 #include <stdbool.h>
 #include <stddef.h>
@@ -168,35 +170,55 @@ int main(void) {
             if (next <= off) { printf("  <no progress at %zu>\n", off); ok = false; break; }
             size_t n = strlen(s_line);
             printf("  %04zu|%s|\n", off, s_line);
-            if (joined_len + n + 1 < sizeof(joined)) {
-                memcpy(joined + joined_len, s_line, n);
-                joined_len += n;
+            /* 26.11.13 起允许**声明式**断词：行尾的 '-' 是排版器插入的软连字符。
+               判据不变，但要把「插入的连字符」与「原文里的连字符」分开：
+               原文 next-1 不是 '-' 而本行末是 '-'，说明这一横是插进去的。
+               Since 26.11.13 a declared soft hyphen may end a line; distinguish it from a
+               hyphen that exists in the source by looking at the last consumed byte. */
+            const bool soft_end = n > 0 && s_line[n - 1] == '-' &&
+                                  (next == 0 || cp->text[next - 1] != '-');
+            size_t keep = soft_end ? n - 1 : n;
+            /* 行尾空格在 26.11.13 起被移出缓冲（它没有墨，却会吃掉对齐目标）。
+               守恒判据因此只比**非空白字符**：丢字、重复、吞字符照样现形，
+               行界处被消费掉的空格不算内容丢失。 */
+            while (keep > 0 && s_line[keep - 1] == ' ') --keep;
+            if (joined_len + keep + 1 < sizeof(joined)) {
+                memcpy(joined + joined_len, s_line, keep);
+                joined_len += keep;
             }
-            /* 判据②：行尾字母 + 下行行首字母 = 词被切开；例外是本行没有空格。 */
-            if (!cp->cjk && n > 0 && prev_last) {
-                const bool join = word_byte((unsigned char)prev_last) && word_byte((unsigned char)s_line[0]);
-                if (join) {
-                    printf("  !! word split across lines at %zu\n", off);
-                    ok = false;
-                }
+            /* 判据②（改锚到源码）：断点两侧都是词内字符 = 断在词中，此时本行
+               必须以 '-' 收尾（声明式断词）。不再用「行尾字符 + 下行首字符」推断——
+               行尾空格被剔掉后，那种推断会把「空格恰好落在行界」误判成断词。 */
+            if (!cp->cjk && next > 0 && next < s_len &&
+                word_byte((unsigned char)cp->text[next - 1]) &&
+                word_byte((unsigned char)cp->text[next]) && !(n > 0 && s_line[n - 1] == '-')) {
+                printf("  !! word split across lines at %zu\n", next);
+                ok = false;
             }
-            prev_last = n ? s_line[n - 1] : 0;
             off = next;
             ++idx;
         }
-        /* 判据④：内容守恒——所有行的拼接必须逐字节等于原文。丢字、重复、吞字符
-           都在这条上现形；行数变化本身不是判据（回退会让每行变短，后续行可能
-           因此更饱满，行数可增可减）。 */
+        /* 判据④：内容守恒（忽略空白）——行的拼接与原文逐字符相同。丢字、重复、
+           吞字符都在这条上现形；空白只允许在行界处被消费（行尾空格、断词后的换行）。 */
         joined[joined_len] = 0;
-        if (joined_len != s_len || memcmp(joined, cp->text, s_len) != 0) {
-            printf("  !! content not conserved: %zu vs %zu bytes\n", joined_len, s_len);
-            ok = false;
-            for (size_t i = 0; i < joined_len && i < s_len; ++i) {
-                if (joined[i] != cp->text[i]) {
-                    printf("  !! first divergence at byte %zu\n", i);
+        {
+            size_t a = 0, b = 0;
+            bool same = true;
+            while (a < joined_len || b < s_len) {
+                while (a < joined_len && (joined[a] == ' ' || joined[a] == '\t')) ++a;
+                while (b < s_len && (cp->text[b] == ' ' || cp->text[b] == '\t')) ++b;
+                if (a >= joined_len || b >= s_len) { same = (a >= joined_len && b >= s_len); 
+                    if (!same) printf("  !! content not conserved: %zu vs %zu bytes\n", joined_len, s_len);
+                    break; }
+                if (joined[a] != cp->text[b]) {
+                    same = false;
+                    printf("  !! content not conserved: %zu vs %zu bytes\n", joined_len, s_len);
+                    printf("  !! first divergence at byte %zu\n", b);
                     break;
                 }
+                ++a; ++b;
             }
+            if (!same) ok = false;
         }
     }
     printf(ok ? "WRAP_OK\n" : "WRAP_FAIL\n");
@@ -224,7 +246,11 @@ def run(layout_source: str, tag: str) -> tuple[bool, str]:
         c = pathlib.Path(td) / "wrap.c"
         exe = pathlib.Path(td) / "wrap"
         c.write_text(unit)
-        subprocess.run(["gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-w", "-O0", "-g", str(c), "-o", str(exe)],
+        # take_line 自 26.11.13 起调 hyph_points：真实现 + 真表一起链，避免黄金向量
+        # 变成「桩掉断词」的假绿。/ Since 26.11.13 take_line calls hyph_points.
+        subprocess.run(["gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-w", "-O0", "-g", str(c),
+                        str(ROOT / "main/book/hyphen.c"), str(ROOT / "main/book/hyph_en_us_data.c"),
+                        "-I", str(ROOT / "main/book"), "-o", str(exe)],
                        check=True)
         p = subprocess.run([str(exe)], capture_output=True, text=True)
         (pathlib.Path("/tmp") / f"wrap_{tag}.txt").write_text(p.stdout + p.stderr)

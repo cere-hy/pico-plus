@@ -251,22 +251,26 @@ static size_t fix_tail(const char* text, size_t cut, size_t off) {
     return cut;
 }
 
-// 从 off 起一行的字节长度（不含行尾 '\n'）。按**真实字宽**累加：宽度不够时
-// 先退回最近一个空格/连字符（该行已用掉 ≥60% 版心才认），再服从避头尾标点，
-// 最后才在字符边界硬断。显式 '\n' 断行；空行返回 0 并保留占位。
-// Byte length of one line starting at off (excluding the trailing '\n'). Fill by
-// REAL advances: when the next glyph does not fit, back off to the nearest
-// space/hyphen (only if ≥60% of the measure is already used), then to the
-// no-start/no-end punctuation rules, and only then hard-break. An explicit '\n'
-// breaks; an empty line returns 0 and keeps its slot.
-static size_t line_len_at(const char* text, size_t len, size_t off, int width_px, int text_px) {
-    if (off >= len || width_px <= 0 || text_px <= 0) return 0;
+// 断行规则**只有这一份**：词边界优先（该行已用掉 ≥60% 版心才认）→ 避头 → 避尾 →
+// 最后才在字符边界硬断。正文用阅读字体的 advance，引用条用固定字模的 advance——
+// 差别只在度量回调，规则不复制。2026-11-03 审计点名「禁第二套折行」正是为此：
+// `scene_draw_quote` 曾自己写了一个逐码位累加、超了就地断的循环，把 `Isosceles`
+// 断成 `I` / `sosceles`、`appreciate` 断成 `apprecia`。
+//
+// The wrapping rule lives here once: word boundary first (only when the line is at least
+// 60% full), then no-start, then no-end, then a hard break on a code point boundary.
+// Body text and the quote strip differ only in the advance callback, never in the rule.
+typedef int (*line_advance_fn)(uint32_t cp, void* ctx);
+
+static size_t wrap_line_len(const char* text, size_t len, size_t off, int width_px,
+                            line_advance_fn advance, void* ctx) {
+    if (off >= len || width_px <= 0) return 0;
     size_t i = off, last_space = 0;
     int used = 0, used_at_space = 0;
     while (i < len && text[i] != '\n') {
         uint32_t cp = 0;
         const int n = utf8_step(text + i, (int)(len - i), &cp);
-        const int adv = advance_of(cp, text_px);
+        const int adv = advance(cp, ctx);
         if (used + adv > width_px) {
             if (i == off) return (size_t)n; // 单字比版心还宽：至少放一个，避免死循环
             if (last_space > off && used_at_space * 5 >= width_px * 3)
@@ -284,6 +288,14 @@ static size_t line_len_at(const char* text, size_t len, size_t off, int width_px
     // 段尾同样要避尾：行末是开标点则把它推到下一行（整行至少留一个字）。
     // The paragraph tail obeys no-end too: an opening punctuation moves down.
     return fix_tail(text, i, off) - off;
+}
+
+// 正文度量：阅读字体的真实 advance。
+// Body metric: the reader face's real advance.
+static int body_advance(uint32_t cp, void* ctx) { return advance_of(cp, *(int*)ctx); }
+
+static size_t line_len_at(const char* text, size_t len, size_t off, int width_px, int text_px) {
+    return wrap_line_len(text, len, off, width_px, body_advance, &text_px);
 }
 
 // 跳过行尾 '\n'。/ Skip the line-ending '\n'.
@@ -573,14 +585,34 @@ static int quote_run(uint8_t* fb, int x, int cy, int px,
     return x + ui_text_fixed_width_px(px, seg);
 }
 
-// 引用条折行用的前进步长（只在本文件用）。取句逻辑搬走后这里保留一份最小的
-// 码位步进，避免为一个循环再拉一个模块进来。
-// Forward step for quote wrapping (local only). After the extraction logic moved
-// out, a minimal code-point step stays here instead of pulling in a module for one loop.
-static size_t quote_step_fwd(const char* s, size_t n, size_t pos) {
-    uint32_t cp = 0;
-    const int step = utf8_step(s + pos, (int)(n - pos), &cp);
-    return pos + (size_t)(step > 0 ? step : 1);
+// 引用条的度量：固定字模按码位取宽度。逐字累加与整串测量等价，由门 1 的零差值
+// 断言（`ui_font_draw_text_px` 的返回笔位 == `ui_font_text_width_px`）。
+// Quote metric: the fixed face's per-code-point advance; gate 1 asserts per-glyph sums
+// equal the whole-string measure with zero tolerance.
+static int fixed_advance(uint32_t cp, void* ctx) {
+    char g[5];
+    int n = 1;
+    if (cp < 0x80) {
+        g[0] = (char)cp;
+    } else if (cp < 0x800) {
+        g[0] = (char)(0xC0 | (cp >> 6));
+        g[1] = (char)(0x80 | (cp & 0x3F));
+        n = 2;
+    } else if (cp < 0x10000) {
+        g[0] = (char)(0xE0 | (cp >> 12));
+        g[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        g[2] = (char)(0x80 | (cp & 0x3F));
+        n = 3;
+    } else {
+        g[0] = (char)(0xF0 | (cp >> 18));
+        g[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        g[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        g[3] = (char)(0x80 | (cp & 0x3F));
+        n = 4;
+    }
+    g[n] = 0;
+    const int w = ui_text_fixed_width_px(*(int*)ctx, g);
+    return w > 0 ? w : 1; // 永不返回 0：装行不许原地打转 / never 0, or the wrap stalls
 }
 
 static void scene_draw_quote(uint8_t* fb, const ai_reader_geom_t* g) {
@@ -592,30 +624,21 @@ static void scene_draw_quote(uint8_t* fb, const ai_reader_geom_t* g) {
     const size_t ws = s_session.quote_word_off;
     const size_t we = ws + s_session.quote_word_len;
 
-    // 折两行：逐码位累加、用与绘制同一个宽度函数判宽（度量与绘制同源）。
-    // Two lines: accumulate per code point and measure with the very width
-    // function used to paint (measure == paint).
+    // 折两行，走**同一份**断行规则（词边界优先 + 避头尾），不再自写逐码位循环。
+    // Two lines through the same wrapping rule as the body - no second implementation.
     size_t off[2] = {0, 0}, len[2] = {0, 0};
     int nlines = 0;
     size_t pos = 0;
-    char probe[256];
     while (pos < s_session.quote_len && nlines < 2) {
-        size_t best = pos, i = pos;
-        while (i < s_session.quote_len) {
-            const size_t nxt = quote_step_fwd(s_session.quote, s_session.quote_len, i);
-            const size_t n = nxt - pos;
-            if (n >= sizeof(probe)) break;
-            memcpy(probe, s_session.quote + pos, n);
-            probe[n] = 0;
-            if (ui_text_fixed_width_px(px, probe) > avail) break;
-            best = nxt;
-            i = nxt;
+        size_t n = wrap_line_len(s_session.quote, s_session.quote_len, pos, avail,
+                                 fixed_advance, (void*)&px);
+        if (n == 0) { // 空行/换行：跳过一个字节，保证前进
+            n = 1;
         }
-        if (best == pos) best = quote_step_fwd(s_session.quote, s_session.quote_len, pos);
         off[nlines] = pos;
-        len[nlines] = best - pos;
+        len[nlines] = n;
         ++nlines;
-        pos = best;
+        pos += n;
     }
 
     for (int ln = 0; ln < nlines; ++ln) {

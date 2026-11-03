@@ -124,6 +124,8 @@ idf_component_register(
         "book/zip_reader.c"
         "book/html_text.c"
         "book/book_layout.c"
+        "book/hyphen.c"
+        "book/hyph_en_us_data.c"
         "book/book_select.c"
         "book/excerpt_store.c"
         "book/excerpt_section.c"

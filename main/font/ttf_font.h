@@ -90,12 +90,18 @@ int ttf_ascender_px(int pixel_height);
 /// Convert a design em size to the active face's native raster height without bitmap scaling.
 int ttf_em_height_px(int em_size);
 
+#include "ttf_justify.h"
+
 void ttf_draw_text(
     uint8_t* framebuffer, int x, int y, int size, const char* text,
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
 );
 
-void ttf_draw_text_px(
+/// 返回绘制结束时的笔位（不是墨迹右缘）。度量与绘制同源由 `tools/typography_gate1.py`
+/// 用这个返回值做**零差值**断言——改成 void 就等于把门 1 的眼睛蒙上。
+/// Returns the pen position after the last glyph (not the ink edge). Gate 1 asserts
+/// measure == this value with zero tolerance; making it void blinds that gate.
+int ttf_draw_text_px(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
 );
@@ -104,12 +110,17 @@ void ttf_draw_text_px(
 bool ttf_text_mask_px(uint8_t *mask, unsigned width, unsigned height, int x,
                       int baseline, int pixel_height, const char *text);
 /// 从左向右绘制，并在相邻字符之间加入固定像素间距。/ Draw left-aligned text with extra pixels between adjacent characters.
-void ttf_draw_text_px_spaced(
+/// 同 `ttf_draw_text_px`，但相邻字之间加入固定间距；返回结束笔位。
+/// Like `ttf_draw_text_px` with fixed inter-glyph tracking; returns the end pen position.
+int ttf_draw_text_px_spaced(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, uint8_t fg, uint8_t bg
 );
 /// 在汉字间均摊行尾余量；标点溢出时可小幅压缩字距。/ Distribute spare width across CJK gaps or slightly compress for hanging punctuation.
-void ttf_draw_text_px_fitted(
+/// 在字间均摊行尾余量；返回结束笔位（对齐成功时应恰为 `x + target_width`）。
+/// Spreads the line's slack between words; returns the end pen position, which must be
+/// exactly `x + target_width` when the fit succeeds.
+int ttf_draw_text_px_fitted(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, int target_width, uint8_t fg, uint8_t bg
 );

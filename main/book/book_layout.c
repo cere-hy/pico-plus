@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_heap_caps.h"
+#include "hyphen.h"
 #include "ttf_font.h"
 
 #define PAGE_MAX 4096u
@@ -564,6 +565,26 @@ static bool line_append(size_t at, const char *text, size_t bytes) {
     s_line[at + bytes] = 0;
     return true;
 }
+// 一段文字在「同一行的字距规则」下的宽度：逐字取整后累加，第二个字起加字距。
+// 与 take_line 的累加完全同源（同一个 ttf_text_width_px、同一个 s_tracking_px），
+// 只用于断词时量「词首到断点」这一小段。
+// Width of a byte span under the row's own tracking rule, measured with the same
+// per-glyph call take_line uses; only ever called on the word being split.
+static int span_width(size_t from, size_t to, size_t visible_off, int px) {
+    int w = 0;
+    for (size_t i = from; i < to;) {
+        size_t n = codepoint_size(s_text + i, s_len - i);
+        if (!n) break;
+        char g[5];
+        memcpy(g, s_text + i, n);
+        g[n] = 0;
+        slot_select_for(i);
+        w += ttf_text_width_px(px, g) + (i > visible_off ? s_tracking_px : 0);
+        i += n;
+    }
+    return w;
+}
+
 static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* next,
                       bool* paragraph_end, int* px, bool* heading,
                       int* line_width, int* indent, uint8_t* align,
@@ -651,6 +672,42 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         if (candidate < 0) return false;
         if (candidate > available) {
             if (end == visible_off) return false;
+            // [123] 先试音节断词：西文长词在行尾装不下时，在 Liang 断点上断开并补连字符。
+            // 这一刀同时承担两端对齐的「放弃前重排」——多断一个音节，行尾余量就少一截，
+            // 不至于逼出巨大的词间距。词必须是纯 ASCII 字母：表是 ASCII 的，混排词不猜。
+            // Syllable break first: it doubles as the re-layout that keeps justification from
+            // needing a huge word gap. Only pure-ASCII words are considered.
+            // 竖排不做英文断词：列内转 90° 的连字符是另一套字模与另一套规则，
+            // 本批（[123]）只负责横排正文。s_vertical 是布局期的权威开关。
+            // No hyphenation in vertical setting: a rotated hyphen is a different face and
+            // a different rule; [123] only covers horizontal body text.
+            if (!s_vertical && !*heading && word_char((unsigned char)s_text[end]) &&
+                word_char((unsigned char)s_text[end - 1])) {
+                size_t word_end = end;
+                while (word_end < limit && word_char((unsigned char)s_text[word_end])) ++word_end;
+                hyph_points_t pts;
+                if (word_end - word_start >= HYPH_LEFT_MIN + HYPH_RIGHT_MIN &&
+                    hyph_points(s_text + word_start, word_end - word_start, &pts)) {
+                    const int hyph_w = ttf_text_width_px(*px, "-") +
+                                       (word_start > visible_off ? s_tracking_px : 0);
+                    bool split = false;
+                    // 从最长的断点往下试：先装满行，再退回能装下的那个音节。
+                    // Try the longest split first: fill the line, then fall back one syllable.
+                    for (int k = (int)pts.count - 1; k >= 0 && !split; --k) {
+                        const size_t cut = word_start + pts.pos[k];
+                        if (cut <= word_start || cut >= end) continue;
+                        const int need = word_start_width +
+                                         span_width(word_start, cut, visible_off, *px) + hyph_w;
+                        if (need > available) continue;
+                        if (!line_append(cut - visible_off, "-", 1)) return false;
+                        width = need;
+                        end = cut;
+                        split = true;
+                    }
+                    if (split) break; // 行已在音节处断开：跳出取字循环
+                                      // split landed: leave the glyph loop
+                }
+            }
             // 26.11.4 西文按词断行（主刀）：断点落在**词中间**且本行已经装过空格时，
             // 退到词首整词换行。三个条件缺一不可——
             //   · 当前字是词内字符、且前一个字节也是（否则断点本来就落在词外）；
@@ -668,6 +725,19 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
                 end = word_start;
                 s_line[end - visible_off] = 0;
                 width = word_start_width;
+                // 行尾空格没有墨，却会把两端对齐的目标吃掉一截——右边缘永远差一个空格。
+                // 从行缓冲与宽度里一起去掉（源码的 *next 不动，所以分页不变）。
+                // A trailing space carries no ink but eats part of the justification target;
+                // drop it from the buffer and the width, never from the source position.
+                if (!s_vertical) { // 竖排不参与两端对齐，行尾空格不剔（列间断点靠它守恒）
+                    const int space_w = ttf_text_width_px(*px, " ");
+                    size_t keep = end;
+                    while (keep > visible_off && s_text[keep - 1] == ' ') {
+                        --keep;
+                        width -= space_w + ((!*heading && keep > visible_off) ? s_tracking_px : 0);
+                    }
+                    s_line[keep - visible_off] = 0;
+                }
                 break;
             }
             // 优先让行尾正文对齐，再允许右标点小幅悬挂到留白；超出安全宽度才回退前一字。
@@ -1097,53 +1167,33 @@ static size_t hit_line_source_offset(size_t off, const char* line) {
     return off;
 }
 
-// 与 ttf_font.c 的 cjk_spacing_point 相同的判定；改那边时这里要同步。
-// Mirrors cjk_spacing_point in ttf_font.c; keep the two in step.
-static bool hit_cjk_point(uint32_t cp) {
-    return (cp >= 0x2e80 && cp <= 0xffef) || (cp >= 0x2018 && cp <= 0x201d);
-}
-
 // 复刻 ttf_draw_text_px_fitted 的字距分配；齐行中英混排时「点击到的字」才是「看到的字」。
-// Mirrors the fitted renderer's gap adjustments so the tapped glyph is the drawn glyph.
+// 26.11.13 起不再复刻：直接调 ttf_font.h 的 ttf_justify_plan——绘制与命中同一份计划，
+// 两边各写一遍正是「点到的字不是看到的字」的来源。
+// No longer a re-implementation: both drawing and hit-testing call ttf_justify_plan.
 typedef struct {
-    int tracking, quotient, remainder, adjusted;
+    int tracking, step, remainder, adjusted;
     bool fitted, compress;
 } hit_line_fit_t;
 
-static void hit_line_fit_init(hit_line_fit_t* f, const char* line, int natural, int target, int tracking) {
+static void hit_line_fit_init(hit_line_fit_t* f, const char* line, int natural, int target,
+                              int tracking, int px) {
+    ttf_justify_t plan;
+    ttf_justify_plan(line, natural, target, px, &plan);
     f->tracking = tracking;
-    f->quotient = f->remainder = f->adjusted = 0;
-    f->fitted = false;
-    f->compress = false;
-    if (target <= 0) return;
-    int glyph_count = 0, cjk_gaps = 0;
-    uint32_t previous = 0;
-    for (size_t pos = 0; line[pos];) {
-        size_t n = codepoint_size(line + pos, strlen(line + pos));
-        if (!n) break;
-        uint32_t cp = codepoint_value(line + pos, n);
-        if (glyph_count && (hit_cjk_point(previous) || hit_cjk_point(cp))) ++cjk_gaps;
-        previous = cp;
-        ++glyph_count;
-        pos += n;
-    }
-    int gaps = glyph_count - 1;
-    int delta = target - natural;
-    f->compress = delta < 0;
-    int adjustable = f->compress ? gaps : cjk_gaps;
-    if (adjustable < 2 || (f->compress && -delta > adjustable * 3) ||
-        (!f->compress && delta > adjustable * 12)) return; // 与绘制一样回退到自然字距。
-    f->fitted = true;
-    f->quotient = delta / adjustable;
-    f->remainder = delta % adjustable;
+    f->step = plan.step;
+    f->remainder = plan.remainder;
+    f->adjusted = 0;
+    f->fitted = plan.fitted;
+    f->compress = plan.compress;
 }
 
 static int hit_line_fit_step(hit_line_fit_t* f, uint32_t cp, uint32_t next, bool has_next) {
     if (!has_next) return 0;
     if (!f->fitted) return f->tracking;
     int extra = f->tracking;
-    if (f->compress || hit_cjk_point(cp) || hit_cjk_point(next)) {
-        int step = f->quotient;
+    if (f->compress || ttf_justify_gap(cp, next)) {
+        int step = f->step;
         if (f->remainder > 0 && f->adjusted < f->remainder) ++step;
         if (f->remainder < 0 && f->adjusted < -f->remainder) --step;
         extra += step;
@@ -1218,7 +1268,7 @@ bool book_layout_hit_test(size_t page, int x, int y, size_t* word_start, size_t*
             int target = 0;
             if (justify) target = justify_target_px(line_width, available, s_rect.x, line_px);
             hit_line_fit_t fit;
-            hit_line_fit_init(&fit, s_line, line_width, target, heading ? 0 : s_tracking_px);
+            hit_line_fit_init(&fit, s_line, line_width, target, heading ? 0 : s_tracking_px, line_px);
             size_t pos = 0, last_pos = 0, last_len = 0;
             int cx = x0;
             while (s_line[pos]) {

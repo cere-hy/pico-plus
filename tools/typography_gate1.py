@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""门 1：运行时零差值断言（常设门，2026-11-03 第十二批定形）。
+
+**断言什么**：`ttf_text_width_px`（度量）与 `ttf_draw_text_px_fitted` / `ttf_draw_text_px`
+（绘制）在同一串、同一字号、`tracking=0` 下的结束笔位**逐像素相等**；固定字模
+（引用条 22 / 页脚 24）同样比 `ui_font_text_width_px` 与 `ui_font_draw_text_px`。
+
+**为什么容差是 0**：两条路径同源、同一 `lroundf(advance*scale)`，同源同舍入就该相等。
+实跑出现 ±1 即为发现，不是「容差材料」——这条门的价值就在于对「看似无害的舍入漂移」
+零容忍。`[124]` kerning 只要改动一侧推进，这里立刻红。
+
+**为什么在宿主跑真代码**：不是模型、不是脚本复刻。编译的是 `main/font/ttf_font.c`、
+`main/font/ui_font.c` 原件，字体是 `main/assets/builtin.ttf` 原件（`ld -r -b binary`
+嵌进可执行文件），ESP 层是 `tools/typography_stubs/` 的桩——桩只提供堆、日志、时钟和
+`epd_draw_pixel`，不参与任何宽度计算。
+
+跑法：python3 tools/typography_gate1.py [--keep]
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+STUBS = ROOT / "tools/typography_stubs"
+FONT = ROOT / "main/assets/builtin.ttf"
+
+# 正文字号四档 + 固定字模两档（引用条 22 / 页脚 24）——审计点名的六档。
+TTF_SIZES = (22, 24, 27, 30)
+FIXED_SIZES = (22, 24)
+
+MAIN_C = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_err.h"
+#include "ttf_font.h"
+#include "ui_font.h"
+
+/* ---- 桩：像素落点 + 堆 + 错误名。宽度计算一个都不碰。 ---- */
+#define FB_W 2048
+#define FB_H 2048
+static uint8_t *g_fb;
+
+void epd_draw_pixel(int x, int y, uint8_t color, uint8_t* fb) {
+    if (!fb || x < 0 || y < 0 || x >= FB_W || y >= FB_H) return;
+    fb[(size_t)y * FB_W + x] = color;
+}
+void *heap_caps_malloc(size_t n, unsigned caps) { (void)caps; return malloc(n); }
+void *heap_caps_calloc(size_t c, size_t n, unsigned caps) { (void)caps; return calloc(c, n); }
+void *heap_caps_realloc(void *p, size_t n, unsigned caps) { (void)caps; return realloc(p, n); }
+void heap_caps_free(void *p) { free(p); }
+size_t heap_caps_get_largest_free_block(unsigned caps) { (void)caps; return 8u << 20; }
+const char *esp_err_to_name(esp_err_t code) { (void)code; return "err"; }
+
+static int g_fails;
+static int g_checks;
+
+static const char *CASES[] = {
+    "The quick brown fox jumps over the lazy dog.",
+    "Isosceles",
+    "appreciate",
+    "AVATAR WAVE To Yo",
+    "iiilllmmm",
+    "0123456789 48,151,136 B",
+    "monstrous Irregular Isosceles, who, by feigning the voice of a Circle",
+    "\xE4\xB8\xAD\xE6\x96\x87\xE6\x8E\x92\xE7\x89\x88\xEF\xBC\x8C\xE4\xB8\xA4\xE7\xAB\xAF\xE5\xAF\xB9\xE9\xBD\x90\xE3\x80\x82",
+    "mixed \xE4\xB8\xAD\xE6\x96\x87 and Latin \xE2\x80\x94 dash",
+};
+
+static void fail(const char *what, int px, const char *s, int want, int got) {
+    ++g_fails;
+    printf("FAIL  %-28s px=%-2d want=%-4d got=%-4d  |%s|\n", what, px, want, got, s);
+}
+
+/* 正文：度量 vs 绘制（fitted 以 자연 宽为目标 → delta=0，仍走真实分摊循环） */
+static void check_ttf(int px, const char *s) {
+    const int m = ttf_text_width_px(px, s);
+    // 0 == 0 是空断言：字没装上时两边都返回 0，门会假绿。宽度必须为正才算测到。
+    // 0 == 0 would be vacuous: a missing glyph makes both sides zero. Require a real width.
+    ++g_checks; if (m <= 0) { fail("ttf width is zero", px, s, 1, m); return; }
+    const int d_fit = ttf_draw_text_px_fitted(g_fb, 10, 200, px, s, 0, m, 0, 15) - 10;
+    const int d_plain = ttf_draw_text_px(g_fb, 10, 200, px, s, EPD_DRAW_ALIGN_LEFT, 0, 15) - 10;
+    ++g_checks; if (d_fit != m) fail("ttf fitted advance", px, s, m, d_fit);
+    ++g_checks; if (d_plain != m) fail("ttf plain advance", px, s, m, d_plain);
+
+    // 可加性：排版器逐字累加（take_line），绘制与度量按整串算；两者必须相等，
+    // 否则行宽与笔位从源头上就差几个像素——两端对齐会「看起来齐、实际差一点」。
+    // Additivity: the layout sums per glyph; measure and draw use the whole string.
+    int sum = 0;
+    for (const char *p = s; *p;) {
+        int n = ((unsigned char)*p < 0x80) ? 1 : ((unsigned char)*p < 0xE0) ? 2
+              : ((unsigned char)*p < 0xF0) ? 3 : 4;
+        char g[5];
+        memcpy(g, p, (size_t)n);
+        g[n] = 0;
+        sum += ttf_text_width_px(px, g);
+        p += n;
+    }
+    ++g_checks; if (sum != m) fail("per-glyph sum == whole", px, s, m, sum);
+}
+
+/* 固定字模：位图 advance 的度量 vs 绘制 */
+static void check_fixed(int px, const char *s) {
+    const int m = ui_font_text_width_px(px, s);
+    ++g_checks; if (m <= 0) { fail("fixed width is zero", px, s, 1, m); return; }
+    const int d = ui_font_draw_text_px(g_fb, 10, 200, px, s, EPD_DRAW_ALIGN_LEFT, 0, 15, false) - 10;
+    ++g_checks; if (d != m) fail("fixed face advance", px, s, m, d);
+}
+
+/* 对齐计划：间隙数必须是**词间空格**数；未到上限时 step*gaps+rem 必须精确等于目标。 */
+static void check_plan(void) {
+    const char *s = "the quick brown fox jumps over the lazy dog";
+    const int px = 24;
+    const int natural = ttf_text_width_px(px, s);
+    int spaces = 0;
+    for (const char *p = s; *p; ++p) if (*p == ' ') ++spaces;
+
+    for (int k = -natural / 2; k <= natural; ++k) {
+        ttf_justify_t j;
+        ttf_justify_plan(s, natural, natural + k, px, &j);
+        ++g_checks;
+        // 伸长只摊在词间空格上；压缩时每个字间都参与（字距收紧是逐字的）。
+        int want_gaps = k >= 0 ? spaces : (int)strlen(s) - 1;
+        if (!j.fitted || j.gaps != want_gaps) {
+            fail("plan gaps", px, s, want_gaps, j.gaps);
+            continue;
+        }
+        if (!j.partial) {
+            ++g_checks;
+            const int sum = natural + j.step * j.gaps + j.remainder;
+            if (sum != natural + k) fail("plan sums to target", px, s, natural + k, sum);
+        }
+        // ⑤ 同一行内空格宽度差异 ≥1 px：有余额时前 |rem| 个间隙多 1 px。
+        if (!j.partial && j.remainder != 0) {
+            ++g_checks;
+            int lo = j.step, hi = j.step + (j.remainder > 0 ? 1 : -1);
+            if (hi - lo < 1 && lo - hi < 1) fail("gap delta >= 1px", px, s, 1, hi - lo);
+        }
+    }
+
+    /* 绘制真的落到目标：挑几个未触上限的 k，末尾笔位必须恰为 x+target。 */
+    for (int k = 0; k <= natural; k += 7) {
+        ttf_justify_t j;
+        ttf_justify_plan(s, natural, natural + k, px, &j);
+        if (!j.fitted || j.partial) continue;
+        const int d = ttf_draw_text_px_fitted(g_fb, 10, 200, px, s, 0, natural + k, 0, 15) - 10;
+        ++g_checks;
+        if (d != natural + k) fail("fitted lands on target", px, s, natural + k, d);
+    }
+}
+
+int main(void) {
+    g_fb = calloc((size_t)FB_W * FB_H, 1);
+    if (!g_fb) return 2;
+    FILE *f = fopen(FONT_PATH_PLACEHOLDER, "rb");
+    if (!f) { fprintf(stderr, "cannot open font\n"); return 2; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t)n);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) return 2;
+    fclose(f);
+
+    ttf_font_slots_init();
+    int slot = ttf_font_open_mem(buf, (size_t)n, "builtin");
+    if (slot < 0) { fprintf(stderr, "open_mem failed\n"); return 2; }
+    ttf_font_select(slot);
+    if (!ttf_font_slot_ready(slot)) { fprintf(stderr, "slot not ready\n"); return 2; }
+
+    static const int ttf_sizes[] = {22, 24, 27, 30};
+    static const int fixed_sizes[] = {22, 24};
+    for (unsigned i = 0; i < sizeof(ttf_sizes) / sizeof(ttf_sizes[0]); ++i)
+        for (unsigned c = 0; c < sizeof(CASES) / sizeof(CASES[0]); ++c)
+            check_ttf(ttf_sizes[i], CASES[c]);
+    for (unsigned i = 0; i < sizeof(fixed_sizes) / sizeof(fixed_sizes[0]); ++i)
+        for (unsigned c = 0; c < sizeof(CASES) / sizeof(CASES[0]); ++c)
+            check_fixed(fixed_sizes[i], CASES[c]);
+    check_plan();
+
+    printf("gate1: %d checks, %d failures, font=%ld B\n", g_checks, g_fails, n);
+    return g_fails ? 1 : 0;
+}
+'''
+
+
+def build(tmp: pathlib.Path) -> pathlib.Path:
+    # 字体按「路径 + 内容」嵌进可执行文件：ld 的符号名取文件名，所以先在临时目录里
+    # 放一份同名的 builtin.ttf 再打包，符号才是 _binary_builtin_ttf_start。
+    shutil.copy(FONT, tmp / "builtin.ttf")
+    subprocess.run(["ld", "-r", "-b", "binary", "-o", str(tmp / "font_blob.o"), "builtin.ttf"],
+                   cwd=tmp, check=True)
+    # 汉字补充位图（ui_hanzi.c 通过链接符号读它）：同法嵌入，符号名取文件名。
+    shutil.copy(ROOT / "main/assets/ui-hanzi.bin", tmp / "ui-hanzi.bin")
+    subprocess.run(["objcopy", "--redefine-sym",
+                    "_binary_ui_hanzi_bin_start=_binary_ui_hanzi_bin_start"],
+                   capture_output=True)  # no-op guard, see below
+    subprocess.run(["ld", "-r", "-b", "binary", "-o", str(tmp / "hanzi_blob.o"), "ui-hanzi.bin"],
+                   cwd=tmp, check=True)
+    subprocess.run(["objcopy",
+                    "--redefine-sym", "_binary_ui_hanzi_bin_start=_binary_ui_hanzi_bin_start",
+                    "--redefine-sym", "_binary_ui_hanzi_bin_end=_binary_ui_hanzi_bin_end",
+                    str(tmp / "hanzi_blob.o")], check=True)
+
+    src = MAIN_C.replace("FONT_PATH_PLACEHOLDER", f'"{FONT}"')
+    (tmp / "gate1_main.c").write_text(src, encoding="utf-8")
+
+    exe = tmp / "gate1"
+    cmd = [
+        "gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-I", str(STUBS), "-I", str(ROOT / "main/font"), "-I", str(ROOT / "main/ui"),
+        "-I", str(ROOT / "tools/zip_host_stubs"),
+        # 共用 miniz 桩没定义这个标志（它走 zlib 的 raw 模式）；这里只补宏，不改桩。
+        "-DTINFL_FLAG_PARSE_ZLIB_HEADER=8",
+        "-I", str(ROOT / "main"),
+        "-o", str(exe),
+        str(tmp / "gate1_main.c"),
+        str(ROOT / "main/font/ttf_font.c"),
+        str(ROOT / "main/font/ui_font.c"),
+        str(ROOT / "main/font/ui_hanzi.c"),
+        str(ROOT / "main/ui/ui_gray_lut.c"),
+        str(tmp / "font_blob.o"),
+        str(tmp / "hanzi_blob.o"),
+        "-lm", "-lz",
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("gate1: COMPILE FAILED")
+        print(r.stderr[-4000:])
+        raise SystemExit(2)
+    return exe
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true", help="keep the temp build directory")
+    args = ap.parse_args()
+
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="typo_gate1_"))
+    try:
+        exe = build(tmp)
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        if r.returncode == 0:
+            print("typography gate1: PASS - measure == draw advance, tolerance 0 "
+                  "(sizes 22/24/27/30 + fixed 22/24, tracking=0)")
+            return 0
+        print("typography gate1: FAIL")
+        return 1
+    finally:
+        if args.keep:
+            print(f"kept: {tmp}")
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

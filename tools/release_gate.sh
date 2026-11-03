@@ -43,11 +43,20 @@ echo
 # ---- 1/4 变异套件（内部已带总闸）-------------------------------------------
 echo "########## 1/4 变异套件 ##########"
 if bash tools/run_refresh_mutations.sh >/tmp/rg_mutations.log 2>&1; then
-    echo "step 1 ok: $(tail -1 /tmp/rg_mutations.log)"
+    echo "step 1 ok (refresh): $(tail -1 /tmp/rg_mutations.log)"
 else
-    echo "STEP 1 FAILED: 变异套件有存活/污染，详见 /tmp/rg_mutations.log"
+    echo "STEP 1 FAILED: 刷新变异有存活/污染，详见 /tmp/rg_mutations.log"
     tail -8 /tmp/rg_mutations.log
     echo "RELEASE_GATE: FAIL (step 1)"; exit 1
+fi
+# 排版牙独立成套件（套件跟域走，不挤进刷新牙）：先红验证同样在构建之前跑，
+# 因为它的靶点全在源码里，跑完必须证明已还原。
+if bash tools/run_typography_mutations.sh >/tmp/rg_typo_mutations.log 2>&1; then
+    echo "step 1 ok (typography): $(tail -1 /tmp/rg_typo_mutations.log)"
+else
+    echo "STEP 1 FAILED: 排版变异有存活/污染，详见 /tmp/rg_typo_mutations.log"
+    tail -10 /tmp/rg_typo_mutations.log
+    echo "RELEASE_GATE: FAIL (step 1 typography)"; exit 1
 fi
 
 # ---- 2/4 树身份（边界复验，不信上一步的自证）--------------------------------
@@ -69,6 +78,10 @@ GATES=(
     "tools/check_hotplug.py|插拔边沿"
     "tools/run_push_sink_host_tests.sh|push sink 宿主用例"
     "tools/ui_refresh_feedback_host_test.py|刷新回执宿主用例"
+    "tools/check_typography.py|排版结构牙（折行单源 / 对齐唯一计划 / 断词接线）"
+    "tools/check_hyphen_table.py|连字符表可重生成（源 sha256 + 条数 + 逐字节）"
+    "tools/hyphen_host_test.py|连字符行为（金字招牌 + 独立实现差分）"
+    "tools/typography_gate1.py|门 1 运行时零差值（容差 0，六档字号）"
 )
 for g in "${GATES[@]}"; do
     cmd="${g%%|*}"; name="${g##*|}"

@@ -4,6 +4,8 @@
  * 冻结：仅用于测试。/ Frozen: Tests only.
  */
 #pragma once
+/* 与真实头共用同一份对齐计划（单源；桩头不许把规则抄一遍）。 */
+#include "../../main/font/ttf_justify.h"
 #include <stdbool.h>
 #include "epdiy.h"
 bool ttf_font_ready(void);

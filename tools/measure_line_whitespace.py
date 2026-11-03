@@ -40,6 +40,9 @@ STUBS = r'''
 #include <string.h>
 #include <math.h>
 
+#include "hyphen.h"
+static bool s_vertical; /* 宿主单元恒横排 */
+
 #define PSRAM_CAPS 0
 static void* heap_caps_realloc(void* p, size_t n, int caps) { (void)caps; return realloc(p, n); }
 
@@ -206,8 +209,14 @@ def run(layout_source: str, px: int, available: int) -> str:
         c = pathlib.Path(td) / "measure.c"
         exe = pathlib.Path(td) / "measure"
         c.write_text(unit)
+        # 26.11.13 起 take_line 会调用 hyph_points：真实现 + 真表一起链进来，
+        # 不用桩——这条脚本量的是「断词之后」的留白，桩会把 A 档的收益抹掉。
+        # Since 26.11.13 take_line calls hyph_points: link the real implementation and table.
         subprocess.run(["gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-w", "-O1", "-I", str(STB),
-                        str(c), "-o", str(exe), "-lm"], check=True)
+                        "-I", str(ROOT / "main/book"),
+                        str(c), str(ROOT / "main/book/hyphen.c"),
+                        str(ROOT / "main/book/hyph_en_us_data.c"),
+                        "-o", str(exe), "-lm"], check=True)
         p = subprocess.run([str(exe), str(FONT), str(px), str(available)],
                            capture_output=True, text=True)
         if p.returncode != 0:
@@ -259,6 +268,13 @@ def summarize(out: str, px: int, label: str) -> dict:
         stretch.sort()
         print(f"   若两端对齐：每空格需拉伸 {stretch[len(stretch)//2]:.2f} em（中位）"
               f"，最大 {stretch[-1]:.2f} em")
+    # 分配器上限 0.75 em/间隙：低于它的行能**精确**落到右边界，高于它的行只能部分拉伸。
+    # 判据 ①（右缘方差 ≤2 px）等价于「部分拉伸行为 0」。
+    CAP_EM = 0.75
+    over_cap = [r for r in body if r["spaces"] > 0 and r["slack_em"] / r["spaces"] > CAP_EM]
+    no_gap = [r for r in body if r["spaces"] == 0 and r["slack_em"] > 0]
+    print(f"   对齐可达：{len(body) - len(over_cap) - len(no_gap)}/{len(body)} 行可精确落到右边界"
+          f"（{CAP_EM} em/间隙上限）；部分拉伸 {len(over_cap)} 行；无间隙 {len(no_gap)} 行")
     for r in sorted(body, key=lambda x: -x["slack_em"])[:3]:
         print(f"   worst {r['slack_em']:+.2f} em ({r['spaces']} 空格) | {r['text'][:56]}")
     return {"rows": rows, "body": body, "p50": pct(0.5), "p90": pct(0.9),
@@ -270,10 +286,16 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--px", type=int, default=48, help="字号（默认 48，取大一档以减小舍入噪声）")
     ap.add_argument("--ems", default="13,15,17,19,21", help="版心宽（em），逗号分隔")
+    ap.add_argument("--rev", default="", help="从该 git 版本取 book_layout.c（如 HEAD）做对照")
     args = ap.parse_args()
 
-    src = LAYOUT.read_text()
-    print("== 现状基线：HEAD 版 book_layout.c + builtin.ttf 真实 advance ==")
+    if args.rev:
+        src = subprocess.run(["git", "show", f"{args.rev}:main/book/book_layout.c"],
+                             cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        print(f"== 对照：{args.rev} 版 book_layout.c + builtin.ttf 真实 advance ==")
+    else:
+        src = LAYOUT.read_text()
+        print("== 现状：工作树 book_layout.c + builtin.ttf 真实 advance ==")
     results = {}
     for em in [int(x) for x in args.ems.split(",")]:
         out = run(src, args.px, em * args.px)
