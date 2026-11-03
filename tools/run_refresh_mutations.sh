@@ -21,6 +21,13 @@
 # failure ("the mutation never landed, the check still passed" is the worst green).
 #
 # 串行纪律：与其他变异脚本共用工作区，不得并发。
+#
+# 总闸（2026-11-03 起）：跑完必须证明**工作树与跑前逐字节相同**（`tools/tree_identity.py`）。
+# 变异全绿只说明「每刀都被咬住」，不说明「树是干净的」——`[122]` 那颗同尺寸的脏 bin
+# 就是全绿之后编出来的。出包四步锁序：**变异 → 树身份 → 门禁 → 构建打包**，
+# 由 `tools/release_gate.sh` 串起来跑，任一步红即停。
+# The mutation suite ends by proving the worktree is byte-identical to how it started:
+# all-green only means every knife was caught, not that the tree is clean.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,10 +47,44 @@ snapshot() {
     done
 }
 restore() {
+    # 幂等：EXIT trap 与正常收尾都可能调，第二次进来时备份已被删空。
+    [ "${#BACKUPS[@]}" -eq 0 ] && return 0
     local i=0
     for f in "${FILES[@]}"; do cp "${BACKUPS[$i]}" "$f"; rm -f "${BACKUPS[$i]}"; i=$((i + 1)); done
+    BACKUPS=()
 }
-trap restore EXIT
+
+# ---- 总闸：跑前跑后树身份必须逐字节相同 ------------------------------------
+#
+# 2026-11-03 `[122]` 事故：FILES 漏了 render.c，R26 改完没还原，错误版本留在
+# 树上并编出一颗**同尺寸、能过尺寸检查**的含 bug bin。FILES 补全 + mutate() 的
+# 「目标必须在 FILES 内」是**保险丝**，管的是那一个遗漏点；这里是**总闸**，
+# 不依赖任何清单的完备性：清单遗漏、restore 失败、套件半途崩溃，全收进这一个检查。
+# 清单完备性是隐性耦合（本批恰好同时改 render.c 和变异 render.c 才暴露），
+# 而「跑前 == 跑后」不需要知道谁被改过。
+TREE_BEFORE=$(python3 tools/tree_identity.py --quiet) || {
+    echo "TREE IDENTITY UNAVAILABLE: 无法取得树身份，拒绝开跑（失败关闭）"; exit 2; }
+TREE_CHECKED=0
+tree_gate() {
+    TREE_CHECKED=1
+    if python3 tools/tree_identity.py --expect "$TREE_BEFORE" --quiet; then
+        echo "tree gate: worktree byte-identical to pre-run ($TREE_BEFORE)"
+        return 0
+    fi
+    echo "TREE GATE FAILED: 变异套件污染了工作树——此时任何构建产物都不可送验"
+    FAILED=1
+    return 1
+}
+on_exit() {
+    local rc=$?
+    restore
+    # 半途崩溃（set -u、trap、手动 Ctrl-C）也要过闸，否则「崩了但树是脏的」会静默。
+    if [ "$TREE_CHECKED" -eq 0 ]; then
+        python3 tools/tree_identity.py --expect "$TREE_BEFORE" --quiet || rc=1
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
 snapshot
 
 FAILED=0
@@ -99,6 +140,16 @@ if ! python3 tools/check_hotplug.py >/dev/null 2>&1; then
 fi
 if ! bash tools/run_push_sink_host_tests.sh >/dev/null 2>&1; then
     echo "BASELINE RED: push_sink host test fails before any mutation"
+    exit 1
+fi
+# 基线必须覆盖**每一个被当作判据的检查器**——2026-11-03 `[122]` 的教训：
+# `ui_refresh_feedback_host_test.py` 当时已经是红的（AI 页路由断言没跟着改），
+# 而 R15 恰好用它当判据，于是「被咬住」是基线本来就红，跟 R15 那一刀毫无关系。
+# 全绿 + 21/21 一起成立，掩盖了一次真回归和一次假绿。
+# Every checker used as a verdict must be green on the baseline, or "caught" may just
+# mean the baseline was already red.
+if ! python3 tools/ui_refresh_feedback_host_test.py >/dev/null 2>&1; then
+    echo "BASELINE RED: ui_refresh_feedback host test fails before any mutation"
     exit 1
 fi
 
@@ -271,5 +322,7 @@ mutate "R15" main/apps/app_book.c \
     python3 tools/ui_refresh_feedback_host_test.py
 
 echo
+tree_gate
+echo
 echo "refresh mutations: ${CAUGHT}/${EXPECTED} caught, FAILED=${FAILED}"
-[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq "$EXPECTED" ]
+[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq "$EXPECTED" ] && [ "$TREE_CHECKED" -eq 1 ]

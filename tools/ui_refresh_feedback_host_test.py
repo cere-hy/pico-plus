@@ -533,7 +533,13 @@ int main(void){
    {"enter / same-view book switch",false,false,FULL},
    {"chapter or page jump",         false,false,FULL},
    {"font / margin / background",   false,false,FULL},
-   {"AI detail page turn",          true, false,AREA},
+   // 26.11.9 `[122]`：AI 解析页翻页收编 ②——与正文同款 `_area_full_with(柔和, GL16)`，
+   // 路由由 AREA（GC16 差分 + 裁剪表）变 LOCAL_FULL。这一行当时**没跟着改**，
+   // `[122]` 报的「宿主用例 PASS」因此是错的；2026-11-03 四步锁序第一次跑就抓到了它。
+   // [122] pulled AI pages onto the same soft GL16 full-pixel path: AREA -> LOCAL_FULL.
+   // This row was left behind, so [122]'s "host test PASS" claim was false; the
+   // four-step release gate caught it on its very first run.
+   {"AI detail page turn",          true, false,LOCAL_FULL},
    {"periodic cleanup",             false,true, FULL},
    {"cleanup on an AI turn",        true, true, FULL},
  };
@@ -541,6 +547,9 @@ int main(void){
    s_reader_body_turn=pc[i].body;s_reader_cleanup=pc[i].clean;s_turns=7;trace_count=0;
    assert(present(&ctx,APP_REDRAW_PAGE));
    assert(trace_count==1&&trace_route[0]==pc[i].want);
+   // AI 页必须整块走柔和波形的全像素 GL16——路由对但波形退回裁剪表同样是回归。
+   if(pc[i].body&&!pc[i].clean)
+     assert(trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_SOFT_TURN_WAVEFORM);
    if(pc[i].want==FULL)assert(s_turns==0);
    assert(!s_reader_body_turn&&!s_reader_cleanup);
  }
@@ -556,7 +565,9 @@ int main(void){
    assert(reader_ai_turn(1)==APP_REDRAW_PAGE&&s_reader_body_turn&&s_reader_page_advance);
    assert(s_turns==(unsigned)(i-1));
    trace_count=0;assert(present(&ctx,APP_REDRAW_PAGE));
-   assert(trace_route[0]==(i==5?FULL:AREA));
+   // 26.11.9 `[122]`：AI 页翻页 = LOCAL_FULL/GL16/柔和（与正文同款）；第 N 拍仍是整屏清底。
+   assert(trace_route[0]==(i==5?FULL:LOCAL_FULL));
+   if(i<5)assert(trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_SOFT_TURN_WAVEFORM);
    if(i<5)assert(s_turns==(unsigned)i);else assert(s_turns==0);
    assert(!s_reader_body_turn&&!s_reader_page_advance&&!s_reader_cleanup);
  }
