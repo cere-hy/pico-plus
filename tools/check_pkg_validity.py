@@ -38,14 +38,20 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LEDGER = ROOT / "docs/ACCEPTANCE_LEDGER.md"
 STATES = {"PENDING", "PASS", "CARRIED", "VOID"}
 SHA_RE = re.compile(r"[0-9a-f]{64}")
+# 台账数据行：第一格必须是 YYYY-MM-DD。判读表里 `| 20:51 |` 这类行不算数。
+DATE_ROW_RE = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")
 
 
 def ledger_rows():
-    """取台账表的数据行（跳过表头与分隔行）。/ Data rows of the ledger table."""
+    """取台账表的数据行（跳过表头与分隔行）。/ Data rows of the ledger table.
+
+    只认「单元格 1 是 YYYY-MM-DD」的行。早先按 `| 20` 前缀判断，任何以 `| 20:51 |`
+    开头的判读表都会被误收成台账行（2026-11-03 第十一批真的踩到了）。
+    """
     text = LEDGER.read_text(encoding="utf-8", errors="replace")
     rows = []
     for line in text.splitlines():
-        if not line.startswith("| 20"):
+        if not DATE_ROW_RE.match(line):
             continue
         rows.append([c.strip() for c in line.strip().strip("|").split("|")])
     return rows
