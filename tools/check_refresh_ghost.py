@@ -28,8 +28,9 @@ B80c  AI 解析页翻页必须过账：`reader_ai_turn()` 置 `s_reader_body_tur
       `reader_note_turn()`——否则「连看 20 页解析」是零清底死角。
 B82a  正文翻页必须 `_area_full_with(display_reader_soft_turn_waveform(), MODE_GL16, …)`；
       **禁止** `_diff_with`、`MODE_GC16`、直接点名 `E0470_WAVEFORM`。
-B82c  `main/display_reader_waveform.c` 与 kiko `ae015054` **逐字节哈希相同**（blob
-      `63a955a8`）——旧版复活、手工微调、顺手优化，全部咬死。
+B82c  `main/display_reader_waveform.c` 与 kiko `ae015054` **除两处声明偏离外逐字节相同**
+      （归一化 blob `63a955a8`），且 `READER_SOFT_TURN_SETTLE_EXTRA == 0`——旧版复活、
+      手工微调、顺手优化、把 12 相改回来，全部咬死。
 
 全部在切出来的函数体内判，不是整文件子串：`app_book.c` 里 `update_display_mode_diff(`
 在灰度插图分支上还有一处**合法**调用，整文件匹配会把它误判成缺陷，也会让「有人把它
@@ -261,31 +262,82 @@ else:
 # 批次最容易犯的错——哈希断言防住它，段账（64*16*4 = 4,096 B；运行期 37+12+4 = 53 相，
 # 不是早前口述的 48 相 / 3,072 B）防第二道。
 #
-# 【预案·x0 若转正（2026-11-03 第十一批留）】
-# 转正意味着本文件要偏离 kiko：`READER_SOFT_TURN_SETTLE_EXTRA` 12 → 0。
-# 那时**不要废掉本条哈希**，改成「归一化哈希」：读文件后把该宏的定义行
-#     #define READER_SOFT_TURN_SETTLE_EXTRA <N>
-# 的值统一替换成 12，再算 git blob，仍要求等于 WAVEFORM_BLOB。
-# 这样牙从「逐字节相同」收紧为「除这一个宏的值外逐字节相同」——比放弃哈希更紧，
-# 也比重新锚一个派生哈希更抗「顺手优化」（后者只能证明「和上次一样」，前者能证明
-# 「和 kiko 只差这一处」）。台账「B82 偏离清单」记第一笔。
+# 【x0 已转正（2026-11-03）：归一化哈希 + 值断言】
+#
+# 本文件现在偏离 kiko，且**只允许**两处：
+#   1) `#define READER_SOFT_TURN_SETTLE_EXTRA 0`（kiko 是 12）；
+#   2) 一段 `// >>> 26.11.8 x0 NOTE` 注释块（来历写在代码里，门禁不许它夹带代码）。
+# 归一化 = 剥掉该注释块 + 把宏值抹回 12，仍要求 blob 等于 WAVEFORM_BLOB。
+# 牙的含义从「逐字节相同」收紧为「除这两处偏离外逐字节相同」：旧版复活、顺手优化、
+# 换了实现但输出"看起来一样"，一样咬。
+#
+# 为什么还要一条值断言：归一化只抹值、不判值——少了它，把宏改回 12 反而全绿，
+# 而那正是 x0 要根除的那个东西。两条合起来才闭环：**结构只能差这两处，其中值必须是 0**。
 WAVEFORM_C = ROOT / "main/display_reader_waveform.c"
 WAVEFORM_BLOB = "63a955a8a5aaeaaf5ac0b10d592c22ed9b7401b4"
+SETTLE_DEF_RE = re.compile(rb"(#define\s+READER_SOFT_TURN_SETTLE_EXTRA\s+)(\d+)")
+X0_NOTE_BEGIN = b"// >>> 26.11.8 x0 NOTE"
+X0_NOTE_END = b"// <<< 26.11.8 x0 NOTE"
+
+
+def waveform_normalised(data):
+    """剥掉 x0 注释块、把宏值抹回 12。返回 (字节, 错误说明)。"""
+    out, inside, blocks = [], False, 0
+    for line in data.split(b"\n"):
+        s = line.strip()
+        if s.startswith(X0_NOTE_BEGIN):
+            if inside:
+                return None, "nested x0 note block"
+            inside = True
+            blocks += 1
+            continue
+        if s.startswith(X0_NOTE_END):
+            if not inside:
+                return None, "x0 note end without a begin"
+            inside = False
+            continue
+        if inside:
+            if s and not s.startswith(b"//"):
+                return None, "non-comment line inside the x0 note block"
+            continue
+        out.append(line)
+    if inside:
+        return None, "unterminated x0 note block"
+    if blocks != 1:
+        return None, "x0 note block must appear exactly once (found %d)" % blocks
+    return SETTLE_DEF_RE.sub(lambda m: m.group(1) + b"12", b"\n".join(out)), None
+
+
 if not WAVEFORM_C.exists():
     bad("B82c main/display_reader_waveform.c is missing - the soft turn waveform module was "
         "retired again")
 else:
     data = WAVEFORM_C.read_bytes()
-    h = hashlib.sha1()
-    h.update(b"blob %d\0" % len(data))
-    h.update(data)
-    got = h.hexdigest()
-    if got != WAVEFORM_BLOB:
-        bad("B82c display_reader_waveform.c is not byte-identical to kiko ae015054 "
-            "(blob %s, %d B; expected %s) - an old revision, a hand tweak or an "
-            "'optimization' crept in" % (got[:12], len(data), WAVEFORM_BLOB[:12]))
+    settle = SETTLE_DEF_RE.search(data)
+    norm, err = waveform_normalised(data)
+    if not settle:
+        bad("B82c the READER_SOFT_TURN_SETTLE_EXTRA definition is gone from "
+            "display_reader_waveform.c - the waveform is no longer the declared kiko derivation")
+    elif err is not None:
+        bad("B82c display_reader_waveform.c is no longer kiko ae015054 plus the two declared "
+            "deviations: %s" % err)
     else:
-        ok("B82c soft turn waveform module is byte-identical to kiko ae015054 (%d B)" % len(data))
+        h = hashlib.sha1()
+        h.update(b"blob %d\0" % len(norm))
+        h.update(norm)
+        got = h.hexdigest()
+        if got != WAVEFORM_BLOB:
+            bad("B82c display_reader_waveform.c drifted from kiko ae015054 outside the declared "
+                "deviations (normalised blob %s, %d B; expected %s) - an old revision, a hand "
+                "tweak or an 'optimization' crept in" % (got[:12], len(norm), WAVEFORM_BLOB[:12]))
+        elif int(settle.group(2)) != 0:
+            bad("B82c READER_SOFT_TURN_SETTLE_EXTRA is %s, must be 0 - the twelve white phases "
+                "are back, and with them the idle grey veil they were convicted of"
+                % settle.group(2).decode())
+        else:
+            ok("B82c soft turn waveform is kiko ae015054 with exactly the two declared "
+               "deviations (settle 12 -> 0, one comment block): normalised blob %s, %d phases"
+               % (got[:12], 37 + 0 + 4))
 
 # ---- B79c：跨视图进出阅读 = APP_REDRAW_FULL -------------------------------
 edge = re.search(

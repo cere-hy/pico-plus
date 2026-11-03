@@ -67,7 +67,28 @@ const EpdWaveform* display_reader_text_waveform(void) {
     return &s_waveform;
 }
 
-#define READER_SOFT_TURN_SETTLE_EXTRA 12
+// >>> 26.11.8 x0 NOTE begin -----------------------------------------------
+// This block is comment lines only. tools/check_refresh_ghost.py (B82c) strips
+// it and normalises the macro value below back to 12 before hashing, so the
+// file must stay byte-identical to kiko ae015054 apart from these two
+// deviations, and nothing executable may be smuggled in here.
+//
+// READER_SOFT_TURN_SETTLE_EXTRA = 0 since 26.11.8 x0.
+// The original twelve phases (three full-erase rounds over every white target,
+// blank background included) were a patch for GL16 *differential* updates: after
+// a differential region the white never reached the rail, so kiko erased
+// harder. 26.11.8 (2) made the body turn full-pixel, and the driver forces
+// full-pixel GL16 (full = full || (mode & 0xF) == MODE_GL16), so the patch lost
+// its object and kept only its side effect: every turn pushed the white twelve
+// phases past the rail, and the surplus hung on the panel as an idle grey veil
+// (measured: deepest ~30 s after the turn, fading over ~300 s; one more turn
+// makes the page white again because each turn restarts the peak).
+// Real-device verdict 2026-11-03, x0 = 37 + 0 + 4 = 41 phases: ten-plus pages
+// with no veil, minutes of idling with no veil, left-edge band gone, inverted
+// text gone, turns faster. The twelve phases were neither the cure for the band
+// nor for the inverse.
+// <<< 26.11.8 x0 NOTE end
+#define READER_SOFT_TURN_SETTLE_EXTRA 0
 #define READER_SOFT_TURN_BLACK_EXTRA 4
 #define READER_SOFT_TURN_HOLD_PHASES 3
 static uint8_t s_soft_data[64][16][4];

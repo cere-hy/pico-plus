@@ -47,6 +47,7 @@ snapshot
 
 FAILED=0
 CAUGHT=0
+EXPECTED=19   # 加一刀就改这里；少一刀脚本自己会红
 
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
@@ -127,6 +128,31 @@ if git show a5a1f91^:main/display_reader_waveform.c > /tmp/rwf_retired.c 2>/dev/
 else
     echo "TARGET MISSING: R21 (retired revision not in history)"; FAILED=1
 fi
+
+# ---- R23：x0 的宏改回 12（十二相白推复活）----------------------------------
+# 归一化哈希只抹值、不判值：少了这一刀，把宏改回 12 反而全绿，而 12 相正是
+# 「静置灰雾」被判决的那个东西。最隐蔽的回归，必须单独一刀。
+mutate "R23" main/display_reader_waveform.c \
+    '#define READER_SOFT_TURN_SETTLE_EXTRA 0' \
+    '#define READER_SOFT_TURN_SETTLE_EXTRA 12' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R23" "settle extra back to 12: the idle grey veil and the surplus white push return" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R24：声明偏离之外改一个字节（顺手优化 / 手工微调）---------------------
+# 归一化只剥「值」和「那一段注释」，别的字节一个都不许动。
+mutate "R24" main/display_reader_waveform.c \
+    '#define READER_SOFT_TURN_BLACK_EXTRA 4' \
+    '#define READER_SOFT_TURN_BLACK_EXTRA 5' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R24" "one byte outside the declared deviations (black re-drive 4 -> 5): still kiko-plus-two, no longer checked" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R25：往 x0 注释块里夹一行代码（借注释块走私）--------------------------
+# 注释块是为了把「为什么是 0」留在代码里；一旦它能夹带代码，归一化就成了后门。
+mutate "R25" main/display_reader_waveform.c \
+    '// <<< 26.11.8 x0 NOTE end' \
+    $'static int smuggle = 1;\n// <<< 26.11.8 x0 NOTE end' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R25" "code smuggled inside the x0 note block: the block must stay comment-only" \
+    python3 tools/check_refresh_ghost.py
 
 # ---- R3：视图边沿不再升档（开书第一屏又带旧墨）------------------------------
 mutate "R3" main/apps/app_book.c \
@@ -221,5 +247,5 @@ mutate "R15" main/apps/app_book.c \
     python3 tools/ui_refresh_feedback_host_test.py
 
 echo
-echo "refresh mutations: ${CAUGHT}/16 caught, FAILED=${FAILED}"
-[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 16 ]
+echo "refresh mutations: ${CAUGHT}/${EXPECTED} caught, FAILED=${FAILED}"
+[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq "$EXPECTED" ]
