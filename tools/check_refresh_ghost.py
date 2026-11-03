@@ -198,35 +198,49 @@ elif re.search(r"update_display_mode_diff\s*\(", body):
 elif not body_turn_branch:
     bad("B79a the `else if (s_reader_body_turn)` bypass is gone: AI detail page turns would "
         "fall into the whole-page GC16 and flash once per page - the second flash source")
-elif "update_display_area_diff_with(" not in body_turn_branch:
-    bad("B79a the body-turn bypass does not call update_display_area_diff_with(): an AI page "
-        "turn must be a local refresh, not a whole-page GC16")
+elif not re.search(r"update_display_area_with\s*\([^;]*MODE_GC16", body_turn_branch):
+    bad("B79a the body-turn bypass is not a GC16 area refresh: an AI page turn must stay "
+        "local (never the whole page) but must carry the white phase (GC16), or its base "
+        "darkens page by page exactly like the text turns did in 26.11.6")
+elif "update_display_area_full_with(" in body_turn_branch:
+    bad("B79a the body-turn bypass went back to _area_full: every pixel of the body walks "
+        "black -> white -> target, i.e. one flash per AI page")
 else:
-    ok("B79a reader whole-page exit is a screen-wide GC16, with a differential bypass for "
-       "body turns (AI pages)")
+    ok("B79a reader whole-page exit is a screen-wide GC16, with a GC16 differential bypass "
+       "for body turns (AI pages)")
 
-# ---- B79b：正文翻页 = 区域差分（反转 26.11.5 的刀 B） ----------------------
+# ---- B79b：正文翻页 = GC16 + 区域差分（2×2 的第三格） ----------------------
+#
+# 三次尝试只走过两格：GL16+差分（26.11.6，留灰）、GC16+全像素（26.11.5，每页闪）。
+# 现在咬的是第三格 GC16+差分，三方判据缺一不可：
+#   update_display_area_with  -> full=false，GC16 不触发驱动的 GL16 全像素规则，
+#                                所以真的走 epd_hl_update_area（差分）；
+#   MODE_GC16                 -> 波形有强白相，差分也能把白底补回来；
+#   禁 _area_full             -> 一旦换成它，整块走全像素，回到每页闪；
+#   禁 _diff_with             -> 它是 allow_gl16_diff=true 的入口，正是 26.11.6 绕过
+#                                驱动安全规则的那条路。
 turn = block_after(present, "} else if (s_reader_turn_pending) {")
 if not turn:
     bad("B79b no `else if (s_reader_turn_pending)` branch found in present() - the body turn "
         "has no dedicated refresh path any more")
-elif "update_display_area_diff_with(" not in turn:
-    bad("B79b the body turn is not a differential any more: a full-pixel refresh makes every "
-        "pixel walk black -> white -> target, i.e. one flash per page (26.11.5's defect)")
-elif not re.search(r"update_display_area_diff_with\s*\([^;]*MODE_GL16", turn):
-    bad("B79b the body turn's differential is not MODE_GL16 - the text waveform needs the "
-        "16-level gray mode")
-elif "display_reader_text_waveform(" not in turn:
-    bad("B79b the body turn no longer uses display_reader_text_waveform(): that table is the "
-        "softened gray edge the 26.11.1 hands-on feel came from")
 elif "update_display_area_full_with(" in turn:
-    bad("B79b the body turn calls _area_full again: under GC16 the driver's "
-        "epd_hl_update_area is still differential, but _area_full runs every pixel through "
-        "the waveform - that is exactly the per-page flash")
-elif re.search(r"MODE_GC16", turn):
-    bad("B79b the body turn is back on MODE_GC16: GC16 is the cleanup mode, not the turn mode")
+    bad("B79b the body turn calls _area_full: every pixel of the body walks black -> white -> "
+        "target, i.e. one flash per page (26.11.5's defect)")
+elif "update_display_area_diff_with(" in turn:
+    bad("B79b the body turn is back on _diff_with: that entry sets allow_gl16_diff, which is "
+        "how 26.11.6 bypassed the driver's rule that GL16 must run full-pixel to restore "
+        "paper white")
+elif not re.search(r"update_display_area_with\s*\([^;]*MODE_GC16", turn):
+    bad("B79b the body turn is not GC16 + area refresh: GL16 has no white phase (the base "
+        "darkens page by page), and a full-pixel variant is the per-page flash")
+elif re.search(r"MODE_GL16", turn):
+    bad("B79b the body turn fell back to MODE_GL16: without the white phase a differential "
+        "cannot restore the base - this is exactly the 26.11.6 ghost")
+elif "display_reader_text_waveform(" in turn:
+    bad("B79b the body turn still references the retired text waveform table: that table was "
+        "ordered for GL16 only and the module no longer exists")
 else:
-    ok("B79b body turn is a TEXTTURN/GL16 differential (no _area_full, no GC16)")
+    ok("B79b body turn is a GC16 area differential (no _area_full, no _diff_with, no GL16)")
 
 # ---- B79c：跨视图进出阅读 = APP_REDRAW_FULL -------------------------------
 edge = re.search(
@@ -266,8 +280,15 @@ if not re.search(r"redraw\s*==\s*APP_REDRAW_FULL\s*\|\|\s*s_reader_cleanup", pre
 elif not re.search(r"s_reader_cleanup\s*\)\s*\{\s*\n?\s*s_turns\s*=\s*0", present):
     bad("B80a the cleanup branch does not reset s_turns: the invariant 'after any screen-wide "
         "cleanup the counter is zero' would break, and N would drift")
+elif "reader_note_turn()" not in present:
+    bad("B80a present() no longer books page advances: the counter is written somewhere else "
+        "than where the frame is decided, so 'every N pages' counts intent instead of screens")
+elif not re.search(r"if\s*\(\s*due\s*\)\s*s_reader_cleanup\s*=\s*true", present):
+    bad("B80a present() books the turn but never turns it into a cleanup: the counter climbs "
+        "and nothing consumes it - the 26.11.6 zero-cleanup shape")
 else:
-    ok("B80a periodic cleanup shares the full-refresh exit and resets the counter")
+    ok("B80a periodic cleanup shares the full-refresh exit, resets the counter, and is booked "
+       "in present() only")
 
 # ---- B80b：跨章清底并归零 -------------------------------------------------
 if not turn_page:
@@ -275,13 +296,16 @@ if not turn_page:
 elif "chapter_changed" not in turn_page or "s_chapter != chapter_before" not in turn_page:
     bad("B80b turn_page() no longer detects a chapter change: crossing a chapter must force a "
         "screen-wide cleanup (the ruled 'new chapter = full refresh')")
-elif not re.search(r"s_reader_cleanup\s*=\s*reader_note_turn\(\)\s*\|\|\s*chapter_changed", turn_page):
+elif not re.search(r"s_reader_cleanup\s*=\s*chapter_changed\s*;", turn_page):
     bad("B80b the chapter change is not wired into s_reader_cleanup")
-elif not re.search(r"if\s*\(\s*chapter_changed\s*\)\s*s_turns\s*=\s*0", turn_page):
-    bad("B80b a chapter crossing does not reset s_turns - a fresh chapter starts with a "
-        "stale debt")
+elif "reader_note_turn(" in turn_page:
+    bad("B80b turn_page() books the turn itself again: the count left present() and went back "
+        "to counting intent (S2 put it in one place on purpose)")
 else:
-    ok("B80b a chapter crossing forces cleanup and resets the counter")
+    # 归零不需要单独一行：跨章置位 s_reader_cleanup，整屏分支的 `s_turns = 0` 就是归零点。
+    # The reset needs no separate line: the crossing sets s_reader_cleanup and the
+    # full-screen branch's `s_turns = 0` is the reset point (B80a asserts it exists).
+    ok("B80b a chapter crossing forces cleanup; the counter resets at the shared exit")
 
 # ---- B80c：AI 页翻页必须过账 ----------------------------------------------
 if not reader_ai_turn:
@@ -290,14 +314,31 @@ if not reader_ai_turn:
 elif "s_reader_body_turn = true" not in reader_ai_turn:
     bad("B80c reader_ai_turn() does not mark the frame as a page advance: present() would "
         "take the whole-page GC16 branch (per-page flash)")
-elif "reader_note_turn(" not in reader_ai_turn:
-    bad("B80c reader_ai_turn() does not book the turn: reading 20 AI pages would never hit "
-        "the periodic cleanup - a zero-cleanup blind spot")
+elif "s_reader_page_advance = true" not in reader_ai_turn:
+    bad("B80c reader_ai_turn() does not mark the page advance: reading 20 AI pages would "
+        "never hit the periodic cleanup - a zero-cleanup blind spot")
+elif "reader_note_turn(" in reader_ai_turn:
+    bad("B80c reader_ai_turn() books the turn itself: the count must settle in present(), "
+        "where it can see whether a frame was actually presented")
 else:
-    ok("B80c AI page turns mark the frame and book into the shared counter")
+    ok("B80c AI page turns mark the frame; present() books it into the shared counter")
+
+# ---- B80d：水波纹收尾不得整屏（26.11.7 W1）--------------------------------
+ripple = block_after(present, "if (s_water_turn_pending)")
+if not ripple:
+    bad("B80d the water-turn branch is gone - the ripple's closing wipe cannot be audited")
+elif "update_display_full(" in ripple:
+    bad("B80d the ripple's closing wipe is screen-wide again: the animation only dirties the "
+        "body, so wiping the whole panel is what made every turn flash (the 448 ms tail in "
+        "the 26.11.6 log, 1091 - 643)")
+elif not re.search(r"update_display_area_full_with\s*\([^;]*MODE_GC16\s*,\s*reader_area\(\)", ripple):
+    bad("B80d the ripple's closing wipe is not a full-pixel GC16 over reader_area(): the "
+        "swept region must be rebuilt to paper white, and a differential cannot do that")
+else:
+    ok("B80d ripple closing wipe is a full-pixel GC16 confined to reader_area()")
 
 print()
 if fails:
     print("check_refresh_ghost: %d FAILED" % len(fails))
     sys.exit(1)
-print("check_refresh_ghost: all 7 checks passed (B79a-d, B80a-c)")
+print("check_refresh_ghost: all 8 checks passed (B79a-d, B80a-d)")

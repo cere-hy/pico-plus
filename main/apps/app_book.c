@@ -161,7 +161,6 @@ static app_redraw_t boxsel_exit(boxsel_exit_t why);
 #include "vocab_log.h"
 #include "tts_page.h"
 #include "display.h"
-#include "display_reader_waveform.h"
 #include "e0470_epaper_waveform.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -285,6 +284,14 @@ static bool s_reader_turn_pending;
 // (ghost-safe, flash-hostile), which is why the host truth table enumerates every
 // READING PAGE path and asserts the branch each one lands in.
 static bool s_reader_body_turn;
+// 26.11.7 S2：这一拍是不是**页码前进**（正文翻页 / AI 解析页 / 全屏翻页）。
+// 26.11.6 的计数散在两处（turn_page 与 reader_ai_turn 各调一次 reader_note_turn），
+// 于是「记了多少页」与「实际播了几屏」是两条线：中途被 request_app 截走的拍、
+// 走了整屏清底的拍，都可能数错。这里只留一个标记，账统一在 present 里结。
+// 26.11.7 S2: is this frame a page advance? 26.11.6 counted in two places, so
+// "pages counted" and "screens actually presented" were two separate lines. Only a
+// flag here; the ledger settles in present(), once.
+static bool s_reader_page_advance;
 // 26.11.6 T3：上一页有灰阶内容、这一页没有 —— 正文区整区清底一次。
 // Last frame carried grayscale, this one does not: clean the body area once.
 static bool s_reader_clear_from_image;
@@ -644,6 +651,9 @@ static void reader_offline_refuse(void);
 static void unlock_draw(void);
 static void prep_task_request_stop(const char *why); // gen25：让路链要提前停机 / gen25: the yield chain needs to stop prep early
 static void invalidate_prep(void);
+// 26.11.7 S2：账在 present() 里结，定义在阅读器尾部（计数逻辑与翻页语义同处）。
+// 26.11.7 S2: the ledger settles in present(); the definition lives at the reader's tail.
+static bool reader_note_turn(void);
 static void prepare_inline_image(void);
 static void release_page_images(void);
 static void sort_shelf(app_ctx_t* ctx);
@@ -3443,12 +3453,17 @@ static void draw_reading_settings(uint8_t* fb) {
     // Cycling cards read the settings; titles and the sub-page card's value come from the table.
     draw_reading_card(fb, 0, s_reading_rows[0].title, interval, true);
     // 26.11.5 裁决 (c)：水波纹是显式选择，**代价亮在门口**——开启即接受「动画 +
-    // 收尾整屏 GC16」的单次约 0.9 s，不许用户翻两页自己发现。默认关：清晰是默认。
-    // Ruling (c): the ripple is an explicit choice and its cost is stated at the door -
-    // choosing it accepts ~0.9 s per turn (animation + closing screen-wide GC16).
-    // Off by default: clarity is the default.
+    // 收尾清底」的单次约 0.9 s，不许用户翻两页自己发现。默认关：清晰是默认。
+    //
+    // 26.11.7 W3：门口那句话跟着 W1 改口径。原来写「0.9秒/页」，说的是时间；真机
+    // 让人不适的不是那 0.9 s，是**整屏**黑一下白一下。W1 把收尾收到正文区之后，
+    // 该亮在门口的就是范围：闪的只是正文，状态栏和页脚不动。时间量级没变（收尾
+    // 仍是全像素 GC16，约 0.45 s，加动画约 0.44 s），但它是第二位的。
+    // Ruling (c) keeps the cost at the door. 26.11.7 W3 restates it for W1: what hurt
+    // was the screen-wide flash, not the 0.9 s. After W1 the flash is confined to the
+    // body; the clock is unchanged, so it is stated second.
     draw_reading_card(fb, 1, s_reading_rows[1].title,
-                      app_settings_reader_turn_effect() ? "水波纹 0.9秒/页" : "普通（全刷）", true);
+                      app_settings_reader_turn_effect() ? "水波纹 仅正文区" : "普通（全刷）", true);
     draw_reading_card(fb, 2, s_reading_rows[2].title, app_settings_reader_vertical_turn() ? "上下翻页" : "左右翻页", false);
     draw_reading_card(fb, 4, s_reading_rows[4].title, s_reading_rows[4].detail, false);
     for (int i = 0; i < reading_row_count(); ++i)
@@ -5087,7 +5102,31 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         s_du_count = 0;
         return true;
     }
-    if (redraw == APP_REDRAW_NONE || redraw == APP_REDRAW_DONE || ctx->request_app) return true;
+    if (redraw == APP_REDRAW_NONE || redraw == APP_REDRAW_DONE || ctx->request_app) {
+        s_reader_page_advance = false;      // 这一拍没播屏，不记账 / nothing presented, nothing booked
+        return true;
+    }
+    // 26.11.7 S2：页码前进的账只在这里结一次——全工程唯一的 s_turns 自增点。
+    //
+    // 为什么搬进来：26.11.6 的计数在 turn_page()/reader_ai_turn() 里自增，比实际播屏
+    // 早了一步。中间任何一条提前 return（request_app、摘抄回执带、输入态整理）都会
+    // 让「数了 5 页」和「闪了 5 次」对不上——而 26.11.6 的真机数正是对不上：设置 5、
+    // 62 次翻页、零次清底。账要跟着屏走，不能跟着意图走。
+    //
+    // `n &&` 不能省：N=0 是「不强制」档，语义是**永不因计数清底**。去掉 n 之后
+    // `++s_turns >= 0` 恒真，这一档会退化成每拍清底——正好是它要避免的那个结果。
+    // 宿主真值表 N=0 那一格的断言方向因此是「永不 cleanup」，不是「每拍 cleanup」。
+    // The `n &&` guard is load-bearing: n == 0 means "never clean by count". Without it
+    // `++count >= 0` is always true and the "off" setting becomes a per-turn full refresh;
+    // the host truth table asserts "never cleanup" for that row, not "cleanup every turn".
+    if (s_reader_page_advance && s_view == READING) {
+        const uint8_t full_pages = app_settings_reader_full_pages();
+        const bool due = reader_note_turn();
+        if (due) s_reader_cleanup = true;
+        // 灰账的出处：每拍一行，翻页次数与清底次数都能从这里数出来。
+        // The gray ledger's provenance: one line per turn, so both counts are countable here.
+        ESP_LOGI(TAG, "r_turn adv=1 n=%u turns=%d clean=%d", (unsigned)full_pages, s_turns, (int)due);
+    }
     if (s_presented_view != (int)s_view && redraw == APP_REDRAW_AREA) redraw = APP_REDRAW_PAGE;
     // 26.11.5 刀 A：跨视图**进出阅读**一律整屏 GC16。
     //
@@ -5173,13 +5212,22 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         // cheaper"; 26.11.6 reverts it - see the T0 branch below for why.
         if (s_water_turn_pending) {
             err = update_display_water_turn(ctx->hl, s_area, s_water_turn_dir);
-            // 26.11.5 裁决 (c)：水波纹是**显式选择**，开启即接受「动画 + 收尾整屏
-            // GC16」的代价（单次约 0.9 s），设置页写明。默认关——清晰是默认。
-            // 只对真翻页补，菜单/气泡的 AREA 不动。
-            // Ruling (c): the ripple is an explicit choice, and choosing it accepts
-            // "animation + a closing screen-wide GC16" (~0.9 s per turn), stated in
-            // settings. Off by default: clarity is the default. Only real turns.
-            if (err == EPD_DRAW_SUCCESS && s_reader_turn_pending) err = update_display_full(ctx->hl);
+            // 26.11.5 裁决 (c)：水波纹是**显式选择**，开启即接受「动画 + 收尾清底」
+            // 的代价，设置页写明。默认关——清晰是默认。只对真翻页补，菜单/气泡的
+            // AREA 不动。
+            //
+            // 26.11.7 W1：收尾从**整屏**收成**正文区**。26.11.6 真机报「每次翻页都
+            // 闪屏」，日志 1091 ms 里 `1091 − 643 = 448 ms` 就是那一记整屏 GC16——
+            // 动画本身只脏正文区（`dirty_lines`/`dirty_columns` 只标正文），把整屏
+            // 都擦一遍是裁决 (c) 方向对、范围错。收尾仍要 GC16 全像素：动画扫过的
+            // 那块必须重写成白底，差分补不回来。
+            // Ruling (c) stands, but 26.11.7 W1 narrows the closing wipe from the whole
+            // screen to the body area: the animation only dirties the body, and the
+            // 448 ms GC16 (1091 - 643 in the log) was what made every turn flash.
+            // Still GC16 full-pixel inside that area - the swept region must be rebuilt
+            // white, which a differential cannot do.
+            if (err == EPD_DRAW_SUCCESS && s_reader_turn_pending)
+                err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());
         } else if (s_reader_clear_from_image) {
             // 26.11.6 T3：上一页有灰阶、这一页纯文字 —— 正文区整区清一次。
             //
@@ -5193,24 +5241,32 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             // 26.11.5 ended up treating every turn as a whole-page repaint.
             err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());
         } else if (s_reader_turn_pending) {
-            // 26.11.6 T0：正文翻页回到**局刷**——TEXTTURN / GL16 / 差分。
+            // 26.11.7 S1：正文翻页＝**GC16 + 差分**。
             //
-            // 26.11.5 的刀 B 曾把这里换成 `_area_full` + GC16，理由是「差分也不
-            // 省时间」。那笔账只量了时间：两代真机日志的翻页耗时是 466 ms（差分）
-            // 对 468 ms（全像素），差 2 ms。**全刷的代价不是时间，是闪**——全像素
-            // 让整块正文区走「黑→白→目标」，每页一次闪黑闪白；差分只驱动变化的
-            // 字，九成白底纹丝不动。秒表量不出这一栏，所以它被当成了零成本。
+            // 26.11.6 这里是 TEXTTURN / GL16 / 差分，两代真机的结果是「第 3 页一点点、
+            // 第 4 页可辨认字形」。原因不在参数而在波形族：GL16 的相序里**没有强白相**，
+            // 它只能把像素拉到目标灰，拉不回纯白——驱动那句
+            // `full = full || ((mode & 0xF) == MODE_GL16 && !allow_gl16_diff)`
+            // 就是为这件事立的规矩：GL16 想走差分，必须整块按全像素重写，靠全像素
+            // 那一遍把白底补回来。26.11.6 传了 `allow_gl16_diff=true`，等于自己把
+            // 驱动立的安全规则绕过去了——省下的只是 2 ms（466 vs 468），留下的是白底
+            // 越翻越灰。
             //
-            // 残影不靠每页擦底：T1 每 N 页整屏清，T3 灰阶离开清，T2 大动作清。
-            // 26.11.6 T0: body turns are back to a local refresh - TEXTTURN / GL16 /
-            // differential. Cut B swapped this for `_area_full` + GC16 because
-            // "diff is not cheaper"; that accounting only measured time (466 ms vs
-            // 468 ms across two generations, 2 ms apart). A full refresh's cost is
-            // not time, it is the flash: every pixel walks black -> white -> target.
-            // A differential drives only the changing glyphs; nine tenths of the
-            // white stays put. A stopwatch cannot see that column, so it read as free.
-            err = update_display_area_diff_with(ctx->hl, display_reader_text_waveform(),
-                                                MODE_GL16, s_area);
+            // 2×2 里我们只试过两格：GL16+差分（留灰）、GC16+全像素（每页闪）。
+            // GC16+差分是第三格，从没试过：波形有强白相，白底能自己补回来；差分只驱动
+            // 变化的字，剩下九成白底一个脉冲都不走。**闪的范围从整块缩到字形本身**，
+            // 这才是「局刷」在电子纸上的本义。代价是变化的像素要多走两相，实测约
+            // +0.1 s；换来的是每页自清，不再依赖「每 N 页」这个从来没转起来的旋钮。
+            //
+            // 26.11.7 S1: body turns are GC16 + differential. 26.11.6 used GL16 + diff,
+            // and the panel left gray because GL16 has no white phase - it cannot pull a
+            // pixel back to paper white, which is exactly what the driver's
+            // `full = full || (GL16 && !allow_gl16_diff)` rule enforces. Passing
+            // allow_gl16_diff=true bypassed that rule to save 2 ms (466 vs 468) and let
+            // the base darken page by page. GC16 has the white phase, and a differential
+            // still drives only the changed glyphs, so nine tenths of the white never
+            // pulses: the flash shrinks from the whole block to the glyphs themselves.
+            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);
         } else {
             err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, s_mode, s_area);
         }
@@ -5246,8 +5302,12 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             s_turns = 0;                    // 不变式：整屏清底后计数归零
             err = update_display_full(ctx->hl);
         } else if (s_reader_body_turn) {
-            err = update_display_area_diff_with(ctx->hl, display_reader_text_waveform(),
-                                                MODE_GL16, reader_area());
+            // 26.11.7 S1 同款：AI 解析页翻页也是 GC16 + 差分。26.11.6 让它走 GL16
+            // 差分，理由与正文相同、错法也与正文相同——这次没显形只是用得短、没累积。
+            // 残影不看内容来源，所以波形也不该分来源。
+            // Same as S1: AI detail turns use GC16 + diff. 26.11.6 used GL16 + diff for
+            // the same (wrong) reason; it only looked clean because the session was short.
+            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());
         } else {
             s_turns = 0;                    // T2 同为整屏清底，不变式一致
             err = update_display_full(ctx->hl);
@@ -5285,6 +5345,7 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     s_cover_batch_present_pending = false;
     s_reader_turn_pending = false;
     s_reader_body_turn = false;
+    s_reader_page_advance = false;
     s_reader_clear_from_image = false;
     s_reader_frame_had_image = err == EPD_DRAW_SUCCESS && s_view == READING && s_text &&
         book_layout_page_image_count(s_page) > 0;
@@ -6965,12 +7026,18 @@ static app_redraw_t start_dict_lookup(app_ctx_t* ctx, uint16_t x, uint16_t y) {
     return APP_REDRAW_PAGE;
 }
 
-// 26.11.6 T1：阅读页**每一次页码前进**都从这里过账——正文翻页、AI 解析页翻页、
-// 全屏翻页。返回 true 表示这一拍该整屏清底，且计数已经归零。
+// T1：阅读页**每一次页码前进**都从这里过账——正文翻页、AI 解析页翻页、全屏翻页。
+// 返回 true 表示这一拍该整屏清底，且计数已经归零。
 //
 // 为什么要有这个函数：26.11.5 之前 `s_turns` 只在 turn_page() 里自增，AI 页翻页、
 // 跳页、全屏翻页都不经过它，于是「每 N 页清底」从来没数过那些路径——现成的旋钮
 // 转不动，用户看到的「设置是 5 却没生效」就是这条路。
+//
+// 26.11.7 S2：**调用点全工程只有 present() 一处**。26.11.6 在 turn_page/reader_ai_turn
+// 各调一次，数的是「意图」；搬到 present 之后数的是「真的播了这一屏」。谁调用它，
+// 谁就负责在整屏分支把 s_turns 归零——这条不变式由结构保证，不靠记忆。
+// 26.11.7 S2: present() is the only caller. 26.11.6 counted intent in two places;
+// counting after the frame is decided counts what was actually presented.
 //
 // 不变式：**任何整屏清底（T1/T2）之后 s_turns == 0**，于是「距上次整屏清底 ≤ N 页」
 // 全局成立，不需要逐案记。T3 是区清，不归零（页脚带没清，账照常记）。
@@ -6999,7 +7066,7 @@ static app_redraw_t reader_ai_turn(int dir) {
     app_redraw_t result = ai_reader_turn(dir);
     if (result != APP_REDRAW_PAGE || ai_reader_page() == before) return result;
     s_reader_body_turn = true;
-    if (reader_note_turn()) s_reader_cleanup = true;
+    s_reader_page_advance = true;        // 26.11.7 S2：账在 present 里结 / booked in present()
     return result;
 }
 
@@ -7049,11 +7116,13 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     s_last_turn_ms = s_stats_activity_ms = ctx->now_ms;
     ++s_stats_pending_turns;
     ++s_session_turns;
-    // 26.11.6 T1：所有页码前进共用一本账（正文、跨章、跳页）；跨章额外强制清底。
-    // 26.11.6 T1: every page advance shares one counter; a chapter crossing also forces cleanup.
+    // T1：所有页码前进共用一本账（正文、跨章、全屏）；跨章额外强制清底。
+    // 26.11.7 S2 把自增搬进 present()：这里只置标记，不再自己数。
+    // T1: every page advance shares one counter; a chapter crossing also forces cleanup.
+    // 26.11.7 S2 moved the increment into present(); only the flag is set here.
     const bool chapter_changed = s_chapter != chapter_before;
-    s_reader_cleanup = reader_note_turn() || chapter_changed;
-    if (chapter_changed) s_turns = 0;
+    s_reader_page_advance = true;
+    s_reader_cleanup = chapter_changed;     // 整屏分支负责把计数归零 / the full branch resets it
     if (s_unsaved < 8) ++s_unsaved;
     if (s_unsaved >= 8 && !s_save_failed) save_progress();
     ESP_LOGI(TAG, "turn chapter=%u page=%u/%u pct=%u", (unsigned)s_chapter, (unsigned)reader_visual_index(s_page) + 1, (unsigned)reader_visual_count(), percent(s_page));

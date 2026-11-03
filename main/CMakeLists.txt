@@ -58,7 +58,6 @@ idf_component_register(
         "ota_release.c"
         "display.c"
         "display_main_waveform.c"
-        "display_reader_waveform.c"
         "sleep.c"
         "time_service.c"
         "lock_pin.c"

@@ -100,12 +100,18 @@ mutate "R1" main/apps/app_book.c \
 [ "$FAILED" -eq 0 ] && run_mutation "R1" "reader whole-page exit back to a screen-wide differential" \
     python3 tools/check_refresh_ghost.py
 
-# ---- R2：正文翻页退回整区全像素（26.11.5 的每页闪）------------------------
+# ---- R2：正文翻页退回 GL16 + 差分（26.11.6 的留灰）------------------------
 mutate "R2" main/apps/app_book.c \
-    '            err = update_display_area_diff_with(ctx->hl, display_reader_text_waveform(),
-                                                MODE_GL16, s_area);' \
+    '            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' \
+    '            err = update_display_area_diff_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, s_area);' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R2" "body turn back to GL16 + diff: no white phase, the base darkens page by page (26.11.6's ghost)" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R13：正文翻页退回整区全像素（26.11.5 的每页闪）------------------------
+mutate "R13" main/apps/app_book.c \
+    '            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' \
     '            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R2" "body turn back to a full-pixel GC16: the per-page flash (26.11.5's defect)" \
+[ "$FAILED" -eq 0 ] && run_mutation "R13" "body turn back to _area_full GC16: every pixel walks black -> white -> target (26.11.5's per-page flash)" \
     python3 tools/check_refresh_ghost.py
 
 # ---- R3：视图边沿不再升档（开书第一屏又带旧墨）------------------------------
@@ -129,17 +135,15 @@ mutate "R4" main/apps/app_book.c \
 # ---- R10：AI 页翻页不再标「页码前进」（落回整页全刷）------------------------
 mutate "R10" main/apps/app_book.c \
     '    s_reader_body_turn = true;
-    if (reader_note_turn()) s_reader_cleanup = true;' \
-    '    if (reader_note_turn()) s_reader_cleanup = true;' || true
+    s_reader_page_advance = true;' \
+    '    s_reader_page_advance = true;' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R10" "AI page turns stop marking the frame: they fall into the whole-page GC16" \
     python3 tools/check_refresh_ghost.py
 
 # ---- R11：跨章不再强制清底（用户明文要求的「换章节全刷」）--------------------
 mutate "R11" main/apps/app_book.c \
-    '    const bool chapter_changed = s_chapter != chapter_before;
-    s_reader_cleanup = reader_note_turn() || chapter_changed;' \
-    '    const bool chapter_changed = s_chapter != chapter_before;
-    s_reader_cleanup = reader_note_turn();' || true
+    '    s_reader_cleanup = chapter_changed;     // 整屏分支负责把计数归零 / the full branch resets it' \
+    '    s_reader_cleanup = false;' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R11" "chapter crossing no longer forces cleanup (the ruled 'new chapter = full refresh')" \
     python3 tools/check_refresh_ghost.py
 
@@ -188,6 +192,20 @@ mutate "R9" main/app/app_loop.c \
 [ "$FAILED" -eq 0 ] && run_mutation "R9" "reattach no longer repays connectivity: card works, phone never reconnects" \
     python3 tools/check_hotplug.py
 
+# ---- R14：水波纹收尾退回整屏（26.11.6 的每次翻页闪屏）----------------------
+mutate "R14" main/apps/app_book.c \
+    '                err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());' \
+    '                err = update_display_full(ctx->hl);' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R14" "ripple closing wipe back to the whole screen: the 448 ms tail that flashed every turn" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R15：N=0 档的 `n &&` 被拿掉（「不强制」退化成每拍清底）----------------
+mutate "R15" main/apps/app_book.c \
+    '    if (!full_pages) { s_turns = 0; return false; }   // 「不强制」= 永不因计数清底' \
+    '    if (!full_pages) { s_turns = 0; }' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R15" "the n == 0 guard lost its return: 'off' becomes a full refresh on every turn" \
+    python3 tools/ui_refresh_feedback_host_test.py
+
 echo
-echo "refresh mutations: ${CAUGHT}/12 caught, FAILED=${FAILED}"
-[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 12 ]
+echo "refresh mutations: ${CAUGHT}/15 caught, FAILED=${FAILED}"
+[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 15 ]
