@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 mindreset
 # SPDX-License-Identifier: Apache-2.0
 #
-# 26.11.4~26.11.6 的刷新与插卡牙（B77 / B78 / B79 / B80）的先红验证。
+# 26.11.4~26.11.8 的刷新与插卡牙（B77 / B78 / B79 / B80 / B82）的先红验证。
 # 26.11.6 把 B79b 从「翻页必须全刷」反转成「翻页必须局刷」——变的不是牙，是判据
 # （时间账 -> 闪账/灰账）。R2 就是那次反转的反向探针。
 # First-red sweep for B77/B78/B79/B80. 26.11.6 inverted B79b (a turn must be a local
@@ -26,6 +26,7 @@ cd "$(dirname "$0")/.."
 
 FILES=(
     main/apps/app_book.c
+    main/display_reader_waveform.c
     components/push_sink/src/push_session.c
     main/app/app_loop.c
 )
@@ -102,17 +103,30 @@ mutate "R1" main/apps/app_book.c \
 
 # ---- R2：正文翻页退回 GL16 + 差分（26.11.6 的留灰）------------------------
 mutate "R2" main/apps/app_book.c \
-    '            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' \
+    '            err = update_display_area_full_with(ctx->hl, display_reader_soft_turn_waveform(),
+                                                MODE_GL16, s_area);' \
     '            err = update_display_area_diff_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, s_area);' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R2" "body turn back to GL16 + diff: no white phase, the base darkens page by page (26.11.6's ghost)" \
     python3 tools/check_refresh_ghost.py
 
-# ---- R13：正文翻页退回整区全像素（26.11.5 的每页闪）------------------------
-mutate "R13" main/apps/app_book.c \
-    '            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' \
-    '            err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R13" "body turn back to _area_full GC16: every pixel walks black -> white -> target (26.11.5's per-page flash)" \
+# ---- R22：正文翻页退回 26.11.7 那一行（GC16 + 36 相裁剪表）----------------
+mutate "R22" main/apps/app_book.c \
+    '            err = update_display_area_full_with(ctx->hl, display_reader_soft_turn_waveform(),
+                                                MODE_GL16, s_area);' \
+    '            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R22" "body turn back to GC16 + the trimmed table: per-page flash, left-edge band and inverted text all return" \
     python3 tools/check_refresh_ghost.py
+
+# ---- R21：柔和波形模块换回 git 里的旧 3,664 B 版 ---------------------------
+# 这一刀砍的是哈希牙本身：文件在、符号在、编译也过，只有字节不同。
+# 「旧版复活」是本批最容易犯的错——它长得就像「恢复上游模块」。
+if git show a5a1f91^:main/display_reader_waveform.c > /tmp/rwf_retired.c 2>/dev/null; then
+    cp /tmp/rwf_retired.c main/display_reader_waveform.c
+    run_mutation "R21" "soft waveform module reverted to the retired revision: compiles, exported, wrong bytes" \
+        python3 tools/check_refresh_ghost.py
+else
+    echo "TARGET MISSING: R21 (retired revision not in history)"; FAILED=1
+fi
 
 # ---- R3：视图边沿不再升档（开书第一屏又带旧墨）------------------------------
 mutate "R3" main/apps/app_book.c \
@@ -207,5 +221,5 @@ mutate "R15" main/apps/app_book.c \
     python3 tools/ui_refresh_feedback_host_test.py
 
 echo
-echo "refresh mutations: ${CAUGHT}/15 caught, FAILED=${FAILED}"
-[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 15 ]
+echo "refresh mutations: ${CAUGHT}/16 caught, FAILED=${FAILED}"
+[ "$FAILED" -eq 0 ] && [ "$CAUGHT" -eq 16 ]

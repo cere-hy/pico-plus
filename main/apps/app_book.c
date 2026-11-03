@@ -161,6 +161,7 @@ static app_redraw_t boxsel_exit(boxsel_exit_t why);
 #include "vocab_log.h"
 #include "tts_page.h"
 #include "display.h"
+#include "display_reader_waveform.h"
 #include "e0470_epaper_waveform.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -5241,32 +5242,29 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             // 26.11.5 ended up treating every turn as a whole-page repaint.
             err = update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());
         } else if (s_reader_turn_pending) {
-            // 26.11.7 S1：正文翻页＝**GC16 + 差分**。
+            // 26.11.8 ②：正文翻页＝上游同款「柔和波形 × 全覆盖」。
+            //   上游 `_area_full_with(display_reader_soft_turn_waveform(), GL16, s_area)`。
             //
-            // 26.11.6 这里是 TEXTTURN / GL16 / 差分，两代真机的结果是「第 3 页一点点、
-            // 第 4 页可辨认字形」。原因不在参数而在波形族：GL16 的相序里**没有强白相**，
-            // 它只能把像素拉到目标灰，拉不回纯白——驱动那句
-            // `full = full || ((mode & 0xF) == MODE_GL16 && !allow_gl16_diff)`
-            // 就是为这件事立的规矩：GL16 想走差分，必须整块按全像素重写，靠全像素
-            // 那一遍把白底补回来。26.11.6 传了 `allow_gl16_diff=true`，等于自己把
-            // 驱动立的安全规则绕过去了——省下的只是 2 ms（466 vs 468），留下的是白底
-            // 越翻越灰。
+            // 26.11.7 这里是 GC16 + 差分（36 相裁剪表），真机三档同时炸：
+            //   ① 每页整块闪（GC16 相序里黑相在前）；
+            //   ② 左缘竖带（单次「深→白」推进不足，少数列停在灰，约 4 页累积可见）；
+            //   ③ 反色停留（`s_inv_on` 的逐行过渡态推不过去，停住被看见）。
+            // 三者同源：**一张裁剪表在差分的单次推进里给不出足够的白**。
+            // 全像素刷能推白（B1 实测带消失），所以表不是坏的，缺的是推进量。
             //
-            // 2×2 里我们只试过两格：GL16+差分（留灰）、GC16+全像素（每页闪）。
-            // GC16+差分是第三格，从没试过：波形有强白相，白底能自己补回来；差分只驱动
-            // 变化的字，剩下九成白底一个脉冲都不走。**闪的范围从整块缩到字形本身**，
-            // 这才是「局刷」在电子纸上的本义。代价是变化的像素要多走两相，实测约
-            // +0.1 s；换来的是每页自清，不再依赖「每 N 页」这个从来没转起来的旋钮。
+            // kiko rc104 同屏同表同驱动，只换这一行：竖带消失、无反色、每页不闪。
+            // 上游那一格是「柔和波形 × 全覆盖」——取 GL16 的 37 相 LUT，砍尾部
+            // 无动作相，插 12 静止相 + 4 黑推相 = 48 相，白目标优先、黑相靠后。
             //
-            // 26.11.7 S1: body turns are GC16 + differential. 26.11.6 used GL16 + diff,
-            // and the panel left gray because GL16 has no white phase - it cannot pull a
-            // pixel back to paper white, which is exactly what the driver's
-            // `full = full || (GL16 && !allow_gl16_diff)` rule enforces. Passing
-            // allow_gl16_diff=true bypassed that rule to save 2 ms (466 vs 468) and let
-            // the base darken page by page. GC16 has the white phase, and a differential
-            // still drives only the changed glyphs, so nine tenths of the white never
-            // pulses: the flash shrinks from the whole block to the glyphs themselves.
-            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, s_area);
+            // 26.11.8 ②: body turns use the upstream "soft waveform x full coverage"
+            // cell. 26.11.7 used GC16 + differential with the 36-phase trimmed table,
+            // and the panel showed all three symptoms at once: whole-block flash, the
+            // left-edge band, and inverted text holding mid-transition. One cause - a
+            // trimmed table cannot supply the white push a differential needs. The
+            // upstream 48-phase soft profile does, and kiko on the same panel showed
+            // none of the three.
+            err = update_display_area_full_with(ctx->hl, display_reader_soft_turn_waveform(),
+                                                MODE_GL16, s_area);
         } else {
             err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, s_mode, s_area);
         }

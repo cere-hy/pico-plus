@@ -104,6 +104,12 @@ enum EpdDrawError {EPD_DRAW_SUCCESS,EPD_DRAW_ERROR};
 #define SHELF_BOOK_LIFT_PX 16
 #define portMAX_DELAY 0
 static const int E0470_WAVEFORM=0,E0470_FULL_WAVEFORM=1,E0470_FOLLOW_WAVEFORM=2;
+// 26.11.8 ②：正文翻页改用柔和波形模块。桩只认身份，不复制 48 相表——表本身由
+// check_refresh_ghost.py 的 B82c 逐字节哈希咬住，两处各管一件事。
+// 26.11.8 ②: body turns use the soft waveform module. The stub only carries identity;
+// the table itself is pinned by B82c (byte-identical hash), so each side owns one thing.
+static const int E0470_SOFT_TURN_WAVEFORM=3;
+static const int* display_reader_soft_turn_waveform(void){return &E0470_SOFT_TURN_WAVEFORM;}
 // 26.11.7：display_reader_waveform 模块随 S1 退休（T0 改用 E0470 的 GC16），桩与
 // E0470_TEXTTURN_WAVEFORM 一并退场——留着它就是在替一个不存在的模块站岗。
 // 26.11.7: the display_reader_waveform module retired with S1 (T0 uses E0470's GC16);
@@ -347,15 +353,16 @@ int main(void){
  trace_count=0;assert(present(&ctx,APP_REDRAW_AREA));
  // 26.11.7 S1 重签：正文翻页＝AREA / GC16 / E0470。
  //
- // 三方判据缺一不可：(1) 必须是 `update_display_area_with`（AREA），不是
- // `_area_full`——后者让整块走全像素，那是 26.11.5 的每页闪；(2) 必须是 GC16——
- // GL16 相序里没有强白相，差分补不回白底，那是 26.11.6 的越翻越灰；(3) 必须是
- // E0470 而不是退休的 TEXTTURN 定制表——定制表只为 GL16 排过相序。
- // 26.11.7 S1: body turns are AREA/GC16/E0470. All three matter: `_area_full` would
- // flash the whole block (26.11.5), GL16 has no white phase and cannot restore paper
- // white under a differential (26.11.6), and the retired TEXTTURN table was ordered
- // for GL16 only.
- assert(trace_count==2&&trace_route[0]==AREA&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
+ // 26.11.8 ② 反转：正文翻页是 LOCAL_FULL/GL16/柔和波形。26.11.7 的三方判据
+ // （AREA/GC16/E0470）在真机上三档同时炸——整块闪、左缘竖带、反色停留，同源于
+ // 「裁剪表在差分的单次推进里给不出足够的白」。现在的判据：(1) 必须 `_area_full`，
+ // 全像素才有白推；(2) 必须 GL16，柔和序列按它派生；(3) 必须是恢复的柔和模块，
+ // 不是 48 相之外的任何自制表。
+ // 26.11.8 ② inverts this: body turns are LOCAL_FULL/GL16/soft-waveform. The old
+ // AREA/GC16/E0470 triple failed three ways at once on the panel - block flash,
+ // left-edge band, inverted text - all from a trimmed table that cannot supply the
+ // white push a differential needs.
+ assert(trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_SOFT_TURN_WAVEFORM);
  assert(trace_area[0].y==reader_area().y&&trace_area[0].height==reader_area().height);
  assert(trace_route[1]==AREA&&trace_mode[1]==MODE_DU&&trace_wave[1]==E0470_FOLLOW_WAVEFORM);
  assert(trace_area[1].y==progress_rect().y&&!s_reader_turn_pending);
@@ -394,8 +401,8 @@ int main(void){
  // 26.11.6: after resume's base GC16 the next turn is a local differential again -
  // the base already wiped the old ink, so later turns must not pay the flash.
  // 全屏下这一拍是「正文差分 + 进度条差分」两条，所以计数是 2 而不是 1。
- assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==AREA&&trace_mode[0]==MODE_GC16&&
-        trace_route[1]==DIFF&&trace_wave[0]==E0470_WAVEFORM);
+ assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GL16&&
+        trace_route[1]==DIFF&&trace_wave[0]==E0470_SOFT_TURN_WAVEFORM);
  s_reader_fullscreen=false;s_reader_turn_pending=true;s_reader_image_refresh_pending=true;
  trace_count=0;assert(present(&ctx,APP_REDRAW_AREA));
  assert(trace_count==1&&route==AREA&&pushed_mode==MODE_GC16&&trace_wave[0]==E0470_FULL_WAVEFORM);
@@ -414,8 +421,8 @@ int main(void){
  s_reader_panel=READER_PANEL_NONE;s_reader_fullscreen=true;s_reader_turn_pending=true;trace_count=0;
  // 26.11.7：全屏翻页同样是局刷（AREA/GC16），进度条单独走一条小差分。
  // 26.11.7: immersive turns are AREA/GC16 too; the progress strip keeps its own diff.
- assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==AREA&&trace_mode[0]==MODE_GC16&&
-        trace_route[1]==DIFF&&trace_wave[0]==E0470_WAVEFORM&&trace_wave[1]==E0470_WAVEFORM);
+ assert(present(&ctx,APP_REDRAW_AREA)&&trace_count==2&&trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GL16&&
+        trace_route[1]==DIFF&&trace_wave[0]==E0470_SOFT_TURN_WAVEFORM&&trace_wave[1]==E0470_WAVEFORM);
  // 快水波仅接管实际动画输出；成功、失败及全屏都恢复主页节拍，优先级分支不改节拍。
  // Fast ripple scopes pacing to actual animation output; success, failure and full screen restore main pacing, while priority branches never change it.
  for(int full=0;full<2;++full)for(int error=0;error<2;++error){
@@ -468,10 +475,11 @@ int main(void){
    if (!full) {assert(redraw==APP_REDRAW_PAGE&&!s_reader_turn_pending);trace_count=0;present(&ctx,redraw);assert(trace_route[0]==(to&&!hidden?WHOLE:FULL));continue;}
    assert(redraw==APP_REDRAW_AREA&&s_reader_turn_pending==eligible);
    trace_count=0;present(&ctx,redraw);
-   // 26.11.7：纯文字翻页走 T0（GC16 差分）；图 → 有图走灰度路径；图 → 文字走 T3 区清。
-   // 26.11.7: plain text takes T0 (GC16 differential); image->image the gray path;
-   // image->text the T3 area clean.
-   if(eligible)assert(trace_route[0]==AREA&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
+   // 26.11.8 ②：纯文字翻页走 T0（柔和波形全像素 GL16）；图 → 有图走灰度路径；
+   // 图 → 文字走 T3 区清（仍 GC16 + 裁剪表，③ 之前不动）。
+   // 26.11.8 ②: plain text takes T0 (soft full-pixel GL16); image->image the gray
+   // path; image->text the T3 area clean (still GC16 + trimmed table until ③).
+   if(eligible)assert(trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GL16&&trace_wave[0]==E0470_SOFT_TURN_WAVEFORM);
    else if(to)assert(trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_FULL_WAVEFORM);
    else assert(trace_route[0]==LOCAL_FULL&&trace_mode[0]==MODE_GC16&&trace_wave[0]==E0470_WAVEFORM);
    assert(!s_reader_turn_pending&&s_reader_text_frame==(hidden||to==0));
