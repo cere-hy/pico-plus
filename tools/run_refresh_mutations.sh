@@ -27,6 +27,7 @@ cd "$(dirname "$0")/.."
 FILES=(
     main/apps/app_book.c
     main/display_reader_waveform.c
+    components/epdiy/src/render.c
     components/push_sink/src/push_session.c
     main/app/app_loop.c
 )
@@ -51,6 +52,13 @@ EXPECTED=21   # 加一刀就改这里；少一刀脚本自己会红
 
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
+    # 被测文件必须在 FILES 里，否则 restore 管不到它——2026-11-03 真踩过：
+    # R26 改 render.c 后没被还原，错误版本一直被提交进 [122]。
+    local listed=""
+    for f in "${FILES[@]}"; do [ "$f" = "$file" ] && listed=1; done
+    if [ -z "$listed" ]; then
+        echo "TARGET NOT IN FILES: $name ($file) - restore would not cover it"; FAILED=1; return 1
+    fi
     OLD="$old" NEW="$new" FILE="$file" python3 - <<'EOF' || rc=$?
 import os, pathlib
 p = pathlib.Path(os.environ['FILE'])
