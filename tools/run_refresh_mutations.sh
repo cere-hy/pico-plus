@@ -47,7 +47,7 @@ snapshot
 
 FAILED=0
 CAUGHT=0
-EXPECTED=19   # 加一刀就改这里；少一刀脚本自己会红
+EXPECTED=21   # 加一刀就改这里；少一刀脚本自己会红
 
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
@@ -152,6 +152,22 @@ mutate "R25" main/display_reader_waveform.c \
     '// <<< 26.11.8 x0 NOTE end' \
     $'static int smuggle = 1;\n// <<< 26.11.8 x0 NOTE end' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R25" "code smuggled inside the x0 note block: the block must stay comment-only" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R26：差分右边界掩码退回 min_x（上游移植 bug 复活）---------------------
+# 只在「最左脏列与最右脏列奇偶不同」时丢 1 列，肉眼极难抓，只能靠 B83 咬。
+mutate "R26" components/epdiy/src/render.c \
+    '        uint8_t mask = max_x % 2 ? 0xF0 : 0x0F;' \
+    '        uint8_t mask = min_x % 2 ? 0xF0 : 0x0F;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R26" "right-edge crop masks with min_x again: one column lost on the right when parities differ" \
+    python3 tools/check_refresh_ghost.py
+
+# ---- R27：AI 解析页退回 GC16 + 差分（26.11.8 的漏项复活）-------------------
+mutate "R27" main/apps/app_book.c \
+    '            err = update_display_area_full_with(ctx->hl, display_reader_soft_turn_waveform(),
+                                                MODE_GL16, reader_area());' \
+    '            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R27" "AI detail turns back to GC16 + diff: the band-making combination returns on the AI path" \
     python3 tools/check_refresh_ghost.py
 
 # ---- R3：视图边沿不再升档（开书第一屏又带旧墨）------------------------------

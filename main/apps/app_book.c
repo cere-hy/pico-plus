@@ -5300,12 +5300,14 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             s_turns = 0;                    // 不变式：整屏清底后计数归零
             err = update_display_full(ctx->hl);
         } else if (s_reader_body_turn) {
-            // 26.11.7 S1 同款：AI 解析页翻页也是 GC16 + 差分。26.11.6 让它走 GL16
-            // 差分，理由与正文相同、错法也与正文相同——这次没显形只是用得短、没累积。
-            // 残影不看内容来源，所以波形也不该分来源。
-            // Same as S1: AI detail turns use GC16 + diff. 26.11.6 used GL16 + diff for
-            // the same (wrong) reason; it only looked clean because the session was short.
-            err = update_display_area_with(ctx->hl, &E0470_WAVEFORM, MODE_GC16, reader_area());
+            // 26.11.9：AI 解析页翻页收编同款 ②——柔和波形 × 全覆盖，与正文一字不差。
+            // 26.11.7 让 AI 页走 GC16 + 差分（裁剪表），那正是造带的组合：差分的单次
+            // 「深→白」推进里，36 相裁剪表给不出足够的白。残影不看内容来源，波形也不该分。
+            // Same as the body turn since 26.11.9: soft waveform, full-pixel GL16. The old
+            // GC16 + diff path was the band-making combination, and ghosting does not care
+            // where the ink came from.
+            err = update_display_area_full_with(ctx->hl, display_reader_soft_turn_waveform(),
+                                                MODE_GL16, reader_area());
         } else {
             s_turns = 0;                    // T2 同为整屏清底，不变式一致
             err = update_display_full(ctx->hl);

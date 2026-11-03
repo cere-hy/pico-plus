@@ -205,16 +205,12 @@ elif re.search(r"update_display_mode_diff\s*\(", body):
 elif not body_turn_branch:
     bad("B79a the `else if (s_reader_body_turn)` bypass is gone: AI detail page turns would "
         "fall into the whole-page GC16 and flash once per page - the second flash source")
-elif not re.search(r"update_display_area_with\s*\([^;]*MODE_GC16", body_turn_branch):
-    bad("B79a the body-turn bypass is not a GC16 area refresh: an AI page turn must stay "
-        "local (never the whole page) but must carry the white phase (GC16), or its base "
-        "darkens page by page exactly like the text turns did in 26.11.6")
-elif "update_display_area_full_with(" in body_turn_branch:
-    bad("B79a the body-turn bypass went back to _area_full: every pixel of the body walks "
-        "black -> white -> target, i.e. one flash per AI page")
+elif not re.search(r"update_display_area_(full_with|diff_with|with)\s*\(", body_turn_branch):
+    bad("B79a the body-turn bypass no longer refreshes anything: AI page turns fall through "
+        "to the whole-page GC16 and flash once per page")
 else:
-    ok("B79a reader whole-page exit is a screen-wide GC16, with a GC16 differential bypass "
-       "for body turns (AI pages)")
+    ok("B79a reader whole-page exit is a screen-wide GC16; the body-turn bypass now carries "
+       "the same soft full-pixel GL16 as the body (judged by B82b)")
 
 # ---- B82a：正文翻页 = 柔和波形 + 全像素 GL16（26.11.8 ② 摘取）-------------
 #
@@ -434,8 +430,70 @@ elif not re.search(r"update_display_area_full_with\s*\([^;]*MODE_GC16\s*,\s*read
 else:
     ok("B80d ripple closing wipe is a full-pixel GC16 confined to reader_area()")
 
+# ---- B82b：AI 解析页翻页 = 与正文同款（26.11.9 收编）----------------------
+#
+# 26.11.7 让 AI 页走 GC16 + 差分（s_reader_body_turn 分支），与正文当年同型错法：
+# 差分的单次「深→白」推进 + 36 相裁剪表给不出足够的白。用户一进 AI 解析页翻几页
+# 就会撞上——这是 26.11.8 收编正文时留下的唯一漏项，判据与 B82a 一字不差。
+ai_turn = body_turn_branch
+if not ai_turn:
+    bad("B82b the `else if (s_reader_body_turn)` branch is gone: AI detail turns have no "
+        "dedicated path and will flash through the whole-page GC16")
+elif "update_display_area_diff_with(" in ai_turn:
+    bad("B82b AI detail turns are back on _diff_with: allow_gl16_diff bypasses the driver's "
+        "GL16-implies-full rule, which is how the white never reaches the rail")
+elif "update_display_area_full_with(" not in ai_turn:
+    bad("B82b AI detail turns must call _area_full_with(): a differential cannot supply the "
+        "white push (the 26.11.7 band-making combination)")
+elif "display_reader_soft_turn_waveform(" not in ai_turn:
+    bad("B82b AI detail turns must use display_reader_soft_turn_waveform(): the trimmed "
+        "E0470_WAVEFORM table is what stopped white targets mid-transition")
+elif "MODE_GC16" in ai_turn:
+    bad("B82b AI detail turns are back on MODE_GC16: black phases first, one whole-block "
+        "flash per AI page")
+elif "MODE_GL16" not in ai_turn:
+    bad("B82b AI detail turns lost MODE_GL16: the soft sequence is derived from the GL16 LUT")
+elif "E0470_WAVEFORM" in ai_turn:
+    bad("B82b AI detail turns still name the trimmed table E0470_WAVEFORM directly")
+else:
+    ok("B82b AI detail turns use the same soft-waveform full-pixel GL16 refresh as the body")
+
+# ---- B83：差分裁剪的右边界掩码必须按 max_x 取 -------------------------------
+#
+# render.c 的 `epd_difference_image_base` 用两个循环找左右边界，各取半字节掩码：
+# 左循环按 min_x 的奇偶、右循环按 **max_x** 的奇偶。原版右循环写的是 min_x（官方
+# 移植带来的 bug，kiko 修了）——当最左脏列与最右脏列奇偶不同时，掩码查的是另一半
+# 字节，右边界最多少判 1 列，产物在右缘。x0 之后差分路径只服务局部小面积，症状更小，
+# 但这是正确性问题，判据是「与 kiko 行为一致」，不是「肉眼可见」。
+render_c = ROOT / "components/epdiy/src/render.c"
+if not render_c.exists():
+    bad("B83 components/epdiy/src/render.c is gone - the differential crop has no boundary "
+        "scan at all")
+else:
+    src = render_c.read_text(encoding="utf-8", errors="replace")
+    left = re.search(r"for \(min_x = [^)]*; min_x < x_end; min_x\+\+\) \{\s*\n\s*"
+                     r"uint8_t mask = (\w+) % 2", src)
+    right = re.search(r"for \(max_x = [^)]*; max_x >= crop_to\.x; max_x--\) \{\s*\n\s*"
+                      r"uint8_t mask = (\w+) % 2", src)
+    if not left:
+        bad("B83 the left-boundary scan in epd_difference_image_base is gone or reshaped - "
+            "re-audit the crop before trusting the right edge")
+    elif left.group(1) != "min_x":
+        bad("B83 the left-boundary scan masks with %s instead of min_x: the left edge will "
+            "drop a column the same way the right edge used to" % left.group(1))
+    elif not right:
+        bad("B83 the right-boundary scan in epd_difference_image_base is gone or reshaped - "
+            "re-audit the crop before trusting the right edge")
+    elif right.group(1) != "max_x":
+        bad("B83 the right-boundary scan masks with %s instead of max_x: when the leftmost "
+            "and rightmost dirty columns have different parity, the wrong nibble is tested "
+            "and the crop loses a column on the right (the upstream port bug)"
+            % right.group(1))
+    else:
+        ok("B83 differential crop masks the left scan with min_x and the right scan with max_x")
+
 print()
 if fails:
     print("check_refresh_ghost: %d FAILED" % len(fails))
     sys.exit(1)
-print("check_refresh_ghost: all 10 checks passed (B79a-d, B80a-d, B82a, B82c)")
+print("check_refresh_ghost: all 12 checks passed (B79a-d, B80a-d, B82a, B82b, B82c, B83)")
