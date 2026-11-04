@@ -143,6 +143,42 @@ static void check_kern(void) {
     }
 }
 
+/* 正向实现锚：**表里真实存在的对**，四档字号的期望像素由 fontTools 从 GPOS 读出的
+ * 设计单位换算成字面量（span = hhea.ascent - hhea.descent），**不复用实现的换算公式**——
+ * 复用公式等于自证，公式错了也会绿。挑对规则见 Python 侧 kern_expectations()。
+ *
+ * 为什么必须有这一条：负向锚（kern=0 时行为不变）挡不住「表在、查表坏了、永远 miss」——
+ * 那种静默失效下，justify 会把自然宽变化全部吸收，行照样齐，kern=0 测试照样绿，
+ * TF 字体测试也照样绿（那张表本来就没有 kern）。正向锚是唯一能看见它的眼睛。
+ * Positive anchor: real pairs from the real table, expected pixels baked as literals. */
+static const struct { const char *pair; int units; int want[4]; } KERN_POS[] = {
+KERN_POS_TABLE_PLACEHOLDER
+};
+static const int KERN_POS_SIZES[4] = {22, 24, 27, 30};
+
+static void check_kern_positive(void) {
+    for (unsigned i = 0; i < sizeof(KERN_POS) / sizeof(KERN_POS[0]); ++i) {
+        char a[2] = { KERN_POS[i].pair[0], 0 };
+        char b[2] = { KERN_POS[i].pair[1], 0 };
+        for (int k = 0; k < 4; ++k) {
+            const int px = KERN_POS_SIZES[k];
+            const int want = KERN_POS[i].want[k];
+            // want == 0 的对不是锚：它与「查表 miss」在断言上不可区分，是假锚。
+            ++g_checks;
+            if (want == 0) { fail("positive anchor degenerate", px, KERN_POS[i].pair, 1, 0); continue; }
+            const int kern = ttf_kern_px(px, (uint32_t)KERN_POS[i].pair[0],
+                                        (uint32_t)KERN_POS[i].pair[1]);
+            ++g_checks;
+            if (kern != want) fail("kern value != table", px, KERN_POS[i].pair, want, kern);
+            const int whole = ttf_text_width_px(px, KERN_POS[i].pair);
+            const int parts = ttf_text_width_px(px, a) + ttf_text_width_px(px, b);
+            ++g_checks;
+            if (whole != parts + want) fail("advance != baseline + kern", px, KERN_POS[i].pair,
+                                            parts + want, whole);
+        }
+    }
+}
+
 /* 固定字模：位图 advance 的度量 vs 绘制 */
 static void check_fixed(int px, const char *s) {
     const int m = ui_font_text_width_px(px, s);
@@ -220,12 +256,112 @@ int main(void) {
         for (unsigned c = 0; c < sizeof(CASES) / sizeof(CASES[0]); ++c)
             check_fixed(fixed_sizes[i], CASES[c]);
     check_kern();
+    check_kern_positive();
     check_plan();
 
     printf("gate1: %d checks, %d failures, font=%ld B\n", g_checks, g_fails, n);
+    printf("kern anchors:");
+    for (unsigned i = 0; i < sizeof(KERN_POS) / sizeof(KERN_POS[0]); ++i)
+        printf(" %s(%d)", KERN_POS[i].pair, KERN_POS[i].units);
+    printf("\n");
     return g_fails ? 1 : 0;
 }
 '''
+
+
+def kern_expectations(count: int = 5):
+    """从字体**真实 GPOS 表**里挑 pairs，并算出四档字号的期望像素。
+
+    挑对规则（刻意不硬编码 "LT"/"WA" 这类教科书名字）：
+      · 覆盖表里真的存在、调整量非零；
+      · 两侧都是可打印 ASCII，便于当字符串用；
+      · **四档字号（22/24/27/30）换算后都非零**——归零的对与「查表 miss」
+        在断言上不可区分，是假锚；
+      · 按 |units| 从大到小取前 `count` 个互不相同的字符对。
+
+    期望像素用 hhea 的 `ascent - descent` 作 span（stbtt_ScaleForPixelHeight 的口径），
+    四舍五入按 lroundf 的「远离零」规则。返回 (pair, units, [px22, px24, px27, px30])。
+    """
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(FONT)
+    hhea = font["hhea"]
+    span = hhea.ascent - hhea.descent
+    gpos = font["GPOS"].table
+
+    # 找 Pair Adjustment（LookupType 2）里的 Format 2 类表；这张字体只有这一个。
+    sub = None
+    for lookup in gpos.LookupList.Lookup:
+        if lookup.LookupType != 2:
+            continue
+        for st in lookup.SubTable:
+            if getattr(st, "Format", 0) == 2:
+                sub = st
+                break
+        if sub is not None:
+            break
+    if sub is None:
+        raise SystemExit("gate1: 字体里没有 GPOS Pair Adjustment Format 2，正向锚无从谈起")
+
+    right_glyphs = {}
+    for gname, cls in sub.ClassDef2.classDefs.items():
+        right_glyphs.setdefault(cls, []).append(gname)
+
+    cmap = font.getBestCmap()
+    cp_of = {}
+    for cp, gname in cmap.items():
+        cp_of.setdefault(gname, cp)
+
+    def lround_half_away(v: float) -> int:
+        return int(v + 0.5) if v >= 0 else -int(-v + 0.5)
+
+    rows = []
+    for lg in sub.Coverage.glyphs:
+        lc = sub.ClassDef1.classDefs.get(lg, 0)
+        rec = sub.Class1Record[lc]
+        for cls, glyphs in right_glyphs.items():
+            value = rec.Class2Record[cls].Value1.XAdvance
+            if not value:
+                continue
+            for rg in glyphs:
+                a, b = cp_of.get(lg), cp_of.get(rg)
+                if not a or not b or not (32 < a < 127) or not (32 < b < 127):
+                    continue
+                rows.append((abs(value), value, chr(a), chr(b), a, b))
+
+    rows.sort(key=lambda r: (-r[0], r[2], r[3]))
+
+    def is_letter(ch: str) -> bool:
+        return ch.isascii() and ch.isalpha()
+
+    # 优先纯字母对：`PJ` / `FJ` / `TJ` / `LT` 是排版里真实会挨在一起的组合，
+    # `L*` / `.*` 虽然也真实，但拿标点当主锚不具代表性。字母对不够才放宽。
+    ordered = [r for r in rows if is_letter(r[2]) and is_letter(r[3])] + \
+              [r for r in rows if not (is_letter(r[2]) and is_letter(r[3]))]
+
+    picked, seen = [], set()
+    for _, value, ca, cb, a, b in ordered:
+        pair = ca + cb
+        if pair in seen:
+            continue
+        pixels = [lround_half_away(value * px / span) for px in TTF_SIZES]
+        if any(p == 0 for p in pixels):
+            continue          # 有一档归零 → 假锚，跳过
+        seen.add(pair)
+        picked.append((pair, value, pixels, span))
+        if len(picked) == count:
+            break
+    if len(picked) < count:
+        raise SystemExit(f"gate1: 只找到 {len(picked)} 个可用的非零 kern 对，正向锚不够")
+    return picked
+
+
+def kern_table_c(rows) -> str:
+    lines = []
+    for pair, units, pixels, _ in rows:
+        lit = ", ".join(str(v) for v in pixels)
+        lines.append(f'    {{ "{pair}", {units}, {{{lit}}} }},')
+    return "\n".join(lines)
 
 
 def build(tmp: pathlib.Path) -> pathlib.Path:
@@ -246,7 +382,9 @@ def build(tmp: pathlib.Path) -> pathlib.Path:
                     "--redefine-sym", "_binary_ui_hanzi_bin_end=_binary_ui_hanzi_bin_end",
                     str(tmp / "hanzi_blob.o")], check=True)
 
+    rows = kern_expectations()
     src = MAIN_C.replace("FONT_PATH_PLACEHOLDER", f'"{FONT}"')
+    src = src.replace("KERN_POS_TABLE_PLACEHOLDER", kern_table_c(rows))
     (tmp / "gate1_main.c").write_text(src, encoding="utf-8")
 
     exe = tmp / "gate1"

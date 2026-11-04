@@ -67,7 +67,7 @@ snapshot
 
 FAILED=0
 CAUGHT=0
-EXPECTED=10  # 加一刀就改这里；少一刀脚本自己会红
+EXPECTED=11  # 加一刀就改这里；少一刀脚本自己会红
 
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
@@ -186,6 +186,15 @@ mutate "R10" main/font/ttf_font.c \
     '    if (!font_ready || left_cp == 0 || right_cp == 0) return 0;' \
     '    return 0;' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R10" "kern returns zero: the table is dead weight" \
+    python3 tools/typography_gate1.py
+
+# ---- R11：表里某个被锚定的对值改了（符号仍对，kern 照常发生）--------------
+# 这一刀**只有正向锚能咬**：check_kern 只看符号与「整串==逐字和+kern」，
+# 值从 -167 变 -300 它照样绿；而正向锚拿真实表算出的像素做精确断言，立刻红。
+mutate "R11" main/font/kern_pairs.c \
+    "-167," \
+    "-300," || true
+[ "$FAILED" -eq 0 ] && run_mutation "R11" "table value drifted: sign still right, pixels wrong" \
     python3 tools/typography_gate1.py
 
 echo
