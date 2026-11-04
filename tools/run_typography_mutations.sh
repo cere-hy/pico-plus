@@ -67,7 +67,7 @@ snapshot
 
 FAILED=0
 CAUGHT=0
-EXPECTED=11  # 加一刀就改这里；少一刀脚本自己会红
+EXPECTED=13  # 加一刀就改这里；少一刀脚本自己会红
 
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
@@ -121,21 +121,21 @@ echo "baseline: 5/5 typography checks green"
 mutate "R1" main/font/ttf_justify.h \
     "    if (cp == ' ' || cp == '\\t') return true;" \
     "    if (cp == '\\t') return true;" || true
-[ "$FAILED" -eq 0 ] && run_mutation "R1" "word spaces no longer adjustable: English justification dies" \
+run_mutation "R1" "word spaces no longer adjustable: English justification dies" \
     python3 tools/typography_gate1.py
 
 # ---- R2：余量不再摊到各间隙（step*gaps 对不上目标）--------------------------
 mutate "R2" main/font/ttf_justify.h \
     '    out->remainder = out->partial ? 0 : delta - per * out->gaps;' \
     '    out->remainder = 0;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R2" "remainder dropped: the line no longer lands on the right edge" \
+run_mutation "R2" "remainder dropped: the line no longer lands on the right edge" \
     python3 tools/typography_gate1.py
 
 # ---- R3：断词不接线（长词又断在词中）---------------------------------------
 mutate "R3" main/book/book_layout.c \
     'hyph_points(s_text + word_start, word_end - word_start, &pts)' \
     '0' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R3" "hyphenation unplugged from take_line" \
+run_mutation "R3" "hyphenation unplugged from take_line" \
     python3 tools/check_typography.py
 
 # ---- R4：引用条又出现自写判宽循环 -----------------------------------------
@@ -143,49 +143,49 @@ mutate "R4" main/apps/ai_reader.c \
     '    const size_t ws = s_session.quote_word_off;' \
     '    if (ui_text_fixed_width_px(px, "x") > avail) return;
     const size_t ws = s_session.quote_word_off;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R4" "quote strip regrows its own width loop" \
+run_mutation "R4" "quote strip regrows its own width loop" \
     python3 tools/check_typography.py
 
 # ---- R5：比较方向反转（算法错，表对）---------------------------------------
 mutate "R5" main/book/hyphen.c \
     '    if (c) return c;' \
     '    if (c) return -c;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R5" "binary search comparator inverted" \
+run_mutation "R5" "binary search comparator inverted" \
     python3 tools/hyphen_host_test.py
 
 # ---- R6：源文件被改（表不再是这一份）---------------------------------------
 mutate "R6" tools/vendor/hyph-en-us.tex \
     '.ach4' \
     '.ach5' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R6" "TeX source edited: the table is no longer that table" \
+run_mutation "R6" "TeX source edited: the table is no longer that table" \
     python3 tools/check_hyphen_table.py
 
 # ---- R7：绘制推进多 1 px（度量与绘制分家）-----------------------------------
 mutate "R7" main/font/ttf_font.c \
     '        if (glyph) cursor_x += glyph->advance_x;' \
     '        if (glyph) cursor_x += glyph->advance_x + 1;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R7" "draw advances by +1 px: measure != draw" \
+run_mutation "R7" "draw advances by +1 px: measure != draw" \
     python3 tools/typography_gate1.py
 
 # ---- R8：natural 丢掉 tracking 项（用户一开字距预算就错）--------------------
 mutate "R8" main/font/ttf_font.c \
     '    const int natural = measure_width(pixel_height, text) + tracking_px * (glyphs - 1);' \
     '    const int natural = measure_width(pixel_height, text);' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R8" "natural without tracking: budget wrong once tracking is on" \
+run_mutation "R8" "natural without tracking: budget wrong once tracking is on" \
     python3 tools/check_typography.py
 
 # ---- R9：kern 只加在绘制侧（度量漏掉 → 行宽比画出来的窄）-------------------
 mutate "R9" main/font/ttf_font.c \
     '        if (prev_cp != 0) width += ttf_kern_px(pixel_height, prev_cp, cp);' \
     '        if (0) width += 0;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R9" "kern only on the draw side: measure drifts from the pen" \
+run_mutation "R9" "kern only on the draw side: measure drifts from the pen" \
     python3 tools/typography_gate1.py
 
 # ---- R10：kern 根本没接上（函数永远返回 0，表在但没人用）--------------------
 mutate "R10" main/font/ttf_font.c \
     '    if (!font_ready || left_cp == 0 || right_cp == 0) return 0;' \
     '    return 0;' || true
-[ "$FAILED" -eq 0 ] && run_mutation "R10" "kern returns zero: the table is dead weight" \
+run_mutation "R10" "kern returns zero: the table is dead weight" \
     python3 tools/typography_gate1.py
 
 # ---- R11：表里某个被锚定的对值改了（符号仍对，kern 照常发生）--------------
@@ -194,8 +194,28 @@ mutate "R10" main/font/ttf_font.c \
 mutate "R11" main/font/kern_pairs.c \
     "-167," \
     "-300," || true
-[ "$FAILED" -eq 0 ] && run_mutation "R11" "table value drifted: sign still right, pixels wrong" \
+run_mutation "R11" "table value drifted: sign still right, pixels wrong" \
     python3 tools/typography_gate1.py
+
+# ---- R12：字距开关被摘掉（经典态仍然有字距 → off 就不再等于 [122]）----------
+mutate "R12" main/font/ttf_font.c \
+'    if (!app_typography_enhanced()) return 0;
+    if (!font_ready || left_cp == 0 || right_cp == 0) return 0;' \
+'    if (0) return 0;
+    if (!font_ready || left_cp == 0 || right_cp == 0) return 0;' || true
+# 靶子是门 1 的经典态判据（它编译真 ttf_font.c，能看见真 kern）；switch 门走的是
+# 宿主桩里的 kern，摘产品开关它看不见——这一刀的归属要写清楚，不然就是假咬。
+run_mutation "R12" "kerning switch removed: classic mode still kerns" \
+    env PICO_TYPO=0 python3 tools/typography_gate1.py
+
+# ---- R13：断词开关被摘掉（经典态仍然断词 → off 指纹不再等于 [122]）----------
+# 注意：justify 的经典分支不在这一刀里——它只影响绘制笔位、不影响分页指纹，
+# switch 门看不见它，拿它当变异等于自欺。它由门 1 的「fitted lands on target」覆盖。
+mutate "R13" main/book/book_layout.c \
+'            if (app_typography_enhanced() && !s_vertical && !*heading &&' \
+'            if (!s_vertical && !*heading &&' || true
+run_mutation "R13" "hyphenation switch removed: classic mode still hyphenates" \
+    python3 tools/check_typography_switch.py
 
 echo
 tree_gate

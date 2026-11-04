@@ -117,6 +117,12 @@ void app_settings_set_reader_turn_effect(uint8_t effect);
 /// 阅读正文里短按电源键翻下一页；默认关闭。/ Short power press turns forward only in reader body; off by default.
 bool app_settings_reader_power_turn(void);
 void app_settings_set_reader_power_turn(bool on);
+/// 排版增强：两端对齐 + 音节断词 + 字距；关掉 = 回到 26.9 的经典左对齐态。
+/// 默认开启，NVS 键 `typo_enh`。三条路径必须同开同关——半开态没有历史基线可比。
+/// Enhanced typography (justify + hyphenation + kerning); off = classic ragged right.
+/// One switch for all three paths: a half-off state has no baseline to compare against.
+bool app_typography_enhanced(void);
+void app_settings_set_typography_enhanced(bool on);
 /// 沉浸全屏时隐藏阅读状态栏。/ Hide the reader status bar in immersive full screen.
 bool app_settings_reader_immersive(void);
 void app_settings_set_reader_immersive(bool on);

@@ -74,6 +74,13 @@ static const char *CASES[] = {
     "mixed \xE4\xB8\xAD\xE6\x96\x87 and Latin \xE2\x80\x94 dash",
 };
 
+/* 排版总开关的宿主实现：环境变量 PICO_TYPO=0 时走经典态（左对齐/无断词/无字距），
+ * 其余（含未设）默认增强。门 1 自身在增强态跑——经典态由开关批的专门工具验。 */
+bool app_typography_enhanced(void) {
+    const char *v = getenv("PICO_TYPO");
+    return !(v && v[0] == '0' && v[1] == 0);
+}
+
 static void fail(const char *what, int px, const char *s, int want, int got) {
     ++g_fails;
     printf("FAIL  %-28s px=%-2d want=%-4d got=%-4d  |%s|\n", what, px, want, got, s);
@@ -179,6 +186,43 @@ static void check_kern_positive(void) {
     }
 }
 
+/* 经典态（开关关）：判据跟策略走——它不该落到目标宽度、也不该有字距。
+ * 这两条正是「off = [122] 全退」在字体层的可执行形态：
+ *   · 任何真实 kern 对必须为 0（否则 off 仍带着 [124] 的痕迹）；
+ *   · fitted 的结束笔位必须等于自然宽（ragged right），且不等于 target
+ *     （若仍等于 target，说明 justify 分支没被摘掉——那是最隐蔽的半开态）。 */
+static void check_classic(void) {
+    for (unsigned i = 0; i < sizeof(KERN_POS) / sizeof(KERN_POS[0]); ++i) {
+        char a[2] = { KERN_POS[i].pair[0], 0 };
+        char b[2] = { KERN_POS[i].pair[1], 0 };
+        for (int k = 0; k < 4; ++k) {
+            const int px = KERN_POS_SIZES[k];
+            ++g_checks;
+            if (ttf_kern_px(px, (uint32_t)KERN_POS[i].pair[0],
+                            (uint32_t)KERN_POS[i].pair[1]) != 0)
+                fail("classic kern must be zero", px, KERN_POS[i].pair, 0,
+                     ttf_kern_px(px, (uint32_t)KERN_POS[i].pair[0],
+                                 (uint32_t)KERN_POS[i].pair[1]));
+            const int whole = ttf_text_width_px(px, KERN_POS[i].pair);
+            const int parts = ttf_text_width_px(px, a) + ttf_text_width_px(px, b);
+            ++g_checks;
+            if (whole != parts) fail("classic width != raw sum", px, KERN_POS[i].pair, parts, whole);
+        }
+    }
+    for (unsigned c = 0; c < sizeof(CASES) / sizeof(CASES[0]); ++c) {
+        const char *s = CASES[c];
+        for (int k = 0; k < 4; ++k) {
+            const int px = KERN_POS_SIZES[k];
+            const int m = ttf_text_width_px(px, s);
+            if (m <= 0) continue;
+            const int target = m + 60;
+            const int d = ttf_draw_text_px_fitted(g_fb, 10, 200, px, s, 0, target, 0, 15) - 10;
+            ++g_checks;
+            if (d != m) fail("classic fitted must be ragged", px, s, m, d);
+        }
+    }
+}
+
 /* 固定字模：位图 advance 的度量 vs 绘制 */
 static void check_fixed(int px, const char *s) {
     const int m = ui_font_text_width_px(px, s);
@@ -255,9 +299,14 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(fixed_sizes) / sizeof(fixed_sizes[0]); ++i)
         for (unsigned c = 0; c < sizeof(CASES) / sizeof(CASES[0]); ++c)
             check_fixed(fixed_sizes[i], CASES[c]);
-    check_kern();
-    check_kern_positive();
-    check_plan();
+    printf("mode: %s\n", app_typography_enhanced() ? "enhanced" : "classic");
+    if (app_typography_enhanced()) {
+        check_kern();
+        check_kern_positive();
+        check_plan();
+    } else {
+        check_classic();
+    }
 
     printf("gate1: %d checks, %d failures, font=%ld B\n", g_checks, g_fails, n);
     printf("kern anchors:");
@@ -426,8 +475,11 @@ def main() -> int:
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         if r.returncode == 0:
-            print("typography gate1: PASS - measure == draw advance, tolerance 0 "
-                  "(sizes 22/24/27/30 + fixed 22/24, tracking=0)")
+            if "mode: classic" in r.stdout:
+                print("typography gate1: PASS - classic mode (kern == 0, fitted is ragged right)")
+            else:
+                print("typography gate1: PASS - measure == draw advance, tolerance 0 "
+                      "(sizes 22/24/27/30 + fixed 22/24, tracking=0)")
             return 0
         print("typography gate1: FAIL")
         return 1

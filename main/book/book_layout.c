@@ -15,6 +15,7 @@
 #include "esp_heap_caps.h"
 #include "hyphen.h"
 #include "ttf_font.h"
+#include "../font/typography_switch.h"
 
 #define PAGE_MAX 4096u
 #define PSRAM_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
@@ -703,7 +704,11 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
             // 本批（[123]）只负责横排正文。s_vertical 是布局期的权威开关。
             // No hyphenation in vertical setting: a rotated hyphen is a different face and
             // a different rule; [123] only covers horizontal body text.
-            if (!s_vertical && !*heading && word_char((unsigned char)s_text[end]) &&
+            // 经典态不断词：整块跳过，连 span_width 都不算。
+            // Classic mode skips hyphenation entirely — not just an empty point list:
+            // the block also costs a span_width sweep, which would be wasted work.
+            if (app_typography_enhanced() && !s_vertical && !*heading &&
+                word_char((unsigned char)s_text[end]) &&
                 word_char((unsigned char)s_text[end - 1])) {
                 size_t word_end = end;
                 while (word_end < limit && word_char((unsigned char)s_text[word_end])) ++word_end;
@@ -753,7 +758,10 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
                 // 从行缓冲与宽度里一起去掉（源码的 *next 不动，所以分页不变）。
                 // A trailing space carries no ink but eats part of the justification target;
                 // drop it from the buffer and the width, never from the source position.
-                if (!s_vertical) { // 竖排不参与两端对齐，行尾空格不剔（列间断点靠它守恒）
+                // 经典态也不剔：这是 [123] 的第四块，off 必须是 [122] 全退，
+                // 只退三块会留下一个既不等于历史态、也不等于增强态的混搭态。
+                // Classic mode keeps the space too: off must equal the [122] state exactly.
+                if (app_typography_enhanced() && !s_vertical) { // 竖排不参与两端对齐，行尾空格不剔（列间断点靠它守恒）
                     const int space_w = ttf_text_width_px(*px, " ");
                     size_t keep = end;
                     while (keep > visible_off && s_text[keep - 1] == ' ') {

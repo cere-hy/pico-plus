@@ -101,7 +101,16 @@ static int load_font(const char* path) {
 }
 /* 与 measure_width 同一张表、同一条取整：lroundf(units * ScaleForPixelHeight(px))。
  * 产品实现以 ttf_font.c 的 ttf_kern_px 为准；这里只是让统计吃上真字距。 */
+bool app_typography_enhanced(void);   /* 前向声明：ttf_kern_px 与断词都看它 */
+
+/* 排版总开关：PICO_TYPO=0 经典态（无字距/无断词），否则增强。 */
+bool app_typography_enhanced(void) {
+    const char *v = getenv("PICO_TYPO");
+    return !(v && v[0] == '0' && v[1] == 0);
+}
+
 static int ttf_kern_px(int px, uint32_t a, uint32_t b) {
+    if (!app_typography_enhanced()) return 0;   /* 经典态无字距：与产品实现同一条判据 */
     if (!g_loaded) return 0;
     if (px != 0 && g_scale <= 0) g_scale = stbtt_ScaleForPixelHeight(&g_font, (float)px);
     int lg = stbtt_FindGlyphIndex(&g_font, (int)a);
@@ -300,7 +309,8 @@ def summarize(out: str, px: int, label: str) -> dict:
         print(f"   worst {r['slack_em']:+.2f} em ({r['spaces']} 空格) | {r['text'][:56]}")
     return {"rows": rows, "body": body, "p50": pct(0.5), "p90": pct(0.9),
             "max": max(slacks) if slacks else 0.0, "over3": len(over3),
-            "over2": len(over2), "fallback": fallback}
+            "over2": len(over2), "fallback": fallback,
+            "lines": [(r["final"], r["text"], r["width"]) for r in rows]}
 
 
 def main() -> int:
@@ -308,6 +318,8 @@ def main() -> int:
     ap.add_argument("--px", type=int, default=48, help="字号（默认 48，取大一档以减小舍入噪声）")
     ap.add_argument("--ems", default="13,15,17,19,21", help="版心宽（em），逗号分隔")
     ap.add_argument("--rev", default="", help="从该 git 版本取 book_layout.c（如 HEAD）做对照")
+    ap.add_argument("--fingerprint", action="store_true",
+                    help="打印分页指纹（逐行 文本+宽度 的 sha256），供开关批做等价断言")
     args = ap.parse_args()
 
     if args.rev:
@@ -322,6 +334,15 @@ def main() -> int:
         out = run(src, args.px, em * args.px)
         results[em] = summarize(out, args.px, f"版心 {em} em")
     print("\n== 汇总（>3em 行占比 / max 留白 em）==")
+    # 分页指纹：逐行（是否段末 + 文本 + 实宽）按版心顺序串起来取 sha256。
+    # 它比「行数相等」硬：行数相同而断点不同，这里照样不同。
+    import hashlib
+    fp = hashlib.sha256()
+    for em in sorted(results):
+        for final, text, width in results[em]["lines"]:
+            fp.update(f"{em}|{1 if final else 0}|{text}|{width}\n".encode("utf-8"))
+    if args.fingerprint:
+        print(f"FINGERPRINT {fp.hexdigest()}")
     for em, r in results.items():
         print(f"   {em:>2} em: p50={r['p50']:.2f} p90={r['p90']:.2f} max={r['max']:.2f} "
               f">3em={r['over3']}/{len(r['body'])} ({r['over3']/max(1,len(r['body']))*100:.0f}%)")

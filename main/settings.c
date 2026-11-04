@@ -60,6 +60,7 @@
 #define NVS_KEY_READER_TURN "rd_turn"
 #define NVS_KEY_POWER_TURN "rd_power"
 #define NVS_KEY_IMMERSIVE "rd_immersive"
+#define NVS_KEY_TYPO_ENHANCED "typo_enh"
 #define NVS_KEY_HIDE_IMAGES "rd_no_image"
 #define NVS_KEY_HOLD_REFRESH "rd_hold_full"
 #define NVS_KEY_HOLD_ACTION "rd_key_hold"
@@ -122,6 +123,8 @@ static uint8_t s_reader_turn_effect;
 static uint8_t s_book_line = 130, s_book_para = 50, s_book_margin = 24;
 static bool s_reader_power_turn;
 static bool s_reader_immersive;
+// 排版增强默认开：关掉等于回到 [122] 的经典左对齐态（见 typography_switch.h）。
+static bool s_typography_enhanced = true;
 static bool s_reader_hide_images;
 static bool s_reader_hold_refresh;
 static const char *s_reader_key_names[] = {"rd_key_l", "rd_key_m", "rd_key_r"};
@@ -279,6 +282,9 @@ void app_settings_init(void) {
     if (nvs_get_u8(h, NVS_KEY_POWER_TURN, &power_turn) == ESP_OK) s_reader_power_turn = power_turn == 1;
     uint8_t immersive = 0;
     if (nvs_get_u8(h, NVS_KEY_IMMERSIVE, &immersive) == ESP_OK) s_reader_immersive = immersive == 1;
+    // 缺键 = 默认开；只有明确写入 0 才关（升级上来的设备自动获得增强排版）。
+    uint8_t typo = 0;
+    if (nvs_get_u8(h, NVS_KEY_TYPO_ENHANCED, &typo) == ESP_OK) s_typography_enhanced = typo != 0;
     uint8_t hold_refresh = 0;
     if (nvs_get_u8(h, NVS_KEY_HOLD_REFRESH, &hold_refresh) == ESP_OK) s_reader_hold_refresh = hold_refresh == 1;
     for (unsigned i = 0; i < 3; ++i) {
@@ -636,6 +642,12 @@ void app_settings_set_reader_power_turn(bool on) {
     if (s_reader_power_turn == on) return;
     s_reader_power_turn = on;
     nvs_put_u8(NVS_KEY_POWER_TURN, on ? 1 : 0);
+}
+bool app_typography_enhanced(void) { return s_typography_enhanced; }
+void app_settings_set_typography_enhanced(bool on) {
+    if (s_typography_enhanced == on) return;
+    s_typography_enhanced = on;
+    nvs_put_u8(NVS_KEY_TYPO_ENHANCED, on ? 1 : 0);
 }
 bool app_settings_reader_immersive(void) { return s_reader_immersive; }
 void app_settings_set_reader_immersive(bool on) {

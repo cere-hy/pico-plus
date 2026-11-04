@@ -83,6 +83,7 @@ GATES=(
     "tools/check_kern_table.py|kerning 表可重生成（字体 sha256 + 键升序 + 逐字节）"
     "tools/hyphen_host_test.py|连字符行为（金字招牌 + 独立实现差分）"
     "tools/typography_gate1.py|门 1 运行时零差值（容差 0，六档字号）"
+    "tools/check_typography_switch.py|排版开关双向等价（off==[122] / on==当前树 / 往返）"
 )
 for g in "${GATES[@]}"; do
     cmd="${g%%|*}"; name="${g##*|}"

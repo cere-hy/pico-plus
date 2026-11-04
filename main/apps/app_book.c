@@ -3343,7 +3343,7 @@ static void draw_layout_settings(uint8_t* fb) {
 #define READING_ROW_FULL   5   ///< 自动全刷值循环卡片 / auto full-refresh cycling card
 #define READING_ROW_WAVE   6   ///< 翻页效果卡片 / page-turn effect card
 #define READING_ROW_TURN   7   ///< 翻页模式：进子面板 / turn mode: opens the turn sub-panel
-#define READING_ROW_COUNT  9   ///< 槽位数（第 4 步新增横屏双栏）/ slot count (step 4 adds the two-column slot)
+#define READING_ROW_COUNT  10  ///< 槽位数（第 5 步新增排版增强）/ slot count (step 5 adds the typography switch)
 #define READING_ROW_COLS   2   ///< 每行槽位数 / slots per row
 #define READING_ROW_HEIGHT 76  ///< 标准槽位高（与 reading_setting_rect 的 76+extra 同口径；第 4 步 reflow 改为均匀 pitch，末行不再 footer 收缩）/ standard slot height (matches reading_setting_rect's 76+extra; step 4 reflow uses a uniform pitch, the last row no longer shrinks per footer)
 
@@ -3372,6 +3372,9 @@ static const reading_row_t s_reading_rows[READING_ROW_COUNT] = {
     /* kind=8：开关 kind 0-3 与子面板槽 READING_ROW_*(4-7) 之后顺延，避开命名空间。
        kind 8: toggle kinds 0-3 then past the non-toggle READING_ROW_* markers (4-7). */
     {8,                READING_CELL_TOGGLE, "横屏双栏",     "横屏时正文分两栏"},
+    /* kind=9：排版增强总开关（[124] 开关批）。关掉 = 回到 26.9 的经典左对齐态：
+       无两端对齐、不断词、无字距。三条路径同开同关，半开态没有基线可比。 */
+    {9,                READING_CELL_TOGGLE, "排版增强",     "关掉退回经典左对齐"},
 };
 
 static int reading_row_count(void) { return READING_ROW_COUNT; }
@@ -3383,6 +3386,7 @@ static bool reading_row_on(int index) {
         case 2: return app_settings_reader_hide_images();
         case 3: return app_settings_reader_landscape();
         case 8: return app_settings_reader_two_column();
+        case 9: return app_typography_enhanced();
         default: return false; // 非开关槽没有开关状态 / non-toggle cells carry no state
     }
 }
@@ -7297,8 +7301,10 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
         if (s_text) save_progress();
         return APP_REDRAW_PAGE;
     }
-    if (!s_text || (kind != 1 && kind != 2)) return APP_REDRAW_NONE;
-    bool previous = kind == 1 ? app_settings_reader_immersive() : app_settings_reader_hide_images();
+    if (!s_text || (kind != 1 && kind != 2 && kind != 9)) return APP_REDRAW_NONE;
+    bool previous = kind == 1 ? app_settings_reader_immersive()
+                  : kind == 2 ? app_settings_reader_hide_images()
+                              : app_typography_enhanced();
     // 重新开启插图时，先补齐尺寸；文件读取必须在绘制锁外。
     // Probe missing dimensions before re-enabling images, outside the drawing lock.
     if (kind == 2 && previous) for (size_t i = 0; i < s_block_count; ++i) {
@@ -7315,6 +7321,7 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
     size_t off = book_layout_page_start_offset(s_page);
     invalidate_prep();
     if (kind == 1) app_settings_set_reader_immersive(!previous);
+    else if (kind == 9) app_settings_set_typography_enhanced(!previous);
     else {
         app_settings_set_reader_hide_images(!previous);
         book_layout_set_images_visible(previous);
@@ -7323,6 +7330,7 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
     if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
     else {
         if (kind == 1) app_settings_set_reader_immersive(previous);
+        else if (kind == 9) app_settings_set_typography_enhanced(previous);
         else {
             app_settings_set_reader_hide_images(previous);
             book_layout_set_images_visible(!previous);

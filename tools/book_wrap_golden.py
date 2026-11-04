@@ -77,6 +77,13 @@ static uint32_t codepoint_value(const char* s, size_t n) {
 static int ttf_text_width_px(int px, const char* glyph) { (void)px; return ((unsigned char)glyph[0] < 0x80) ? 10 : 20; }
 // 替身字体没有 kern：这条正是 [124] 细则 1 的降级路径，黄金向量必须照旧逐行相等。
 static int ttf_kern_px(int px, uint32_t a, uint32_t b) { (void)px; (void)a; (void)b; return 0; }
+/* 排版总开关：PICO_TYPO=0 走经典态（左对齐/无断词/无字距），否则增强。
+ * 双向哈希断言靠它切态，不靠编译期宏——同一份二进制跑两遍，才是真正的「开关」。 */
+bool app_typography_enhanced(void) {
+    const char *v = getenv("PICO_TYPO");
+    return !(v && v[0] == '0' && v[1] == 0);
+}
+
 static int ttf_text_left_bearing_px(int px, const char* glyph) { (void)px; (void)glyph; return 0; }
 static const blk_t* block_at(size_t off) { (void)off; return NULL; }
 static size_t visible_start(size_t off, size_t limit) { (void)limit; return off; }

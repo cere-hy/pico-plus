@@ -16,6 +16,7 @@
 
 #include "ttf_font.h"
 #include "ttf_kern.h"
+#include "typography_switch.h"
 #include "kern_pairs.h"
 #include "ttf_stroke_filter.h"
 #include "ui_gray_lut.h"
@@ -2052,6 +2053,9 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
 // One kern function for measure, draw and layout. The table is keyed by the builtin
 // face's glyph ids, hence any other face returns 0 (silent no-kern, [124] rule 1).
 int ttf_kern_px(int pixel_height, uint32_t left_cp, uint32_t right_cp) {
+    // 开关关掉 = 三端同时无字距：这是「同尺」的另一半——不是把绘制侧关掉、度量侧留着。
+    // Switch off means no kerning on all three consumers at once, not on one side only.
+    if (!app_typography_enhanced()) return 0;
     if (!font_ready || left_cp == 0 || right_cp == 0) return 0;
     if (!ttf_font_path_is_builtin(font_path)) return 0;
     const int left_gid = stbtt_FindGlyphIndex(&font_info, (int)left_cp);
@@ -3029,6 +3033,11 @@ int ttf_draw_text_px_fitted(
 ) {
     if (!font_ready || !framebuffer || !text || !*text) return x;
     pixel_height = clamp_px(pixel_height);
+    // 经典态：不做两端对齐，直接按自然宽逐字画（ragged right）。这是「关掉 = 回到
+    // [122]」在绘制侧的唯一落点——留在这里而不是在调用方，才不会漏掉别的调用点。
+    // Classic mode: ragged right, no gap distribution, straight through the spaced path.
+    if (!app_typography_enhanced())
+        return ttf_draw_text_px_spaced(framebuffer, x, y, pixel_height, text, tracking_px, fg, bg);
     warm_runs(pixel_height, text);
 
     // 分配计划来自 ttf_font.h 的**唯一一份**实现：绘制、点词命中、宿主门三处共用。

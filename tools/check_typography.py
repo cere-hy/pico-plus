@@ -235,6 +235,25 @@ def main() -> int:
     else:
         ok("T12 非内置字体静默无 kern（降级有个门）")
 
+    # T13 排版开关：一个开关管三条路径，且默认开（半开态没有历史基线可比）
+    sw = (ROOT / "main/font/typography_switch.h").read_text(encoding="utf-8")
+    st = (ROOT / "main/settings.c").read_text(encoding="utf-8")
+    if "bool app_typography_enhanced(void)" not in sw:
+        bad("T13 排版开关头里没有 app_typography_enhanced 声明")
+    elif "static bool s_typography_enhanced = true;" not in st:
+        bad("T13 开关默认值不是 true（升级上来的设备就失去了增强排版）")
+    elif "NVS_KEY_TYPO_ENHANCED" not in st or "typo_enh" not in st:
+        bad("T13 开关没有 NVS 持久化（重启失效）")
+    else:
+        uses = (ttf.replace("\n", " ").count("app_typography_enhanced()"))
+        lay = (t.replace("\n", " ").count("app_typography_enhanced()"))
+        if uses < 2:
+            bad(f"T13 字体层只接了 {uses} 处开关（justify 与 kern 都要接）")
+        elif lay < 2:
+            bad(f"T13 布局层只接了 {lay} 处开关（断词与行尾空格剔除都要接）")
+        else:
+            ok(f"T13 一个开关三路径（字体 {uses} 处 / 布局 {lay} 处）且默认开、可持久化")
+
     print(f"\ncheck_typography: {'PASS' if not fails else f'FAIL ({fails})'}")
     return 1 if fails else 0
 
