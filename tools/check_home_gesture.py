@@ -83,6 +83,11 @@ def main():
         "reordering either enum must fail the build",
     )
     check(
+        "status info band excluded from blank",
+        "if (rect_hit(HOME_RESERVED_INFO, x, y)) return false;" in mod,
+        "26.11.17 narrowing: the info strip is not gesture territory",
+    )
+    check(
         "decider stays ESP-free",
         not any(line.lstrip().startswith("#include") and "esp_" in line for line in mod.splitlines()),
         "it must compile on the host with stubs only",

@@ -23,6 +23,11 @@ bool home_blank_hit(int view, int x, int y) {
     // 底部 tab 带：它的点按由 ui_nav_hit 直接接管，不属于「空白」。
     // The bottom tab band is owned by ui_nav_hit and is not blank.
     if (y >= UI_NAV_TOUCH_TOP) return false;
+    // 状态栏信息带（26.11.17 拍板「收窄」）：时钟与电量不做手势领地。
+    // 这一条与右上角热区的上沿同高，带子与热区连成一片，不留缝。
+    // Info band (ruled 26.11.17, "narrow"): clock and battery are not gesture
+    // territory. Its bottom equals the corner zone's top, so they form one block.
+    if (rect_hit(HOME_RESERVED_INFO, x, y)) return false;
     // 五块热区逐一排除。顺序无关，但必须与 control() 用的是同一批常量。
     // Exclude the five hot zones one by one; order is irrelevant, the constants must be
     // the same ones control() uses.

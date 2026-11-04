@@ -46,11 +46,27 @@ typedef enum {
 #define HOME_HIT_CONTINUE ((EpdRect){24, 172, 636, 394}) ///< 继续阅读卡 / continue card
 #define HOME_HIT_PUSH     ((EpdRect){24, 566, 636, 74})  ///< 推送状态卡 / push card
 /// 右上角：`control()` 用左半 `{510,88,60,60}`、tap 分支用右半 `{588,88,60,60}`，
-/// 两处本就是相邻元素；空白判定取**并集**——宁可少一次触发，不可把热区当空白。
-/// Top-right: control() uses the left half and the tap branch the right half; they are
-/// neighbouring elements. The blank test takes the UNION - a missed trigger is cheaper
-/// than treating a hot zone as blank.
-#define HOME_HIT_CORNER ((EpdRect){510, 88, 138, 60}) ///< 右上角两元素并集 / union
+/// 两处本就是相邻元素。空白判定取**包络框**（envelope）`{510,88,138,60}`——把两半之间
+/// 那条 18 px 缝也吞进去。术语纠正（26.11.17）：它**不是并集**，并集会留下缝隙，
+/// 而缝隙一旦被判成空白，就是热区边缘的误触带；宁可少一次触发，不可把热区旁当空白。
+/// Top-right: control() uses the left half and the tap branch the right half. The blank
+/// test uses the ENVELOPE {510,88,138,60}, which also swallows the 18 px gap between
+/// them. Terminology fix (26.11.17): not a union - a union leaves the gap, and a gap
+/// judged blank is a false-trigger strip beside a hot zone.
+#define HOME_HIT_CORNER ((EpdRect){510, 88, 138, 60}) ///< 右上角包络框 / envelope
+
+/// 状态栏信息带（y 0..88）：时钟、网络/蓝牙图标、电量笔。**不属于空白**。
+/// 26.11.17 拍板「收窄」：信息区不做手势领地。原因有两条——持机误触集中在屏缘，
+/// 而不是屏顶信息区；冲突矩阵草稿的空白本来就从 y=150 起笔，**隐含**排除了顶条。
+/// 实现曾经扩到「除热区与 tab 外的全页」，那是越界，补的是这条显式边界。
+/// 上沿与右上角热区同高（88），所以这条带子与热区连成一片，不留缝。
+/// Status-bar band (y 0..88): clock, network/BT icons, battery. NOT blank. Ruled on
+/// 26.11.17 ("narrow"): the info strip is not gesture territory. Grip false-touches
+/// cluster at the screen edges, not at the top info strip, and the conflict-matrix draft
+/// started its blank area at y=150 - the strip was excluded implicitly. The
+/// implementation once covered "everything but hot zones and the tab", which overran.
+/// Its bottom edge equals the corner zone's top, so band and hot zone form one block.
+#define HOME_RESERVED_INFO ((EpdRect){0, 0, 684, 88})
 #define HOME_HIT_LEFT   ((EpdRect){24, 640, 320, 365}) ///< 左卡（组件浏览）/ left card
 #define HOME_HIT_RIGHT  ((EpdRect){354, 640, 294, 365}) ///< 右卡（目标）/ right card
 
@@ -79,10 +95,10 @@ typedef enum {
     HOME_PUSH_FALLBACK = 1, ///< 落空：送到能推书的地方 / nothing to open: go where one can push
 } home_push_route_t;
 
-/// 这一点是不是主视图的空白（不含五块热区与底部 tab）。
+/// 这一点是不是主视图的空白（不含五块热区、底部 tab 与状态栏信息带）。
 /// 非主视图一律 false——空白长按只在主视图启用。
-/// Is this point blank on the root view? Hot zones and the bottom tab are excluded;
-/// any other view answers false (blank long press is root-only).
+/// Is this point blank on the root view? Hot zones, the bottom tab and the status-bar
+/// info band are excluded; any other view answers false (blank long press is root-only).
 bool home_blank_hit(int view, int x, int y);
 
 /// 一次双指事件是否要求打开最新推送内容；`seq` 由调用方持有。

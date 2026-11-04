@@ -1,5 +1,5 @@
 #!/bin/sh
-# 首页手势批（26.11.17）：变异套件，5 刀。
+# 首页手势批（26.11.17）：变异套件，6 刀（G6 是 26.11.17 收窄决定落码时补的第六刀）。
 # 每把刀都打在判定行、视图门控、热区表或长按阈值上；任何一刀跑绿，说明真值表有洞。
 # Mutations for the home-gesture batch. Each knife hits a decision line, the view gate,
 # the hot-zone table or the long-press threshold; a survivor means the table has a hole.
@@ -85,10 +85,17 @@ run_mutation "G5 长按阈值 500 -> 1 ms" "$KIT" \
     "#define UI_LONG_PRESS_MS 500" \
     "#define UI_LONG_PRESS_MS 1"
 
+# G6 摘掉状态栏信息带排除：长按电池区会开传书页（收窄决定自己的刀）。
+# 刀值选「整行删掉」而不是改数字——改 88 为 0 与删行语义相同，但删行更像
+# 「实现回到越界的那一天」，正是这条边界要防的缺陷形态。
+run_mutation "G6 摘掉状态栏信息带排除" "$GSRC" \
+    "    if (rect_hit(HOME_RESERVED_INFO, x, y)) return false;" \
+    "    /* G6: info band excluded, blank overruns to y=0 */"
+
 echo
 if [ "$fail" -eq 0 ]; then
-    echo "JUDGEMENT: HOME_GESTURE MUTATIONS 5/5 caught"
+    echo "JUDGEMENT: HOME_GESTURE MUTATIONS 6/6 caught"
 else
-    echo "JUDGEMENT: HOME_GESTURE MUTATIONS ${pass}/5 caught, $fail survived/misfired"
+    echo "JUDGEMENT: HOME_GESTURE MUTATIONS ${pass}/6 caught, $fail survived/misfired"
     exit 1
 fi

@@ -621,7 +621,10 @@ static void home_gesture_cases(void) {
         struct { int x, y; int expect_transfer, expect_component; } pts[] = {
             {342, 369, 0, 0},  // 继续阅读卡中心
             {342, 603, 0, 0},  // 推送卡中心
-            {579, 118, 0, 0},  // 右上角（两元素并集）中心
+            {579, 118, 0, 0},  // 右上角（包络框）中心
+            {150, 40, 0, 0},   // 状态栏信息带（时钟）：26.11.17 收窄后不算空白
+            {620, 40, 0, 0},   // 状态栏信息带（电量笔）
+            {342, 84, 0, 0},   // 信息带下沿上方 4 px（仍在带内）
             {184, 822, 0, 1},  // 左卡中心 → 组件浏览
             {501, 822, 0, 0},  // 右卡中心
             {24, 172, 0, 0},   // 继续卡左上边界（含）
@@ -638,10 +641,14 @@ static void home_gesture_cases(void) {
         }
     }
 
-    // D8 网格采样：热区内全 false、空白带全 true（用产品常量，不是测试自己造的表）。
-    // D8 grid sweep: false inside every hot zone, true on the blank belts.
+    // D8 网格采样：热区内全 false、空白带全 true、信息带全 false（用产品常量，
+    // 不是测试自己造的表）。信息带在 26.11.17 收窄后单列——它既不是热区，
+    // 也不许算空白，所以不能并进 blank_false 那一格。
+    // D8 grid sweep: false inside every hot zone, true on the blank belts, false on the
+    // info band. After the 26.11.17 narrowing the band is its own class: neither hot nor
+    // blank, so it must not be folded into the blank_false count.
     {
-        int inside_true = 0, blank_false = 0;
+        int inside_true = 0, blank_false = 0, info_true = 0;
         for (int y = 0; y < 1080; y += 20) {
             for (int x = 0; x < 684; x += 20) {
                 bool blank = home_blank_hit(HOME_VIEW_ROOT, x, y);
@@ -652,12 +659,20 @@ static void home_gesture_cases(void) {
                     const EpdRect r = zones[z];
                     if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) hot = true;
                 }
+                const bool info = x >= HOME_RESERVED_INFO.x &&
+                                  x < HOME_RESERVED_INFO.x + HOME_RESERVED_INFO.width &&
+                                  y >= HOME_RESERVED_INFO.y &&
+                                  y < HOME_RESERVED_INFO.y + HOME_RESERVED_INFO.height;
                 if (hot && blank) ++inside_true;
-                if (!hot && !blank) ++blank_false;
+                if (!hot && !info && !blank) ++blank_false;
+                if (info && blank) ++info_true;
             }
         }
-        assert(inside_true == 0 && blank_false == 0);
+        assert(inside_true == 0 && blank_false == 0 && info_true == 0);
         assert(!home_blank_hit(HOME_VIEW_ROOT, 342, 1090));      // tab 带
+        assert(!home_blank_hit(HOME_VIEW_ROOT, 40, 40));         // 状态栏：时钟
+        assert(!home_blank_hit(HOME_VIEW_ROOT, 620, 40));        // 状态栏：电量笔
+        assert(home_blank_hit(HOME_VIEW_ROOT, 400, 88));         // 带下沿第一行即空白
         assert(home_blank_hit(HOME_VIEW_ROOT, 400, 1020));
         assert(!home_blank_hit(HOME_VIEW_TIME, 400, 1020));      // 非主视图
     }
