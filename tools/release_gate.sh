@@ -59,6 +59,15 @@ else
     echo "RELEASE_GATE: FAIL (step 1 typography)"; exit 1
 fi
 
+# 电量差刷牙（26.11.16）：同样先红，四刀全在「值变才刷」的判定行与去抖常数上。
+if bash tools/run_nav_watch_mutations.sh >/tmp/rg_navwatch_mutations.log 2>&1; then
+    echo "step 1 ok (nav_watch): $(tail -1 /tmp/rg_navwatch_mutations.log)"
+else
+    echo "STEP 1 FAILED: 电量差刷变异有存活/污染，详见 /tmp/rg_navwatch_mutations.log"
+    tail -8 /tmp/rg_navwatch_mutations.log
+    echo "RELEASE_GATE: FAIL (step 1 nav_watch)"; exit 1
+fi
+
 # ---- 2/4 树身份（边界复验，不信上一步的自证）--------------------------------
 echo
 echo "########## 2/4 树身份 ##########"
@@ -84,6 +93,7 @@ GATES=(
     "tools/hyphen_host_test.py|连字符行为（金字招牌 + 独立实现差分）"
     "tools/typography_gate1.py|门 1 运行时零差值（容差 0，六档字号）"
     "tools/check_typography_switch.py|排版开关双向等价（off==[122] / on==当前树 / 往返）"
+    "tools/run_nav_watch_host_tests.sh|电量差刷真值表（值变才刷 / 2s 去抖 / 不可见不刷）"
 )
 for g in "${GATES[@]}"; do
     cmd="${g%%|*}"; name="${g##*|}"

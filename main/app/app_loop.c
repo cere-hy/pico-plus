@@ -76,6 +76,7 @@
 #include "ui_kit.h"
 #include "ui_menu.h"
 #include "ui_nav.h"
+#include "nav_status_watch.h"
 #include "ui_gesture.h"
 #include "ui_dualgesture.h"
 #include "ui_power_dialog.h"
@@ -242,6 +243,52 @@ void app_present(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
     main_present_finished(ctx, app, redraw);
     LATENCY_PRESENT_DONE();
 #undef LATENCY_PRESENT_DONE
+}
+
+// ---- 26.11.16 电量修复批：状态栏电量区的画闸门 ----
+// 判定只有这一处，页面用 status_bar_bg 回答「有没有那条栏、底色多少」；逐页实现的是
+// 底色，不是判据。值链不动——快照本来就每 200 ms 新一次（按键通道顺手 poll），
+// 缺的只是「值变了要不要重画」。
+// One gate, here. Pages answer only "is the bar there / what colour"; the decision is
+// not per-page. The value chain is untouched: the snapshot is already fresh every
+// 200 ms, what was missing is the repaint decision.
+#define NAV_WATCH_TICK_MS 200
+// 3 位百分比（100% 左缘约 x=527）到电池笔帽（x=653）;纵向含 28 px 数字与 22 px 电池。
+// Three-digit percentage (100% starts near x=527) through the battery cap (x=653).
+#define NAV_BATTERY_X 520
+#define NAV_BATTERY_Y 24
+#define NAV_BATTERY_W 136
+#define NAV_BATTERY_H 32
+
+static nav_watch_t s_nav_watch;
+static uint32_t s_nav_watch_next_ms;
+
+static void nav_battery_watch(app_ctx_t *ctx, const app_desc_t *app, bool overlay) {
+    const uint32_t now = (uint32_t)ctx->now_ms;
+    if ((uint32_t)(now - s_nav_watch_next_ms) < NAV_WATCH_TICK_MS) return;
+    s_nav_watch_next_ms = now;
+
+    // 覆盖层 / 触摸 / 已被消费的一拍：画面所有权都不在状态栏，别插一脚。
+    // Overlay, active touch or an already-consumed tick: the frame is not the bar's.
+    if (overlay || ctx->consumed || ctx->pressed || ctx->released ||
+        (ctx->touch != NULL && ctx->touch->touched)) return;
+
+    const pmu_snapshot_t *pmu = read_pico_pmu_get();
+    const int percent = pmu_battery_percent(pmu);
+    const bool charging = pmu_battery_charging(pmu);
+    const int bg = app->status_bar_bg != NULL ? app->status_bar_bg(ctx) : -1;
+
+    if (nav_watch_step(&s_nav_watch, percent, charging, bg >= 0, now) != NAV_WATCH_REPAINT) return;
+
+    const EpdRect area = {NAV_BATTERY_X, NAV_BATTERY_Y, NAV_BATTERY_W, NAV_BATTERY_H};
+    ui_fill_rect_fast(area, (uint8_t)bg, ctx->fb);
+    ui_nav_status(ctx->fb);
+    const enum EpdDrawError err =
+        update_display_area_diff_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, area);
+    guard_draw_result(ctx->hl, err);
+    // 只有真正上屏成功才落定「上次上屏值」；失败保持旧值，下一拍重试。
+    // Commit only after a successful push; on failure keep the old value and retry.
+    if (err == EPD_DRAW_SUCCESS) nav_watch_commit(&s_nav_watch, percent, charging);
 }
 
 // 反馈只推控件附近，失败后重新绘制当前页面；不占用底栏切页许可。
@@ -2145,6 +2192,7 @@ void app_loop_run(const app_loop_config_t* config) {
                 present_menu(&ctx, current, menu_leaf, &feedback);
             }
         }
+        nav_battery_watch(&ctx, current, menu_open || power_dialog_open || s_quick.open);
         // 连续列表相位期间缩短等待；每次仍读触摸，并给其他任务让出一个调度周期。
         // Reduce waits during continuous list phases; poll touch each time and yield one scheduling tick.
         vTaskDelay(pdMS_TO_TICKS(LOOP_TICK_MS));

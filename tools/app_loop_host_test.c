@@ -15,6 +15,8 @@
 // 26.11.1：两拍提交泵（真身进宿主，用例 20 直接驱动它）。
 // The two-beat commit pump - case 20 drives the real body.
 #include "transfer_commit.h"
+// 26.11.16 电量修复批：桩里新增 pmu_snapshot_t 与两个电量读数。
+#include "read_pico_pmu.h"
 
 // 用例 20 的控制量：main 在前、桩区在后，故定义放这里（桩函数只读写它们）。
 // Case 20's controls: main comes before the shim block, so they are defined here and
@@ -231,6 +233,13 @@ void display_main_transition_cancel(void) {nav_armed=NULL;}
 void display_main_transition_arm(const void* owner, bool shelf_exit, bool changing_page) {(void)changing_page;display_main_transition_cancel();nav_armed=owner;++nav_arms;shelf_exit_arms+=shelf_exit;}
 void display_main_transition_disarm(void) {nav_armed=NULL;}
 void rails_idle_check(int64_t n) {(void)n;}
+// 26.11.16 电量修复批：差刷路径要画那一小块，宿主不需要真像素。
+void ui_fill_rect_fast(EpdRect r, uint8_t g, uint8_t* fb) {(void)r;(void)g;(void)fb;}
+void ui_nav_status(uint8_t* fb) {(void)fb;}
+static pmu_snapshot_t g_pmu = {true, 80, false};
+const pmu_snapshot_t *read_pico_pmu_get(void) {return &g_pmu;}
+int pmu_battery_percent(const pmu_snapshot_t *s) {return s->soc;}
+bool pmu_battery_charging(const pmu_snapshot_t *s) {return s->charging;}
 bool read_pico_pmu_ready(void) {return lock_due||step==power_trigger_step;}
 read_pico_pmu_key_action_t read_pico_pmu_take_key_action(void) {return step==power_trigger_step?READ_PICO_PMU_KEY_LONG:READ_PICO_PMU_KEY_SHORT;}
 void enter_lock_and_sleep(EpdiyHighlevelState*h,int64_t*t,void*a,void*tp,bool reader) {(void)tp;(void)h;(void)t;(void)a;(void)reader;assert(!nav_armed);++idle_locks;lock_due=false;time_offset+=1000000;}

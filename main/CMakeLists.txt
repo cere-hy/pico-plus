@@ -85,6 +85,7 @@ idf_component_register(
         "ui/datamatrix.c"
         "ui/ui_menu.c"
         "ui/ui_nav.c"
+        "ui/nav_status_watch.c"
         "ui/ui_home_widget.c"
         "ui/ui_home_clock.c"
         "ui/ui_image_dither.c"

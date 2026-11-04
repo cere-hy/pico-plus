@@ -124,6 +124,14 @@ struct app_desc_s {
     /// 可选：当前确实显示主页面，允许本地测试优化底栏切页；阅读/子页面返回 false。
     /// Optional: true only for a main-tab view eligible for local transition testing; reader/subviews return false.
     bool (*main_page_visible)(app_ctx_t* ctx);
+    /// 可选：顶部状态栏当前是否在屏上，返回该区域的底色（0xFF/0xE0/0xF0）；
+    /// 返回负数表示不可见或本页不参与电量差刷。判定在主循环一处，本回调只回答
+    /// 「这一页有没有那条栏、底色是什么」——两件事都不该由主循环猜。
+    /// Optional: is the status bar on screen, and what is its background colour
+    /// (0xFF/0xE0/0xF0)? Negative = not visible / this page opts out. The gate lives
+    /// in one place in the loop; this callback only answers "is the bar there, on
+    /// what colour", neither of which the loop should guess.
+    int (*status_bar_bg)(app_ctx_t* ctx);
     /// 进页/离页。on_enter 里做上电、唤醒传感器、拉一次数据这类副作用。
     /// / Enter/exit. on_enter powers up, wakes sensors, takes a first sample.
     void (*on_enter)(app_ctx_t* ctx);

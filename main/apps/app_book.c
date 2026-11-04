@@ -10529,12 +10529,21 @@ static bool main_page_visible(app_ctx_t* ctx) {
     (void)ctx;
     return s_view == SHELF && !s_clear_confirm && !s_batch_confirm;
 }
+// 状态栏电量差刷只认书架主视图。阅读页有自己的一分钟整条重绘，沉浸态根本没有
+// 状态栏——两条节拍同时开就会互相踩，所以这里一律 opt out。
+// Battery-area gate: shelf only. The reader already repaints the whole strip every
+// minute and hides it in immersive mode; two cadences on one strip step on each other.
+static int status_bar_bg(app_ctx_t* ctx) {
+    (void)ctx;
+    if (s_view != SHELF || s_clear_confirm || s_batch_confirm) return -1;
+    return app_settings_main_fast_refresh() ? 0xF0 : 0xE0;
+}
 
 const app_desc_t app_book = {
     .title = "图书 Books", .detail = "TF 卡 txt / epub 阅读", .enter_full = false, .owns_keys = true,
     .defer_middle_short = true,
     .menu_handle_enabled = menu_handle_enabled,
-    .main_page_visible = main_page_visible,
+    .main_page_visible = main_page_visible, .status_bar_bg = status_bar_bg,
     .render = render, .present = present, .on_enter = on_enter, .on_exit = book_on_exit,
     .on_media_lost = book_on_media_lost, .on_media_ready = book_on_media_ready,
     .on_before_lock = before_lock,
