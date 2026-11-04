@@ -25,6 +25,15 @@ if [ $((X + W)) -le 653 ]; then
     exit 1
 fi
 
+# 判据 6 的调用点面：模块层证明了「不 commit 就重试」，但产品里真正的落定权在这行
+# `if (err == EPD_DRAW_SUCCESS)`。删掉这个判断，模块测试仍会全绿（它测的是模块契约），
+# 而产品会「上屏失败也当成功」——那种 bug 只能由源码守卫咬住。
+# Call-site guard: the commit must stay behind the draw-result check.
+if ! grep -Fq "if (err == EPD_DRAW_SUCCESS) nav_watch_commit(&s_nav_watch" main/app/app_loop.c; then
+    echo "FAIL 判据 6 调用点失守：commit 未受 err 判断保护（上屏失败也会落定，不再重试）"
+    exit 1
+fi
+
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
     -Imain/ui tools/nav_status_watch_host_test.c main/ui/nav_status_watch.c -o "$out/test"
 "$out/test"

@@ -125,7 +125,28 @@ else
 fi
 restore
 
+# M9 去掉调用点的 err 判断：无条件落定。模块测试仍全绿（它测模块契约），
+#    咬住它的是源码守卫——这一刀专门证明「判据 6 在调用点也有牙」。
+python3 - "$APP" \
+    "if (err == EPD_DRAW_SUCCESS) nav_watch_commit(&s_nav_watch, percent, charging);" \
+    "nav_watch_commit(&s_nav_watch, percent, charging);" <<'PY'
+import sys
+p, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(p, encoding='utf-8').read()
+if old not in s:
+    print("TARGET MISSING: %r" % old[:60]); sys.exit(2)
+open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+PY
+if sh tools/run_nav_watch_host_tests.sh >/tmp/navwatch_m9.log 2>&1; then
+    echo "SURVIVED      M9 调用点去掉 err 判断"
+    fail=$((fail + 1))
+else
+    echo "caught        M9 调用点去掉 err 判断"
+    pass=$((pass + 1))
+fi
+restore
+
 echo "---"
 echo "caught=$pass survived_or_broken=$fail"
 [ "$fail" -eq 0 ] || exit 1
-echo "JUDGEMENT: NAV_WATCH MUTATIONS 8/8 caught"
+echo "JUDGEMENT: NAV_WATCH MUTATIONS 9/9 caught"
