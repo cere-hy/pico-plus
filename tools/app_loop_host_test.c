@@ -17,6 +17,8 @@
 #include "transfer_commit.h"
 // 26.11.16 电量修复批：桩里新增 pmu_snapshot_t 与两个电量读数。
 #include "read_pico_pmu.h"
+// 26.11.17 首页手势批：纯判定模块（空白 / 双指上滑 / 长按归属）。
+#include "home_gesture.h"
 
 // 用例 20 的控制量：main 在前、桩区在后，故定义放这里（桩函数只读写它们）。
 // Case 20's controls: main comes before the shim block, so they are defined here and
@@ -456,6 +458,250 @@ static void run(void) {app_loop_config_t cfg={.first_app=start_second?&second:&f
 static app_redraw_t consumed_return_tick(app_ctx_t*c) { if(step==0){c->leaf=7;c->request_app=&second;}else c->request_return=true;return APP_REDRAW_NONE; }
 static app_redraw_t return_tick(app_ctx_t*c) { c->request_return=true; return APP_REDRAW_NONE; }
 static app_redraw_t origin_tick(app_ctx_t*c) { c->leaf=7; if(step==0 && request_on_tick)c->request_app=&second; return APP_REDRAW_NONE; }
+// ---- 26.11.17 首页手势批：接线 desc（与 app_dashboard.c 的胶水同形）----
+// 中文：这里刻意不直调判定函数，而是把它挂在 desc 上，由真 app_loop 用合成拍喂
+// 真识别器——「接线本身」也是被测对象。判定函数本身在 home_gesture.c，页面侧只剩
+// 三行 switch，那三行由 check_home_gesture.py 的结构牙钉住。
+// English: the decider is attached to a desc on purpose - the real loop feeds the real
+// recognizer with synthetic ticks, so the wiring itself is under test. The page keeps a
+// three-line switch, pinned by check_home_gesture.py's structural tooth.
+static int hg_view;              // 模拟 s_view / mirrors s_view
+static home_dual_seq_t hg_seq;
+static bool hg_push_ready;       // 推件箱是否有内容 / whether push.txt is openable
+static int hg_open_push, hg_fallback, hg_transfer_opens, hg_component_opens, hg_taps;
+static int hg_steps_events, hg_last_steps, hg_dual_calls, hg_last_type;
+
+static app_redraw_t hg_dual(app_ctx_t *c, const ui_dual_event_t *e) {
+    (void)c;
+    ++hg_dual_calls; hg_last_type = (int)e->type;
+    if (e->type == UI_DUAL_EVT_FONT_STEP) { ++hg_steps_events; hg_last_steps = e->steps; }
+    if (home_dual_wants_push(hg_view, &hg_seq, e)) {
+        if (home_push_route(hg_push_ready) == HOME_PUSH_OPEN) ++hg_open_push;
+        else ++hg_fallback;                 // 诚实失败：送到能推书的地方
+    }
+    return APP_REDRAW_NONE;
+}
+static app_redraw_t hg_gesture(app_ctx_t *c, const ui_gesture_event_t *e) {
+    (void)c;
+    if (e->type >= 0 && e->type < 16) events[e->type]++;
+    if (e->type == UI_GESTURE_TAP) { ++hg_taps; return APP_REDRAW_NONE; }
+    if (e->type != UI_GESTURE_LONG_PRESS) return APP_REDRAW_NONE;
+    switch (home_long_decide(hg_view, e->x0, e->y0)) {
+        case HOME_LONG_COMPONENT: ++hg_component_opens; break;
+        case HOME_LONG_TRANSFER: ++hg_transfer_opens; break;
+        default: break;
+    }
+    return APP_REDRAW_NONE;
+}
+static void hg_setup(void) {
+    reset();
+    start_second = false;   // run() 必须用 first（挂着手势回调的那一个）
+    hg_view = HOME_VIEW_ROOT; hg_push_ready = true;
+    hg_seq.fired = false;
+    hg_open_push = hg_fallback = hg_transfer_opens = hg_component_opens = hg_taps = 0;
+    hg_steps_events = 0; hg_last_steps = 0; hg_dual_calls = 0; hg_last_type = -1;
+    first.on_gesture = hg_gesture;
+    first.on_dual_gesture = hg_dual;
+}
+// 一次双指上滑的合成拍（dy = -200，每拍 100 ms → 0.67 px/ms，过速度门）。
+// Synthetic two-finger swipe up: dy = -200 over 300 ms = 0.67 px/ms, past the speed gate.
+static void hg_swipe_up(void) {
+    time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+    add(200, 700, 1, 0);
+    add2(200, 700, 300, 700);   // 双指落定 → RETRACT
+    add2(200, 600, 300, 600);
+    add2(200, 500, 300, 500);
+    add(0, 0, 0, 0);            // 抬手判定 → FONT_STEP steps=-1
+    add(0, 0, 0, 0);
+}
+static void home_gesture_cases(void) {
+    // D1 方向锚：上滑必须是 steps < 0，且打开动作恰好一次。
+    // D1 direction anchor: an upward swipe must carry steps < 0 and open exactly once.
+    hg_setup();
+    hg_swipe_up();
+    run();
+    assert(hg_steps_events == 1);
+    assert(hg_last_steps < 0);
+    assert(hg_open_push == 1 && hg_fallback == 0);
+
+    // D2 序列去重：同一接触序列里的第二个 FONT_STEP 必须落空（识别器重判时的保护）。
+    // D2 latch: a second FONT_STEP in the same contact sequence must not open twice.
+    {
+        home_dual_seq_t seq = {0};
+        ui_dual_event_t ev = {0};
+        ev.type = UI_DUAL_EVT_FONT_STEP; ev.steps = -1;
+        assert(home_dual_wants_push(HOME_VIEW_ROOT, &seq, &ev));
+        ev.steps = -2;   // 长滑吐出更大档位，仍是同一次动作
+        assert(!home_dual_wants_push(HOME_VIEW_ROOT, &seq, &ev));
+        assert(seq.fired);
+    }
+
+    // D3 下滑 / 横滑 / RETRACT 各一拍：零动作（RETRACT 只清序列）。
+    // D3 downward swipe, horizontal swipe, RETRACT: no action; RETRACT only clears.
+    hg_setup();
+    time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+    add(200, 500, 1, 0);
+    add2(200, 500, 300, 500);
+    add2(200, 600, 300, 600);
+    add2(200, 700, 300, 700);   // 下滑 dy=+200 → steps>0
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    run();
+    assert(hg_steps_events == 1 && hg_last_steps > 0 && hg_open_push == 0);
+
+    hg_setup();
+    time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+    add(200, 600, 1, 0);
+    add2(200, 600, 300, 600);
+    add2(500, 600, 600, 600);
+    add2(700, 600, 800, 600);   // 横滑 → ORIENT
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    run();
+    assert(hg_open_push == 0 && hg_steps_events == 0);
+
+    {
+        home_dual_seq_t seq = {0};
+        ui_dual_event_t ev = {0};
+        seq.fired = true;
+        ev.type = UI_DUAL_EVT_RETRACT;
+        assert(!home_dual_wants_push(HOME_VIEW_ROOT, &seq, &ev));
+        assert(!seq.fired);   // 序列边界清掉了本序列的触发记录
+    }
+
+    // D4 轻碰（<40 px）→ 抬净 → 单击立即可达。双指合并窗内不得产生 FONT_STEP。
+    // D4 a light touch (under 40 px) then a tap: no FONT_STEP, and the tap lands.
+    hg_setup();
+    time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+    add(200, 600, 1, 0);
+    add2(200, 600, 300, 600);
+    add2(210, 600, 310, 600);   // 10 px，远小于 40 px 死区
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    add(200, 400, 1, 0);
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    run();
+    assert(hg_steps_events == 0 && hg_open_push == 0);
+    assert(hg_taps == 1);
+
+    // D5 推件箱为空：走回退（传书页），不静默、不崩。
+    // D5 empty inbox: fall back to the transfer page instead of answering with silence.
+    hg_setup();
+    hg_push_ready = false;
+    hg_swipe_up();
+    run();
+    assert(hg_open_push == 0 && hg_fallback == 1);
+
+    // D6 负例：不足阈值的按住不触发——这条把「阈值真的存在」钉住（改成 1 ms 就红）。
+    // D6 negative: a hold under the threshold does nothing, pinning that a threshold exists.
+    hg_setup();
+    time_step = 100000;
+    add(400, 1020, 1, 0);
+    add(400, 1020, 1, 0);
+    add(400, 1020, 1, 0);   // 300 ms
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    run();
+    assert(hg_transfer_opens == 0 && events[UI_GESTURE_LONG_PRESS] == 0);
+
+    // D6 空白长按 ≥ 阈值：打开传书页恰好一次。
+    // D6 long press on blank: opens the transfer page exactly once.
+    hg_setup();
+    time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+    for (int i = 0; i < 7; ++i) add(400, 1020, 1, 0);   // 空白：避开五热区与 tab
+    add(0, 0, 0, 0);
+    run();
+    assert(hg_transfer_opens == 1 && hg_component_opens == 0);
+
+    // D7 五热区中心 + 一个边界点：只走各自的原动作，零误触传书页。
+    // 左卡的原动作是组件浏览，其余四块原本就没有长按动作。
+    // D7 the five hot zones plus one edge point: each keeps its own action, never transfer.
+    {
+        struct { int x, y; int expect_transfer, expect_component; } pts[] = {
+            {342, 369, 0, 0},  // 继续阅读卡中心
+            {342, 603, 0, 0},  // 推送卡中心
+            {579, 118, 0, 0},  // 右上角（两元素并集）中心
+            {184, 822, 0, 1},  // 左卡中心 → 组件浏览
+            {501, 822, 0, 0},  // 右卡中心
+            {24, 172, 0, 0},   // 继续卡左上边界（含）
+            {24, 1004, 0, 1},  // 左卡左下边界（含，y=640+365-1）
+        };
+        for (unsigned i = 0; i < sizeof(pts) / sizeof(pts[0]); ++i) {
+            hg_setup();
+            time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+            for (int k = 0; k < 7; ++k) add(pts[i].x, pts[i].y, 1, 0);
+            add(0, 0, 0, 0);
+            run();
+            assert(hg_transfer_opens == 0);
+            assert(hg_component_opens == pts[i].expect_component);
+        }
+    }
+
+    // D8 网格采样：热区内全 false、空白带全 true（用产品常量，不是测试自己造的表）。
+    // D8 grid sweep: false inside every hot zone, true on the blank belts.
+    {
+        int inside_true = 0, blank_false = 0;
+        for (int y = 0; y < 1080; y += 20) {
+            for (int x = 0; x < 684; x += 20) {
+                bool blank = home_blank_hit(HOME_VIEW_ROOT, x, y);
+                bool hot = false;
+                const EpdRect zones[] = {HOME_HIT_CONTINUE, HOME_HIT_PUSH, HOME_HIT_CORNER,
+                                         HOME_HIT_LEFT, HOME_HIT_RIGHT};
+                for (unsigned z = 0; z < sizeof(zones) / sizeof(zones[0]); ++z) {
+                    const EpdRect r = zones[z];
+                    if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) hot = true;
+                }
+                if (hot && blank) ++inside_true;
+                if (!hot && !blank) ++blank_false;
+            }
+        }
+        assert(inside_true == 0 && blank_false == 0);
+        assert(!home_blank_hit(HOME_VIEW_ROOT, 342, 1090));      // tab 带
+        assert(home_blank_hit(HOME_VIEW_ROOT, 400, 1020));
+        assert(!home_blank_hit(HOME_VIEW_TIME, 400, 1020));      // 非主视图
+    }
+
+    // D9 长按计时中第二指落下：单指识别器被撤销，长按不发，页面无残留动作。
+    // D9 a second finger lands mid-long-press: the recognizer is cancelled, the long
+    // press never fires, and the page performs nothing.
+    hg_setup();
+    time_step = 100000;   // 微秒：100 ms/拍（esp_timer_get_time 的单位是 us）
+    add(400, 1020, 1, 0);
+    add(400, 1020, 1, 0);
+    add(400, 1020, 1, 0);       // 300 ms，尚未到 500 ms
+    add2(400, 1020, 500, 1020); // 第二指落下 → RETRACT → cancel_gesture
+    add2(400, 1020, 500, 1020);
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    run();
+    assert(events[UI_GESTURE_CANCEL] == 1);
+    assert(events[UI_GESTURE_LONG_PRESS] == 0);
+    assert(hg_transfer_opens == 0);
+
+    // D10 抬净后 200 ms 内单击：单指通道收到（抑制解除、不是永久饿死）。
+    // D10 a tap within 200 ms of both fingers lifting: the single-finger path gets it.
+    hg_setup();
+    hg_swipe_up();
+    add(200, 400, 1, 0);
+    add(0, 0, 0, 0);
+    add(0, 0, 0, 0);
+    run();
+    assert(hg_taps == 1);
+
+    // D11 其他视图做同样手势：零动作（视图门控在判定函数里，不在页面里）。
+    // D11 the same gesture on other views: nothing happens - the gate lives in the
+    // decider, not in the page.
+    const int views[] = {HOME_VIEW_TIME, HOME_VIEW_GOAL, HOME_VIEW_COMPONENT};
+    for (unsigned i = 0; i < sizeof(views) / sizeof(views[0]); ++i) {
+        hg_setup();
+        hg_view = views[i];
+        hg_swipe_up();
+        run();
+        assert(hg_open_push == 0 && hg_fallback == 0);
+    }
+    puts("PASS: 26.11.17 home gestures: up-swipe opens the newest push exactly once (steps<0 anchored), down/horizontal/RETRACT do nothing, an empty inbox falls back honestly, blank long-press opens the transfer page while five hot zones keep their own actions, and a tap lands right after both fingers lift");
+}
 static void home_case(void) {
     reset();start_second=true;
     second=first;second.title="transfer";
@@ -474,6 +720,7 @@ static app_redraw_t nav_return_tick(app_ctx_t* ctx) {
 }
 static app_redraw_t main_late_tick(app_ctx_t* ctx) {(void)ctx;return step == 1 ? response : APP_REDRAW_NONE;}
 int main(void) {
+    home_gesture_cases();
     // 第一帧报点立即切页，尚未抬手也能响应；同次停留和释放不重复。
     // The first contact switches before lift; its subsequent hold and release never repeat navigation.
     for(int policy=0;policy<3;++policy) {

@@ -5,7 +5,7 @@ trap 'rm -rf "$out"' EXIT
 python3 tools/power_dialog_host_test.py --input-c "$out/power.c"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   -Itools/app_loop_stubs -Icomponents/pico_heapdiag/include -Imain -Icomponents/ble_page_turner/include -Icomponents/push_sink/include -Imain/app -Imain/apps -Imain/ui -Itools/ui_gesture_stubs \
-  "$out/power.c" tools/app_loop_host_test.c main/app/app_loop.c main/apps/transfer_commit.c main/ui/ui_gesture.c main/ui/ui_dualgesture.c main/ui/ui_quick_menu_input.c main/ui/nav_status_watch.c -o "$out/test"
+  "$out/power.c" tools/app_loop_host_test.c main/app/app_loop.c main/apps/transfer_commit.c main/ui/ui_gesture.c main/ui/ui_dualgesture.c main/ui/ui_quick_menu_input.c main/ui/nav_status_watch.c main/apps/home_gesture.c -o "$out/test"
 "$out/test"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   -Itools/app_loop_stubs -Icomponents/push_sink/include -Imain/app -Imain/ui -Itools/ui_gesture_stubs \

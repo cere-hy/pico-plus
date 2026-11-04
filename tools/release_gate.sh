@@ -68,6 +68,15 @@ else
     echo "RELEASE_GATE: FAIL (step 1 nav_watch)"; exit 1
 fi
 
+# 首页手势牙（26.11.17）：五刀先在树上跑，跑完必须证明已还原。
+if bash tools/run_home_gesture_mutations.sh >/tmp/rg_home_gesture_mutations.log 2>&1; then
+    echo "step 1 ok (home_gesture): $(tail -1 /tmp/rg_home_gesture_mutations.log)"
+else
+    echo "STEP 1 FAILED: 首页手势变异有存活/污染，详见 /tmp/rg_home_gesture_mutations.log"
+    tail -8 /tmp/rg_home_gesture_mutations.log
+    echo "RELEASE_GATE: FAIL (step 1 home_gesture)"; exit 1
+fi
+
 # ---- 2/4 树身份（边界复验，不信上一步的自证）--------------------------------
 echo
 echo "########## 2/4 树身份 ##########"
@@ -94,6 +103,7 @@ GATES=(
     "tools/typography_gate1.py|门 1 运行时零差值（容差 0，六档字号）"
     "tools/check_typography_switch.py|排版开关双向等价（off==[122] / on==当前树 / 往返）"
     "tools/run_nav_watch_host_tests.sh|电量差刷真值表（值变才刷 / 2s 去抖 / 不可见不刷）"
+    "tools/check_home_gesture.py|首页手势结构牙（接线 / 单源 / 主机零改动）"
 )
 for g in "${GATES[@]}"; do
     cmd="${g%%|*}"; name="${g##*|}"

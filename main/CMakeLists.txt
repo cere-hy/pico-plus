@@ -99,6 +99,7 @@ idf_component_register(
         "apps/scene_req.c"
         "apps/book_toc.c"
         "apps/app_dashboard.c"
+        "apps/home_gesture.c"
         "apps/app_files.c"
         "apps/file_tree.c"
         "apps/app_device_settings.c"

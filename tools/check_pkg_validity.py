@@ -67,6 +67,13 @@ def build_artifact(explicit=None):
         p = pathlib.Path(explicit)
         return p if p.exists() else None
     cands = [p for p in ROOT.glob("build_*/Read_Pico.bin") if p.exists()]
+    # 主构建目录也叫 build（不是 build_*），它才是「这一批刚建出来的」那一份；
+    # 归档树 build_2611xx 只用于对照。漏掉它时，门禁会拿上一批的归档 bin 去比台账。
+    # The main tree is `build/` (not `build_*`); the archives are build_2611xx. Without
+    # this, the gate compares the ledger against last batch's archived image.
+    main_bin = ROOT / "build/Read_Pico.bin"
+    if main_bin.exists():
+        cands.append(main_bin)
     if not cands:
         return None
     return max(cands, key=lambda p: p.stat().st_mtime)
