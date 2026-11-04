@@ -224,3 +224,6 @@ int main(void) {
     test_native_titles();
     puts("ui kit host tests passed");
 }
+
+// 替身字体没有 GPOS kern：返回 0 就是 [124] 细则 1 的静默降级路径。
+int ttf_kern_px(int px, uint32_t a, uint32_t b) { (void)px; (void)a; (void)b; return 0; }

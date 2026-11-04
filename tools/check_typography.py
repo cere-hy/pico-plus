@@ -216,6 +216,25 @@ def main() -> int:
     else:
         ok("T10 门 1 在锁序内且判据零容差")
 
+    # T11 三端同尺：布局累加也必须带 kern（只改字体层，行宽会比画出来的窄）
+    kern_in_layout = t.count("ttf_kern_px(")
+    if "width + ttf_text_width_px(*px, glyph)" not in t.replace("\n", " ") and \
+       "ttf_kern_px(*px, prev_cp, cp)" not in t:
+        bad("T11 take_line 的候选宽度没有加 kern（布局与绘制不同源）")
+    elif kern_in_layout < 2:
+        bad("T11 布局侧 kern 只接了一处（正文累加与断词段宽都要接）")
+    else:
+        ok("T11 布局累加带 kern（与度量/绘制同尺）")
+
+    # T12 降级守卫：非内置字体必须静默无 kern（[124] 细则 1）
+    k = body(ttf, "int ttf_kern_px(")
+    if "ttf_font_path_is_builtin(" not in k:
+        bad("T12 ttf_kern_px 没有「非内置字体返回 0」的守卫（换字体会按错字形调字距）")
+    elif "stbtt_FindGlyphIndex" not in k:
+        bad("T12 ttf_kern_px 不查字形 id（键是字形 id，不是码位）")
+    else:
+        ok("T12 非内置字体静默无 kern（降级有个门）")
+
     print(f"\ncheck_typography: {'PASS' if not fails else f'FAIL ({fails})'}")
     return 1 if fails else 0
 

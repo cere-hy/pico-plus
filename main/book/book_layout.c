@@ -570,8 +570,21 @@ static bool line_append(size_t at, const char *text, size_t bytes) {
 // 只用于断词时量「词首到断点」这一小段。
 // Width of a byte span under the row's own tracking rule, measured with the same
 // per-glyph call take_line uses; only ever called on the word being split.
+static uint32_t cp_before(size_t pos) {
+    if (pos == 0) return 0;
+    size_t start = pos - 1;
+    while (start > 0 && ((unsigned char)s_text[start] & 0xC0) == 0x80) --start;
+    const size_t n = codepoint_size(s_text + start, s_len - start);
+    return n ? codepoint_value(s_text + start, n) : 0;
+}
+
 static int span_width(size_t from, size_t to, size_t visible_off, int px) {
     int w = 0;
+    // 段的第一个字要和**段前那个字**成对算 kern：调用方给的 word_start_width 正好止于
+    // 段首之前，所以那一对不能漏，否则断词判断会比实际窄 1–4 px。
+    // The span's first glyph must kern against the glyph before it: the caller's
+    // word_start_width stops just before, so that pair belongs to this span.
+    uint32_t prev = cp_before(from);
     for (size_t i = from; i < to;) {
         size_t n = codepoint_size(s_text + i, s_len - i);
         if (!n) break;
@@ -580,6 +593,9 @@ static int span_width(size_t from, size_t to, size_t visible_off, int px) {
         g[n] = 0;
         slot_select_for(i);
         w += ttf_text_width_px(px, g) + (i > visible_off ? s_tracking_px : 0);
+        const uint32_t cp = codepoint_value(s_text + i, n);
+        if (prev) w += ttf_kern_px(px, prev, cp);
+        prev = cp;
         i += n;
     }
     return w;
@@ -651,6 +667,11 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
     // runs out, which is how English lines end mid-word today.
     size_t word_start = visible_off;
     int64_t word_start_width = 0;
+    // 逐字累加必须带上「与上一字的 kern」，否则与 measure/绘制（[124] 三端共用一把尺）
+    // 差几个像素：行宽算得比画出来的窄，右缘就会溢出。
+    // Accumulate the kern against the previous glyph, or the row width measured here and the
+    // width painted by the font layer disagree — the right edge then overflows by a few pixels.
+    uint32_t prev_cp = 0;
     bool line_has_space = false;
     s_line[0] = 0;
     *paragraph_end = false;
@@ -668,6 +689,7 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         // are untouched.
         slot_select_for(end);
         int64_t candidate = width + ttf_text_width_px(*px, glyph) +
+                            (prev_cp ? ttf_kern_px(*px, prev_cp, cp) : 0) +
                             (end > visible_off && !*heading ? s_tracking_px : 0);
         if (candidate < 0) return false;
         if (candidate > available) {
@@ -696,8 +718,10 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
                     for (int k = (int)pts.count - 1; k >= 0 && !split; --k) {
                         const size_t cut = word_start + pts.pos[k];
                         if (cut <= word_start || cut >= end) continue;
+                        const uint32_t last_cp_before = cp_before(cut);
                         const int need = word_start_width +
-                                         span_width(word_start, cut, visible_off, *px) + hyph_w;
+                                         span_width(word_start, cut, visible_off, *px) + hyph_w +
+                                         (last_cp_before ? ttf_kern_px(*px, last_cp_before, '-') : 0);
                         if (need > available) continue;
                         if (!line_append(cut - visible_off, "-", 1)) return false;
                         width = need;
@@ -734,7 +758,9 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
                     size_t keep = end;
                     while (keep > visible_off && s_text[keep - 1] == ' ') {
                         --keep;
-                        width -= space_w + ((!*heading && keep > visible_off) ? s_tracking_px : 0);
+                        const uint32_t before_space = cp_before(keep);
+                        width -= space_w + ((!*heading && keep > visible_off) ? s_tracking_px : 0) +
+                                 (before_space ? ttf_kern_px(*px, before_space, ' ') : 0);
                     }
                     s_line[keep - visible_off] = 0;
                 }
@@ -791,6 +817,7 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         ++glyph_count;
         last_start = end;
         last_cp = cp;
+        prev_cp = cp;
         if (cp == ' ') line_has_space = true;
         if (!line_append(end - visible_off, glyph, n)) return false;
         end += n;
@@ -1289,8 +1316,12 @@ bool book_layout_hit_test(size_t page, int x, int y, size_t* word_start, size_t*
                 cx += gw;
                 if (s_line[pos + n]) {
                     size_t nnext = codepoint_size(s_line + pos + n, strlen(s_line + pos + n));
-                    cx += hit_line_fit_step(&fit, codepoint_value(s_line + pos, n),
-                                            codepoint_value(s_line + pos + n, nnext), true);
+                    const uint32_t cp_here = codepoint_value(s_line + pos, n);
+                    const uint32_t cp_next = codepoint_value(s_line + pos + n, nnext);
+                    // 字距也是笔位的一部分：漏了它，点词命中会整体偏几像素。
+                    // Kerning moves the pen too; skipping it shifts hit-testing by a few pixels.
+                    cx += ttf_kern_px(line_px, cp_here, cp_next);
+                    cx += hit_line_fit_step(&fit, cp_here, cp_next, true);
                 }
                 pos += n;
             }

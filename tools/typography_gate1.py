@@ -79,7 +79,7 @@ static void fail(const char *what, int px, const char *s, int want, int got) {
     printf("FAIL  %-28s px=%-2d want=%-4d got=%-4d  |%s|\n", what, px, want, got, s);
 }
 
-/* 正文：度量 vs 绘制（fitted 以 자연 宽为目标 → delta=0，仍走真实分摊循环） */
+/* 正文：度量 vs 绘制（fitted 以自然宽为目标 → delta=0，仍走真实分摊循环） */
 static void check_ttf(int px, const char *s) {
     const int m = ttf_text_width_px(px, s);
     // 0 == 0 是空断言：字没装上时两边都返回 0，门会假绿。宽度必须为正才算测到。
@@ -92,18 +92,55 @@ static void check_ttf(int px, const char *s) {
 
     // 可加性：排版器逐字累加（take_line），绘制与度量按整串算；两者必须相等，
     // 否则行宽与笔位从源头上就差几个像素——两端对齐会「看起来齐、实际差一点」。
-    // Additivity: the layout sums per glyph; measure and draw use the whole string.
+    // [124] 起还差一层：字距是**对**的量，逐字求和之外要把每一对补回来。
+    // Additivity: per-glyph advances plus one kern per adjacent pair must equal the whole.
     int sum = 0;
     for (const char *p = s; *p;) {
-        int n = ((unsigned char)*p < 0x80) ? 1 : ((unsigned char)*p < 0xE0) ? 2
-              : ((unsigned char)*p < 0xF0) ? 3 : 4;
+        const char *q = p;
+        const uint32_t cp = ttf_plan_cp(&q);
         char g[5];
-        memcpy(g, p, (size_t)n);
+        const size_t n = (size_t)(q - p);
+        memcpy(g, p, n);
         g[n] = 0;
         sum += ttf_text_width_px(px, g);
-        p += n;
+        if (*q) {
+            const char *r = q;
+            const uint32_t next = ttf_plan_cp(&r);
+            sum += ttf_kern_px(px, cp, next);
+        }
+        p = q;
     }
     ++g_checks; if (sum != m) fail("per-glyph sum == whole", px, s, m, sum);
+}
+
+/* 字距：表里有的对必须真的发生，表里没有的对必须真的是 0。
+ * 这条同时钉住两件事——「装了表」与「没瞎猜」：字体的覆盖只到 73 个字形，
+ * `AV`/`WA` 这类常见对在这张表里**没有**调整，判据必须认这个事实，不能照抄教科书的例子。 */
+static void check_kern(void) {
+    static const struct { const char *pair; int want_negative; } CASES[] = {
+        { "To", 1 }, { "Yo", 1 }, { "VA", 1 }, { "LT", 1 },
+        { "AV", 0 }, { "WA", 0 },
+    };
+    for (int px = 22; px <= 30; px += 4) {
+        for (unsigned i = 0; i < sizeof(CASES) / sizeof(CASES[0]); ++i) {
+            const char *pair = CASES[i].pair;
+            char a[2] = { pair[0], 0 };
+            char b[2] = { pair[1], 0 };
+            const int whole = ttf_text_width_px(px, pair);
+            const int kern = ttf_kern_px(px, (uint32_t)pair[0], (uint32_t)pair[1]);
+            const int parts = ttf_text_width_px(px, a) + ttf_text_width_px(px, b);
+            ++g_checks;
+            if (whole != parts + kern) fail("kern applied exactly once", px, pair, parts + kern, whole);
+            ++g_checks;
+            // 单位换成像素会取整：小字号上 -21/1000 em 落在半像素内，取整就是 0，
+            // 这不是错，是表与字的真实比例。所以判据只咬「不许变宽」，再单独咬 To
+            // 这种幅度足够大的对必须真的收窄。
+            if (CASES[i].want_negative && kern > 0) fail("kern grew the pair", px, pair, 0, kern);
+            if (CASES[i].want_negative && strcmp(pair, "To") == 0 && kern >= 0)
+                fail("kern shrank the pair", px, pair, -1, kern);
+            if (!CASES[i].want_negative && kern != 0) fail("kern invented a pair", px, pair, 0, kern);
+        }
+    }
 }
 
 /* 固定字模：位图 advance 的度量 vs 绘制 */
@@ -182,6 +219,7 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(fixed_sizes) / sizeof(fixed_sizes[0]); ++i)
         for (unsigned c = 0; c < sizeof(CASES) / sizeof(CASES[0]); ++c)
             check_fixed(fixed_sizes[i], CASES[c]);
+    check_kern();
     check_plan();
 
     printf("gate1: %d checks, %d failures, font=%ld B\n", g_checks, g_fails, n);
@@ -222,6 +260,7 @@ def build(tmp: pathlib.Path) -> pathlib.Path:
         "-o", str(exe),
         str(tmp / "gate1_main.c"),
         str(ROOT / "main/font/ttf_font.c"),
+        str(ROOT / "main/font/kern_pairs.c"),
         str(ROOT / "main/font/ui_font.c"),
         str(ROOT / "main/font/ui_hanzi.c"),
         str(ROOT / "main/ui/ui_gray_lut.c"),

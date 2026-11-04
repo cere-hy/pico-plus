@@ -41,6 +41,7 @@ STUBS = r'''
 #include <math.h>
 
 #include "hyphen.h"
+#include "kern_pairs.h"
 static bool s_vertical; /* 宿主单元恒横排 */
 
 #define PSRAM_CAPS 0
@@ -98,6 +99,25 @@ static int load_font(const char* path) {
     if (!stbtt_InitFont(&g_font, buf, stbtt_GetFontOffsetForIndex(buf, 0))) return 0;
     return 1;
 }
+/* 与 measure_width 同一张表、同一条取整：lroundf(units * ScaleForPixelHeight(px))。
+ * 产品实现以 ttf_font.c 的 ttf_kern_px 为准；这里只是让统计吃上真字距。 */
+static int ttf_kern_px(int px, uint32_t a, uint32_t b) {
+    if (!g_loaded) return 0;
+    if (px != 0 && g_scale <= 0) g_scale = stbtt_ScaleForPixelHeight(&g_font, (float)px);
+    int lg = stbtt_FindGlyphIndex(&g_font, (int)a);
+    int rg = stbtt_FindGlyphIndex(&g_font, (int)b);
+    if (lg <= 0 || rg <= 0) return 0;
+    uint32_t key = ((uint32_t)lg << KERN_GID_BITS) | (uint32_t)rg;
+    int lo = 0, hi = KERN_PAIR_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        uint32_t k = kern_pair_keys[mid];
+        if (k == key) return (int)lroundf((float)kern_pair_values[mid] * g_scale);
+        if (k < key) lo = mid + 1; else hi = mid - 1;
+    }
+    return 0;
+}
+
 /* 与 measure_width 同一条取整：lroundf(advance * ScaleForPixelHeight(px))。 */
 static int ttf_text_width_px(int px, const char* glyph) {
     if (!g_loaded) return 0;
@@ -216,6 +236,7 @@ def run(layout_source: str, px: int, available: int) -> str:
                         "-I", str(ROOT / "main/book"),
                         str(c), str(ROOT / "main/book/hyphen.c"),
                         str(ROOT / "main/book/hyph_en_us_data.c"),
+                        str(ROOT / "main/font/kern_pairs.c"),
                         "-o", str(exe), "-lm"], check=True)
         p = subprocess.run([str(exe), str(FONT), str(px), str(available)],
                            capture_output=True, text=True)

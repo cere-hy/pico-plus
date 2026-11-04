@@ -16,6 +16,9 @@ cd "$(dirname "$0")/.." || exit 1
 FILES=(
     main/font/ttf_font.h
     main/font/ttf_justify.h
+    main/font/ttf_kern.h
+    main/font/kern_pairs.h
+    main/font/kern_pairs.c
     main/font/ttf_font.c
     main/book/book_layout.c
     main/book/hyphen.c
@@ -64,7 +67,7 @@ snapshot
 
 FAILED=0
 CAUGHT=0
-EXPECTED=8   # 加一刀就改这里；少一刀脚本自己会红
+EXPECTED=10  # 加一刀就改这里；少一刀脚本自己会红
 
 mutate() {
     local name="$1" file="$2" old="$3" new="$4" rc=0
@@ -104,13 +107,14 @@ run_mutation() {
 
 # ---- 基线：四个检查器全绿，才谈得上「被咬住」-------------------------------
 for g in "python3 tools/check_typography.py" "python3 tools/check_hyphen_table.py" \
-         "python3 tools/hyphen_host_test.py" "python3 tools/typography_gate1.py"; do
+         "python3 tools/check_kern_table.py" "python3 tools/hyphen_host_test.py" \
+         "python3 tools/typography_gate1.py"; do
     if ! $g >/dev/null 2>&1; then
         echo "BASELINE RED: $g fails before any mutation"
         exit 1
     fi
 done
-echo "baseline: 4/4 typography checks green"
+echo "baseline: 5/5 typography checks green"
 
 # ---- R1：空格不再参与分配（英文两端对齐的死因）------------------------------
 # 靶点在 ttf_justify.h：规则单源化之后 ttf_font.h 只剩一行 include，改这里才改得动行为。
@@ -169,6 +173,20 @@ mutate "R8" main/font/ttf_font.c \
     '    const int natural = measure_width(pixel_height, text);' || true
 [ "$FAILED" -eq 0 ] && run_mutation "R8" "natural without tracking: budget wrong once tracking is on" \
     python3 tools/check_typography.py
+
+# ---- R9：kern 只加在绘制侧（度量漏掉 → 行宽比画出来的窄）-------------------
+mutate "R9" main/font/ttf_font.c \
+    '        if (prev_cp != 0) width += ttf_kern_px(pixel_height, prev_cp, cp);' \
+    '        if (0) width += 0;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R9" "kern only on the draw side: measure drifts from the pen" \
+    python3 tools/typography_gate1.py
+
+# ---- R10：kern 根本没接上（函数永远返回 0，表在但没人用）--------------------
+mutate "R10" main/font/ttf_font.c \
+    '    if (!font_ready || left_cp == 0 || right_cp == 0) return 0;' \
+    '    return 0;' || true
+[ "$FAILED" -eq 0 ] && run_mutation "R10" "kern returns zero: the table is dead weight" \
+    python3 tools/typography_gate1.py
 
 echo
 tree_gate

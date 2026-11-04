@@ -92,6 +92,7 @@ static inline void epd_draw_rect(EpdRect r,...) {(void)r;}
 static inline void epd_draw_circle(int x,int y,int radius,...) {(void)x;(void)y;(void)radius;}
 static inline void epd_draw_line(int x0,int y0,int x1,int y1,...) {(void)x0;(void)y0;(void)x1;(void)y1;}
 static inline int ttf_text_width_px(int px,const char* s) {return (int)strlen(s)*px/2;}
+static inline int ttf_kern_px(int px,uint32_t a,uint32_t b) {(void)px;(void)a;(void)b;return 0;}
 static inline void display_set_bulk_io(bool b) {(void)b;}
 static inline int update_display_area_diff_with(void* p,...) {(void)p;return 0;}
 static inline int update_display_area_full_with(void* p,...) {(void)p;return 0;}

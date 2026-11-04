@@ -15,6 +15,8 @@
  */
 
 #include "ttf_font.h"
+#include "ttf_kern.h"
+#include "kern_pairs.h"
 #include "ttf_stroke_filter.h"
 #include "ui_gray_lut.h"
 
@@ -2044,13 +2046,42 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
     io_flush_touches();
 }
 
+// 相邻字形对的额外推进。**三端共用**：度量、绘制、布局累加。
+// 表是离线展平的（tools/gen_kern_table.py），键是内置字体的字形 id——所以非内置字体
+// 一律返回 0（静默无 kern，[124] 细则 1），绝不能让别的字体按错的 id 去调字距。
+// One kern function for measure, draw and layout. The table is keyed by the builtin
+// face's glyph ids, hence any other face returns 0 (silent no-kern, [124] rule 1).
+int ttf_kern_px(int pixel_height, uint32_t left_cp, uint32_t right_cp) {
+    if (!font_ready || left_cp == 0 || right_cp == 0) return 0;
+    if (!ttf_font_path_is_builtin(font_path)) return 0;
+    const int left_gid = stbtt_FindGlyphIndex(&font_info, (int)left_cp);
+    const int right_gid = stbtt_FindGlyphIndex(&font_info, (int)right_cp);
+    if (left_gid <= 0 || right_gid <= 0) return 0;
+    const uint32_t key = ((uint32_t)left_gid << KERN_GID_BITS) | (uint32_t)right_gid;
+    int lo = 0, hi = KERN_PAIR_COUNT - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) >> 1;
+        const uint32_t k = kern_pair_keys[mid];
+        if (k == key) {
+            const float scale =
+                stbtt_ScaleForPixelHeight(&font_info, (float)clamp_px(pixel_height));
+            return (int)lroundf((float)kern_pair_values[mid] * scale);
+        }
+        if (k < key) lo = mid + 1; else hi = mid - 1;
+    }
+    return 0;
+}
+
 static int measure_width(int pixel_height, const char* text) {
     int width = 0;
+    uint32_t prev_cp = 0;
     float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
     const char* cursor = text;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
+        if (prev_cp != 0) width += ttf_kern_px(pixel_height, prev_cp, cp);
+        prev_cp = cp;
         const glyph_entry_t* glyph = cache_lookup(cp, pixel_height);
         if (glyph != NULL) {
             width += glyph->advance_x;
@@ -2622,9 +2653,12 @@ int ttf_draw_text_px(
     }
 
     const char* cursor = text;
+    uint32_t prev_cp = 0;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
+        if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
+        prev_cp = cp;
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
 
@@ -2652,8 +2686,12 @@ bool ttf_text_mask_px(uint8_t *mask, unsigned width, unsigned height, int x,
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
     const char *cursor = text;
+    uint32_t prev_cp = 0;
     while (*cursor) {
-        const glyph_entry_t *glyph = get_glyph(decode_utf8(&cursor), pixel_height);
+        const uint32_t cp = decode_utf8(&cursor);
+        if (prev_cp != 0) x += ttf_kern_px(pixel_height, prev_cp, cp);
+        prev_cp = cp;
+        const glyph_entry_t *glyph = get_glyph(cp, pixel_height);
         if (!glyph) return false;
         for (int gy = 0; glyph->bitmap && gy < glyph->height; ++gy) {
             int yy = baseline - glyph->top + gy;
@@ -2683,9 +2721,12 @@ int ttf_draw_text_px_spaced(
     warm_runs(pixel_height, text);
     int cursor_x = x;
     const char* cursor = text;
+    uint32_t prev_cp = 0;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
+        if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
+        prev_cp = cp;
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
         if (glyph->bitmap != NULL) {
@@ -3005,9 +3046,12 @@ int ttf_draw_text_px_fitted(
 
     int adjusted = 0, cursor_x = x;
     const char *cursor = text;
+    uint32_t prev_cp = 0;
     while (*cursor) {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
+        if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
+        prev_cp = cp;
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph && glyph->bitmap) {
             for (int gy = 0; gy < glyph->height; ++gy) {
@@ -3056,9 +3100,12 @@ void ttf_draw_text_px_bw(
     }
 
     const char* cursor = text;
+    uint32_t prev_cp = 0;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
+        if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
+        prev_cp = cp;
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
 

@@ -91,6 +91,7 @@ int ttf_ascender_px(int pixel_height);
 int ttf_em_height_px(int em_size);
 
 #include "ttf_justify.h"
+#include "ttf_kern.h"
 
 void ttf_draw_text(
     uint8_t* framebuffer, int x, int y, int size, const char* text,

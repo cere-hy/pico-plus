@@ -80,6 +80,7 @@ GATES=(
     "tools/ui_refresh_feedback_host_test.py|刷新回执宿主用例"
     "tools/check_typography.py|排版结构牙（折行单源 / 对齐唯一计划 / 断词接线）"
     "tools/check_hyphen_table.py|连字符表可重生成（源 sha256 + 条数 + 逐字节）"
+    "tools/check_kern_table.py|kerning 表可重生成（字体 sha256 + 键升序 + 逐字节）"
     "tools/hyphen_host_test.py|连字符行为（金字招牌 + 独立实现差分）"
     "tools/typography_gate1.py|门 1 运行时零差值（容差 0，六档字号）"
 )

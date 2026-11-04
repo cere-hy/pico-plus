@@ -135,6 +135,7 @@ idf_component_register(
         "dict/vocab_log.c"
         "tts/tts_page.c"
         "font/ttf_font.c"
+        "font/kern_pairs.c"
         "font/app_font_context.c"
         "font/ui_font.c"
         "font/ui_hanzi.c"
