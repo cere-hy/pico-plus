@@ -59,7 +59,7 @@ typedef enum {
 /// 26.11.17 拍板「收窄」：信息区不做手势领地。原因有两条——持机误触集中在屏缘，
 /// 而不是屏顶信息区；冲突矩阵草稿的空白本来就从 y=150 起笔，**隐含**排除了顶条。
 /// 实现曾经扩到「除热区与 tab 外的全页」，那是越界，补的是这条显式边界。
-/// 上沿与右上角热区同高（88），所以这条带子与热区连成一片，不留缝。
+/// **下沿**与右上角热区**上沿**同高（88），所以这条带子与热区连成一片，不留缝。
 /// Status-bar band (y 0..88): clock, network/BT icons, battery. NOT blank. Ruled on
 /// 26.11.17 ("narrow"): the info strip is not gesture territory. Grip false-touches
 /// cluster at the screen edges, not at the top info strip, and the conflict-matrix draft
