@@ -7,12 +7,15 @@ set -eu
 
 SRC=main/ui/nav_status_watch.c
 HDR=main/ui/nav_status_watch.h
+APP=main/app/app_loop.c
 BAK=$(mktemp)
 BAK_H=$(mktemp)
+BAK_APP=$(mktemp)
 cp "$SRC" "$BAK"
 cp "$HDR" "$BAK_H"
-restore() { cp "$BAK" "$SRC"; cp "$BAK_H" "$HDR"; }
-cleanup() { restore; rm -f "$BAK" "$BAK_H"; }
+cp "$APP" "$BAK_APP"
+restore() { cp "$BAK" "$SRC"; cp "$BAK_H" "$HDR"; cp "$BAK_APP" "$APP"; }
+cleanup() { restore; rm -f "$BAK" "$BAK_H" "$BAK_APP"; }
 trap cleanup EXIT
 
 pass=0
@@ -74,7 +77,55 @@ run_mutation "M4 去掉挂起直接刷" "$SRC" \
     }" \
     "    return NAV_WATCH_REPAINT;"
 
+# M5 失败也落定（charging 路径）：REPAINT 的同时自作主张 commit，于是上屏失败
+#    也不再重试。H 组咬这一刀——「落定权只在 commit」。
+run_mutation "M5 charging 路径 REPAINT 即落定" "$SRC" \
+    "    if ((uint32_t)(now_ms - w->pending_since) < NAV_WATCH_DEBOUNCE_MS) return NAV_WATCH_IDLE;
+    return NAV_WATCH_REPAINT;" \
+    "    if ((uint32_t)(now_ms - w->pending_since) < NAV_WATCH_DEBOUNCE_MS) return NAV_WATCH_IDLE;
+    nav_watch_commit(w, percent, charging);
+    return NAV_WATCH_REPAINT;"
+
+# M6 单向去抖：只给置位去抖、清除立即刷。这是「为响应速度优化」时最容易犯的那个错，
+#    I 组咬它——拔一次线会闪两下。
+run_mutation "M6 清除方向立即刷（单向去抖）" "$SRC" \
+    "    if (!w->pending) {
+        w->pending = true;" \
+    "    if (!charging) return NAV_WATCH_REPAINT;
+    if (!w->pending) {
+        w->pending = true;"
+
+# M7 失败也落定（百分比路径）：H2 组咬它。
+run_mutation "M7 percent 路径 REPAINT 即落定" "$SRC" \
+    "    if (percent != (int)w->shown_percent) {
+        w->pending = false;
+        return NAV_WATCH_REPAINT;
+    }" \
+    "    if (percent != (int)w->shown_percent) {
+        nav_watch_commit(w, percent, charging);
+        return NAV_WATCH_REPAINT;
+    }"
+
+# M8 区域收窄回典型值（520 → 560）：判据 5 的常量守卫必须红。这一刀不编固件，
+#    只跑宿主脚本里的算术断言——它砍的是「按当时测到的 85% 定框」这种思维。
+python3 - "$APP" "#define NAV_BATTERY_X 520" "#define NAV_BATTERY_X 560" <<'PY'
+import sys
+p, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(p, encoding='utf-8').read()
+if old not in s:
+    print("TARGET MISSING: %r" % old[:60]); sys.exit(2)
+open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+PY
+if sh tools/run_nav_watch_host_tests.sh >/tmp/navwatch_m8.log 2>&1; then
+    echo "SURVIVED      M8 区域收窄 520→560"
+    fail=$((fail + 1))
+else
+    echo "caught        M8 区域收窄 520→560"
+    pass=$((pass + 1))
+fi
+restore
+
 echo "---"
 echo "caught=$pass survived_or_broken=$fail"
 [ "$fail" -eq 0 ] || exit 1
-echo "JUDGEMENT: NAV_WATCH MUTATIONS 4/4 caught"
+echo "JUDGEMENT: NAV_WATCH MUTATIONS 8/8 caught"

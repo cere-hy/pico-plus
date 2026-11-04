@@ -67,6 +67,47 @@ int main(void) {
     assert(nav_watch_step(&w, 84, true, true, 0xFFFFFF10u) == NAV_WATCH_IDLE);
     assert(nav_watch_step(&w, 84, true, true, 0x000006E0u) == NAV_WATCH_REPAINT);
 
-    printf("nav_watch: 8 groups PASS\n");
+    // H. 上屏失败不落定：窗到点 REPAINT 了，但调用方没 commit（err != SUCCESS）；
+    //    下一拍必须继续要求重试，直到 commit 成功才安静。模块不碰 I/O，所以这条
+    //    只能用「不调 commit」来模拟——它测的正是「落定权只在 commit」。
+    //    H. A failed push must not settle: keep asking every tick until commit succeeds.
+    seed(84, false);
+    assert(nav_watch_step(&w, 84, true, true, 2000) == NAV_WATCH_IDLE);    // 挂起
+    assert(nav_watch_step(&w, 84, true, true, 4000) == NAV_WATCH_REPAINT); // 窗到
+    for (uint32_t t = 4200; t < 8000; t += 200)                            // 上屏一直失败
+        assert(nav_watch_step(&w, 84, true, true, t) == NAV_WATCH_REPAINT);
+    nav_watch_commit(&w, 84, true);                                        // 这一次成功
+    for (uint32_t t = 8200; t < 12000; t += 200)
+        assert(nav_watch_step(&w, 84, true, true, t) == NAV_WATCH_IDLE);
+
+    // H2. 百分比路径同理：不 commit 就每拍重试，commit 后立刻安静。
+    //     H2. Same for the percent path; retry until commit, then go quiet.
+    seed(84, false);
+    assert(nav_watch_step(&w, 83, false, true, 2000) == NAV_WATCH_REPAINT);
+    for (uint32_t t = 2200; t < 4000; t += 200)
+        assert(nav_watch_step(&w, 83, false, true, t) == NAV_WATCH_REPAINT);
+    nav_watch_commit(&w, 83, false);
+    assert(nav_watch_step(&w, 83, false, true, 4200) == NAV_WATCH_IDLE);
+
+    // I. 清除方向对称：已上屏 charging=true，拔线后同样走满 2000 ms，不是立即刷。
+    //    若实现只给置位去抖、清除放行，本组当场红。
+    //    I. Clearing debounces like plugging in; a one-way debounce fails here.
+    seed(84, true);
+    assert(nav_watch_step(&w, 84, false, true, 2000) == NAV_WATCH_IDLE);
+    assert(nav_watch_step(&w, 84, false, true, 3999) == NAV_WATCH_IDLE);
+    assert(nav_watch_step(&w, 84, false, true, 4000) == NAV_WATCH_REPAINT);
+    nav_watch_commit(&w, 84, false);
+    for (uint32_t t = 4200; t < 8000; t += 200)
+        assert(nav_watch_step(&w, 84, false, true, t) == NAV_WATCH_IDLE);
+
+    // I2. 拔一次线只刷一下：拔线抖回、窗内回原值即吞，全程零刷。
+    //     The "flash twice per unplug" failure mode, asserted from the clear side.
+    seed(84, true);
+    assert(nav_watch_step(&w, 84, false, true, 2000) == NAV_WATCH_IDLE); // 拔线挂起
+    assert(nav_watch_step(&w, 84, true, true, 2500) == NAV_WATCH_IDLE);  // 窗内插回
+    for (uint32_t t = 2600; t < 10000; t += 200)
+        assert(nav_watch_step(&w, 84, true, true, t) == NAV_WATCH_IDLE);
+
+    printf("nav_watch: 12 groups PASS\n");
     return 0;
 }
