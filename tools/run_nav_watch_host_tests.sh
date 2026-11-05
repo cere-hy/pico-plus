@@ -34,7 +34,30 @@ if ! grep -Fq "if (err == EPD_DRAW_SUCCESS) nav_watch_commit(&s_nav_watch" main/
     exit 1
 fi
 
+# 26.11.18 节拍批三条结构守卫。
+# (a) 手势领地必须是**派生**的：领地 ⊇ 条带由构造保证，不靠两处各自记得。
+if ! grep -Fq '#define UI_STATUS_GESTURE_H (UI_STATUS_STRIP_H + 8)' main/ui/ui_nav_layout.h; then
+    echo "FAIL 条带派生失守：UI_STATUS_GESTURE_H 不再是 UI_STATUS_STRIP_H + 8"
+    exit 1
+fi
+# (b) 首页必须显式声明「自己有分钟节拍」：漏置 true，ROOT 上会出现双调度器
+#     （整条 80 含时钟区 156×44）——两条节拍同拍各刷一次。
+if ! grep -Eq '\.self_clock_tick=true' main/apps/app_dashboard.c; then
+    echo "FAIL 首页 self_clock_tick 未置 true：ROOT 会双调度器重叠"
+    exit 1
+fi
+# (c) 「整条」这个矩形只能有一个来源：阅读器与主循环都必须引用 UI_STATUS_STRIP_H，
+#     不许再写字面 80（第二真相的第一形态就是一个字面量）。
+if ! grep -Fq 'UI_LOCK_WIDTH,UI_STATUS_STRIP_H' main/apps/app_book.c; then
+    echo "FAIL 阅读器整条矩形未引用 UI_STATUS_STRIP_H（可能又写回字面 80）"
+    exit 1
+fi
+if ! grep -Fq '(EpdRect){0, 0, UI_LOCK_WIDTH, UI_STATUS_STRIP_H}' main/app/app_loop.c; then
+    echo "FAIL 主循环整条矩形未引用 UI_STATUS_STRIP_H"
+    exit 1
+fi
+
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
     -Imain/ui tools/nav_status_watch_host_test.c main/ui/nav_status_watch.c -o "$out/test"
 "$out/test"
-echo "JUDGEMENT: NAV_WATCH PASS (rect ${X}+${W} covers 527..653)"
+echo "JUDGEMENT: NAV_WATCH PASS (20 groups, rect ${X}+${W} covers 527..653, strip derived)"

@@ -59,14 +59,16 @@ typedef enum {
 /// 26.11.17 拍板「收窄」：信息区不做手势领地。原因有两条——持机误触集中在屏缘，
 /// 而不是屏顶信息区；冲突矩阵草稿的空白本来就从 y=150 起笔，**隐含**排除了顶条。
 /// 实现曾经扩到「除热区与 tab 外的全页」，那是越界，补的是这条显式边界。
-/// **下沿**与右上角热区**上沿**同高（88），所以这条带子与热区连成一片，不留缝。
+/// **下沿**与右上角热区**上沿**同高，所以这条带子与热区连成一片，不留缝。
+/// 高度不再写字面 88，用 `UI_STATUS_GESTURE_H`（= 条带 80 + 8）派生：条带由 ui_nav 拥有，
+/// 这里只是「比它多 8 px」，两边谁改了都会一起动。
 /// Status-bar band (y 0..88): clock, network/BT icons, battery. NOT blank. Ruled on
 /// 26.11.17 ("narrow"): the info strip is not gesture territory. Grip false-touches
 /// cluster at the screen edges, not at the top info strip, and the conflict-matrix draft
 /// started its blank area at y=150 - the strip was excluded implicitly. The
 /// implementation once covered "everything but hot zones and the tab", which overran.
 /// Its bottom edge equals the corner zone's top, so band and hot zone form one block.
-#define HOME_RESERVED_INFO ((EpdRect){0, 0, 684, 88})
+#define HOME_RESERVED_INFO ((EpdRect){0, 0, 684, UI_STATUS_GESTURE_H})
 #define HOME_HIT_LEFT   ((EpdRect){24, 640, 320, 365}) ///< 左卡（组件浏览）/ left card
 #define HOME_HIT_RIGHT  ((EpdRect){354, 640, 294, 365}) ///< 右卡（目标）/ right card
 

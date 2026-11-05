@@ -277,18 +277,33 @@ static void nav_battery_watch(app_ctx_t *ctx, const app_desc_t *app, bool overla
     const int percent = pmu_battery_percent(pmu);
     const bool charging = pmu_battery_charging(pmu);
     const int bg = app->status_bar_bg != NULL ? app->status_bar_bg(ctx) : -1;
+    // 分钟源：页面自己有节拍的（首页时钟 tick、阅读器整条 tick）一律缺席——否则同一带
+    // 两条节拍重叠。不可见时也不取时间，省掉一次无用的校时查询。
+    // Minute source: absent on pages that run their own cadence (home clock tick, reader
+    // strip tick), otherwise two cadences overlap on one strip.
+    const int64_t minute = (app->self_clock_tick || bg < 0) ? NAV_WATCH_NO_MINUTE
+                                                            : ui_nav_clock_minute();
 
-    if (nav_watch_step(&s_nav_watch, percent, charging, bg >= 0, now) != NAV_WATCH_REPAINT) return;
+    const nav_watch_action_t action =
+        nav_watch_step(&s_nav_watch, percent, charging, minute, bg >= 0, now);
+    if (action == NAV_WATCH_IDLE) return;
 
-    const EpdRect area = {NAV_BATTERY_X, NAV_BATTERY_Y, NAV_BATTERY_W, NAV_BATTERY_H};
+    // 矩形跟触发源走：分钟变只刷整条，电量变只刷那一小块；同拍双变由整条一次吞掉。
+    // Rect follows the trigger: minute -> whole strip, battery -> the small rect. A
+    // same-tick double change collapses into the strip pass (it contains the battery rect).
+    const EpdRect area = action == NAV_WATCH_REPAINT_STRIP
+        ? (EpdRect){0, 0, UI_LOCK_WIDTH, UI_STATUS_STRIP_H}
+        : (EpdRect){NAV_BATTERY_X, NAV_BATTERY_Y, NAV_BATTERY_W, NAV_BATTERY_H};
     ui_fill_rect_fast(area, (uint8_t)bg, ctx->fb);
     ui_nav_status(ctx->fb);
     const enum EpdDrawError err =
         update_display_area_diff_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, area);
     guard_draw_result(ctx->hl, err);
     // 只有真正上屏成功才落定「上次上屏值」；失败保持旧值，下一拍重试。
-    // Commit only after a successful push; on failure keep the old value and retry.
-    if (err == EPD_DRAW_SUCCESS) nav_watch_commit(&s_nav_watch, percent, charging);
+    // 三个源一起提交：触发源之外的也得记，否则下一拍会为它再刷一次。
+    // Commit only after a successful push; on failure keep the old values and retry.
+    // All three sources are committed, not just the trigger, or the next tick repaints again.
+    if (err == EPD_DRAW_SUCCESS) nav_watch_commit(&s_nav_watch, percent, charging, minute);
 }
 
 // 反馈只推控件附近，失败后重新绘制当前页面；不占用底栏切页许可。

@@ -5051,7 +5051,7 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
     if (s_category_menu) draw_category_menu(fb);
     unlock_draw();
 }
-static EpdRect reader_status_area(void) { return (EpdRect){0,0,UI_LOCK_WIDTH,80}; }
+static EpdRect reader_status_area(void) { return (EpdRect){0,0,UI_LOCK_WIDTH,UI_STATUS_STRIP_H}; }
 static bool reader_status_visible(void) {
     return s_view==READING && s_text && !(s_reader_fullscreen && app_settings_reader_immersive());
 }

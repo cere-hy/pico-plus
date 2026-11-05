@@ -132,6 +132,14 @@ struct app_desc_s {
     /// in one place in the loop; this callback only answers "is the bar there, on
     /// what colour", neither of which the loop should guess.
     int (*status_bar_bg)(app_ctx_t* ctx);
+    /// 可选：这一页**自己有**分钟节拍（首页的时钟 tick、阅读器的整条 tick）。
+    /// true = 主循环的 nav_watch 不管分钟，只做电量差刷（否则同一带两条节拍重叠）。
+    /// 缺省 false = 没有自己的节拍，nav_watch 负责分钟；新页面不写这一行就自动获得分钟更新。
+    /// Optional: this page runs its own minute cadence (home clock tick, reader strip tick).
+    /// true = nav_watch leaves the clock alone and only does the battery diff, otherwise two
+    /// cadences overlap on one strip. Default false = no cadence of its own, nav_watch owns
+    /// the minute, so a new page gets minute updates without opting in.
+    bool self_clock_tick;
     /// 进页/离页。on_enter 里做上电、唤醒传感器、拉一次数据这类副作用。
     /// / Enter/exit. on_enter powers up, wakes sensors, takes a first sample.
     void (*on_enter)(app_ctx_t* ctx);

@@ -238,6 +238,12 @@ void rails_idle_check(int64_t n) {(void)n;}
 // 26.11.16 电量修复批：差刷路径要画那一小块，宿主不需要真像素。
 void ui_fill_rect_fast(EpdRect r, uint8_t g, uint8_t* fb) {(void)r;(void)g;(void)fb;}
 void ui_nav_status(uint8_t* fb) {(void)fb;}
+// 26.11.18 节拍批：主循环取分钟走这个接口。宿主默认「未校时」(-1)，分钟支不触发，
+// 现有用例逐条不变；要测整条刷新时把 host_clock_minute 设成一个 epoch 分钟。
+// Host clock: default -1 (uncalibrated) keeps every existing case unchanged; set it to a
+// real epoch minute to exercise the strip path.
+int64_t host_clock_minute = -1;
+int64_t ui_nav_clock_minute(void) { return host_clock_minute; }
 static pmu_snapshot_t g_pmu = {true, 80, false};
 const pmu_snapshot_t *read_pico_pmu_get(void) {return &g_pmu;}
 int pmu_battery_percent(const pmu_snapshot_t *s) {return s->soc;}

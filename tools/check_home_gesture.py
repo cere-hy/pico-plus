@@ -25,8 +25,14 @@ DASH = ROOT / "main/apps/app_dashboard.c"
 MOD = ROOT / "main/apps/home_gesture.c"
 MOD_H = ROOT / "main/apps/home_gesture.h"
 
+# 26.11.18 节拍批重定基线（app_loop.c）：只改了 nav_battery_watch——分钟源 + 矩形选择
+# + commit 多一个参数，手势派发块逐字未动（下面有一条守卫专门咬它）。这正是本文件开头
+# 说的「红了是到期通知」：手势批的不变式是「手势接线不进主机」，不是「主机永远不许改」。
+# Re-baselined for the 26.11.18 tempo batch: only nav_battery_watch changed (minute source,
+# rect choice, commit arity). The dual-gesture dispatch block is untouched and has its own
+# guard below - the invite is "gesture wiring does not enter the host", not "the host is frozen".
 HOST_BASELINE = {
-    "main/app/app_loop.c": "a5b766ceb7fdc08db928f4ba0450974dbc71673e1ca66551f4fd3e1dabf6a4a0",
+    "main/app/app_loop.c": "12d4ec206a46e81a1ecc1b27324f0bef7c11bd208d834423bcec8472f72a2d87",
     "main/ui/ui_dualgesture.c": "5f1bd101cf69e913fa5fc440f669debf588145501f58ae2045014bc4e355c04c",
     "main/ui/ui_gesture.c": "86dbf6d7442405f8f45f7f82d84381fdf8a8c8289e7f04586d24b3c021baab26",
 }
@@ -81,6 +87,13 @@ def main():
         "view ids pinned by _Static_assert",
         "_Static_assert(" in dash and "home_gesture view ids must match" in dash,
         "reordering either enum must fail the build",
+    )
+    loop = (ROOT / "main/app/app_loop.c").read_text(encoding="utf-8")
+    check(
+        "dual dispatch block still in the loop",
+        "current->on_dual_gesture && err == ESP_OK" in loop
+        and "ui_dual_feed(&dual, &ctx, &dev)" in loop,
+        "re-baselining the host must not quietly drop the dual dispatch",
     )
     check(
         "status info band excluded from blank",
