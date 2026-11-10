@@ -218,6 +218,11 @@ int cst836u_read(void* h, cst836u_touch_t* t) {
     return s.error;
 }
 int cst836u_get_info(void* h,cst836u_info_t* i) {(void)h;(void)i;return 0;}
+// M 批 D/C 插点先问 INT 电平：脚本里「本拍有触点」即低电平，其余高电平。
+// 与 cst836u_read 同源，所以插点看到的电平与主循环看到的手指永远一致。
+// D/C hook asks the INT level first: low exactly when the scripted sample has contact,
+// same source as cst836u_read, so the hook and the loop can never disagree.
+int cst836u_int_level(void* h) {(void)h;return samples[step].count>0?0:1;}
 const char* esp_err_to_name(int e) {(void)e;return "test";}
 int64_t esp_timer_get_time(void) {return time_offset+(int64_t)(step+1)*time_step;}
 void vTaskDelay(int ms) {(void)ms;if (++step>=sample_count) longjmp(done,1);}
@@ -248,8 +253,26 @@ static pmu_snapshot_t g_pmu = {true, 80, false};
 const pmu_snapshot_t *read_pico_pmu_get(void) {return &g_pmu;}
 int pmu_battery_percent(const pmu_snapshot_t *s) {return s->soc;}
 bool pmu_battery_charging(const pmu_snapshot_t *s) {return s->charging;}
-bool read_pico_pmu_ready(void) {return lock_due||step==power_trigger_step;}
-read_pico_pmu_key_action_t read_pico_pmu_take_key_action(void) {return step==power_trigger_step?READ_PICO_PMU_KEY_LONG:READ_PICO_PMU_KEY_SHORT;}
+// 26.11.19 解耦批：采样支要能在「无按键」下独立跑，故 ready 与按键结果都可配。
+// 默认值保持老行为（ready 跟 lock_due 走、按键恒 SHORT），既有用例逐条不变。
+// 26.11.19: the sampling branch must run with no keys, so both ready and the key
+// result are configurable. Defaults keep the old behaviour; existing cases unchanged.
+bool pmu_ready_always;
+read_pico_pmu_key_action_t pmu_key_action = READ_PICO_PMU_KEY_SHORT;
+bool read_pico_pmu_ready(void) {return pmu_ready_always||lock_due||step==power_trigger_step;}
+read_pico_pmu_key_action_t read_pico_pmu_take_key_action(uint16_t* held_out) {
+    if(held_out)*held_out=100;
+    if(step==power_trigger_step) return READ_PICO_PMU_KEY_LONG;
+    return pmu_key_action;
+}
+// 26.11.19 解耦批：采样支直接调到它。计数给 K1 用（无按键时仍按 200 ms 推进），
+// 桩不做真 I2C，也不改 g_pmu——值链的「新不新鲜」在真机上验，宿主只验节拍存在。
+// 26.11.19: the sampling branch calls this directly. The count feeds K1 (cadence
+// without keys). The shim does no real I2C and leaves g_pmu alone - freshness is
+// a hardware question; the host only proves the cadence exists.
+unsigned pmu_poll_calls;
+int64_t pmu_poll_at[64];
+esp_err_t read_pico_pmu_poll(void) {if(pmu_poll_calls<64)pmu_poll_at[pmu_poll_calls]=esp_timer_get_time();++pmu_poll_calls;return ESP_OK;}
 void enter_lock_and_sleep(EpdiyHighlevelState*h,int64_t*t,void*a,void*tp,bool reader) {(void)tp;(void)h;(void)t;(void)a;(void)reader;assert(!nav_armed);++idle_locks;lock_due=false;time_offset+=1000000;}
 void app_lock_feedback(EpdiyHighlevelState*h) {(void)h;++lock_feedback_calls;if(feedback_enabled){assert(!before_locks&&!idle_locks);++lock_badges;}}
 void app_lock_wait_key_idle(int ms) {(void)ms;}
@@ -445,7 +468,7 @@ static void reset(void) {
     io_dead=false;io_watch_calls=0;io_dead_after=-1;cover_discards=0;
     for(int ei=0;ei<32;++ei) epoch_steps[ei]=0;
     memset(mounted_steps,0,sizeof(mounted_steps));memset(present_steps,0,sizeof(present_steps));
-    long_keys=0;
+    long_keys=0;pmu_poll_calls=0;pmu_ready_always=false;pmu_key_action=READ_PICO_PMU_KEY_SHORT;memset(pmu_poll_at,0,sizeof(pmu_poll_at));
     landscape_renders=0;host_rotation=EPD_ROT_INVERTED_PORTRAIT;tap_x0=tap_y0=tap_x=tap_y=-1;
     home_on_touch=home_on_tick=home_on_key=start_second=false;
     home_enters=home_renders=0;rendered_leaf=-1;last_menu_leaf=-1;menu_background=NULL;
@@ -460,7 +483,40 @@ static void reset(void) {
 static void add(int x,int y,int count,int error) {samples[sample_count++]=(sample_t){x,y,count,error,0,0};}
 // 双指样本：第一点 (x0,y0)、第二点 (x1,y1)。/ Two-finger sample at both points.
 static void add2(int x0,int y0,int x1,int y1) {samples[sample_count++]=(sample_t){x0,y0,2,0,x1,y1};}
+// 27 起底栏命中走 40ms 收敛窗（8×5ms），窗内不切页、窗后才写一次槽；
+// 宿主一拍就是一个 tick，所以每个导航用例末尾要补够空拍，否则断言测的是「没走完的窗」。
+// Since 27 a bottom-bar hit settles over 8 ticks, so every nav case needs idle ticks
+// after the press - otherwise the assertion measures an unfinished window.
+static void idle(int n) {while(n-- > 0) add(0,0,0,0);}
 static void run(void) {app_loop_config_t cfg={.first_app=start_second?&second:&first};if(!setjmp(done))app_loop_run(&cfg);}
+
+// ---- 26.11.19 解耦批：K1 采样节拍（无按键也刷新）----
+// 这组用例咬的是「值链的节拍归主循环」这件事本身：按键恒 NONE 时采样照走，
+// 且相邻间隔就是 200 ms。解耦之前这里会是 0 次——因为采样寄生在取键里。
+// K1: the value chain keeps its own cadence. With no key at all, sampling still
+// advances every 200 ms; before decoupling this count would be zero.
+static void pmu_bus_cases(void) {
+    // K1-a：在总线上、无按键、每拍 100 ms。
+    reset();
+    pmu_ready_always = true;
+    pmu_key_action = READ_PICO_PMU_KEY_NONE;
+    time_step = 100000;                 // 100 ms/拍
+    sample_count = 13;
+    run();
+    assert(pmu_poll_calls >= 5);        // 1.2 s 内至少 5 次
+    for (unsigned i = 1; i < pmu_poll_calls; i++) {
+        const int64_t gap = pmu_poll_at[i] - pmu_poll_at[i - 1];
+        assert(gap >= 200000 && gap <= 300000);   // 一节拍 = 200 ms（容一拍抖动）
+    }
+
+    // K1-b：PMU 不在总线上（ready 假）→ 零采样。门是门，不是「有枣没枣打一杆」。
+    reset();
+    pmu_key_action = READ_PICO_PMU_KEY_NONE;
+    time_step = 100000;
+    sample_count = 13;
+    run();
+    assert(pmu_poll_calls == 0);
+}
 static app_redraw_t consumed_return_tick(app_ctx_t*c) { if(step==0){c->leaf=7;c->request_app=&second;}else c->request_return=true;return APP_REDRAW_NONE; }
 static app_redraw_t return_tick(app_ctx_t*c) { c->request_return=true; return APP_REDRAW_NONE; }
 static app_redraw_t origin_tick(app_ctx_t*c) { c->leaf=7; if(step==0 && request_on_tick)c->request_app=&second; return APP_REDRAW_NONE; }
@@ -741,18 +797,25 @@ static app_redraw_t nav_return_tick(app_ctx_t* ctx) {
 }
 static app_redraw_t main_late_tick(app_ctx_t* ctx) {(void)ctx;return step == 1 ? response : APP_REDRAW_NONE;}
 int main(void) {
+    pmu_bus_cases();
     home_gesture_cases();
     // 第一帧报点立即切页，尚未抬手也能响应；同次停留和释放不重复。
     // The first contact switches before lift; its subsequent hold and release never repeat navigation.
     for(int policy=0;policy<3;++policy) {
         reset();enable_main_tabs();main_fast=policy==1;main_water=policy==2;
-        add(200,UI_NAV_TOUCH_TOP,1,0);run();assert(nav_draws==1&&enters==2&&!touch_calls);
+        add(200,UI_NAV_TOUCH_TOP,1,0);idle(10);run();assert(nav_draws==1&&enters==2&&!touch_calls);
         reset();enable_main_tabs();main_fast=policy==1;main_water=policy==2;
-        add(200,1080,1,0);add(232,1092,1,0);add(232,1092,1,0);add(0,0,0,0);run();
+        add(200,1080,1,0);add(232,1092,1,0);add(232,1092,1,0);add(0,0,0,0);idle(10);run();
         assert(nav_draws==1&&enters==2&&!touch_calls);
+        // 27 起收敛窗内的两指只认最后一指：两指只切一次（旧语义是各切一次、共 2 次）。
         reset();enable_main_tabs();main_fast=policy==1;main_water=policy==2;
-        add(200,1080,1,0);add(0,0,0,0);add(85,1080,1,0);add(0,0,0,0);run();
-        assert(nav_draws==2&&enters==3&&!touch_calls);
+        add(85,1080,1,0);add(0,0,0,0);add(200,1080,1,0);add(0,0,0,0);idle(10);run();
+        assert(nav_draws==1&&enters==2&&!touch_calls);
+        // 同一格不重复指：上游「tab != 当前索引」把同格指挡在窗外的，所以本窗最后一指
+        // 仍是 Books；这一格测的是那条上游守卫没有因为仲裁层接入而失效。
+        reset();enable_main_tabs();main_fast=policy==1;main_water=policy==2;
+        add(200,1080,1,0);add(0,0,0,0);add(85,1080,1,0);add(0,0,0,0);idle(10);run();
+        assert(nav_draws==1&&enters==2&&!touch_calls);
     }
     reset();enable_main_tabs();add(85,1080,1,0);add(0,0,0,0);run();assert(!nav_draws&&enters==1);
     reset();enable_main_tabs();first.on_gesture=gesture;add(200,1080,2,0);add(0,0,0,0);run();assert(!nav_draws);
@@ -762,10 +825,18 @@ int main(void) {
     puts("PASS: root tabs act on first contact in all modes, enlarged top edge, one-shot holds, rapid taps, active-tab no-op, subview/multitouch/read-error guards");
     reset();add(10,1141,1,0);
     app_ctx_t loading={.tp=(void*)1};
-    assert(app_poll_main_navigation(&loading)&&loading.request_app==&first&&loading.user_activity);
-    loading.request_app=NULL; samples[0]=(sample_t){.x=200,.y=1141,.count=1};
-    assert(!app_poll_main_navigation(&loading)); // current shelf, not a cancellation
+    // 28 轮：D 层不再直接 ui_nav_request 写槽——命中折叠进仲裁单槽，由主循环尾部
+    // 收敛时一次性写入唯一的家。所以这里断言「采到了、但此刻还没写槽」。
+    assert(app_poll_main_navigation(&loading)&&!loading.request_app&&loading.user_activity);
+    // 同一只按住的手再问一次不算新按下（自建边沿）：不写槽、不再喂仲裁。
+    assert(!app_poll_main_navigation(&loading));
+    // 抬手：INT 电平回高 → 边沿复位（真机走同一条分支）。
+    samples[0]=(sample_t){.x=0,.y=0,.count=0};assert(!app_poll_main_navigation(&loading));
+    // index==1 屏蔽保留：第二格底栏不计导航。
+    samples[0]=(sample_t){.x=200,.y=1141,.count=1};assert(!app_poll_main_navigation(&loading));
+    samples[0]=(sample_t){.x=0,.y=0,.count=0};(void)app_poll_main_navigation(&loading);
     samples[0]=(sample_t){.x=10,.y=1141,.count=2};assert(!app_poll_main_navigation(&loading));
+    samples[0]=(sample_t){.x=0,.y=0,.count=0};(void)app_poll_main_navigation(&loading);
     samples[0]=(sample_t){.x=10,.y=1141,.count=1,.error=-1};assert(!app_poll_main_navigation(&loading));
 
     reset();add(100,400,1,0);add(110,400,1,0);add(0,0,0,0);run();
@@ -1139,7 +1210,9 @@ int main(void) {
         add(85,1141,1,0);add(85,1141,1,0);add(0,0,0,0);run();
         assert(click_presses==1&&click_restores==1&&!click_active&&ticks==1&&du_areas==2&&!gl_areas);
         reset();enable_main_tabs();main_fast=policy==1;main_water=policy==2;click_enabled=true;request_on_touch=true;
-        add(200,1141,1,0);add(0,0,0,0);run();
+        // 27 起切页在收敛窗之后，这里要补够空拍：回显仍是按下/抬起各一次（du_areas==2），
+        // 切页只在窗尾发生一次（nav_draws==1）。
+        add(200,1141,1,0);add(0,0,0,0);idle(10);run();
         assert(click_presses==1&&click_restores==1&&!click_active&&du_areas==2&&!gl_areas&&nav_draws==1);
     }
     reset();click_enabled=true;add(85,1141,1,0);add(85,1141,2,0);add(0,0,0,0);run();

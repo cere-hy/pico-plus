@@ -224,3 +224,21 @@ void app_lock_ignore_for(int64_t ms);
 
 /// Yield a long main-page load when another bottom tab is pressed. No display or lifecycle calls.
 bool app_poll_main_navigation(app_ctx_t *ctx);
+
+/// M 批 D/C 层共用的导航采样插点来源：一个原语三处调用，计数按来源分开记。
+/// / M-batch D/C shared hook sources: one primitive, three call sites, counted per source.
+typedef enum {
+    APP_NAV_SRC_BATCH = 0,   ///< D 层：书架封面批次 / 汇合 / 预热（app_book）
+    APP_NAV_SRC_PRESENT,     ///< C② 层：app_present 段间（Home/Books/Settings 出口）
+    APP_NAV_SRC_FILES,       ///< C① 层：Files 同步目录扫描（count_root / scan_folder）
+    APP_NAV_SRC_COUNT
+} app_nav_src_t;
+
+/// M 批 D+C 共用插点原语：INT 电平门控 → I2C 采样 → 自建边沿 → 底栏命中 → 仲裁 on_hit。
+/// 返回 true = 本次采到一条新的底栏命中（已折叠进仲裁单槽，尚未写 request_app；
+/// 执行由主循环尾部收敛一次性完成）。边沿、电平门控、index==1 屏蔽三件事只在本函数
+/// 里判一次，D/C 各落点只负责「什么时候问一句」，不再各写一份。
+/// / One hook for D+C: level gate, sample, self-built edge, hit test, arbiter fold.
+/// True = a fresh bottom-bar hit was folded into the arbiter slot (commit happens in the
+/// loop tail); callers only decide when to ask, never how to judge.
+bool app_nav_probe(app_ctx_t *ctx, app_nav_src_t src);

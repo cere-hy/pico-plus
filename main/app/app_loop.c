@@ -38,6 +38,9 @@
 #include "app_loop.h"
 #include "auto_lock.h"
 #include "crash_note.h"
+// 26.11.19 解耦批：采样支与按键支共用一份总线门谓词。
+// 26.11.19 decoupling: one bus-gate predicate shared by sampling and key handling.
+#include "pmu_bus.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -84,6 +87,7 @@
 #include "ui_click_feedback.h"
 #include "usb_storage.h"
 #include "local_latency_probe.h"
+#include "nav_arbiter.h"  // M 批：导航仲裁「只认最后一指」纯逻辑，产品码与宿主守卫编同一份
 #include "esp_err.h"      // 26.9.16 R3：sd: 状态行要打错误码名字
 #include "pico_bootbb.h"  // 26.9.16 R2：把 SD 的每次尝试搬出 0~4 s 的失明窗口
 
@@ -102,6 +106,9 @@ extern const app_desc_t app_transfer;
 
 static const app_desc_t* s_presented_main;
 static ui_quick_menu_t s_quick;
+// M 批导航仲裁状态：折叠窗口标志 + 单槽最后一指 + 合并/丢弃/执行计数（几十字节级）。
+// 不建队列：唯一的导航意图家仍是 ctx.request_app；本状态只在窗口内折叠边沿。
+static nav_arbiter_t s_nav_arb;
 static unsigned s_quick_status;
 // 锁屏占用整屏后旧主页面底栏不再是物理基准；解锁第一帧必须完整绘制。
 // A lock screen replaces the old navigation baseline; the first unlocked frame must render complete navigation.
@@ -175,6 +182,25 @@ void app_lock_ignore_for(int64_t ms) {
     s_lock_ignore_until_ms = esp_timer_get_time() / 1000 + ms;
 }
 
+// ---- M 批 C② 层：app_present 段间采样闸门 ----
+// 刷屏是同步阻塞的（render + 推屏几百毫秒），主循环在这段里停转、不读触摸；落在段间的
+// 点击只有在「段与段之间」还有机会被采到，这就是本插点的全部意义。闸门只问三件既有状态：
+// 已经排着一个意图就不再叠；USB 占用 TF 时禁止任何切页；只有四个主 tab 的页面才是底栏
+// 命中的合法宿主。
+// 菜单打开时 app_present 一处都不进——所有调用点都是 `if (menu_open) present_menu(...)
+// else app_present(...)`，而 present_menu 自己 ui_draw_menu_page + 推屏、不经过本函数。
+// 所以这里不需要、也不该再问一遍 menu_open：那会把主循环的局部量复制出第二个家。
+// C② gate between present segments. Presentation blocks the loop for hundreds of ms, so a
+// tap that lands mid-segment can only be caught at a segment boundary. The gate reads only
+// existing state; menu-open needs no extra question because app_present is never reached
+// while the menu owns the screen (every caller takes the present_menu branch).
+static void nav_probe_present(app_ctx_t *ctx, const app_desc_t *app) {
+    if (ctx == NULL || app == NULL) return;
+    if (ctx->request_app || usb_storage_active()) return;
+    if (!main_page_ready(ctx, app)) return;
+    (void)app_nav_probe(ctx, APP_NAV_SRC_PRESENT);
+}
+
 void app_present(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
 #ifdef KIIKO_LOCAL_LATENCY
     const int64_t probe_start=esp_timer_get_time();
@@ -189,6 +215,9 @@ void app_present(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
 #define LATENCY_PRESENT_DONE() do {} while(0)
 #endif
     enum EpdDrawError result = EPD_DRAW_SUCCESS;
+    // C② 段间插点 ①：进段前采一次（上一段刚结束，主循环还没转回来）。
+    // C② probe 1: on entry - the previous segment just finished and the loop has not spun.
+    nav_probe_present(ctx, app);
     if (redraw == APP_REDRAW_PAGE && ui_click_feedback_active()) {
         // 切页固定底栏之前先复位真实按压像素，避免把放大的图标当作长期基准。
         // Restore physical pressed pixels before freezing navigation, so an enlarged icon never becomes its baseline.
@@ -207,10 +236,16 @@ void app_present(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
     if ((redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_AREA) &&
         s_presented_main == app && main_page_ready(ctx, app)) display_main_transition_arm(app, false, false);
     if (app->present != NULL && app->present(ctx, redraw)) {
+        // C② 段间插点 ②：页面自带推屏（app_book 走这条），出段再采一次。
+        // C② probe 2: the page pushed its own frame; sample again on the way out.
+        nav_probe_present(ctx, app);
         main_present_finished(ctx, app, redraw);
         LATENCY_PRESENT_DONE();
         return;
     }
+    // C② 段间插点 ③：present 回调已画出 fb、还没推屏，这是最长的一段空窗。
+    // C② probe 3: fb is painted but not yet pushed - the widest blind window.
+    nav_probe_present(ctx, app);
     switch (redraw) {
         case APP_REDRAW_NONE:
         case APP_REDRAW_DONE:
@@ -240,6 +275,9 @@ void app_present(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
             break;
     }
     guard_draw_result(ctx->hl, result);
+    // C② 段间插点 ④：推屏返回后、交还主循环前采一次（推屏这一段整体没有触摸采样）。
+    // C② probe 4: after the panel push, before handing back to the loop.
+    nav_probe_present(ctx, app);
     main_present_finished(ctx, app, redraw);
     LATENCY_PRESENT_DONE();
 #undef LATENCY_PRESENT_DONE
@@ -1139,16 +1177,115 @@ static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool res
     app_present(ctx, current, APP_REDRAW_PAGE);
 }
 
+// ---- M 批 D/C 层：导航采样共用插点原语 -------------------------------------
+// 一处实现，三处调用（D 封面批次 / C① 目录扫描 / C② present 段间），不三份漂移。
+// 采样拿到的是 cst836u_read 的当前触点快照（最多两点、无 FIFO、每读一次即覆盖），
+// 所以「按下」这条边沿必须自己记：只有「上次采样未按、这次采样按」才算一条命中，
+// 与主循环 `pressed = touch.touched && !was_touched`（:1282）同语义。先例那套
+// 「读到有指就算一次」在这里会失效——一只按住不放的手指会在每个插点各灌一次 MERGE。
+// 计数分工：merged/dropped/commits 由仲裁层在「边沿→单槽」这一步产生，本层不补记；
+// 本层只记采样侧诊断量（问了几次 / 几次低电平 / 几次真读 / 几条边沿 / 几条命中）。
+// M-batch D/C shared hook: one implementation, three call sites. The driver hands back a
+// contact snapshot with no FIFO, so the press edge has to live here: only a
+// lift -> press transition counts, matching the loop's `pressed = touched &&
+// !was_touched`. "Anything readable is a press" would let one held finger inject a
+// MERGE at every call site. Arbitration counters stay in the arbiter; this layer only
+// keeps sampling-side diagnostics.
+typedef struct {
+    bool     was_touched;               // 上次采样是否已按（边沿源，跨插点共用一份）
+    uint32_t probes;                    // 问过几次（不管电平）
+    uint32_t low;                       // 其中 INT 低电平（有指待读）次数
+    uint32_t reads;                     // 其中真的走了 I2C 读坐标次数
+    uint32_t edges;                     // 其中新按下沿次数
+    uint32_t hits;                      // 其中命中底栏次数
+    uint32_t masked;                    // 其中命中 index==1 被屏蔽的次数
+    uint32_t multi;                     // 其中 count!=1 被跳过的次数
+    uint32_t held;                      // 其中「主循环本拍已认得这只手」而不再计边沿的次数
+    uint32_t by_src[APP_NAV_SRC_COUNT]; // 各插点采到的命中数（定位是哪一窗救回的）
+} app_nav_probe_t;
+static app_nav_probe_t s_nav_probe;
+
+// 窗口计数清零；`was_touched` 必须留着——它是跨窗的触点状态，不是本窗计数。
+// Clear window counters; keep `was_touched`, the contact state spans windows.
+static void nav_probe_clear_window(void) {
+    s_nav_probe.probes = 0;
+    s_nav_probe.low = 0;
+    s_nav_probe.reads = 0;
+    s_nav_probe.edges = 0;
+    s_nav_probe.hits = 0;
+    s_nav_probe.masked = 0;
+    s_nav_probe.multi = 0;
+    s_nav_probe.held = 0;
+    memset(s_nav_probe.by_src, 0, sizeof(s_nav_probe.by_src));
+}
+
+bool app_nav_probe(app_ctx_t *ctx, app_nav_src_t src) {
+    if (ctx == NULL || ctx->tp == NULL) return false;
+    app_nav_probe_t *p = &s_nav_probe;
+    p->probes++;
+    // 主循环这一拍已经认得这只手（去抖快照 touched=true）：边沿在它那边早消费过了，
+    // 这里不能再算一次「新按下」——否则每次切页都会从那只还按着的手指里再折出一条
+    // 幽灵命中，把真机对账的 hit 计数污染成「有切页就必然有命中」。
+    // 快照在刷屏段内是陈旧的（段内不更新），所以它吞不掉段内新落下的指——那正是本插点
+    // 要救的对象，held 与 hit 两个计数把这两类分得开。
+    // The loop already knows this hand (debounced snapshot says touched): the edge was
+    // consumed there. Without this, every switch would re-fold a phantom hit out of the
+    // finger that caused it and poison the hit counter. The snapshot is stale inside a
+    // blocking segment, so a finger that lands *during* the segment is still caught -
+    // `held` versus `hit` keeps the two apart in the log.
+    if (ctx->touch != NULL && ctx->touch->touched) {
+        p->held++;
+        p->was_touched = true;
+        return false;
+    }
+    // ③ 电平门控：先问 INT 脚，低电平才走 I2C 读坐标；高电平顺手把边沿复位成「未按」，
+    // 与主循环抬手后 `was_touched = false` 等价。窗内低电平计数进 probes/low 对账日志。
+    // ③ Level gate first: only a low INT pin buys an I2C read; a high pin also resets the
+    // edge to "not pressed", the same thing the loop does on release.
+    if (cst836u_int_level(ctx->tp) != 0) {
+        p->was_touched = false;
+        return false;
+    }
+    p->low++;
+    // 同一触点的后续探针不再占 I2C：边沿在首拍已经消费，抬手由上面的高电平分支复位。
+    // A still-held contact already spent its edge; nothing to read until the pin lifts.
+    if (p->was_touched) return false;
+    cst836u_touch_t touch = { 0 };
+    if (cst836u_read(ctx->tp, &touch) != ESP_OK) {
+        p->was_touched = false;
+        return false;
+    }
+    p->reads++;
+    p->was_touched = touch.touched;   // ② 自建边沿：本次采样结果即下次比较的基准
+    if (!touch.touched) return false;
+    p->edges++;
+    if (touch.count != 1) { p->multi++; return false; }
+    // 横屏阅读要的是逻辑坐标；主循环在 debounce 之前做过同一次映射，这里必须同样做，
+    // 否则 ui_nav_hit 拿到的是物理坐标（横屏下底栏判定直接失效）。
+    // Landscape needs logical coords, the same remap the loop does before debounce.
+    touch_native_to_logical(&touch);
+    const int tab = ui_nav_hit(touch.x, touch.y);
+    if (tab < 0) return false;
+    p->hits++;
+    if (tab == 1) { p->masked++; return false; }   // ④ index==1 屏蔽保留（:1155 既有语义）
+    // ① 旁接仲裁：命中折叠进单槽，不写 ctx->request_app。merged/dropped 由仲裁层产生，
+    // 窗口收敛后由主循环尾部一次性写唯一的家，消费点照常只切一次。
+    // ① Fold into the arbiter slot instead of writing request_app here; the loop tail
+    // commits the last finger once, and merged/dropped are counted by the arbiter.
+    (void)nav_arb_on_hit(&s_nav_arb, tab);
+    if (src >= 0 && src < APP_NAV_SRC_COUNT) p->by_src[src]++;
+    ctx->user_activity = true;
+    return true;
+}
+
 bool app_poll_main_navigation(app_ctx_t *ctx) {
     if (!ctx || !ctx->tp) return false;
     if (ctx->request_app) return true;
-    cst836u_touch_t touch = {0};
-    if (cst836u_read(ctx->tp, &touch) != ESP_OK || !touch.touched || touch.count != 1) return false;
-    int index = ui_nav_hit(touch.x, touch.y);
-    if (index < 0 || index == 1) return false;
-    ui_nav_request(ctx, index);
-    ctx->user_activity = true;
-    return ctx->request_app != NULL;
+    // 命中已折叠进仲裁单槽（不再直接 ui_nav_request 写槽）：返回 true 让封面批次/汇合
+    // 立刻让出 CPU，切页在采样间隔级的 40ms 收敛窗后补执行，不是丢掉。
+    // The hit is folded, not committed: true asks the cover batch to yield now; the switch
+    // lands after the 40ms settle window instead of being dropped.
+    return app_nav_probe(ctx, APP_NAV_SRC_BATCH);
 }
 
 void app_loop_run(const app_loop_config_t* config) {
@@ -1213,7 +1350,14 @@ void app_loop_run(const app_loop_config_t* config) {
     bool return_to_menu = false;
     int held_key = -1;
     int64_t held_since_ms = 0;
-    int64_t last_lock_poll_ms = 0;
+    // 两枚戳，各归各的支（26.11.19 解耦批）：采样侧只写 last_sample_ms，按键侧只写
+    // last_key_ms。以前只有一枚 last_lock_poll_ms，兼两用——那正是「取键才有采样」
+    // 的形状。改名而不是新增，是为了让「这枚戳原本就属于门 tick」这件事留在名字外沿。
+    // Two stamps, one per branch: sampling writes only last_sample_ms, keys only
+    // last_key_ms. There used to be a single last_lock_poll_ms doing both jobs - the
+    // very shape of "sampling only when someone takes keys".
+    int64_t last_sample_ms = 0;
+    int64_t last_key_ms = 0;
     int64_t last_font_retry_ms = 0;
     // #121: 字体重试闩锁——卡稳定挂载后退出周期重试，卡离位时重开（见主循环）。
     // #121: font retry latch - retires once the card stays mounted, rearms on removal (see the loop).
@@ -1250,6 +1394,7 @@ void app_loop_run(const app_loop_config_t* config) {
     local_latency_init();
 #endif
 
+    nav_arb_reset(&s_nav_arb);  // M 批：仲裁状态显式归零（单槽空 / 计数清零）
     while (true) {
         unsigned requested_cover_policy = (unsigned)app_settings_main_refresh_mode() | ((unsigned)app_settings_system_contrast() << 8);
         if (requested_cover_policy != cover_policy) {
@@ -1562,6 +1707,7 @@ void app_loop_run(const app_loop_config_t* config) {
         // 主页面底栏在首次单指报点就确认；抬手、轻滑和停留不再重复切页。
         // Commit root navigation on the first single contact; lift, small motion and holds never repeat it.
         bool nav_press_owned = false;
+        bool nav_folded = false;  // M 批③：本 tick 是否为窗口内被折叠/丢弃的底栏命中
         if (err == ESP_OK && pressed && touch.count == 1 && !power_input_owned &&
             !quick_input_owned && !menu_open && !usb_storage_active() && !ctx.request_app &&
             main_page_ready(&ctx, current)) {
@@ -1572,11 +1718,18 @@ void app_loop_run(const app_loop_config_t* config) {
                 ctx.consumed = true;
                 ctx.user_activity = true;
                 nav_press_owned = true;
-                if (tab != app_index_of(current)) ui_nav_request(&ctx, tab);
+                if (tab != app_index_of(current)) {
+                    // ① 入队仲裁 + ② 出队合并兜底：命中先折叠进单槽/计数，不各自写
+                    // request_app。窗口收敛后由尾部 tick 块一次性写入唯一的家，只切一次。
+                    // 合并/丢弃计数在仲裁层(边沿→单槽)产生，随收敛日志输出，不在消费点补记。
+                    nav_arb_action_t act = nav_arb_on_hit(&s_nav_arb, tab);
+                    nav_folded = (act != NAV_ARB_OPEN);  // 采纳指回显，折叠/丢弃指不回显
+                }
             }
         }
         if (err == ESP_OK && pressed && touch.count == 1 && !power_input_owned &&
             !quick_input_owned && !menu_open && !usb_storage_active() &&
+            !nav_folded &&  // M 批③：窗口内被覆盖/丢弃指不逐指回显；采纳指单次回显
             ui_click_feedback_press(ctx.fb, touch.x, touch.y, &click_area))
             click_present(&ctx, current, click_area);
         // 双指期间**不进**单指按下大分支（M4-A v2）：里面会拿 points[0] 去撞按键
@@ -1850,12 +2003,36 @@ void app_loop_run(const app_loop_config_t* config) {
         ctx.now_ms = esp_timer_get_time() / 1000;
         rails_idle_check(ctx.now_ms);
 
+        // ---- 采样支（26.11.19 解耦批）：值链的 200 ms 节拍归主循环 ----
+        // 以前电量与充电状态的新鲜度寄生在取键动作里（`take_key_action` 内部拉整份
+        // 快照），没人取键就不刷新——插线充电态最明显。现在采样有自己的戳，
+        // 取键只负责取键；两者共用同一条总线，所以共用同一份门谓词（pmu_bus.h）。
+        // Sampling branch: the value chain's 200 ms cadence now belongs to the loop.
+        // Freshness used to ride inside key-taking; with no key there was no refresh.
+        // It has its own stamp now. Both sides share one bus, so they share one gate.
+        //
+        // 戳分两枚、各写各的：采样支只推自己那枚，按键支只推自己那枚（§5.2 守卫
+        // 按出现次数与 due 配对咬串写，不靠行号）。
+        // Two stamps, each advanced on its own side; the §5.2 guard counts
+        // occurrences and due-call pairings rather than line numbers.
+        const bool pmu_ready_now = read_pico_pmu_ready();
+        const bool pmu_bus_ok = pmu_bus_static_ok(pmu_ready_now, current->holds_pmu, usb_storage_active());
+        if (pmu_bus_ok && pmu_bus_due(ctx.now_ms, last_sample_ms)) {
+            last_sample_ms = ctx.now_ms;
+            (void)read_pico_pmu_poll();
+        }
+
         // 电源键短按默认锁屏；阅读正文可选择将它用于下一页。
         // A short power press normally locks; the reader body may use it for the next page.
-        if (quick_lock_requested || (read_pico_pmu_ready() && !current->holds_pmu && !usb_storage_active()
-            && ctx.now_ms - last_lock_poll_ms >= APP_LOCK_POLL_MS)) {
-            last_lock_poll_ms = ctx.now_ms;
-            read_pico_pmu_key_action_t key_action = quick_lock_requested ? READ_PICO_PMU_KEY_SHORT : read_pico_pmu_take_key_action();
+        //
+        // 短路支只推按键那枚戳：`quick_lock_requested` 不取 FIFO，但它是**按键事件**，
+        // 推采样戳会把采样推迟 200 ms（K1 直接红）。
+        // The short-circuit branch advances the key stamp only. It takes no FIFO
+        // entry, but it is a key event: advancing the sampling stamp would delay
+        // sampling by 200 ms and turn K1 red.
+        if (quick_lock_requested || (pmu_bus_ok && pmu_bus_due(ctx.now_ms, last_key_ms))) {
+            last_key_ms = ctx.now_ms;
+            read_pico_pmu_key_action_t key_action = quick_lock_requested ? READ_PICO_PMU_KEY_SHORT : read_pico_pmu_take_key_action(NULL);
             if (key_action != READ_PICO_PMU_KEY_NONE) {
                 last_input_ms = ctx.now_ms;
                 bool quick_was_open = s_quick.open;
@@ -2156,6 +2333,34 @@ void app_loop_run(const app_loop_config_t* config) {
             ctx.request_return = false;
             ctx.request_app = NULL;
             ctx.request_menu = false;
+        }
+        // M 批仲裁：每 tick 推进稳定计时；窗口收敛时把单槽「最后一指」一次性写入
+        // 唯一的家 ctx.request_app，消费点(下一 if)照常只切一次。计数随收敛日志输出。
+        if (nav_arb_tick(&s_nav_arb)) {
+            const int adopt = nav_arb_settle(&s_nav_arb);
+            // ⑤ 计数打点随切换日志输出：merged/dropped/commits 由仲裁层产生，
+            // probe/low/read/edge/hit/mask/multi 由采样层产生，src 三格分别对应
+            // D 封面批次 / C② present 段间 / C① 目录扫描。三态对账读这一行：
+            // low==0            → 窗内 INT 一次都没低，物理上没指；
+            // low>0 && hit==0   → 有指但没采到（电平门控/坐标/命中几何问题）；
+            // hit>0             → 采到了，切页在 40ms 收敛窗后补执行。
+            // ⑤ Counters ride the settle line: arbitration counters come from the arbiter,
+            // sampling counters from the hook, and src splits D / C② / C①. Reconciliation
+            // reads one line: no low = nothing touched; low but no hit = missed; hit = caught.
+            ESP_LOGI(TAG, "nav_arb settle tab=%d merged=%u dropped=%u commits=%u "
+                     "probe=%u low=%u read=%u edge=%u hit=%u mask=%u multi=%u held=%u "
+                     "src=%u/%u/%u",
+                     adopt, nav_arb_merged(&s_nav_arb), nav_arb_dropped(&s_nav_arb),
+                     nav_arb_commits(&s_nav_arb),
+                     s_nav_probe.probes, s_nav_probe.low, s_nav_probe.reads,
+                     s_nav_probe.edges, s_nav_probe.hits, s_nav_probe.masked,
+                     s_nav_probe.multi, s_nav_probe.held,
+                     s_nav_probe.by_src[APP_NAV_SRC_BATCH],
+                     s_nav_probe.by_src[APP_NAV_SRC_PRESENT],
+                     s_nav_probe.by_src[APP_NAV_SRC_FILES]);
+            nav_probe_clear_window();  // 计数描述「本次切换周期」，收敛即清零
+            if (adopt >= 0 && adopt != app_index_of(current))
+                ui_nav_request(&ctx, adopt);
         }
         if (!power_dialog_open && (ctx.request_return || ctx.request_app || ctx.request_menu)) {
             if (ui_click_feedback_release(ctx.fb, &click_area)) click_present(&ctx, current, click_area);

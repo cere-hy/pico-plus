@@ -18,6 +18,9 @@ typedef struct { bool touched; uint8_t count; uint16_t x,y; cst836u_point_t poin
 typedef struct { int unused; } cst836u_info_t;
 int cst836u_read(void*, cst836u_touch_t*);
 int cst836u_get_info(void*, cst836u_info_t*);
+// M 批 D/C 插点电平门控：真机是 GPIO43 的 INT 电平（低=有指），宿主要给同一形状。
+// M-batch D/C level gate: the device reads GPIO43 (low = contact); the host mirrors it.
+int cst836u_int_level(void*);
 typedef struct { int unused; } EpdiyHighlevelState;
 typedef struct { int x,y,width,height; } EpdRect;
 enum EpdDrawError { EPD_DRAW_SUCCESS };
@@ -51,7 +54,7 @@ void display_main_transition_cancel(void);
 void rails_idle_check(int64_t);
 bool read_pico_pmu_ready(void);
 typedef enum { READ_PICO_PMU_KEY_NONE, READ_PICO_PMU_KEY_SHORT, READ_PICO_PMU_KEY_LONG } read_pico_pmu_key_action_t;
-read_pico_pmu_key_action_t read_pico_pmu_take_key_action(void);
+read_pico_pmu_key_action_t read_pico_pmu_take_key_action(uint16_t* held_out);
 void enter_lock_and_sleep(EpdiyHighlevelState*, int64_t*, void*, void*, bool);
 void app_lock_feedback(EpdiyHighlevelState*);
 void app_lock_wait_key_idle(int);
