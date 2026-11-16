@@ -31,8 +31,25 @@ build/book-tests/progress
 build/book-tests/store
 build/book-tests/policy
 gcc "${flags[@]}" -Itools/ui_gesture_stubs -Imain/ui tools/ui_gesture_host_test.c main/ui/ui_gesture.c -o build/book-tests/gesture
-gcc "${flags[@]}" -ffunction-sections -fdata-sections "${link_gc[@]}" -Itools/ui_gesture_stubs -Itools/html_text_stubs -Imain -Imain/ui -Imain/font tools/ui_kit_host_test.c main/ui/ui_kit.c -o build/book-tests/ui_kit
+gcc "${flags[@]}" -ffunction-sections -fdata-sections "${link_gc[@]}" -Itools/ui_gesture_stubs -Itools/html_text_stubs -Imain -Imain/ui -Imain/font tools/ui_kit_host_test.c main/ui/ui_kit.c main/ui/ui_text_wrap.c -o build/book-tests/ui_kit
 build/book-tests/gesture
+# gen30 伴读案 · 修复轮：右栏多行块排版的断行核心（纯逻辑，零 stub，独立二进制）。
+# 单独立一个二进制的原因：下面的 ui_kit 带登记在案的 KNOWN-FAIL，混编会吞掉本组断言。
+# gen30 repair round: the block-layout line breaker (pure logic, no stubs, own binary).
+# Kept separate because ui_kit below carries a registered KNOWN-FAIL that would
+# swallow this group's asserts if they shared a process.
+gcc "${flags[@]}" -Imain/ui tools/ui_text_wrap_host_test.c main/ui/ui_text_wrap.c -o build/book-tests/ui_text_wrap
+build/book-tests/ui_text_wrap
+# 26.11.16 仿生阅读：50% 公式（v2，ceil(len/2) 无上限）与切词状态机（纯逻辑、零 stub）。
+# 2026-11-16 bionic reading: the v2 50% rule and the tokenizer (pure logic, no stubs).
+gcc "${flags[@]}" -Imain/ui tools/ui_bionic_host_test.c main/ui/ui_bionic.c -o build/book-tests/ui_bionic
+build/book-tests/ui_bionic
+# 步 4 A2「翻页即清」守卫（14:26 裁定 §三守卫面 ④）：include 的是 app_book.c 同一份
+# app_companion_state.h（static inline，零 stub、零平台依赖，独立二进制）。
+# Step-4 A2 "clear on page turn" guard: includes the exact static-inline header
+# app_book.c calls, so the host assert exercises the real code, not a copy.
+gcc "${flags[@]}" -Imain/apps tools/app_companion_state_host_test.c -o build/book-tests/app_companion_state
+build/book-tests/app_companion_state
 # known-fail（r93 4bpp packed 帧缓冲契约失效）：仍然编译并运行以保持可见，但只放行登记形态
 # ——「ui_draw_control_frame 之后的第一个像素采样落空」。换成别的失败形态就是新缺陷，照旧拦。
 # Known fail (r93 4bpp packed framebuffer contract): still built and run so it stays visible,

@@ -13,9 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "hyphen.h"
+#include "settings.h"
 #include "ttf_font.h"
 #include "../font/typography_switch.h"
+
+static const char *TAG __attribute__((unused)) = "book_layout";
 
 #define PAGE_MAX 4096u
 #define PSRAM_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
@@ -1410,6 +1414,9 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
     // text lays out alongside it.
     if (book_layout_page_image(page) >= 0 && book_layout_page_image_count(page) == 0) return;
     if (s_vertical) { draw_vertical_page(fb, page, rect); return; }
+    // 每页重新计数：seg 只统计本页落墨的英文词段（取证暗号 bionic=on cov=50% seg=N）。
+    // Restart the counter per page; seg counts only this page's bold English segments.
+    if (!s_idle_draw || !s_idle_draw->started) ttf_bionic_reset();
     size_t off = s_pages[page];
     size_t end = page + 1 < s_count ? s_pages[page + 1] : s_len;
     int64_t used = page == 0 ? s_lead_height : 0;
@@ -1500,6 +1507,10 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // Drawing follows the runs: width, tracking and justification math are untouched,
             // only the slot each glyph comes from changes.
             ttf_draw_set_runs(s_line_run_count ? s_line_runs : NULL, s_line_run_count);
+            // 仿生阅读只在这一行落墨期间打开：伪加粗不改 advance，行宽/断行/字距全不受影响。
+            // Bionic reading is on only while this line paints; the faux bold never moves an
+            // advance, so width, breaking and tracking are untouched.
+            ttf_draw_set_bionic(app_settings_bionic());
             if (line_is_justified(heading, align, final_line, line_width, available)) {
                 // 目标宽度取自 line_ink_width，与上面的反色矩形同源——两处各算一遍正是
                 // 26.9.11 那次「右边少盖半个字」的成因。
@@ -1515,6 +1526,7 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // Hand the cursor back: every other page, the UI and the status bar use the system
             // face.
             ttf_draw_set_runs(NULL, 0);
+            ttf_draw_set_bionic(false);
             ttf_font_select(TTF_FONT_SLOT_SYSTEM);
         }
         used = advance_after_line(used, line_height, paragraph_end, heading, margin_after);
@@ -1525,6 +1537,10 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             return;
         }
     }
+    // 整页落墨完成才出一行暗号：seg = 本页加粗段数（十一格点核法沿用）。
+    // Emit the marker only when the whole page is inked: seg = bold segments this page.
+    if (app_settings_bionic())
+        ESP_LOGI(TAG, "bionic=on cov=50%% seg=%d", ttf_bionic_segments());
 }
 
 int book_layout_draw_slice(uint8_t *fb,size_t page,EpdRect rect,int px,book_layout_draw_cursor_t *cursor) {

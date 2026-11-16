@@ -125,6 +125,15 @@ int ttf_draw_text_px_fitted(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, int target_width, uint8_t fg, uint8_t bg
 );
+/// 仿生阅读：开启后，英文词首按 50% 做等宽伪加粗（右移 1 px 的等价并集落墨），
+/// 字符前进宽度、字距、断行一律不变；CJK 与标点直通。/ Bionic reading: bold the
+/// first 50% of each English word with an advance-preserving faux bold; tracking and
+/// line breaking stay untouched.
+void ttf_draw_set_bionic(bool on);
+/// 清空本页加粗段计数（每页绘制前调用）。/ Reset the per-page bold-segment counter.
+void ttf_bionic_reset(void);
+/// 本页已加粗的英文词段数（取证暗号 seg=N）。/ Bold English word segments drawn this page.
+int ttf_bionic_segments(void);
 /// 覆盖率过半才落墨，像素只有 fg/bg。/ Ink only when coverage is over half; pixels are fg/bg only.
 void ttf_draw_text_px_bw(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,

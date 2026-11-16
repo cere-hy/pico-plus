@@ -17,6 +17,7 @@
 #include "ttf_font.h"
 #include "ttf_kern.h"
 #include "typography_switch.h"
+#include "ui_bionic.h"
 #include "kern_pairs.h"
 #include "ttf_stroke_filter.h"
 #include "ui_gray_lut.h"
@@ -2634,6 +2635,57 @@ static uint8_t mix_ink(uint8_t alpha, uint8_t fg, uint8_t bg) {
     return (uint8_t)(bg + ui_gray_lut_map(alpha) * ((int)fg - (int)bg) / 255);
 }
 
+/* ---- 仿生阅读 / Bionic reading ----
+ * 定版：英文词首固定 50%（前半截），只作用 A-Za-z0-9，CJK 直通。伪加粗采用「右移 1 px 重绘」
+ * 的等价并集：每个像素只落墨一次，覆盖率取原位与右移一位的较大者，因此既不越出
+ * 字身框，也不会让第二遍把第一遍的抗锯齿边缘冲淡。字符前进宽度完全没动——行宽、
+ * 换行、字距不受影响，Flash 不新增字库。
+ * Pinned 50% (leading half) on English words only. The faux bold is the union of the glyph and a
+ * 1 px right-shifted copy, written once per pixel with the stronger coverage, so it
+ * never widens the advance. No bold face and no extra flash. */
+static bool s_bionic;
+static int s_bionic_segments;
+
+void ttf_draw_set_bionic(bool on) { s_bionic = on; }
+void ttf_bionic_reset(void) { s_bionic_segments = 0; }
+int ttf_bionic_segments(void) { return s_bionic_segments; }
+
+static void blit_glyph(uint8_t* fb, const glyph_entry_t* glyph, int x, int y,
+                       uint8_t fg, uint8_t bg, bool bold) {
+    if (!glyph || !glyph->bitmap || glyph->width <= 0 || glyph->height <= 0) return;
+    if (!bold) {
+        for (int gy = 0; gy < glyph->height; ++gy) {
+            const int yy = y - glyph->top + gy;
+            for (int gx = 0; gx < glyph->width; ++gx) {
+                const uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
+                if (alpha) epd_draw_pixel(x + glyph->left + gx, yy,
+                                          mix_ink(alpha, fg, bg) << 4, fb);
+            }
+        }
+        return;
+    }
+    const int w = glyph->width;
+    for (int gy = 0; gy < glyph->height; ++gy) {
+        const int yy = y - glyph->top + gy;
+        const uint8_t* row = glyph->bitmap + gy * w;
+        for (int gx = 0; gx <= w; ++gx) {
+            uint8_t alpha = gx < w ? row[gx] : 0;
+            if (gx > 0 && row[gx - 1] > alpha) alpha = row[gx - 1];
+            if (alpha) epd_draw_pixel(x + glyph->left + gx, yy,
+                                      mix_ink(alpha, fg, bg) << 4, fb);
+        }
+    }
+}
+
+/* 喂一个码点并返回是否处于加粗段；新词计入本页段数。*/
+static bool bionic_bold(br_bold_state_t* st, uint32_t cp, const char* after) {
+    if (!s_bionic) return false;
+    bool fresh = false;
+    const bool bold = br_bold_feed(st, cp, after, &fresh);
+    if (fresh) ++s_bionic_segments;
+    return bold;
+}
+
 void ttf_draw_text(
     uint8_t* framebuffer, int x, int y, int size, const char* text,
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
@@ -2650,6 +2702,7 @@ int ttf_draw_text_px(
     warm_runs(pixel_height, text);
 
     int cursor_x = x;
+    br_bold_state_t bold_st = {0, 0};
     if (align & EPD_DRAW_ALIGN_CENTER) {
         cursor_x = x - measure_width(pixel_height, text) / 2;
     } else if (align & EPD_DRAW_ALIGN_RIGHT) {
@@ -2663,21 +2716,12 @@ int ttf_draw_text_px(
         uint32_t cp = decode_utf8(&cursor);
         if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
         prev_cp = cp;
+        /* 先喂状态机再看字形：缺字也不能让词边界错位。/ Feed the state machine
+           before the glyph lookup so a missing glyph cannot shift word boundaries. */
+        const bool bold = bionic_bold(&bold_st, cp, cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
-
-        if (glyph->bitmap != NULL) {
-            for (int gy = 0; gy < glyph->height; gy++) {
-                int yy = y - glyph->top + gy;
-                for (int gx = 0; gx < glyph->width; gx++) {
-                    uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
-                    if (alpha == 0) continue;
-                    epd_draw_pixel(
-                        cursor_x + glyph->left + gx, yy, mix_ink(alpha, fg, bg) << 4, framebuffer
-                    );
-                }
-            }
-        }
+        blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
         cursor_x += glyph->advance_x;
     }
     return cursor_x;
@@ -2724,6 +2768,7 @@ int ttf_draw_text_px_spaced(
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
     int cursor_x = x;
+    br_bold_state_t bold_st = {0, 0};
     const char* cursor = text;
     uint32_t prev_cp = 0;
     while (*cursor != '\0') {
@@ -2731,19 +2776,12 @@ int ttf_draw_text_px_spaced(
         uint32_t cp = decode_utf8(&cursor);
         if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
         prev_cp = cp;
+        /* 先喂状态机再看字形：缺字也不能让词边界错位。/ Feed the state machine
+           before the glyph lookup so a missing glyph cannot shift word boundaries. */
+        const bool bold = bionic_bold(&bold_st, cp, cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
-        if (glyph->bitmap != NULL) {
-            for (int gy = 0; gy < glyph->height; gy++) {
-                int yy = y - glyph->top + gy;
-                for (int gx = 0; gx < glyph->width; gx++) {
-                    uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
-                    if (alpha == 0) continue;
-                    epd_draw_pixel(cursor_x + glyph->left + gx, yy,
-                                   mix_ink(alpha, fg, bg) << 4, framebuffer);
-                }
-            }
-        }
+        blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
         cursor_x += glyph->advance_x;
         if (*cursor) cursor_x += tracking_px;
     }
@@ -3054,6 +3092,7 @@ int ttf_draw_text_px_fitted(
     }
 
     int adjusted = 0, cursor_x = x;
+    br_bold_state_t bold_st = {0, 0};
     const char *cursor = text;
     uint32_t prev_cp = 0;
     while (*cursor) {
@@ -3061,17 +3100,9 @@ int ttf_draw_text_px_fitted(
         uint32_t cp = decode_utf8(&cursor);
         if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
         prev_cp = cp;
+        const bool bold = bionic_bold(&bold_st, cp, cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
-        if (glyph && glyph->bitmap) {
-            for (int gy = 0; gy < glyph->height; ++gy) {
-                int yy = y - glyph->top + gy;
-                for (int gx = 0; gx < glyph->width; ++gx) {
-                    uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
-                    if (alpha) epd_draw_pixel(cursor_x + glyph->left + gx, yy,
-                                              mix_ink(alpha, fg, bg) << 4, framebuffer);
-                }
-            }
-        }
+        if (glyph) blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
         if (glyph) cursor_x += glyph->advance_x;
         if (*cursor) {
             const char* peek = cursor;

@@ -109,6 +109,7 @@
 #include <unistd.h>
 
 #include "app.h"
+#include "app_companion_state.h"
 #include "app_content_open.h"
 #include "boot_state.h"
 #include "app_registry.h"
@@ -414,6 +415,36 @@ static size_t s_tts_last_chapter = SIZE_MAX, s_tts_last_page = SIZE_MAX;
 // (switch turned off while disconnected -> on reconnect, re-push an empty
 // page so the peer stops the read-aloud).
 static bool s_tts_link_was_up = false;
+/* gen30 伴读案 · 步 3：进/出伴读只置 pending，置位与重排由 on_tick 同批原子完成，
+   与 s_fonts_reload_pending 同款（触摸回调栈太深，一章排下来会穿栈）。
+   gen30 read-along step 3: enter/exit only set a pending flag; the state flip and
+   the reflow happen atomically in one on_tick batch - same shape as the font
+   reload pending (a reflow inside a touch callback overruns the main task stack). */
+static bool s_companion_enter_pending, s_companion_exit_pending;
+/* 伴读案 30 批 · 步 4：右栏摘要显示层（R0 冻结件 2/3，步 2 回执 §6 格 3）。
+   冻结件 2：摘要按「发送帽」在设备侧做码点硬截二次截断，不依赖 APK 自觉；
+   冻结件 3：右栏独立计数，累积 12 次 DU 局部刷做一次右栏区域 GC16 清残影。
+   占位三态「等待连接／摘要生成中…／本次未生成」与侧栏 padding 亦属本步。
+   计数器独立于正文 s_du_count（R0 明定「右栏独立计数」，不复用、不改其账）。
+
+   修复轮二轮（现场第二轮回执）：发送帽 56 → 192 字；字号不再写死 21 px，改为
+   在内框里取「整段放得下的最大字号」（18..34），短摘要自动放大、长摘要自动收到
+   能容下的字号，既不留白也不挤成一条线。几何仍守 70/30，改档只动本节常量。
+
+   修复轮三轮（07:37 篇幅扩充令）：帽 192 → 250 字，下限 18 → 22 px。下限抬到
+   22 是硬要求——右栏宁可末尾截断补省略号，也不许为了塞下更多字把字号压到
+   看不清。实测几何（内框 301x618，34 px 时 131 汉字排 12 行）反推：22 px 每行
+   约 17 字，250 字约 15 行、行高约 33 px，总计约 495 px，装得下；正常输出
+   180~220 字会落在 22~24 px，比二轮的 34 px 略收但仍远高于「蚂蚁」。 */
+#define READER_COMPANION_SUMMARY_CAP 250
+#define READER_COMPANION_TEXT_MAX_PX 34
+#define READER_COMPANION_TEXT_MIN_PX 22
+#define READER_COMPANION_GC16_EVERY 12u
+#define READER_COMPANION_PAD 14
+static char s_companion_summary[READER_COMPANION_SUMMARY_CAP * 4 + 1];
+static uint8_t s_companion_summary_idx, s_companion_summary_total;
+static bool s_companion_summary_has;
+static unsigned s_companion_du_count;
 static char s_book_title[128];
 static char s_chapter_heading_title[128], s_chapter_heading_label[32];
 static size_t s_chapter_lead_skip;
@@ -662,6 +693,15 @@ static void prepare_covers(app_ctx_t* ctx);
 static app_redraw_t toggle_reader_fullscreen(app_ctx_t* ctx);
 static app_redraw_t toggle_reader_landscape(app_ctx_t* ctx);
 static app_redraw_t resize_text(app_ctx_t* ctx, int dir);
+/* gen30 伴读案 · 步 3：伴读态判据与门槛判据定义在文件中部（步 2 落的
+   s_reader_companion 处），听书面板绘制更早，故在此前置声明；两个 pending 由
+   on_tick 同批原子消费，触摸回调只置位（重排不落深栈）。
+   gen30 read-along step 3: the companion predicate and the 0x19 gate predicate
+   are defined mid-file (next to step 2's state), while the TTS panel draws
+   earlier - hence the forward declarations. The two pending flags are consumed
+   atomically in on_tick; a touch callback only sets them (no reflow in a deep stack). */
+static bool reader_companion_active(void);
+static bool reader_tts_active(void);
 bool app_book_request_open(const char* path) {
     if (!path || !path[0] || strnlen(path, sizeof(s_requested_open)) >= sizeof(s_requested_open)) return false;
     copy_text(s_requested_open, sizeof(s_requested_open), path);
@@ -3343,9 +3383,10 @@ static void draw_layout_settings(uint8_t* fb) {
 #define READING_ROW_FULL   5   ///< 自动全刷值循环卡片 / auto full-refresh cycling card
 #define READING_ROW_WAVE   6   ///< 翻页效果卡片 / page-turn effect card
 #define READING_ROW_TURN   7   ///< 翻页模式：进子面板 / turn mode: opens the turn sub-panel
-#define READING_ROW_COUNT  10  ///< 槽位数（第 5 步新增排版增强）/ slot count (step 5 adds the typography switch)
+#define READING_ROW_COUNT  11  ///< 槽位数（仿生阅读新增第 11 槽）/ slot count (bionic adds the 11th)
 #define READING_ROW_COLS   2   ///< 每行槽位数 / slots per row
-#define READING_ROW_HEIGHT 76  ///< 标准槽位高（与 reading_setting_rect 的 76+extra 同口径；第 4 步 reflow 改为均匀 pitch，末行不再 footer 收缩）/ standard slot height (matches reading_setting_rect's 76+extra; step 4 reflow uses a uniform pitch, the last row no longer shrinks per footer)
+#define READING_ROW_HEIGHT 76  ///< 标准槽位高上限（6 行时按可用高度收窄）/ upper bound of a slot; six rows narrow it to the available height
+#define READING_ROW_GAP    6   ///< 行间距（6 行重排后收紧）/ row gap after the six-row reflow
 
 typedef enum {
     READING_CELL_TOGGLE,  ///< 开关槽：走 apply_reader_option(kind) / toggle: apply_reader_option(kind)
@@ -3375,6 +3416,9 @@ static const reading_row_t s_reading_rows[READING_ROW_COUNT] = {
     /* kind=9：排版增强总开关（[124] 开关批）。关掉 = 回到 26.9 的经典左对齐态：
        无两端对齐、不断词、无字距。三条路径同开同关，半开态没有基线可比。 */
     {9,                READING_CELL_TOGGLE, "排版增强",     "关掉退回经典左对齐"},
+    /* kind=10：仿生阅读（26.11.16 备案 v2）。50% 前半截、无档位；只作用英文词，CJK 直通。
+       伪加粗不改 advance，切换后当前页即时重绘、不重排。 */
+    {10,               READING_CELL_TOGGLE, "仿生阅读",     "英文词首加粗 50%"},
 };
 
 static int reading_row_count(void) { return READING_ROW_COUNT; }
@@ -3387,27 +3431,31 @@ static bool reading_row_on(int index) {
         case 3: return app_settings_reader_landscape();
         case 8: return app_settings_reader_two_column();
         case 9: return app_typography_enhanced();
+        case 10: return app_settings_bionic();
         default: return false; // 非开关槽没有开关状态 / non-toggle cells carry no state
     }
 }
 
-// 槽位几何（第 4 步重排为 5 行）：两列，行高 76+extra、间距 10，首行顶 = 面板顶+122
-// （标题区 92px + 30px 间隙，任意系统字号下与 4 行时代同式）；5 行总高随 extra 伸缩，
-// 末行底恒停在 1122——「完成」(y=1141) 之上约 19px，与 8 槽时代逐位一致。9 槽为奇数，
-// 第 9 槽独占末行左半格。fit-check：所有槽位矩形 + 完成矩形在竖屏屏界内（宿主测试
-// 逐字号断言）。
-// Slot geometry (step 4 reflows to five rows): two columns, 76+extra card height, 10px
-// gaps, first row's top at panel top + 122 (92px title zone + 30px gap, the same shape
-// as the four-row era at every system font size); the five rows stretch with extra and
-// the last row's bottom rests at 1122 — ~19px above Done (y=1141), matching the 8-slot
-// era exactly. Nine slots is odd, so slot 9 sits alone in the last row's left half.
-// Fit check: every slot rect plus the Done rect stay inside the portrait screen (host
-// test asserts per font size).
+// 槽位几何（26.11.15 仿生阅读新增第 11 槽后重排为 6 行）：两列，首行顶恒为 702（面板顶
+// 580 + 122），末行底恒为 1122（「完成」y=1141 之上 19px）。行高取「可用高度按 6 行均分」
+// 与「76+extra 上限」的较小值：100% 字号 65px、150% 82px、200% 99px，任意字号都不越界。
+// 11 槽为奇数，第 11 槽独占末行左半格。
+// Six rows after the 11th slot (bionic reading). The first row's top is always 702
+// (panel top 580 + 122) and the last row's bottom always 1122, 19px above Done. Row
+// height is the smaller of "available height split across six rows" and the 76+extra
+// cap: 65px at 100%, 82px at 150%, 99px at 200%. Eleven slots is odd, so slot 11 sits
+// alone in the last row's left half.
+static int reading_row_height(void) {
+    const int top = 702 - reader_ui_extra(204);
+    const int rows = (READING_ROW_COUNT + READING_ROW_COLS - 1) / READING_ROW_COLS;
+    const int share = (1122 - top - (rows - 1) * READING_ROW_GAP) / rows;
+    const int cap = READING_ROW_HEIGHT + reader_ui_extra(41);
+    return share < cap ? share : cap;
+}
 static EpdRect reading_setting_rect(int index) {
-    int extra = reader_ui_extra(41);
     if (index < 0 || index >= READING_ROW_COUNT) return (EpdRect){0, 0, 0, 0};
     int col = index % READING_ROW_COLS, row = index / READING_ROW_COLS;
-    int height = 76 + extra, pitch = height + 10;
+    int height = reading_row_height(), pitch = height + READING_ROW_GAP;
     return (EpdRect){36 + col * 314, 702 - reader_ui_extra(204) + row * pitch, 298, height};
 }
 static int reading_settings_top(void) { return 580 - reader_ui_extra(204); }
@@ -3426,9 +3474,13 @@ static void draw_reading_card(uint8_t *fb, int index, const char *title,
     EpdRect card = reading_setting_rect(index);
     ui_fill_round_rect(fb, card, 20, UI_GRAY_WHITE);
     ui_draw_control_frame(fb, card, 20, 0x68);
-    ui_text_box(fb,(EpdRect){card.x+21,card.y+6,card.width-42,card.height/2-12},23,title,EPD_DRAW_ALIGN_LEFT,false);
+    // 标题区按卡高比例取：6 行重排后卡高 65px，标题仍保留 23px，正文行不被挤没。
+    // The title band scales with the card: after the six-row reflow a 65px card still
+    // keeps a 23px title, so the value line is never squeezed out.
+    const int title_h = (card.height - 12) * 45 / 100;
+    ui_text_box(fb,(EpdRect){card.x+21,card.y+6,card.width-42,title_h},23,title,EPD_DRAW_ALIGN_LEFT,false);
     char shown[48]; copy_text(shown,sizeof(shown),value);
-    ui_text_box(fb,(EpdRect){card.x+21,card.y+card.height/2,222,card.height/2-8},26,shown,EPD_DRAW_ALIGN_LEFT,false);
+    ui_text_box(fb,(EpdRect){card.x+21,card.y+8+title_h,222,card.height-title_h-14},26,shown,EPD_DRAW_ALIGN_LEFT,false);
     ui_draw_icon(fb,card.x+272,card.y+3*card.height/4,26,
                  cycle ? UI_ICON_ROTATE_CW : UI_ICON_CHEVRON_RIGHT, 0x38);
 }
@@ -3441,12 +3493,13 @@ static void draw_reading_toggle(uint8_t *fb, int index) {
     bool on = reading_row_on(index);
     ui_fill_round_rect(fb, row, 20, UI_GRAY_WHITE);
     ui_draw_control_frame(fb, row, 20, 0x68);
-    ui_text_box(fb,(EpdRect){row.x+21,row.y+6,row.width-42,row.height/2-16},23,r->title,EPD_DRAW_ALIGN_LEFT,false);
+    const int title_h = (row.height - 12) * 45 / 100;
+    ui_text_box(fb,(EpdRect){row.x+21,row.y+6,row.width-42,title_h},23,r->title,EPD_DRAW_ALIGN_LEFT,false);
     char shown[48];
     if (r->detail) copy_text(shown,sizeof(shown),r->detail);
     else copy_text(shown,sizeof(shown),on?"开启":"关闭");
-    ui_text_box(fb,(EpdRect){row.x+21,row.y+row.height/2,row.width-108,row.height/2-8},19,shown,EPD_DRAW_ALIGN_LEFT,false);
-    draw_reading_switch(fb,(EpdRect){row.x+row.width-88,row.y+row.height/2-19,69,39},on);
+    ui_text_box(fb,(EpdRect){row.x+21,row.y+8+title_h,row.width-108,row.height-title_h-14},19,shown,EPD_DRAW_ALIGN_LEFT,false);
+    draw_reading_switch(fb,(EpdRect){row.x+row.width-88,row.y+(row.height-39)/2,69,39},on);
 }
 static void draw_reading_settings(uint8_t* fb) {
     draw_sheet(fb, reading_settings_top(), "阅读设置");
@@ -3568,6 +3621,32 @@ static void draw_tts(uint8_t *fb) {
     ui_text_box(fb, (EpdRect){toggle.x + 21, toggle.y + toggle.height / 2, toggle.width - 108, toggle.height / 2 - 8},
                 19, on ? "开启" : "关闭", EPD_DRAW_ALIGN_LEFT, false);
     draw_reading_switch(fb, (EpdRect){toggle.x + toggle.width - 88, toggle.y + toggle.height / 2 - 19, 69, 39}, on);
+    /* 伴读案 30 批 · 步 4（② 面板正式排版与占位文案）：步 3 的「最小热区 + 纯数字
+       状态回显」升级为正式两行排版——标题行（恒定）+ 状态／模式名行（运行时取值）。
+       命中框几何 {36,780,612,96} / {36,900,612,96} 与 tap 侧硬编码逐个对齐、一字节
+       不改；既有状态卡 370 / 开关卡 650 / 提示 1051 / 完成键 1141 亦零动。模式名逐字
+       取自 push_proto.h 四模式在案口径（外语原著／小说网文／社科非虚构／古文诗词），
+       不自造。副标题为占位文案，不预写任何链路／真机结论。
+       Step-4 finished panel: two-line cards (title + live state/mode). Hit-box geometry
+       stays byte-identical to the tap side; mode names come verbatim from push_proto.h. */
+    static const char *const k_companion_mode_names[PUSH_RIDE_MODE_COUNT] = {
+        "外语原著", "小说网文", "社科非虚构", "古文诗词"
+    };
+    const uint8_t mode_now = (uint8_t)(app_settings_companion_mode() % PUSH_RIDE_MODE_COUNT);
+    const bool comp_on = reader_companion_active();
+    EpdRect companion_box = {36, 780, 612, 96};
+    EpdRect mode_box = {36, 900, 612, 96};
+    ui_fill_round_rect(fb, companion_box, 20, UI_GRAY_WHITE);
+    ui_draw_control_frame(fb, companion_box, 20, 0x68);
+    ui_fill_round_rect(fb, mode_box, 20, UI_GRAY_WHITE);
+    ui_draw_control_frame(fb, mode_box, 20, 0x68);
+    ui_text_box(fb, (EpdRect){57, 787, 560, 34}, 19, "伴读模式", EPD_DRAW_ALIGN_LEFT, false);
+    ui_text_box(fb, (EpdRect){57, 821, 560, 44}, 23,
+                comp_on ? "已开启 · 右栏显示摘要" : "未开启 · 点此进入",
+                EPD_DRAW_ALIGN_LEFT, false);
+    ui_text_box(fb, (EpdRect){57, 907, 560, 34}, 19, "朗读模式", EPD_DRAW_ALIGN_LEFT, false);
+    ui_text_box(fb, (EpdRect){57, 941, 560, 44}, 23,
+                k_companion_mode_names[mode_now], EPD_DRAW_ALIGN_LEFT, false);
     reader_panel_text_vc(fb, 342, 1051, 21, "朗读由手机完成 · 翻页自动跟随", EPD_DRAW_ALIGN_CENTER, false);
     ui_fill_round_rect(fb, (EpdRect){36, 1141, 612, 58}, 20, UI_GRAY_BLACK);
     reader_panel_text_vc(fb, 342, 1170, 26, "完成", EPD_DRAW_ALIGN_CENTER, true);
@@ -3688,6 +3767,55 @@ static void draw_font_picker(uint8_t* fb) {
     if (!count) reader_panel_text_vc(fb, 342, 780, 24, "所选字体目录中没有可用字体", EPD_DRAW_ALIGN_CENTER, false);
 }
 
+/* ---- 伴读案 30 批 · 步 2：伴读态 + 70/30 分栏几何（判据定稿 R0 · 分栏路径 A） ----
+ * 冻结口径：伴读态视觉页 = 主栏 1 个正文逻辑页 + 右栏摘要覆盖层（非逻辑页）；
+ * 右栏宽 =（版心宽 − gutter）× 0.30、主栏 × 0.70，gutter 沿用 reader_column_gutter()
+ * 现值。本步射程止于「状态 + 栏几何 + 页语义换轨 + 覆盖层区域」：不接菜单/协议/NVS/
+ * 刷新波形，重排由置位方同批经 reader_relayout() 触发（步 3 进/出伴读动作）。
+ * 关态（s_reader_companion == false）下栏几何、栏数、页地图、寻址与旧路径逐位一致。
+ * Companion case batch 30 step 2: companion state + 70/30 column geometry (frozen R0,
+ * path A). A companion visual page is one body logical page in the main column plus a
+ * non-logical summary overlay on the right; the gutter keeps its current value. Step 2
+ * stops at state/geometry/page-semantics/overlay area: no menu, protocol, NVS or refresh
+ * wiring; the setter's caller must reflow through reader_relayout() in the same batch.
+ * With the state off, every geometry/count/map/addressing result is bit-identical. */
+static bool s_reader_companion;                 /* 新增静态量 1 B；默认关 / +1 B, default off */
+static bool reader_companion_active(void) { return s_reader_companion; }
+/* 步 3 进/出伴读动作的落点。置位后必须同批重排：建版矩形随栏几何变为 70% 主栏宽，
+   页地图随伴读态按 1 建，两处失步时 reader_prep_slice 的切片宽守卫会拒画闭环，绝不
+   静默错栏。/ Step 3 entry point; the caller must reflow in the same batch. */
+void reader_companion_set(bool on) { s_reader_companion = on; }
+
+/* gen30 伴读案 · 修复轮（23:31 终裁）：0x19 页面文本的推送门槛。
+ *
+ * 重要：这个判据管的是「推不推页文本」，**不是「念不念」**。23:31 终裁把朗读与摘要
+ * 解耦后，两者分属不同机制：
+ *   - 推送门槛（本函数）：伴读态恒推（恒真是为了摘要链恒通，翻页即 0x1C+0x19）；
+ *     非伴读态随听书开关，退化为 tts_switch_on()，逐位不变。
+ *   - 朗读执行：听书开关经 TTS_ENABLE(0x1D) 传到手机端，由手机决定念不念。
+ * 因此「伴读态下关掉听书开关」仍会推页文本（摘要照常生成），只是手机不发声——
+ * 这正是现场异议要求的「只看不听」。函数体沿用原式，语义由「朗读归伴读管」
+ * 改写为「摘要链恒通」，一行未动。
+ *
+ * gen30 repair round (23:31 final ruling): the 0x19 page-text push gate. Note this
+ * gates PUSHING, not SPEAKING. After decoupling, pushing stays companion-always
+ * (so the summary chain is always live: every page turn airs 0x1C+0x19) and follows
+ * the listening switch off-companion, degenerating to tts_switch_on() unchanged.
+ * Playback is decided on the phone via TTS_ENABLE(0x1D). Turning the switch off in
+ * companion mode therefore keeps pushing text (summaries keep coming) and only
+ * silences the phone - exactly the "watch without listening" the field asked for.
+ * The expression is unchanged; only its meaning was restated. */
+static bool reader_tts_active(void) {
+    return tts_switch_on() || reader_companion_active();
+}
+
+/* 与 app_transfer.c 的 PUSH_ENTRY_WINDOW_MS 同款（30 分钟开窗），不跨 TU 引头文件；
+   进伴读「未武装才开窗」复用该同款窗口（格 2 终裁 A + 复用）。
+   Same 30-minute window as app_transfer.c's PUSH_ENTRY_WINDOW_MS; no cross-TU
+   header dependency. Entering companion reuses this window only when unarmed
+   (ruling grid 2 plan A + reuse). */
+#define READER_COMPANION_ARM_WINDOW_MS (30u * 60u * 1000u)
+
 // 栏几何：版心按栏数切条，栏间留 gutter。count<=1 时宽/偏移/矩形全部恒等（逐位返回
 // 联合区），关形态不改变任何上游可观测行为。右栏绘制 x 与右栏命中减法同出
 // reader_column_offset——横屏坑②配方，两边各写一遍必烂；rect 建在 offset 之上，
@@ -3708,16 +3836,31 @@ static int reader_column_gutter(void) {
 }
 static int reader_column_width(EpdRect area, int count) {
     if (count <= 1) return area.width;
-    return (area.width - reader_column_gutter()) / count;
+    const int avail = area.width - reader_column_gutter();
+    if (reader_companion_active()) {
+        /* 70/30 扣 gutter：主栏取整 70%，右栏在 reader_column_rect 里取余量（和恰为
+           avail，零 1px 空洞）。/ Main column takes 70% of avail; the right takes the
+           remainder in reader_column_rect, so the two sum to avail with no gap. */
+        return avail * 70 / 100;
+    }
+    return avail / count;
 }
 static int reader_column_offset(EpdRect area, int count, int i) {
     if (count <= 1 || i <= 0) return 0;
-    return i * (reader_column_width(area, count) + reader_column_gutter());
+    const int step = reader_column_width(area, count) + reader_column_gutter();
+    if (reader_companion_active())
+        return step;    /* 伴读态只有两栏：右栏起点 = 主栏宽 + gutter；i>=2 不生成第三栏 */
+    return i * step;
 }
 static EpdRect reader_column_rect(EpdRect area, int count, int i) {
     if (count <= 1) return area;
-    return (EpdRect){area.x + reader_column_offset(area, count, i), area.y,
-                     reader_column_width(area, count), area.height};
+    const int offset = reader_column_offset(area, count, i);
+    int width = reader_column_width(area, count);
+    if (reader_companion_active() && i > 0) {
+        /* 右栏宽 = avail − 主栏宽（30% 余量）；与 offset 同源，两者和恰为 avail。 */
+        width = area.width - reader_column_gutter() - width;
+    }
+    return (EpdRect){area.x + offset, area.y, width, area.height};
 }
 
 /* ---- 视觉页地图 / Visual page map ---- */
@@ -3897,6 +4040,12 @@ static int reader_visual_mode(size_t visual) {
 static void reader_logical_pages(size_t visual, size_t* left, size_t* right) {
     size_t start = reader_visual_start(visual);
     if (left) *left = start;
+    if (reader_companion_active()) {
+        /* R0：伴读态返回 1 —— 右栏是摘要覆盖层、不占逻辑页；主栏恒为视觉页起始页。
+           显式短路，不依赖建图栏数，双保险（关态逐位不变）。 */
+        if (right) *right = SIZE_MAX;
+        return;
+    }
     size_t next = SIZE_MAX;
     size_t n = book_layout_page_count();
     if (n && s_page_map_columns > 1 && reader_visual_mode(visual) == READER_VISUAL_MODE_COLUMNS2) {
@@ -4070,6 +4219,7 @@ static void draw_reader_bookmarks(uint8_t* fb) {
 // batch through the reader_relayout single exit — one snapshot inside the exit drives
 // both the columnized build rect and rebuild_page_map, so they can never drift apart.
 static int reader_column_count(void) {
+    if (reader_companion_active()) return 2;  /* 伴读态：几何两栏 70/30，页地图按 1 建（见 relayout 出口） */
     int cols = app_settings_reader_landscape() && app_settings_reader_two_column() ? 2 : 1;
     return cols < 1 ? 1 : cols;
 }
@@ -4114,7 +4264,9 @@ static bool reader_relayout_cols(const char *text, size_t len, blk_t *blocks, si
     book_layout_set_image_bleed_width(cols <= 1 ? UI_LOCK_WIDTH : build_rect.width);
     if (!book_layout_build_blocks(text, len, blocks, count, build_rect, px))
         return false;
-    reader_rebuild_page_map(cols);
+    /* 伴读态：右栏是摘要覆盖层（非逻辑页），视觉页恒 1 个正文逻辑页 → 地图按 1 建；
+       建版矩形仍是 70% 主栏宽（本出口同批发布，两处不失步）。关态逐字不变。 */
+    reader_rebuild_page_map(reader_companion_active() ? 1 : cols);
     return true;
 }
 static bool reader_relayout(EpdRect body) {
@@ -4563,6 +4715,78 @@ static void draw_reader_outer(uint8_t *fb,size_t page) {
     }
     draw_reader_panel(fb);
 }
+/* 伴读案 30 批 · 步 4（① 右栏摘要显示层）：步 2 只立「区域可见性」外框，本步接
+   摘要数据、码点硬截二次截断、占位三态与侧栏 padding。刷新波形（DU 局部刷 /
+   N=12 区域 GC16）由 companion_summary_poll() 在 on_tick 侧驱动，本函数只画帧
+   缓冲。字号由 ui_text_block_fit 在内框里运行时取最大可容纳值——A/B（页眉页脚
+   是否收进主栏）已裁 A 案，字号上限因此可写在本节常量里。
+   Step-4 right column: frame + data + codepoint clip + three placeholder states +
+   pad. Refresh (DU / every-12th GC16) lives in the tick-side poll; type size is
+   chosen at runtime by ui_text_block_fit. */
+static size_t reader_companion_clip_cap(const char *src, char *dst, size_t cap) {
+    size_t n = 0, chars = 0;
+    while (src[n] && chars < READER_COMPANION_SUMMARY_CAP) {
+        const unsigned char c = (unsigned char)src[n];
+        size_t step = c < 0x80 ? 1u : (c & 0xe0) == 0xc0 ? 2u
+                    : (c & 0xf0) == 0xe0 ? 3u : (c & 0xf8) == 0xf0 ? 4u : 1u;
+        size_t k = 1;
+        while (k < step && src[n + k] && ((unsigned char)src[n + k] & 0xc0) == 0x80) ++k;
+        if (k < step) step = 1u;   /* 截断／非法序列按单字节收，绝不越界或切半个字 */
+        if (n + step >= cap) break;
+        memcpy(dst + n, src + n, step);
+        n += step;
+        ++chars;
+    }
+    dst[n] = 0;
+    return n;
+}
+static void reader_companion_overlay(uint8_t* fb, EpdRect right_rect) {
+    ui_draw_control_frame(fb, right_rect, 8, 0x48);
+    EpdRect inner = {right_rect.x + READER_COMPANION_PAD,
+                     right_rect.y + READER_COMPANION_PAD,
+                     right_rect.width - 2 * READER_COMPANION_PAD,
+                     right_rect.height - 2 * READER_COMPANION_PAD};
+    if (inner.width <= 0 || inner.height <= 0) return;
+    /* A2（14:26 裁定）：三态判据抽到 app_companion_state.h 的纯函数，app_book.c 与
+       宿主测试调用同一份真实代码——守卫面 ④ 断言「has=false → 摘要生成中…上屏」
+       测的就是这里，不是复制品。文案与逐字口径不变。 */
+    const char *text = companion_placeholder(push_sink_link_up(),
+                                             s_companion_summary_has,
+                                             s_companion_summary);
+    /* 修复轮（真机故障一）：这里原来调 ui_text_box——单行自适应缩放控件，把整段
+       文字当一行量宽、塞不进就按比例缩字号。56 字摘要放进右栏内宽时字号被压到
+       1~3 px，现场「挤成一条线、字体极小无法识别」正是这一语义的必然结果，与
+       70/30 几何无关（几何经实拍量测成立）。改块排版：按码点断行、固定行高、
+       行数受内框高度约束、溢出截断，字号有 14 px 下限。
+       二轮（第二轮回执）：现场要求「字再大、字再多」。字号改由 fit 在 18..34 内
+       取能完整放下整段的最大值——短摘要直接到 34，长摘要自动退到放得下的档；
+       发送帽同步放宽到 192 字（多帧拼装，见 push_sink 与 APK 分片）。
+       Repair round (field fault #1): ui_text_box is a single-line auto-shrink
+       control - it measures the paragraph as one line and scales the font down
+       until it fits, driving 56 CJK characters to 1-3 px inside this column.
+       That is the structural cause of "squeezed into one line, unreadably
+       small", not the 70/30 geometry (verified correct by on-device measurement).
+       Round 2: ui_text_block_fit picks the largest size in 18..34 that fits the
+       whole string, so short summaries get large type and long ones step down
+       just enough; the send cap is lifted to 192 chars via frame sharding.
+       12:24 字体发糊归因：字数/字号/换行都对了，但中文笔画仍团成一团。根因是
+       块排版原先逐行调 ui_text_fixed —— 阅读页 s_system_ttf=false 使它恒走内建
+       点阵 + 24px 补充位图放大路径（1-bit 位图插值再经覆盖率抬升），而清晰的
+       情景释义卡走 ui_text_reader（矢量 TTF 轮廓 + 灰阶抗锯齿）。此处改调
+       ui_text_block_fit_reader，把量宽/行高/绘制整套切到同源 reader 链路。
+       同屏左栏英文正文也是 TTF 轮廓、且同为 DU 快刷却清晰，故波形非分水岭，
+       R0 冻结件 3 的 DU/GC16 计数一律零动。 */
+    int used_px = 0;
+    const int lines = ui_text_block_fit_reader(fb, inner, READER_COMPANION_TEXT_MAX_PX,
+                                               READER_COMPANION_TEXT_MIN_PX, text, 6, &used_px);
+    /* 现场判读用：右栏最终用了多大字号、排了几行、走哪条字体后端。
+       12:24 字体发糊修复后的在机判别就靠 face=reader —— 只出现 face=bitmap
+       说明跑的还是旧固件（或现场无字体卡），不必再靠照片量像素倒推。 */
+    ESP_LOGI(TAG, "companion: text px=%d lines=%d box=%dx%d face=%s",
+             used_px, lines, inner.width, inner.height,
+             ttf_font_ready() ? "reader" : "bitmap");
+}
+
 static void draw_reader(uint8_t *fb,size_t page) {
     // 先同步方向再取正文矩形：翻横屏/开合面板后的第一帧就在这里重排。
     // Sync the orientation before taking the body rect: the first frame after an
@@ -4596,6 +4820,11 @@ static void draw_reader(uint8_t *fb,size_t page) {
         if (cols > 1 && right != SIZE_MAX)
             book_layout_draw_page(fb, right, reader_column_rect(area, cols, 1), s_px);
     }
+    /* 伴读态：右栏不画第二个逻辑页（reader_logical_pages 返 1），只叠覆盖层区域。
+       插图页同样走 else 分支——地图按 1 建时 mode 恒 COLUMNS2、JOINT 分支不可达；
+       出血宽随本出口发布为主栏宽，页内插图 band 天然收在主栏内，右栏不被盖。 */
+    if (reader_companion_active())
+        reader_companion_overlay(fb, reader_column_rect(area, cols, 1));
     draw_reader_outer(fb, page);
     boxsel_draw(fb);
 }
@@ -7130,6 +7359,18 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     if (s_unsaved < 8) ++s_unsaved;
     if (s_unsaved >= 8 && !s_save_failed) save_progress();
     ESP_LOGI(TAG, "turn chapter=%u page=%u/%u pct=%u", (unsigned)s_chapter, (unsigned)reader_visual_index(s_page) + 1, (unsigned)reader_visual_count(), percent(s_page));
+    /* A2（14:26 裁定）翻页即清：所有成功翻页分支在此汇合（失败/边界分支均在上方
+       return，s_page 未变故不清）。置 has=false + 清旧摘要缓冲首字节，让紧随其后的
+       paint_reading 整帧重画把「摘要生成中…」一并画进右栏——上一页旧字绝不滞留到
+       新页框。借既有整帧重画上屏，不新增独立区域刷：R0 冻结件 3 的 DU/GC16 计数、
+       波形、发送帽、分帧一律零动（裁定 §二第 3 条：A2 不构成判据修订）。
+       与既有三处 has 写入点语义正交：enter/exit 管会话边界、poll 管收帧、此处管
+       翻页瞬间；只对伴读态生效，不污染非伴读态。清空动作抽到 app_companion_state.h
+       纯函数，宿主守卫 ④ 测的就是同一份真实被调代码。 */
+    if (reader_companion_active()) {
+        companion_turn_clear(&s_companion_summary_has,
+                             s_companion_summary, sizeof(s_companion_summary));
+    }
     // 预渲染未命中时也使用 GL16；到达设定页数后在本次翻页整屏全刷。
     // A cache miss still uses GL16; the selected turn count triggers a full-screen refresh on this turn.
     app_redraw_t redraw = paint_reading(ctx, MODE_GL16);
@@ -7287,6 +7528,16 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
     }
     if (kind == 3) return toggle_reader_landscape(ctx);
     if (kind == 8) {
+        /* gen30 步 3：伴读态内引发重排的设置变更一律「先出伴读再切」（哨位裁定
+           §三格 1，实现形态按成本自选＝引导，不改设置、不自动改用户动作）。
+           gen30 step 3: any reflow-inducing settings change inside companion mode
+           must leave companion first (sentinel ruling section 3 grid 1; the chosen
+           low-cost form is a hint - no automatic setting flip). */
+        if (reader_companion_active()) {
+            copy_text(s_reader_notice, sizeof(s_reader_notice), "请先退出伴读再切换");
+            s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
+            return APP_REDRAW_PAGE;
+        }
         // 横屏双栏开关（第 4 步，kind=8——0-3 是既有开关、4-7 是 READING_ROW_* 子面板
         // 槽标记，命名空间顺延）：只翻设置并保存位置，重排由 draw_reader 的
         // ensure_body_orientation 惰性同步——建版矩形（栏宽）与地图栏数在其单出口
@@ -7299,6 +7550,14 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
         // (the subtitle says so); ensure_body_orientation's rollback covers reflow failure.
         app_settings_set_reader_two_column(!app_settings_reader_two_column());
         if (s_text) save_progress();
+        return APP_REDRAW_PAGE;
+    }
+    if (kind == 10) {
+        /* 仿生阅读：伪加粗不改 advance，行宽/断行/字距全不变，因此只翻开关 + 重绘本页，
+           不触发重排（当前页阅读位置天然保持）。/ Bionic reading never moves an advance,
+           so the switch only repaints this page; no reflow, and the reading position is
+           preserved by construction. */
+        app_settings_set_bionic(!app_settings_bionic());
         return APP_REDRAW_PAGE;
     }
     if (!s_text || (kind != 1 && kind != 2 && kind != 9)) return APP_REDRAW_NONE;
@@ -7448,6 +7707,16 @@ static app_redraw_t toggle_reader_fullscreen(app_ctx_t* ctx) {
 
 static app_redraw_t toggle_reader_landscape(app_ctx_t* ctx) {
     (void)ctx;
+    /* gen30 步 3：伴读态内横屏切换会引发重排，一律「先出伴读再切」（哨位裁定
+       §三格 1）；双指手势与阅读设置两条入口都经本函数，故守卫落在这里。
+       gen30 step 3: a landscape flip inside companion mode triggers a reflow, so
+       it must leave companion first (sentinel ruling section 3 grid 1). Both the
+       two-finger gesture and the reading-settings row route through here. */
+    if (reader_companion_active()) {
+        copy_text(s_reader_notice, sizeof(s_reader_notice), "请先退出伴读再切换");
+        s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
+        return APP_REDRAW_PAGE;
+    }
     // 只翻设置并保存阅读位置(字节偏移与方向无关，重排后按偏移映射回同一处)；
     // 方向切换由 render() 在面板关闭时一次完成，重排由 draw_reader 的
     // ensure_body_orientation() 按版面尺寸惰性同步，这里不做临时旋转。
@@ -7936,25 +8205,65 @@ static app_redraw_t reader_panel_action(app_ctx_t* ctx, uint16_t x, uint16_t y) 
         } else if (ui_rect_hit((EpdRect){36, 650, 612, 96}, x, y)) {
             const bool on = tts_switch_on();
             tts_switch_set(!on);
-            // 打开即重置哨兵：当前页无条件首推——哪怕它与上一本书记录的同一
-            // (章,页) 撞了（关书时清过哨兵，这里是双保险）。/ Turning on resets
-            // the sentinel: the current page always gets a first push - even if
-            // it collides with the last book's (chapter,page) (closing the book
-            // clears it; this is the belt-and-braces path).
-            if (!on) s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
-            else {
-                // 关闭：推一帧 len=0 的 0x19 空页帧，对端按「空串=静默」语义
-                // 立即停止朗读。这与 tts_follow_poll 对插画页「不推空页」是两码
-                // 事——那里是版面无字、不该打断在念的句子；这里是用户明确关开关，
-                // 必须主动停。链接断开时跳过（断线期间关开关由 D2B 重连补发兜底）。
-                // Turning off: push a len=0 0x19 empty-page frame so the peer
-                // stops the read-aloud via its empty-string=silence semantics.
-                // Distinct from tts_follow_poll's "never air an empty page" rule
-                // (that one is for illustration-only pages where silence must
-                // not cut the current sentence); here the user explicitly turned
-                // the switch off, so an active stop is required. Skip when the
-                // link is down (D2B resends the empty page on reconnect).
+            /* gen30 修复轮 · 故障二终裁（23:31 裁定）：听书开关只管声音，摘要链在伴读态恒通。
+             *
+             * 23:18 首裁曾把「关朗读＝停摘要」当作可接受后果，被项目所有者以三条产品事实
+             * 推翻：视听分离（图书馆里只看右栏卡片是正当需求）、架构归因（摘要与朗读同挂
+             * 0x19 是既成通道复用、不是产品约束）、体验判断（关听书即断摘要更新，伴读价值
+             * 坍塌）。终裁：开关只控制声音；翻页即推 0x1C+0x19，AI 摘要照常生成、右栏照常
+             * 更新，不受开关影响。
+             *
+             * 解耦靠新增的 TTS_ENABLE(0x1D) 轻量帧：设备把「开关状态」作为独立事实告诉手机，
+             * 0x19 从此只承载文本。手机端收到页文本一律请求摘要，只有使能位为开时才朗读。
+             * 因此这里的两个动作与是否伴读无关，统一执行：
+             *   开到关 → 先发使能位=0（此后页文本静音）+ 再发空页帧（立即停当前这句）；
+             *   关到开 → 先发使能位=1 + 重置哨兵让当前页重推（恢复朗读；摘要走同页去重）。
+             * 非伴读态的可见行为与旧版逐位一致：开关关本就不推流，空页帧语义不变。
+             *
+             * gen30 repair round, fault #2 final ruling (23:31): the listening switch
+             * controls sound only; the summary chain stays live in companion mode. The
+             * earlier ruling treated "switch off = no summary" as acceptable and was
+             * overruled on three product facts (see the ruling text). Decoupling rides
+             * on TTS_ENABLE(0x1D): the device states the switch separately, 0x19 carries
+             * text only, and the phone always requests a summary but speaks only when
+             * enabled. Both actions below therefore run regardless of companion state;
+             * off-state visible behaviour stays bit-identical to the old build. */
+            /* 分支判据用「切换前」的 on：on==true 表示这一下是「开到关」。
+               首版写成 if (!on)，把两个分支对调了——现场因此出现「关是朗读、
+               开是闭嘴」的反向行为（第二轮回执坏消息 1），此处按语义钉死。 */
+            if (on) {
+                /* 开到关：先禁读，再立即停当前句。断线时跳过空页帧（D2B 重连补发兜底）；
+                   使能位即便断线也尝试一次，未投递则下次变化重发。 */
+                (void)push_sink_tts_enable_send(false);
                 if (push_sink_link_up()) push_sink_tts_send_page("", 0);
+            } else {
+                /* 关到开：先允许朗读，再重置哨兵让当前页重推——恢复朗读当前句；
+                   摘要请求同页同模式去重，不会因此重复生成。 */
+                (void)push_sink_tts_enable_send(true);
+                s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
+            }
+        } else if (ui_rect_hit((EpdRect){36, 780, 612, 96}, x, y)) {
+            /* gen30 步 3 接线 2/4：进/出伴读只置 pending，置位 + 重排 + 武装复用 +
+               FAIR 闩锁 + 0x1B/0x1C/0x19 由 on_tick 同批原子执行。关面板回到正文，
+               让 70/30 版面可见。/ Enter/exit only sets a pending flag; the atomic
+               batch (state flip + reflow + arm reuse + FAIR latch + frame stream)
+               runs in on_tick. Close the panel so the 70/30 layout is visible. */
+            if (reader_companion_active()) s_companion_exit_pending = true;
+            else s_companion_enter_pending = true;
+            s_reader_panel = READER_PANEL_NONE;
+        } else if (ui_rect_hit((EpdRect){36, 900, 612, 96}, x, y)) {
+            /* gen30 步 3 接线 5：模式循环 → NVS 记录 → 0x1B(source=0) → 重发当前页
+               （重置哨兵，本 tick 的 tts_follow_poll 自然重推 0x1C+0x19 流）。未连接仅
+               NVS 记录，连接后首个 PAGE_BEGIN 自然同步（PAGE_BEGIN 帧体带 mode）。
+               gen30 step 3 item 5: cycle the mode -> persist -> MODE_SET(source=DEVICE)
+               -> resend the current page (sentinel reset makes this tick's follow
+               poll re-air PAGE_BEGIN+0x19). Offline: NVS only; the first PAGE_BEGIN
+               after connect syncs the mode (the frame body carries mode). */
+            const uint8_t mode = (uint8_t)((app_settings_companion_mode() + 1u) % PUSH_RIDE_MODE_COUNT);
+            app_settings_set_companion_mode(mode);
+            if (push_sink_link_up()) {
+                (void)push_sink_companion_mode_set(mode, PUSH_MODE_SRC_DEVICE);
+                s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
             }
         } else {
             return APP_REDRAW_NONE;
@@ -8689,6 +8998,20 @@ static void on_enter(app_ctx_t* ctx) {
 
 }
 static void book_on_exit(app_ctx_t* ctx) {
+    /* gen30 步 3 · 状态卫生（任务书 7 项之外的一格，回执报备）：离开阅读器即退伴读，
+       避免 s_reader_companion 与 FAIR 闩锁跨 app 残留（否则 BLE 会一直停在 15ms）。
+       不动 s_sess / 广播 / 连接（格 2 终裁），不重排（书即将释放）。
+       gen30 step 3 state hygiene (one extra item beyond the 7-item brief, reported
+       in the receipt): leaving the reader exits companion mode so neither the state
+       nor the FAIR latch survives across apps (otherwise BLE stays at 15 ms). No
+       session/advertising/connection teardown (grid 2); no reflow (book is leaving). */
+    s_companion_enter_pending = s_companion_exit_pending = false;
+    if (reader_companion_active()) {
+        reader_companion_set(false);
+        if (push_sink_link_up()) (void)push_sink_tts_send_page("", 0);
+        push_sink_companion_conn(false);
+        s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
+    }
     boxsel_boundary_reset();
     // M3-B：离页即撤掉情景待命（第三个清零点，另两处是新点词与发送失败）。
     // 留着的等待单会在别的页面收到答案，那时 s_page 已不代表用户眼前的内容。
@@ -10189,6 +10512,9 @@ static bool tts_page_range(size_t *start, size_t *end) {
     if (s_view != READING || !s_text || !s_text_len) return false;
     size_t left = 0, right = SIZE_MAX;
     reader_logical_pages(reader_visual_index(s_page), &left, &right);
+    /* 伴读态（R0 ⑤⑦）：reader_logical_pages 显式把 right 钉成 SIZE_MAX，
+       after = left + 1，区间恒为主栏当前逻辑页——页文本上行天然只取左 70% 主栏，
+       零分支、零新增拷贝（关态逐位不变）。 */
     const size_t begin = book_layout_page_start_offset(left);
     const size_t after = (right != SIZE_MAX ? right : left) + 1;
     size_t stop = after < book_layout_page_count() ? book_layout_page_start_offset(after)
@@ -10225,11 +10551,22 @@ static void tts_follow_poll(void) {
     // empty page couldn't air during the outage, so it is made up at reconnect.
     // Switch on falls through to the sentinel re-push below (current page first
     // push after reconnect), no empty page needed.
-    if (up && !s_tts_link_was_up && !tts_switch_on()) {
+    /* gen30 格 1：门槛改走 reader_tts_active() 单一判据（伴读态临时覆盖跟读开关）。
+       D2B 重连补发空页在伴读态必须跳过——伴读朗读归伴读管，重连不应把手机 TTS 静音；
+       关态（伴读未开）reader_tts_active() == tts_switch_on()，逐位不变。
+       gen30 ruling grid 1: the gate goes through the single reader_tts_active()
+       predicate. The D2B reconnect empty page is skipped in companion mode so a
+       reconnect never mutes the phone; off-state behaviour is bit-identical. */
+    if (up && !s_tts_link_was_up && !reader_tts_active()) {
         push_sink_tts_send_page("", 0);
     }
+    if (up && !s_tts_link_was_up) {
+        /* 修复轮解耦：重连时同步一次朗读使能位——手机端可能冷启（默认为开），
+           必须与设备侧开关对齐，否则「开关关着却开念」会复现。 */
+        (void)push_sink_tts_enable_send(tts_switch_on());
+    }
     s_tts_link_was_up = up;
-    if (!tts_switch_on() || s_view != READING || !s_text) return;
+    if (!reader_tts_active() || s_view != READING || !s_text) return;
     if (!up) return;
     if (s_chapter == s_tts_last_chapter && s_page == s_tts_last_page) return;
     char text[TTS_PAGE_TEXT_MAX];
@@ -10246,6 +10583,22 @@ static void tts_follow_poll(void) {
         s_tts_last_page = s_page;
         return;
     }
+    /* gen30 步 3 接线 3（翻页流）：0x1C PAGE_BEGIN 前置挂在全仓唯一 0x19 推送点上，
+       仅伴读态生效。对账基准先落再投递由组件层 push_sink_companion_page_begin() 完成
+       （同批清上一页未取回包），设备端只改调用侧；关态一字节不变。空页（n==0）不发
+       0x19，故也不发 0x1C，保证「0x1C+0x19」始终成对。0x19 失败时哨兵不动，下轮
+       同页重发，组件层清旧回包保证幂等。
+       gen30 step 3 item 3 (page stream): PAGE_BEGIN is prefixed onto the single 0x19
+       push point, companion only. The component drops the reconciliation base and
+       clears stale receipts in the same batch; the device side only changes the call
+       site. Off-state is byte-identical. An empty page (n==0) airs neither frame, so
+       PAGE_BEGIN+TTS_TEXT always travel as a pair. A failed 0x19 leaves the sentinel
+       untouched; the same page is re-aired next round, idempotent thanks to the
+       component clearing stale receipts. */
+    if (reader_companion_active()) {
+        const uint8_t mode = (uint8_t)(app_settings_companion_mode() % PUSH_RIDE_MODE_COUNT);
+        (void)push_sink_companion_page_begin((uint16_t)s_page, mode);
+    }
     if (push_sink_tts_send_page(text, n)) {
         s_tts_last_chapter = s_chapter;
         s_tts_last_page = s_page;
@@ -10254,7 +10607,150 @@ static void tts_follow_poll(void) {
     }
 }
 
+/* ---- gen30 伴读案 · 步 3 接线：进/出伴读动作 + TTS_DONE 消费（公主按板五格终局） ----
+ * 射程：产品码「谁在什么时机调用、按什么语义调用」。组件层 5 个 API 与方案 B 分派层
+ * 一字节不动；不动 s_sess / 广播 / 连接（格 2 终裁 A + 复用，延迟回收为已知边界）。
+ * Scope: product-side "who calls what, when, with which semantics". The component's
+ * five APIs and the plan-B dispatch layer stay untouched; s_sess / advertising /
+ * the connection are never torn down (ruling grid 2 plan A + reuse). */
+
+/* 接线 2：进伴读。横屏机械前置 → 置位 + reader_relayout() 同批原子 → 武装复用/开窗
+   → FAIR 闩锁 → 0x1B 初始广播(source=2)，随后本 tick 的 tts_follow_poll 发 0x1C+0x19。 */
+static void companion_enter(void) {
+    // 横屏机械前置：未开横屏只引导，不自动改设置（哨位裁定 §三格 1，尊重用户主动动作）。
+    // Landscape mechanical prerequisite: hint only, never auto-flip the setting.
+    if (!app_settings_reader_landscape()) {
+        copy_text(s_reader_notice, sizeof(s_reader_notice), "请先开启横屏阅读");
+        s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
+        return;
+    }
+    if (reader_companion_active()) return;
+    // 同批原子：置位与重排连续完成，中间不渲染，不出现「置位先生效、重排后到」。
+    // One atomic batch: the state flip and the reflow run back-to-back with no frame
+    // in between; there is never a "state first, reflow later" intermediate state.
+    reader_companion_set(true);
+    if (!reader_relayout(body_rect())) {
+        // 失败回滚到关态并按旧几何重建（与 select_reading_font_item 同款体例）；
+        // 失步时既有切片宽守卫拒画亦为哨位裁定接受的可失败模式。
+        // Roll back on failure and rebuild at the old geometry (same shape as the
+        // font switch); a size-guard refusal is also an accepted failure mode.
+        reader_companion_set(false);
+        (void)reader_relayout(body_rect());
+        copy_text(s_reader_notice, sizeof(s_reader_notice), "伴读开启失败");
+        s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
+        return;
+    }
+    invalidate_prep();
+    // 格 2：已武装/已连接一律复用，未武装才开窗（PUSH_ENTRY_WINDOW_MS 同款 30 分钟）。
+    // Grid 2: reuse an armed/connected session; open the window only when unarmed.
+    if (!push_sink_armed()) (void)push_sink_arm(0, READER_COMPANION_ARM_WINDOW_MS);
+    // 格 3：FAIR 闩锁（组件层 conn_params_apply 抑制既有 session 驱动的 SLOW 回落）。
+    push_sink_companion_conn(true);
+    // 格 1：先发 0x1B 初始广播（source=2），再重置哨兵让本 tick 的轮询强制首推当前页。
+    // Grid 1: MODE_SET(init) first, then a sentinel reset forces the first page push.
+    const uint8_t mode = (uint8_t)(app_settings_companion_mode() % PUSH_RIDE_MODE_COUNT);
+    (void)push_sink_companion_mode_set(mode, PUSH_MODE_SRC_INIT);
+    /* 修复轮解耦：进伴读即同步一次朗读使能位。开关关着进伴读＝只看不听（摘要照常
+       生成、右栏照常更新）；开关开着＝边看边听。手机端只按这一位决定念不念，
+       页文本推送本身不再表达「念不念」的语义。 */
+    (void)push_sink_tts_enable_send(tts_switch_on());
+    s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
+    s_companion_summary_has = false;   /* 步 4：进伴读从占位态起，不沿用上一会话摘要 */
+    s_companion_du_count = 0;
+}
+
+/* 接线 4：出伴读。四动作同批原子，顺序＝先停流后清档；不动 s_sess / 广播 / 连接。 */
+static void companion_exit(void) {
+    if (!reader_companion_active()) return;
+    // ① 停 0x1C 流 + 置位复位同批重排：置位为关后门槛失效，不再发 0x1C/0x19。
+    // Stop the stream + flip the state with one atomic reflow: the gate closes.
+    reader_companion_set(false);
+    if (!reader_relayout(body_rect())) {
+        // 失败回滚：保持伴读态，不发空页、不清档，避免「停了朗读却没退伴读」。
+        // 步 4 ④：清单轮「交互留滞」已知边界承接——补一句气泡反馈，不再静默留态。
+        reader_companion_set(true);
+        (void)reader_relayout(body_rect());
+        reader_notice_set("退出伴读失败 · 仍在伴读", 2200);
+        return;
+    }
+    invalidate_prep();
+    s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
+    // ② 空页帧停手机 TTS（格 1 终裁，复用既有 0x19 len=0 静默语义）。
+    if (push_sink_link_up()) (void)push_sink_tts_send_page("", 0);
+    // ③ 清档：清 FAIR 闩锁 + 显式回 SLOW（组件层一次完成，格 2/格 3）。
+    push_sink_companion_conn(false);
+    s_companion_summary_has = false;   /* 步 4：出伴读清占位态与右栏 DU 计数 */
+    s_companion_du_count = 0;
+}
+
+/* 接线 6：TTS_DONE 按 NVS 设置消费（R0 拍板格 5 设备端自治，组件层不查询使能态）。
+   页号对账：组件层已按 PAGE_BEGIN 基准过滤，产品侧再核当前页——页面已翻走即丢弃。
+   仅 FINISHED 且 rd_companion_turn 开时自动翻页；ABORT/FAILED 与关态一律忽略。
+   Item 6: consume TTS_DONE from the NVS setting (device autonomy; the component
+   never queries the flag). The component already reconciled against PAGE_BEGIN;
+   the product re-checks the current page so a stale receipt is dropped. Only a
+   FINISHED receipt with auto-turn on advances one page; ABORT/FAILED and off are ignored. */
+static app_redraw_t companion_tts_done_poll(app_ctx_t* ctx) {
+    if (!reader_companion_active()) return APP_REDRAW_NONE;
+    uint16_t page_no = 0;
+    uint8_t status = 0;
+    if (!push_sink_take_companion_tts_done(&page_no, &status)) return APP_REDRAW_NONE;
+    if (page_no != (uint16_t)s_page) return APP_REDRAW_NONE;
+    if (!app_settings_companion_turn() || status != PUSH_TTS_DONE_FINISHED) return APP_REDRAW_NONE;
+    if (s_view != READING || !s_text || s_reader_panel != READER_PANEL_NONE) return APP_REDRAW_NONE;
+    return turn_page(ctx, 1);
+}
+
+/* 步 4 ①：SUMMARY 消费点 + 右栏区域刷新决策（R0 冻结件 2/3）。
+   组件层已按 PAGE_BEGIN 基准做页号对账，产品侧再核当前页（与 TTS_DONE 同款）；
+   取到的文本做 56 字码点硬截二次截断后落右栏缓冲。刷新走既有 s_area/s_mode +
+   APP_REDRAW_AREA 出口（同 excerpt_notice 范式：先整帧重画，再只推右栏区域）——
+   不改 present()，不触碰其翻页刷新主链与宿主守卫抽取面。冻结件 3 的计数与正文
+   s_du_count 完全独立；波形沿用 present() 通用出口，实际观感待真机十一格观察。
+   Step-4 SUMMARY consumption + right-column refresh decision; the DU counter is
+   deliberately independent of the body's s_du_count (R0 frozen item 3). */
+static app_redraw_t companion_summary_poll(app_ctx_t* ctx) {
+    if (!reader_companion_active() || s_view != READING || !s_text) return APP_REDRAW_NONE;
+    uint8_t mode = 0, idx = 0, total = 0;
+    uint16_t page_no = 0;
+    /* 769 B 不放栈：on_tick 链上已有重排与绘制调用，栈余量比这 0.5 KB 贵。
+       本函数只在主任务 on_tick 里跑，静态缓冲无重入。 */
+    static char raw[PUSH_SUMMARY_TOTAL_MAX + 1u];
+    if (!push_sink_take_companion_summary(&mode, &page_no, &idx, &total,
+                                          raw, sizeof(raw))) return APP_REDRAW_NONE;
+    (void)mode;
+    if (page_no != (uint16_t)s_page) return APP_REDRAW_NONE;
+    reader_companion_clip_cap(raw, s_companion_summary, sizeof(s_companion_summary));
+    s_companion_summary_idx = idx;
+    s_companion_summary_total = total;
+    s_companion_summary_has = true;
+    const bool gc16 = ++s_companion_du_count >= READER_COMPANION_GC16_EVERY;
+    if (gc16) s_companion_du_count = 0;
+    render(ctx, ctx->fb);
+    s_area = reader_column_rect(body_rect(), reader_column_count(), 1);
+    s_mode = gc16 ? MODE_GC16 : MODE_DU;
+    /* 修复轮 S2 低侵入插桩（23:18 裁定 §四，随修复件带上）：
+       打印右栏 DU 区域四元组与屏幕尺寸。故障三的三个待验证嫌疑之一是「右栏 DU
+       区域未做屏边界钳制」；若换书序列仍 panic，这行日志能直接证实/证伪越界，
+       省掉一轮专门刷插桩件的往返。低侵入：只在收到摘要时打一行，无分支改动。 */
+    /* 取证日志③（14:26 裁定 §二第 5 条）：补打 page_no，与 turn chapter/page
+       及手机侧「请求发起 page=」对齐，现场「前进三页退两页」据此逐页核对内容归属。 */
+    ESP_LOGI(TAG, "companion: summary page_no=%u idx=%u/%u gc16=%d len=%u area=(%d,%d %dx%d) scr=%dx%d",
+             (unsigned)page_no,
+             (unsigned)s_companion_summary_idx, (unsigned)s_companion_summary_total,
+             (int)gc16, (unsigned)strlen(s_companion_summary),
+             s_area.x, s_area.y, s_area.width, s_area.height,
+             epd_width(), epd_height());
+    return APP_REDRAW_AREA;
+}
+
 static app_redraw_t on_tick(app_ctx_t* ctx) {
+    /* gen30 步 3：本 tick 是否执行了进/出伴读同批原子动作——用于在本 tick 的
+       tts_follow_poll() 之后收口一次整页重绘，保证 0x1B 与 0x1C+0x19 仍同批发出。
+       gen30 step 3: whether this tick ran the atomic enter/exit batch; used to
+       close the tick with one full-page redraw AFTER the follow poll, so MODE_SET
+       and PAGE_BEGIN+TTS_TEXT still go out in the same batch. */
+    bool companion_batch = false;
     // 框选超时 / 换页 / 换视图：三条路都收口到同一次复位（E4/E7）。
     // Timeout, page drift and view drift all land in the same reset (E4/E7).
     if (s_boxsel.state != BOX_STATE_OFF &&
@@ -10353,6 +10849,20 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         invalidate_prep();
         return APP_REDRAW_PAGE;
     }
+    /* gen30 步 3：进/出伴读动作在 on_tick 执行（触摸回调只置 pending），置位与重排
+       同批原子。此处不 return——让本 tick 稍后的 tts_follow_poll() 把 0x1C+0x19 流
+       接在 companion_enter() 的 0x1B 之后，收口重绘放在轮询之后。
+       gen30 step 3: the atomic enter/exit batch runs here (touch callbacks only
+       set a pending flag). No return yet - this tick's follow poll must append
+       PAGE_BEGIN+TTS_TEXT after companion_enter()'s MODE_SET; the redraw follows
+       the poll. */
+    if (s_companion_enter_pending || s_companion_exit_pending) {
+        const bool enter = s_companion_enter_pending;
+        s_companion_enter_pending = s_companion_exit_pending = false;
+        companion_batch = true;
+        if (enter) companion_enter();
+        else companion_exit();
+    }
     // 字体开关留下的重排在这里做：触摸回调的栈太深，一章排下来会把主任务栈顶穿（实测溢出过）。
     // The font switch's re-typeset happens here: the touch callback runs too deep, and laying out a
     // chapter from there overran the main task stack (measured).
@@ -10378,7 +10888,22 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     // turn judgement: a turn that changed the page is picked up by the next
     // tick's poll (the sentinel compares (chapter,page)); this call only covers
     // the first push when the link or the switch just came up, plus resends.
+    /* gen30 步 3 接线 6：TTS_DONE 消费放在 0x19 轮询之前——若按 NVS 设置自动翻页，
+       本 tick 直接收口，新页由下一 tick 的哨兵自然首推，不会先推旧页再翻。
+       gen30 step 3 item 6: consume TTS_DONE before the 0x19 poll. If the NVS
+       setting drives an auto turn, this tick closes out and the new page gets its
+       first push from next tick's sentinel - the old page is never pushed first. */
+    {
+        const app_redraw_t done_redraw = companion_tts_done_poll(ctx);
+        if (done_redraw != APP_REDRAW_NONE) return done_redraw;
+    }
     tts_follow_poll();
+    // 进/出伴读的同批动作在 0x1B / 空页帧发出后收口一次整页重绘（70/30 版面可见）。
+    if (companion_batch) return APP_REDRAW_PAGE;
+    {
+        const app_redraw_t sum_redraw = companion_summary_poll(ctx);
+        if (sum_redraw != APP_REDRAW_NONE) return sum_redraw;
+    }
     track_ticket_stats(ctx);
     if (s_view == SEARCH || s_view == EDIT) {
         if (ctx->consumed) return APP_REDRAW_NONE;
