@@ -168,9 +168,60 @@ static void test_ctrl_header(void) {
     // gen26.5：0x08/0x09 由 gen26.5 启用（分帧/使能），预留区首顺移 0x0A，仍无空洞。
     // gen26.5: 0x08/0x09 taken by gen26.5 (segments/enable); the reserved block
     // now starts at 0x0A, still gap-free.
-    CHECK(PUSH_OP_RESERVED_FIRST == PUSH_OP_AI_CAPS_ENABLE + 1); // 0x0A 紧接 0x09，无空洞
     CHECK(PUSH_OP_RESERVED_FIRST > PUSH_OP_AI_RESULT); // 0x08/0x09 已出预留区 / out of the reserved block
-    printf("ctrl header: END/RESUME/ABORT decode, bad frames refuse, gen26 0x06/0x07 + gen26.5 0x08/0x09 registered, 0x0A-0x0F reserved ok\n");
+    // gen30 伴读案（R0 冻结件 1）：0x0A/0x0B 登记为 SUMMARY/TTS_DONE，预留区首再顺移
+    // 到 0x0C；0x1B/0x1C 落在 STATUS 段。步 3 起哨位裁定方案 B 生效：CTRL 方向新帧
+    // 按 op 首字节裸帧走白名单分派（见 test_gen30_bare_dispatch），帧头解码器仍原样
+    // 放行 op（长度不符的畸形帧继续走魔数校验并落 ERR(2)）；未登记 op 仍 default→ERR(2)。
+    // gen30 read-along (R0 frozen item 1): 0x0A/0x0B are SUMMARY/TTS_DONE and the
+    // reserved block starts at 0x0C; 0x1B/0x1C live in the STATUS space. From step 3
+    // plan B (sentinel ruling) applies: bare CTRL frames take a whitelist dispatch
+    // (see test_gen30_bare_dispatch); the header decoder still passes the op through
+    // so malformed frames fall through to the magic check and ERR(2).
+    CHECK(PUSH_OP_SUMMARY == 0x0A && PUSH_OP_TTS_DONE == 0x0B);
+    CHECK(PUSH_OP_RESERVED_FIRST == PUSH_OP_TTS_DONE + 1); // 0x0C 紧接 0x0B，无空洞
+    CHECK(PUSH_ST_MODE_SET == 0x1B && PUSH_ST_PAGE_BEGIN == 0x1C);
+    CHECK(PUSH_ST_PAGE_BEGIN >= PUSH_ST_READY); // 新 STATUS 帧在 STATUS 段内 / inside STATUS space
+    printf("ctrl header: END/RESUME/ABORT decode, bad frames refuse, gen26 0x06/0x07 + gen26.5 0x08/0x09 + gen30 0x0A/0x0B registered, 0x0C-0x0F reserved, gen30 STATUS 0x1B/0x1C ok\n");
+}
+
+/* 哨位裁定方案 B 生效条件 3：魔数帧与 gen30 裸帧零碰撞 + 长度闸门。
+ * 白名单只有两条（0x0A/241B、0x0B/4B）；其余（含畸形新帧）一律 false，
+ * 交回现制 4 B 魔数校验 → ERR(2)。纯函数 push_gen30_ctrl_bare_op 由宿主逐字节验。
+ * Sentinel ruling plan B condition 3: magic/bare zero-collision + length gate.
+ * Only two whitelist entries; everything else falls through to the legacy
+ * 4 B magic check and ERR(2). */
+static void test_gen30_bare_dispatch(void) {
+    uint8_t op = 0xFF;
+    uint8_t summary[PUSH_OP_SUMMARY_LEN];
+    memset(summary, 0, sizeof(summary));
+    summary[0] = PUSH_OP_SUMMARY;
+    uint8_t done[PUSH_OP_TTS_DONE_LEN] = {PUSH_OP_TTS_DONE, 0x34, 0x12, 0u};
+    // 精确命中两条 / both entries hit exactly
+    CHECK(push_gen30_ctrl_bare_op(summary, sizeof(summary), &op) && op == PUSH_OP_SUMMARY);
+    CHECK(push_gen30_ctrl_bare_op(done, sizeof(done), &op) && op == PUSH_OP_TTS_DONE);
+    // 长度闸门：短一字节 / 长一字节 / 空指针 / 零长度全部拒绝
+    CHECK(!push_gen30_ctrl_bare_op(summary, sizeof(summary) - 1, &op));
+    CHECK(!push_gen30_ctrl_bare_op(done, sizeof(done) - 1, &op));
+    CHECK(!push_gen30_ctrl_bare_op(done, sizeof(done) + 1, &op));
+    CHECK(!push_gen30_ctrl_bare_op(NULL, sizeof(summary), &op));
+    CHECK(!push_gen30_ctrl_bare_op(summary, 0, &op));
+    // 魔数零碰撞：现制 4 B 头帧（首字节 0x50）与预留区帧一律不进白名单
+    const uint8_t legacy[4] = {0x50, 0x43, PUSH_OP_END, PUSH_VERSION};
+    CHECK(!push_gen30_ctrl_bare_op(legacy, sizeof(legacy), &op));
+    const uint8_t reserved[4] = {0x50, 0x43, PUSH_OP_RESERVED_FIRST, PUSH_VERSION};
+    CHECK(!push_gen30_ctrl_bare_op(reserved, sizeof(reserved), &op));
+    // 首字节是 0x0A 但长度不符 → false（长度闸门对新帧同样有牙，仍走魔数校验）
+    const uint8_t short_summary[4] = {PUSH_OP_SUMMARY, 0x50, 0x43, PUSH_VERSION};
+    CHECK(!push_gen30_ctrl_bare_op(short_summary, sizeof(short_summary), &op));
+    // 取值级再验一遍（编译期断言在 push_proto.h，这里防的是「常量改了断言没跟上」）
+    CHECK(PUSH_MAGIC0 != PUSH_OP_SUMMARY && PUSH_MAGIC0 != PUSH_OP_TTS_DONE);
+    CHECK(PUSH_MAGIC1 != PUSH_OP_SUMMARY && PUSH_MAGIC1 != PUSH_OP_TTS_DONE);
+    CHECK(PUSH_OP_SUMMARY_LEN <= PUSH_GEN30_WIRE_CAP);
+    CHECK(PUSH_OP_TTS_DONE_LEN <= PUSH_GEN30_WIRE_CAP);
+    // 方案 A 的算术反证：4 B 魔数头 + 241 B = 245 B > 244 B wire 帽（故裁定 B）
+    CHECK(PUSH_CTRL_HDR_LEN + PUSH_OP_SUMMARY_LEN > PUSH_GEN30_WIRE_CAP);
+    printf("gen30 bare dispatch: magic zero-collision + length gate ok\n");
 }
 
 static void test_begin_codec(void) {
@@ -1643,6 +1694,7 @@ static void test_media_detach_mid_transfer(void) {
 int main(void) {
     test_crc32();
     test_ctrl_header();
+    test_gen30_bare_dispatch(); // 哨位裁定方案 B：零碰撞 + 长度闸门 / plan B: zero-collision + length gate
     test_begin_codec();
     test_data_status_codec();
     test_py_cross_vector();

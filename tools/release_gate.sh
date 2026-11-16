@@ -77,6 +77,25 @@ else
     echo "RELEASE_GATE: FAIL (step 1 home_gesture)"; exit 1
 fi
 
+# 解耦批牙（26.11.19）：宿主刀与守卫刀**分开跑**。混排会让守卫刀在宿主里找不到红、
+# 被误记 SURVIVED（批方案 §4.3）——两个文件各自断言红在哪一层。
+if python3 tools/run_pmu_bus_host_mutations.py >/tmp/rg_pmu_host_mut.log 2>&1; then
+    echo "step 1 ok (pmu_bus host): $(tail -1 /tmp/rg_pmu_host_mut.log)"
+else
+    echo "STEP 1 FAILED: 取键/采样宿主刀有存活，详见 /tmp/rg_pmu_host_mut.log"
+    tail -8 /tmp/rg_pmu_host_mut.log
+    echo "RELEASE_GATE: FAIL (step 1 pmu_bus host)"
+    exit 1
+fi
+if python3 tools/run_pmu_bus_guard_mutations.py >/tmp/rg_pmu_guard_mut.log 2>&1; then
+    echo "step 1 ok (pmu_bus guard): $(tail -1 /tmp/rg_pmu_guard_mut.log)"
+else
+    echo "STEP 1 FAILED: 结构守卫自身不红（守卫的守卫），详见 /tmp/rg_pmu_guard_mut.log"
+    tail -8 /tmp/rg_pmu_guard_mut.log
+    echo "RELEASE_GATE: FAIL (step 1 pmu_bus guard)"
+    exit 1
+fi
+
 # ---- 2/4 树身份（边界复验，不信上一步的自证）--------------------------------
 echo
 echo "########## 2/4 树身份 ##########"
@@ -104,6 +123,8 @@ GATES=(
     "tools/check_typography_switch.py|排版开关双向等价（off==[122] / on==当前树 / 往返）"
     "tools/run_nav_watch_host_tests.sh|电量差刷真值表（值变才刷 / 2s 去抖 / 不可见不刷）"
     "tools/check_home_gesture.py|首页手势结构牙（接线 / 单源 / 主机零改动）"
+    "tools/check_pmu_bus_guard.py|PMU 总线门（9 动点 5/3/1 / 取键自足 / 两戳 / 谓词单源 / PEEK 不消费）"
+    "tools/pmu_bus_host_test.py|取键路径寄存器级用例（K2a 零值链读 / K4 / K9.2）"
 )
 for g in "${GATES[@]}"; do
     cmd="${g%%|*}"; name="${g##*|}"

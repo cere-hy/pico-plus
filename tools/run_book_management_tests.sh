@@ -176,8 +176,9 @@ python3 tools/test_transfer_netif.py
 python3 tools/test_pmu_battery.py
 python3 tools/ble_turner_host_test.py
 for test in ota_release ota_online; do
-    # 0 表示打开联网 OTA：固件默认关闭它，但管线本身仍要照上游一样测。
-    # 0 re-enables online OTA: the firmware disables it by default, yet the pipeline stays tested.
+    # R5：宏默认已是 0（启用自家源）；这里仍显式 -D=0，保证管线用例不随默认值漂移。
+    # The default is now 0 (self-hosted feed enabled); keep -D=0 explicit so the pipeline
+    # tests do not silently depend on whatever the header happens to default to.
     # -D_GNU_SOURCE：Linux/glibc 需要它才看得到 strnlen 与 PTHREAD_MUTEX_RECURSIVE。
     # -D_GNU_SOURCE: Linux/glibc needs it to expose strnlen and PTHREAD_MUTEX_RECURSIVE.
     cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-deprecated-declarations \
@@ -187,9 +188,12 @@ for test in ota_release ota_online; do
         -lm -pthread -o "build/book-tests/${test}"
     "build/book-tests/${test}"
 done
-# 再用固件的默认开关编一次，验证联网 OTA 真的停住了。
-# Build again with the firmware default to prove online OTA is really off.
+# R5：默认开关已改为 0（启用），故这里显式 -D=1 单编一次，验证 kill switch 断开路径
+# （不建任务 / 不联网 / 不动启动槽）。不再依赖「默认即停用」的旧语义。
+# The default is now 0; compile once with -D=1 explicitly to prove the kill switch still cuts
+# the line (no worker, no feed, no boot slot change).
 cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-deprecated-declarations -fsanitize=address,undefined \
+    -DPICO_ONLINE_UPDATES_DISABLED=1 \
     -Itools/ota_stubs -Imain -Imanaged_components/espressif__cjson/cJSON \
     tools/ota_online_host_test.c main/ota_release.c managed_components/espressif__cjson/cJSON/cJSON.c \
     -lm -pthread -o build/book-tests/ota_online_disabled

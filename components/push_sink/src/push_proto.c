@@ -123,6 +123,37 @@ bool push_ctrl_header_decode(const uint8_t *in, size_t len, uint8_t *op) {
     return true;
 }
 
+/* ---- gen30 伴读：CTRL 裸帧白名单分派（哨位裁定方案 B）---- */
+/* Read-along gen30: bare CTRL frame whitelist dispatch (sentinel ruling, plan B). */
+/*
+ * 白名单只有两条：op 必须是 0x0A/0x0B，且总长必须恰等于该帧 R0 定长（241/4 B）。
+ * 长度不符（哪怕首字节是 0x0A）一律返回 false，交回现制 4 B 魔数校验并落 ERR(2)——
+ * 这就是「长度闸门」，也是「未登记 op 走 ERR(2)」纪律零破坏的关键：0x0A/0x0B 已
+ * 登记，但只有合规裸帧才被认，畸形帧仍按坏帧处理。现制帧首字节固定 0x50，
+ * 与本白名单零交集，故既有 CTRL 路径逐字不变（编译期零碰撞断言见 push_proto.h）。
+ *
+ * The whitelist has exactly two entries: op is 0x0A/0x0B and the total length
+ * equals that frame's frozen R0 length (241/4 B). Any other length - even with a
+ * 0x0A first byte - returns false, falls through to the legacy 4 B magic check and
+ * lands in ERR(2): this is the length gate, and why the "unregistered op -> ERR(2)"
+ * discipline survives (0x0A/0x0B are registered, but only well-formed bare frames
+ * are accepted). Legacy frames start with 0x50, disjoint from this whitelist, so
+ * the existing CTRL path is byte-for-byte unchanged (compile-time non-collision
+ * asserts in push_proto.h).
+ */
+bool push_gen30_ctrl_bare_op(const uint8_t *in, size_t len, uint8_t *op) {
+    if (!in || len == 0u) return false;
+    if (in[0] == (uint8_t)PUSH_OP_SUMMARY && len == PUSH_OP_SUMMARY_LEN) {
+        if (op) *op = (uint8_t)PUSH_OP_SUMMARY;
+        return true;
+    }
+    if (in[0] == (uint8_t)PUSH_OP_TTS_DONE && len == PUSH_OP_TTS_DONE_LEN) {
+        if (op) *op = (uint8_t)PUSH_OP_TTS_DONE;
+        return true;
+    }
+    return false;
+}
+
 /* ---- STATUS / STATUS codec ---- */
 
 size_t push_status_encode(uint8_t opcode, const uint8_t *body, size_t body_len, uint8_t *out, size_t cap) {

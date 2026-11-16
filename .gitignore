@@ -114,3 +114,8 @@ Desktop.ini
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
 tools/idf_env.sh
+
+# Host-test core dumps and per-round scratch build trees (not source).
+core
+core.*
+build_26*/

@@ -320,6 +320,113 @@ public final class AiClient {
         return Result.ok(text, cut);
     }
 
+    /* ---- gen30 伴读案：右栏摘要（R0 冻结件 2 + APK 任务书四模式 Prompt v1）----
+     * 判据定稿 R0 §二：APK 端按 UTF-8 码点数硬截发送帽，不依赖 AI 自觉、无词边界
+     * 回退；四套系统提示词见放行登记 §二。二轮：帽 56 → 192 字。三轮（07:37 篇幅
+     * 扩充令）：帽 192 → 250 字、提示 180~220 字、设备端字号下限 22 px；输出按
+     * 233 B 文本槽切分多帧（PushProto.encodeSummaryShards，250 汉字约 4 帧），
+     * 设备端拼接后整段交付；单帧仍是 241 B，wire 帽 244 B 不动。
+     * gen30 companion summary: hard codepoint clip at the send cap, deterministic.
+     * Round 2 lifts the cap 56 -> 192 and shards the text into 233 B slots; the
+     * device reassembles and only delivers a complete summary. ---- */
+
+    /** 发送帽：250 字（≈750 B，四帧）。与设备侧 READER_COMPANION_SUMMARY_CAP 同值。 */
+    public static final int SUMMARY_CHAR_CAP = 250;
+
+    /** 超时 / 空回包占位（R0 §二：由设备侧右栏三态显示「本次未生成」）。 */
+    public static final String SUMMARY_PLACEHOLDER = "本次未生成";
+
+    /** 四模式公共约束（三版：100~150 字、大白话、纯文本；四模式共用）。 */
+    private static final String SUMMARY_COMMON =
+            "输入为当前页纯文本。输出 180~220 字，用大白话讲清楚，不要复述原文；"
+            + "纯文本排版，分点只用 1. 2. 这样的序号，禁止 Markdown 符号（星号、井号、反引号）；"
+            + "只输出内容本身，不要开场白和客套话。";
+
+    /** 字数与排版硬约束（所有者令：字数解封后必须追加在提示词末尾）。 */
+    static final String SUMMARY_TAIL =
+            "请严格遵守字数限制，总输出不超过 220 个汉字，纯文本排版，不要使用加粗、星号等符号。";
+
+    /**
+     * 四套系统提示词 v3（公主谕令 · 伴读四大模式重构，mode 0~3 映射，逐字在案）。
+     * 与 v2 的差别不是措辞微调而是角色重设：从「伴读助手」转为有性格的具体角色
+     * （毒舌译者 / 幽默书评人 / 专栏主笔 / 讲书高手），目的是把机翻腔与流水账
+     * 从提示层掐掉——v2 的「概括本页剧情要点」本身就是流水账的配方。
+     * v3 role prompts: persona-driven rewriting, not a wording tweak. v2's
+     * "summarize the plot points" is literally a recipe for a bland recital.
+     */
+    private static final String[] SUMMARY_MODE_PROMPTS = {
+        "你是一位资深且毒舌的双语译者。请将这段外文翻译成流畅地道的中文，然后用最精炼、最接地气的一句话，概括这段话的核心主旨。不要逐字死译，要保留原作者的语气和情绪。直接给出翻译和总结，禁止废话。",
+        "你是一个幽默、懂梗、极其敏锐的书评人。请阅读这段小说片段，直接给出一段接地气的“神评论”或吐槽。可以结合现代人的生活和网络热梗来解读剧情或人物心理。要求语言犀利、有趣，像朋友聊天一样，一针见血，能让人会心一笑。不要剧透后文，只评当前。",
+        "你是一位逻辑极其清晰的专栏主笔。请从这段文字中，提取出最核心的论点或方法论。不要复述原文，请用大白话重新解构，总结出对读者最有用的 1 到 2 个干货观点。直接给出核心结论，排版分点，让人一秒看懂。",
+        "你是一个极其擅长打比方的讲书高手。这段话可能涉及复杂的专业概念，请用大白话、用生活中常见的例子（比如买菜、开车、建房子等）给中学生讲明白。禁止使用任何晦涩的学术名词。要求通俗易懂，生动形象。",
+    };
+
+    /** 按模式取 system 提示；越界模式退到 0（外语原著，默认），防御设备侧脏编号。 */
+    static String summarySystemPrompt(int mode) {
+        int m = (mode < 0 || mode >= SUMMARY_MODE_PROMPTS.length) ? 0 : mode;
+        return SUMMARY_MODE_PROMPTS[m] + SUMMARY_COMMON + SUMMARY_TAIL;
+    }
+
+    /**
+     * 发送帽内码点硬截：按 Unicode 码点计数，绝不切半个代理对，无词边界回退，
+     * 不依赖 AI 自觉。与设备侧 summary 拼接帽同口径——设备按 UTF-8 首字节判
+     * 1/2/3/4 字节步长，一个码点即一「字」。帽 250 只做溢出兜底，正常输出
+     * 180~220 字不会触发。
+     */
+    public static String clipSummaryChars(String s, int cap) {
+        if (s == null || cap <= 0) {
+            return "";
+        }
+        int cps = s.codePointCount(0, s.length());
+        if (cps <= cap) {
+            return s;
+        }
+        return s.substring(0, s.offsetByCodePoints(0, cap));
+    }
+
+    /** 构造伴读摘要请求体：system 恒为模式提示+公共约束+字数尾巴，user 为设备推来的当前页纯文本。 */
+    static String buildSummaryRequest(Config cfg, String pageText, int mode) {
+        String model = (cfg.model == null || cfg.model.trim().isEmpty())
+                ? DEFAULT_MODEL : cfg.model.trim();
+        String user = (pageText == null) ? "" : pageText;
+        // 字数尾巴双写：system 末尾是主约束，user 末尾是「请求最后一句」的复述——
+        // 模型对最后一条消息的末句遵从度最高。同一个常量，两处永不漂移。
+        // The cap sentence is doubled on purpose: system carries the rule, the tail
+        // of the last user message restates it (highest salience position).
+        if (!user.isEmpty()) {
+            user = user + "\n\n" + SUMMARY_TAIL;
+        }
+        return "{\"model\":" + jsonString(model)
+                + ",\"temperature\":0,\"stream\":false,\"messages\":["
+                + "{\"role\":\"system\",\"content\":" + jsonString(summarySystemPrompt(mode)) + "},"
+                + "{\"role\":\"user\",\"content\":" + jsonString(user) + "}]}";
+    }
+
+    /**
+     * 伴读摘要：按设备给的模式号套 Prompt v3 调 DeepSeek，cleanup 后按 250 码点
+     * 硬截。同步调用，须在后台线程（Android 主线程禁网）。失败/超时/空回包一律
+     * Result.fail，由调用方回「空文本」0x0A 帧（dlen=0）——设备侧右栏三态据此
+     * 由「摘要生成中…」切到「本次未生成」（R0 §二）。设备侧实测无 16s 自动降级，
+     * 不回帧会永久停在占位态；也不回「抱歉」之类占位文本让设备误当摘要渲染。
+     */
+    public static Result summarize(Config cfg, String pageText, int mode) {
+        if (cfg == null || pageText == null || pageText.trim().isEmpty()) {
+            return Result.fail("页文本为空");
+        }
+        if (cfg.apiKey == null || cfg.apiKey.trim().isEmpty()) {
+            return Result.fail("未配置 API key");
+        }
+        Result raw = fetch(cfg, buildSummaryRequest(cfg, pageText, mode));
+        if (!raw.ok) {
+            return raw;
+        }
+        String text = clipSummaryChars(cleanupSummary(raw.text), SUMMARY_CHAR_CAP);
+        if (text.trim().isEmpty()) {
+            return Result.fail("模型返回空摘要");
+        }
+        return Result.ok(text);
+    }
+
     /**
      * 一次 chat/completions 往返，返回**未清洗**的正文（失败时 result.ok=false）。
      * 抽出来的理由：两条业务（释义 / 情景）的差异全在提示词与清洗，HTTP 与
@@ -636,6 +743,55 @@ public final class AiClient {
             }
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * 摘要专用清洗：与 cleanup() 只差一件事——**保留换行**。
+     * 右栏 ui_text_block 的断行器认 '\n' 作硬换行（换行符本身不进任何一行，
+     * 见 ui_text_wrap.c），模式三「排版分点」只有保住换行才能真正分两行落版；
+     * cleanup() 把换行压成空格，分点会连排成一长串，这是提示词再怎么写都补
+     * 不回来的。连续空行压成一个，行首尾空白丢弃，免得白白吃掉右栏行数。
+     * Summary cleanup keeps newlines: the device wrapper treats '\n' as a hard
+     * break, which is the only way "1. / 2." bullets really land on separate
+     * lines inside the 30% column. Collapses blank-line runs, trims line edges.
+     */
+    static String cleanupSummary(String s) {
+        if (s == null) {
+            return "";
+        }
+        String t = s.replace("\r\n", "\n").replace('\r', '\n').replace("\t", " ");
+        t = t.replace("**", "").replace("`", "");
+        StringBuilder sb = new StringBuilder(t.length());
+        boolean nlSeen = false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '\n') {
+                while (sb.length() > 0 && sb.charAt(sb.length() - 1) == ' ') {
+                    sb.setLength(sb.length() - 1);
+                }
+                if (!nlSeen && sb.length() > 0) {
+                    sb.append('\n');
+                }
+                nlSeen = true;
+            } else if (c == ' ') {
+                final int n = sb.length();
+                if (n > 0 && sb.charAt(n - 1) != ' ' && sb.charAt(n - 1) != '\n') {
+                    sb.append(' ');
+                }
+            } else {
+                sb.append(c);
+                nlSeen = false;
+            }
+        }
+        while (sb.length() > 0) {
+            final char last = sb.charAt(sb.length() - 1);
+            if (last == ' ' || last == '\n') {
+                sb.setLength(sb.length() - 1);
+            } else {
+                break;
+            }
+        }
+        return sb.toString();
     }
 
     /** JSON 字符串字面量（含转义）。/ JSON string literal with escaping. */

@@ -69,6 +69,8 @@ idf_component_register(
         "app/crash_note.c"
         "app/app_registry.c"
         "ui/ui_kit.c"
+        "ui/ui_bionic.c"
+        "ui/ui_text_wrap.c"
         "ui/ui_text_edit.c"
         "ui/ui_text_input.c"
         "ui/ui_ime.c"

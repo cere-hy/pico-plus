@@ -202,6 +202,38 @@ static uint32_t s_pmu_refresh_ms;     // 上次 PMU 刷新时刻 / last PMU refr
 static uint8_t s_last_status[PUSH_STATUS_MAX]; // 最近一条 STATUS（读特征的回退通道）
 static size_t s_last_status_len;               // the last STATUS (the read fallback)
 
+/* ---- gen30 伴读（R0 冻结件 1 · 方案 B 裸帧）：收帧对账与 take 槽 ----------
+ * 照 gen22 s_remote_utc / gen26 s_ui.ai_def 的「组件只存、app 轮询取」体例：
+ * 零新任务、零队列、组件不反向调用 main。长文本槽落 PSRAM（EXT_RAM_BSS_ATTR，
+ * 26.11.3-C2 先例），内部 RAM 只增几个标量。
+ * 页号对账基准 = 最近一次 PAGE_BEGIN 发出的页号；SUMMARY/TTS_DONE 的 page_no
+ * 与它不符一律丢弃（R0 §一对账规则），迟到回执不会误刷右栏、误翻页。
+ *
+ * gen30 companion: receive-side reconciliation + take slots. The component
+ * stores, the app polls - no new task/queue and never a call back into main.
+ * The long text slot lives in PSRAM; only scalars land in internal RAM. The
+ * reconciliation base is the page_no of the last PAGE_BEGIN emitted; mismatching
+ * SUMMARY/TTS_DONE frames are dropped (R0 frozen item 1), so a late receipt can
+ * never cross pages.
+ */
+static uint16_t s_companion_page_no;        // 最近 PAGE_BEGIN 的页号 / last PAGE_BEGIN page_no
+static bool s_companion_page_valid;         // 是否已发过 PAGE_BEGIN / a PAGE_BEGIN has been emitted
+static bool s_companion_conn_fair;          // 伴读活跃期 FAIR 档 / companion-active FAIR latch
+static EXT_RAM_BSS_ATTR char s_companion_summary_text[PUSH_SUMMARY_TOTAL_MAX + 1u]; // PSRAM 摘要槽
+/* 多帧拼装暂存（修复轮二轮）：同一页的 idx 连续片先落这里，收齐才搬进上面的交付槽。
+   两条槽都在 PSRAM，内部 RAM 仍只增几个标量（与「组件只存、app 轮询取」同体例）。 */
+static EXT_RAM_BSS_ATTR char s_summary_acc[PUSH_SUMMARY_TOTAL_MAX + 1u];
+static uint16_t s_summary_acc_len;          // 已拼字节数 / bytes accumulated
+static uint16_t s_summary_acc_page;         // 暂存所属页号 / page this accumulator belongs to
+static uint8_t s_summary_acc_next;          // 下一个期望的 idx / next expected idx
+static uint8_t s_companion_summary_mode, s_companion_summary_idx, s_companion_summary_total;
+static uint16_t s_companion_summary_page;
+static uint16_t s_companion_summary_len;
+static bool s_companion_summary_pending;    // 一条未取的有效 SUMMARY / one valid summary waiting
+static uint16_t s_companion_tts_page;
+static uint8_t s_companion_tts_status;
+static bool s_companion_tts_pending;        // 一条未取的有效 TTS_DONE / one valid receipt waiting
+
 /* ---- 31b 第 1 条：三拍封送（freeze / thaw） -------------------------------
  * 冻结不是「暂停接收」，是「三拍区间内不许任何会话进来」——掉卡时 ARM 的
  * adopt 会 truncate 一个正在被卸载的卷（扩句 B 的原话）。三个量缺一不可：
@@ -702,6 +734,13 @@ static void reply_progress(void) {
 
 static void conn_params_apply(uint16_t itvl, uint16_t latency) {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    // gen30 伴读（R0 摊开项·conn 档位）：伴读活跃期全程 FAIR 15ms，以模式为档位
+    // 边界。既有 session 驱动的 DONE / ADV_OFF 回落 SLOW 不得把伴读档位带走；
+    // 退出伴读时 push_sink_companion_conn(false) 清标志并显式回 SLOW。
+    // gen30 companion: active tier stays FAIR for the whole mode. The legacy
+    // session-driven SLOW fallback must not steal it; leaving companion clears
+    // the latch and explicitly returns to SLOW.
+    if (itvl == PUSH_CONN_ITVL_SLOW && s_companion_conn_fair) return;
     // 外设角色请求参数更新，手机可拒；拒了也不影响传输，只是慢一点。
     // The peripheral requests an update; the phone may refuse. A refusal only
     // costs speed, never correctness.
@@ -1829,12 +1868,111 @@ bool push_sink_take_ai_def(char *word, size_t wcap, char *def, size_t dcap) {
     return got;
 }
 
+/* ---- gen30 伴读：CTRL 裸帧白名单分派（哨位裁定方案 B）---- */
+/* Read-along gen30: bare CTRL frame whitelist dispatch (sentinel ruling, plan B). */
+/*
+ * 白名单 + 长度闸门都在纯函数 push_gen30_ctrl_bare_op() 里（宿主有逐字节断言）：
+ * 只有首字节 0x0A/0x0B 且总长恰等 241/4 B 才进这里；其余一律交回现制 4 B
+ * 魔数校验、失败 → ERR(2)。现制帧首字节固定 0x50，与白名单零交集，故既有
+ * CTRL 路径逐字不变，「未登记 op 走 ERR(2)」纪律零破坏。
+ * 有效帧按 R0 §一对账规则核对 page_no（基准 = 最近 PAGE_BEGIN），不符静默丢弃；
+ * 合规帧落 take 槽，由 app 层轮询消费（渲染 / 自动翻页），组件不反向调用 main。
+ *
+ * The whitelist and length gate live in the pure push_gen30_ctrl_bare_op() (host
+ * asserts bite byte by byte): only a 0x0A/0x0B first byte with an exact 241/4 B
+ * length gets here; everything else falls through to the legacy 4 B magic check
+ * and ERR(2). Legacy frames start with 0x50 (disjoint), so the existing CTRL path
+ * is unchanged. Valid frames are reconciled against the last PAGE_BEGIN page_no
+ * and dropped on mismatch; accepted ones land in take slots for the app to poll.
+ */
+static bool gen30_ctrl_dispatch(const uint8_t *data, size_t len) {
+    uint8_t op = 0u;
+    if (!push_gen30_ctrl_bare_op(data, len, &op)) return false;
+    if (op == PUSH_OP_TTS_DONE) {
+        // op1 + page_no2(LE) + status1 = 4 B
+        const uint16_t page_no = (uint16_t)data[1] | ((uint16_t)data[2] << 8);
+        const uint8_t status = data[3];
+        portENTER_CRITICAL(&s_ui_lock);
+        const bool valid = s_companion_page_valid && page_no == s_companion_page_no;
+        if (valid) {
+            s_companion_tts_page = page_no;
+            s_companion_tts_status = status;
+            s_companion_tts_pending = true;
+        }
+        portEXIT_CRITICAL(&s_ui_lock);
+        ESP_LOGI(TAG, "gen30 tts_done: page=%u status=%u %s",
+                 (unsigned)page_no, (unsigned)status,
+                 valid ? "accepted" : "dropped(page mismatch)");
+        return true;
+    }
+    // op == PUSH_OP_SUMMARY：op1+mode1+page_no2+idx1+total1+dlen2+text233 = 241 B
+    const uint8_t mode = data[1];
+    const uint16_t page_no = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
+    const uint8_t idx = data[4], total = data[5];
+    const uint16_t dlen = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
+    const uint8_t *text = data + 8;
+    const uint16_t clen = dlen > PUSH_SUMMARY_TEXT_MAX
+                              ? (uint16_t)PUSH_SUMMARY_TEXT_MAX : dlen;
+    portENTER_CRITICAL(&s_ui_lock);
+    const bool valid = s_companion_page_valid && page_no == s_companion_page_no;
+    bool delivered = false, rejected = false;
+    if (valid) {
+        if (total < 1u || idx >= total) {
+            rejected = true;    /* 畸形 idx/total：不收 / malformed shard header */
+        } else {
+            /* 只认「从 0 开始、idx 连续」的片。idx==0 或与暂存断链都从零重来：
+               手机重发整段时不会接在上一次的半句后面。乱序、缺片、超长一律
+               丢弃整段——半句摘要比没有更糟（会冒充完整结论）。
+               Only shards starting at 0 and continuing in order are accepted. A
+               fresh idx==0 or a broken chain restarts the accumulator, so a
+               re-sent summary never appends to an orphaned half-sentence. */
+            if (idx == 0u || s_summary_acc_page != page_no || s_summary_acc_next != idx) {
+                s_summary_acc_len = 0;
+                s_summary_acc_page = page_no;
+                s_summary_acc_next = 0;
+            }
+            if (idx == s_summary_acc_next &&
+                (size_t)s_summary_acc_len + (size_t)clen <= PUSH_SUMMARY_TOTAL_MAX) {
+                memcpy(s_summary_acc + s_summary_acc_len, text, clen);
+                s_summary_acc_len = (uint16_t)(s_summary_acc_len + clen);
+                s_summary_acc_next = (uint8_t)(idx + 1u);
+                if (s_summary_acc_next >= total) {
+                    memcpy(s_companion_summary_text, s_summary_acc, s_summary_acc_len);
+                    s_companion_summary_text[s_summary_acc_len] = 0;
+                    s_companion_summary_len = s_summary_acc_len;
+                    s_companion_summary_mode = mode;
+                    s_companion_summary_idx = idx;
+                    s_companion_summary_total = total;
+                    s_companion_summary_page = page_no;
+                    s_companion_summary_pending = true;
+                    delivered = true;
+                }
+            } else {
+                rejected = true;    /* 乱序 / 跨页残片 / 超出总量帽 */
+            }
+        }
+    }
+    portEXIT_CRITICAL(&s_ui_lock);
+    ESP_LOGI(TAG, "gen30 summary: page=%u mode=%u idx=%u/%u dlen=%u %s",
+             (unsigned)page_no, (unsigned)mode, (unsigned)idx, (unsigned)total,
+             (unsigned)dlen,
+             !valid ? "dropped(page mismatch)"
+                    : delivered ? "accepted(complete)"
+                    : rejected ? "dropped(shard)"
+                    : "shard buffered");
+    return true;
+}
+
 static void on_ctrl_write(const uint8_t *data, size_t len) {
     // 31b 第 1 条：三拍（卸卷/格式化/深睡）期间入口冻结。ARM 的 adopt 会 truncate
     // 一个正在被卸载的卷，而它是无句柄操作——判据②的计数看不见它，只能靠这道闸。
     // Three-beat window: the gate is closed. ARM's adopt truncates with no
     // handle, which conjunct 2 can never see - only this guard can stop it.
     if (entry_frozen_reply()) return;
+    // gen30 哨位裁定方案 B：CTRL 方向新帧按 op 首字节裸帧，白名单分派。仅
+    // {0x0A,0x0B} 且长度恰等定长才命中；其余（含畸形新帧）一律继续走现制
+    // 4 B 魔数校验，失败 → ERR(2)。既有 CTRL 路径逐字不变。
+    if (gen30_ctrl_dispatch(data, len)) return;
     uint8_t op;
     if (!push_ctrl_header_decode(data, len, &op)) {
         // gen14 诊断：把拒帧现场全打出来——真机一测便知是 len 短了、魔数歪了还是
@@ -3020,6 +3158,116 @@ bool push_sink_tts_send_page(const char *text, size_t len) {
     }
     unlock();
     return ok;
+}
+
+/* ---- gen30 伴读：STATUS 方向两帧 + CTRL 方向 take 槽 + conn 档位 ---------- */
+/* Read-along gen30: two STATUS frames, two CTRL take slots, connection tier. */
+/*
+ * 本段只提供「设备端协议能力」：发帧、收帧对账、落 take 槽、连接档位。调用时机
+ * （进/出伴读动作、翻页流、模式切换、TTS_DONE 消费）属产品码接线，步 3 熔断
+ * 简报另案报裁，本段不预设、不反向调用 main。
+ * This section supplies device-side protocol capability only. The wiring timing
+ * (enter/exit, page stream, mode switch, receipt consumption) is product-code
+ * glue, reported separately in the step-3 circuit-breaker brief.
+ */
+
+bool push_sink_companion_page_begin(uint16_t page_no, uint8_t mode) {
+    ensure_init();
+    // op1 + page_no2(LE) + mode1 + reserved1 = 5 B
+    const uint8_t body[4] = {(uint8_t)page_no, (uint8_t)(page_no >> 8), mode, 0u};
+    uint8_t frame[PUSH_STATUS_MAX];
+    const size_t n = push_status_encode(PUSH_ST_PAGE_BEGIN, body, sizeof(body),
+                                        frame, sizeof(frame));
+    if (!n) return false;
+    // 对账基准先落再投递：帧序即页序，回包到达时基准必已就位；同时清掉上一页
+    // 未取的回包，防旧页 SUMMARY/TTS_DONE 在新页被取走。
+    portENTER_CRITICAL(&s_ui_lock);
+    s_companion_page_no = page_no;
+    s_companion_page_valid = true;
+    s_companion_summary_pending = false;
+    s_companion_tts_pending = false;
+    /* 换页即弃半段：多帧摘要不跨页拼装，旧页残留片绝不能接进新页。 */
+    s_summary_acc_len = 0;
+    s_summary_acc_next = 0;
+    portEXIT_CRITICAL(&s_ui_lock);
+    return notify_status(frame, n);
+}
+
+bool push_sink_companion_mode_set(uint8_t mode, uint8_t source) {
+    ensure_init();
+    // op1 + mode1 + source1 + reserved2 = 5 B
+    const uint8_t body[4] = {mode, source, 0u, 0u};
+    uint8_t frame[PUSH_STATUS_MAX];
+    const size_t n = push_status_encode(PUSH_ST_MODE_SET, body, sizeof(body),
+                                        frame, sizeof(frame));
+    if (!n) return false;
+    return notify_status(frame, n);
+}
+
+bool push_sink_tts_enable_send(bool on) {
+    ensure_init();
+    // op1 + enable1 = 2 B。修复轮解耦：把「听书开关」作为独立事实发给手机，
+    // 0x19 从此只承载文本，手机端「念/不念」由本帧决定，摘要链与朗读彻底解耦。
+    // Repair-round decoupling: the listening switch travels as its own fact, so
+    // 0x19 carries text only and playback is decided by this bit; the summary
+    // chain is fully independent of read-aloud.
+    const uint8_t body[1] = {on ? 1u : 0u};
+    uint8_t frame[PUSH_STATUS_MAX];
+    const size_t n = push_status_encode(PUSH_ST_TTS_ENABLE, body, sizeof(body),
+                                        frame, sizeof(frame));
+    if (!n) return false;
+    const bool sent = notify_status(frame, n);
+    /* 现场判读用：开关到底把哪个方向发下去了，一行看清。上一轮没有这条，
+       只能靠手感判「接反」，白跑一轮。 */
+    ESP_LOGI(TAG, "tts_enable: on=%d sent=%d", on ? 1 : 0, sent ? 1 : 0);
+    return sent;
+}
+
+bool push_sink_take_companion_summary(uint8_t *mode, uint16_t *page_no,
+                                      uint8_t *idx, uint8_t *total,
+                                      char *text, size_t cap) {
+    ensure_init();
+    bool got = false;
+    portENTER_CRITICAL(&s_ui_lock);
+    if (s_companion_summary_pending) {
+        s_companion_summary_pending = false;
+        got = true;
+        if (mode) *mode = s_companion_summary_mode;
+        if (page_no) *page_no = s_companion_summary_page;
+        if (idx) *idx = s_companion_summary_idx;
+        if (total) *total = s_companion_summary_total;
+        if (text && cap) {
+            const size_t n = s_companion_summary_len < cap - 1u
+                                 ? s_companion_summary_len : cap - 1u;
+            memcpy(text, s_companion_summary_text, n);
+            text[n] = 0;
+        }
+    }
+    portEXIT_CRITICAL(&s_ui_lock);
+    return got;
+}
+
+bool push_sink_take_companion_tts_done(uint16_t *page_no, uint8_t *status) {
+    ensure_init();
+    bool got = false;
+    portENTER_CRITICAL(&s_ui_lock);
+    if (s_companion_tts_pending) {
+        s_companion_tts_pending = false;
+        got = true;
+        if (page_no) *page_no = s_companion_tts_page;
+        if (status) *status = s_companion_tts_status;
+    }
+    portEXIT_CRITICAL(&s_ui_lock);
+    return got;
+}
+
+void push_sink_companion_conn(bool on) {
+    ensure_init();
+    portENTER_CRITICAL(&s_ui_lock);
+    s_companion_conn_fair = on;
+    portEXIT_CRITICAL(&s_ui_lock);
+    conn_params_apply(on ? PUSH_CONN_ITVL_FAIR : PUSH_CONN_ITVL_SLOW,
+                      on ? PUSH_CONN_LATENCY_FAST : PUSH_CONN_LATENCY_SLOW);
 }
 
 bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,

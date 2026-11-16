@@ -446,6 +446,44 @@ bool push_sink_ai_scene_view_enabled(void);
 bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
                              uint16_t word_off, uint8_t flags);
 
+/* ---- gen30 伴读（R0 冻结件 1 · 方案 B 裸帧）：设备端链路能力（步 3）---- */
+/* Read-along gen30 (R0 frozen item 1, plan B bare frames): device link capability. */
+
+/// 发一帧 PAGE_BEGIN(STATUS 0x1C)：每页 0x19 流前置的页号对账键。调用后组件把
+/// page_no 记为对账基准，后续 SUMMARY/TTS_DONE 页号不符一律丢弃；同时清掉上一页
+/// 未取的回包。返回帧是否投递成功。/ Emit PAGE_BEGIN; it becomes the reconciliation
+/// base and clears stale receipts; returns whether the frame was delivered.
+bool push_sink_companion_page_begin(uint16_t page_no, uint8_t mode);
+/// 发一帧 MODE_SET(STATUS 0x1B)：模式广播（source 取 PUSH_MODE_SRC_*）。
+/// Emit MODE_SET, the mode broadcast (source is a PUSH_MODE_SRC_* value).
+bool push_sink_companion_mode_set(uint8_t mode, uint8_t source);
+/// 取一条通过页号对账的 SUMMARY；无待取回包返回 false。text 由调用方给缓冲，
+/// 组件按 cap 截断并补 NUL（右栏渲染与二次截断属步 4 显示层，本函数只交付文本）。
+/// Take one page-reconciled SUMMARY; text is copied into the caller's buffer.
+/// Rendering / second-pass truncation belongs to step 4 (display layer).
+bool push_sink_take_companion_summary(uint8_t *mode, uint16_t *page_no,
+                                      uint8_t *idx, uint8_t *total,
+                                      char *text, size_t cap);
+/// 取一条通过页号对账的 TTS_DONE；无待取回执返回 false。设备端按 NVS 设置决定
+/// 是否消费（自动翻页或忽略），组件不查询使能态（R0 拍板格 5：设备端自治）。
+/// Take one page-reconciled TTS_DONE. The device side decides whether to consume
+/// it from its NVS setting; the component never queries that flag.
+bool push_sink_take_companion_tts_done(uint16_t *page_no, uint8_t *status);
+/// 伴读活跃期连接档位：on=true 请求 FAIR 15ms 并抑制既有 session 驱动的 SLOW
+/// 回落；on=false 解除抑制并回 SLOW 500ms（R0「以模式为档位边界，不做页级抖动」）。
+/// Companion-active connection tier: on requests FAIR 15 ms and suppresses the
+/// legacy session-driven SLOW fallback; off releases it and returns to SLOW.
+void push_sink_companion_conn(bool on);
+/// 发一帧 TTS_ENABLE(STATUS 0x1D)：朗读使能（op1 + 使能位1 = 2 B）。
+/// 修复轮解耦用：设备端把「听书开关」这一事实单独告知手机，手机据此只控制声音；
+/// 页文本推送（0x19）本身不再承载「念不念」的语义，摘要链因此与朗读解耦。
+/// 返回帧是否投递成功；链路未就绪时返回 false，调用方在下次变化时重发。
+/// Emit TTS_ENABLE (STATUS 0x1D, 2 B): the read-aloud enable bit. Decoupling fact
+/// from the repair round - the device tells the phone the listening switch state
+/// separately, so 0x19 carries text only and the summary chain is independent of
+/// playback. Returns whether the frame was delivered.
+bool push_sink_tts_enable_send(bool on);
+
 #ifdef __cplusplus
 }
 #endif
