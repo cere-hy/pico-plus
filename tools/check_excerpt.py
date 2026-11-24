@@ -698,7 +698,10 @@ def check_b50_bak_order():
         if last_remove >= 0 and last_remove < install:
             bad("B50 .bak is cleared before the new book lands: the old one is thrown away "
                 "while nothing has replaced it")
-    allowed = {"PUSH_BAK_PATH", "PUSH_PART_PATH"}
+    # 32批壁纸：PUSH_WALLPAPER_PATH 是壁纸落盘路径常量。push_sink.c 落盘前 remove 它
+    # = 覆盖旧壁纸（ENOENT 正常），是结构牙应认可的合法靶点——「删除应被检测」指此
+    # remove 动作合法、由本白名单放行，删常量本身的语义判断不属本批（只登记待裁）。
+    allowed = {"PUSH_BAK_PATH", "PUSH_PART_PATH", "PUSH_WALLPAPER_PATH"}
     for m in re.finditer(r"\bremove\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", src):
         if m.group(1) not in allowed:
             bad("B50 remove(%s) is outside the whitelist (bak/part only): the product or a "

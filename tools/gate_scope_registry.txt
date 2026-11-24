@@ -14,6 +14,7 @@
 tools/.ab_norm_run_display_host_test.sh	out-ok	一次性 A/B 归一化对照脚本（隐藏文件），历史工具，不是门禁资产
 tools/.ab_norm_run_water_turn_host_test.sh	out-ok	一次性 A/B 归一化对照脚本（隐藏文件），历史工具，不是门禁资产
 tools/.ab_norm_run_wifi_qr_host_test.sh	out-ok	一次性 A/B 归一化对照脚本（隐藏文件），历史工具，不是门禁资产
+tools/nav_arbiter_host_test.c	out-ok	M批导航仲裁「只认最后一指」宿主守卫，仅手工调用（头注自带 cc 编译+变异命令，无 runner 引用）；依赖 main/app/nav_arbiter.h 仍在、app_loop.c 仍引用；编译运行 ALL_PASS，删仲裁层变异见红 C1，仍有效
 tools/acrylic_dither_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/ai_detail_wiring_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/ai_detail_wiring_mutations.py	out-gap	变异脚本未接入总入口

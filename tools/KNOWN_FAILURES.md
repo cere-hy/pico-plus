@@ -263,11 +263,25 @@ A/B 取证、产品侧影响核验、重建触发器。runner 里对登记项**�
 
 | ID | 套件 / 登记形态关键字 | 影响面（这套本来该守什么） | 补偿方（现在谁在守） | 还账触发（三选一） | 还账日期 |
 |---|---|---|---|---|---|
-| KF-7.0 | `ui_kit_host_test.c`（`run_book_host_tests.sh`）：`fb[10*W+30]<128&&fb[11*W+30]<128&&fb[12*W+30]==255` | UI 基础控件的**像素契约**：边框 / 实心填充 / 圆角 / 反白，以及 4bpp packed 帧缓冲的写入语义（`stride = width/2`，奇偶列分治高低 nibble）。r93 换 `ui_fill_rect_fast` 后契约变了 | ① `settings_panel` / `reading_settings` 的黄金值套件；② `ui_refresh_feedback_host_test`（S26-4 已修绿）；③ `ui_fill_rect_fast` 的奇偶列处理有读码核验（真机 4bpp 下不污染邻像素）；④ 真机目视 | 随下个迭代（26.9.28）按 packed 模型**从零重建**（换模型，不是打补丁；§1 已定档） | 2026-11-21 |
-| KF-7.1 | `book_ui_host_test.py`：`BOXSEL_EXIT_KEY_LONG` / `implicit declaration of function 'on_key_impl'` / `book_store_free_snapshot` | 阅读器 UI 的**事件 → 状态 → 重绘**契约：按键/触摸分派、九出口、页脚局部刷新。S26-2 起动作栏与九出口全在这条线上 | ① `tools/run_book_host_tests.sh`（整文件编 `app_book` 依赖的真实模块）；② `tools/check_boxsel.py` B31（出口标签 / `boxsel_reset` / 重绘的结构牙）；③ `tools/run_app_loop_host_tests.sh` 57 场景；④ 真机六步 | 随下个迭代（26.9.28，**本 PR**）把切片改为「整文件编译 + 桩库」 | 2026-11-14 |
-| KF-7.2 | `book_layout_draw_host_test.py`：`line_ink_width` / `hit_line_source_offset` / `inv_dirty_add` / `justify_target_px` | 正文排版的**墨迹几何**：行宽、命中偏移、反白脏区、两端对齐目标宽。26.9.11「反色底右侧短一截」那类缺陷就住在这里 | ① `tools/run_book_host_tests.sh` 的 layout 用例；② 框选变异 **M9**（反色底按自然行宽铺 → 必被擒，见 `EXCERPT_GATE_BASELINE.md §八`）；③ 真机目视 | 同上，与 KF-7.1 同一 PR 一并重建 | 2026-11-14 |
-| KF-7.3 | `test_sd_media_guard.py`：`Assertion … capacity_bytes … failed`（**仅此一条**；桩层已补齐，编译失败不再容忍） | TF 卡**热插拔 / 媒体丢失守卫**（26.9.17 三轮回环建立起来的回归面） | ① `run_app_loop_host_tests.sh` 的热插拔用例（removal releases / reinsertion re-probes）；② **真机拔插冲账 9 条**（S26-4 新增）；③ B35 挂载边沿牙；④ 31a 的 S1–S4（去抖 / 锁存判据 / 上升沿 / 发布自洽） | **B59**：按 31a 状态机核对「`detect_fail` 时快照该说什么」（31a 定的是「检测读错 = 没判决，交 I/O」，旧断言要的是 INVALID_STATE），改完转绿并删本行 | 2026-11-14 |
-| KF-7.4 | `test_home_recent.py`：`s_cover_generation` | 首页「最近在读」的**刷新时机**：r93 起按 revision 门控，本测试仍编码 r92 的无条件刷新（详见 §3） | ① 与上游同文件**逐字节一致**（原厂同红，§3 既定政策）；② `run_book_host_tests.sh` 的封面任务用例；③ 真机书架 1.1 s 冷启 | 随下个迭代（26.9.28）按 revision 语义补断言转绿；上游若先修则直接翻绿 | 2026-11-14 |
+| KF-7.0 | `ui_kit_host_test.c`（`run_book_host_tests.sh`）：`fb[10*W+30]<128&&fb[11*W+30]<128&&fb[12*W+30]==255` | UI 基础控件的**像素契约**：边框 / 实心填充 / 圆角 / 反白，以及 4bpp packed 帧缓冲的写入语义（`stride = width/2`，奇偶列分治高低 nibble）。r93 换 `ui_fill_rect_fast` 后契约变了 | ① `settings_panel` / `reading_settings` 的黄金值套件；② `ui_refresh_feedback_host_test`（S26-4 已修绿）；③ `ui_fill_rect_fast` 的奇偶列处理有读码核验（真机 4bpp 下不污染邻像素）；④ 真机目视 | 随书籍 harness 重建批按 packed 模型**从零重建**（换模型，不是打补丁；§1 已定档）；000-37 逐条清账延至 12-31 | 2026-12-31 |
+| KF-7.1 | `book_ui_host_test.py`：`BOXSEL_EXIT_KEY_LONG` / `implicit declaration of function 'on_key_impl'` / `book_store_free_snapshot` | 阅读器 UI 的**事件 → 状态 → 重绘**契约：按键/触摸分派、九出口、页脚局部刷新。S26-2 起动作栏与九出口全在这条线上 | ① `tools/run_book_host_tests.sh`（整文件编 `app_book` 依赖的真实模块）；② `tools/check_boxsel.py` B31（出口标签 / `boxsel_reset` / 重绘的结构牙）；③ `tools/run_app_loop_host_tests.sh` 57 场景；④ 真机六步 | 随书籍 harness 重建批把切片改为「整文件编译 + 桩库」；000-37 逐条清账延至 12-15 | 2026-12-15 |
+| KF-7.2 | `book_layout_draw_host_test.py`：`line_ink_width` / `hit_line_source_offset` / `inv_dirty_add` / `justify_target_px` | 正文排版的**墨迹几何**：行宽、命中偏移、反白脏区、两端对齐目标宽。26.9.11「反色底右侧短一截」那类缺陷就住在这里 | ① `tools/run_book_host_tests.sh` 的 layout 用例；② 框选变异 **M9**（反色底按自然行宽铺 → 必被擒，见 `EXCERPT_GATE_BASELINE.md §八`）；③ 真机目视 | 同上，与 KF-7.1 同一重建批一并处理；000-37 逐条清账延至 12-15 | 2026-12-15 |
+| KF-7.3 | `test_sd_media_guard.py`：`Assertion … capacity_bytes … failed`（**仅此一条**；桩层已补齐，编译失败不再容忍） | TF 卡**热插拔 / 媒体丢失守卫**（26.9.17 三轮回环建立起来的回归面） | ① `run_app_loop_host_tests.sh` 的热插拔用例（removal releases / reinsertion re-probes）；② **真机拔插冲账 9 条**（S26-4 新增）；③ B35 挂载边沿牙；④ 31a 的 S1–S4（去抖 / 锁存判据 / 上升沿 / 发布自洽） | **B59**：按 31a 状态机核对「`detect_fail` 时快照该说什么」（31a 定的是「检测读错 = 没判决，交 I/O」，旧断言要的是 INVALID_STATE），改完转绿并删本行；000-37 逐条清账延至 12-08 | 2026-12-08 |
+| KF-7.4 | `test_home_recent.py`：`s_cover_generation` | 首页「最近在读」的**刷新时机**：r93 起按 revision 门控，本测试仍编码 r92 的无条件刷新（详见 §3） | ① 与上游同文件**逐字节一致**（原厂同红，§3 既定政策）；② `run_book_host_tests.sh` 的封面任务用例；③ 真机书架 1.1 s 冷启 | 随书籍 harness 重建批按 revision 语义补断言转绿；上游若先修则直接翻绿；000-37 逐条清账延至 12-22 | 2026-12-22 |
+
+### 000-37 逐条清账（2026-11-24，零产品码）
+
+> 五条还账日 11-14 / 11-21 已逾期。本批逐条实测真实形态，**全部未修**——失败形态与
+> 登记关键字逐字一致，均为 host 切片/include 漂移与上游 parity，产品侧无影响、不进固件。
+> 按令文禁止「统一延期」，每条给出独立新日期与责任批次；日期为本批清账承诺的最晚还账日，
+> 到期未还继续按账本牙咬红。责任批次均为**待立令**（书籍/排版 harness 重建，与壁纸 push 线解耦），
+> 本批不虚构编号。
+
+- **KF-7.0** | 状态：未修 | 处理：延至 2026-12-31 | 理由：`ui_kit_host_test.c` 仍是「1 字节 1 像素 / stride=W」老模型，r93 起产品换 `ui_fill_rect_fast` 4bpp packed 写入；本次实测断言 `fb[10*W+30]<128&&...` 原样失败，形态未变 | 责任批次：待立令（packed harness 从零重建）
+- **KF-7.1** | 状态：未修 | 处理：延至 2026-12-15 | 理由：切片清单仍停在 S26-2 前，实测 `book_store_free_snapshot` / `on_key_impl` / `scan_shelf` 隐式声明，形态未变 | 责任批次：待立令（切片改整文件编译 + 桩库）
+- **KF-7.2** | 状态：未修 | 处理：延至 2026-12-15 | 理由：与 KF-7.1 同一切片模型欠债，实测 `line_ink_width` / `hit_line_source_offset` / `inv_dirty_add` 隐式声明，形态未变 | 责任批次：待立令（与 KF-7.1 同批）
+- **KF-7.3** | 状态：部分修 | 处理：延至 2026-12-08 | 理由：桩层已于 2026-11-01 补齐（不再 fatal `esp_timer.h`），实测仅剩 `capacity_bytes` 断言过期（31a「检测读错=没判决交 I/O」 vs 旧断言 INVALID_STATE），形态未变 | 责任批次：待立令（B59 按 31a 快照语义改断言）
+- **KF-7.4** | 状态：未修 | 处理：延至 2026-12-22 | 理由：与上游 r93 同文件逐字节一致的观察项，实测 `s_cover_generation` 隐式声明原样失败，等上游先修或独立补 revision 断言 | 责任批次：待立令（revision 语义补断言）
 
 **四条硬要求（`check_known_failures.py` 逐条咬，不靠自觉）**
 
