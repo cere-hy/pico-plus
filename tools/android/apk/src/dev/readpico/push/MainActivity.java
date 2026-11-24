@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.8.0";
+    private static final String CURRENT_APP_VER = "1.8.1";
 
     private static final String PREF = "ai";
     private static final String PREF_KEY = "api_key";
@@ -641,7 +641,7 @@ public class MainActivity extends Activity {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         btnListen = new Button(this);
-        btnListen.setText("连接并监听点词");
+        btnListen.setText("连接设备");
         btnListen.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1235,7 +1235,7 @@ public class MainActivity extends Activity {
      * 且监听会话占着 GATT，推送要么连不上、要么把监听链路拆坏后不恢复。
      *
      * 本守卫：推送前若在监听，先 stopListen() 干净停掉（清 listenMode + 断 GATT，
-     * 按钮回「连接并监听点词」）；推完自动恢复——重走 startListen() 同路径
+     * 按钮回「连接设备」）；推完自动恢复——重走 startListen() 同路径
      * （扫描 + 连接 + 订阅）。恢复失败由 startListen 内部如实 uiLog（如
      * 「未发现设备」），listenMode 保持 false、按钮可手动重试——**不无限重试**。
      * Background (M1 live-test finding 1): doPush's resetState() leaves
@@ -1905,7 +1905,7 @@ public class MainActivity extends Activity {
             public void run() {
                 aiStatus.setText(text);
                 if (btnListen != null) {
-                    btnListen.setText(listenMode ? "停止监听" : "连接并监听点词");
+                    btnListen.setText(listenMode ? "停止监听" : "连接设备");
                 }
             }
         });
@@ -2075,9 +2075,11 @@ public class MainActivity extends Activity {
 
     /** 扫描 + 连接 + 订阅，然后**保持连接**等设备的点词通知。 */
     private void startListen() {
+        // .31 传输层解耦：连接/扫描/保活/帧收发不再以 AI 配置为前置。
+        // 缺 key 只影响「点词释义」处理器（按需降级），绝不阻断本链路。
+        // 一行如实日志，按钮链路照常往下走；老用户已配 key 的没有任何行为变化。
         if (aiConfig().apiKey.trim().isEmpty()) {
-            uiLog("请先点「AI 设置」填写 API key");
-            return;
+            uiLog("未配置 AI key：连接照常，墨水屏点词将回「未配置 AI」提示");
         }
         // M1.3：Android 13+ 通知权限引导——拒绝不影响 FGS 运行，仅通知不可见
         // （状态行「保活：完整/受限」才是可见反馈）。调用点在按钮路径，合法。
@@ -2235,6 +2237,10 @@ public class MainActivity extends Activity {
         int op = frame.length > 0 ? (frame[0] & 0xFF) : 0;
         if (op == PushProto.ST_CAPS) {
             long bits = PushProto.capsBits(frame);
+            // .31 解耦：能力位只记事实、绝不阻断连接。0 / 未知(<0) / 超集三态都往下走。
+            // 统一 D1 cap= 读数便于真机核对；缺 caps 或能力位为 0 都不进异常分支。
+            uiLog("D1 cap=" + (bits < 0 ? "unknown" : "0x" + Long.toHexString(bits))
+                    + " dev=" + (foundName == null ? "unknown" : foundName));
             if (bits >= 0) {
                 devCaps = bits;
                 boolean ai = (bits & PushProto.CAP_AI_QUERY) != 0;
@@ -2250,10 +2256,14 @@ public class MainActivity extends Activity {
                 // 手动「发送到墨水屏」不受影响。未来与设备偏好合并时取两端任一关闭即不推。
                 if (!wallpaperAutoPushEnabled()) {
                     uiLog("壁纸自动推送已关闭：本次连接不推送（手动发送不受影响）");
-                } else if (wallpaperConfigMissing() != null) {
-                    // B1 降级保持：配置缺项不自动推故障壁纸；纯日程档仍可手动点按出图。
-                    uiLog("壁纸自动推送降级：配置未完整（不影响查词，可手动出纯日程档）");
                 } else {
+                    // .31 B1 口径修订（已裁定）：配置缺项照常自动推送，出纯日程档，
+                    // 只打一行降级日志——没配和风的用户不该等于没有自动壁纸。
+                    // 手动发送本就通，不受影响；缺项不阻断连接、不阻断推送。
+                    String missing = wallpaperConfigMissing();
+                    if (missing != null) {
+                        uiLog("B1 降级：weather config missing, 纯日程档（" + missing + "）");
+                    }
                     // 锚点挂 0x18 就绪之后；失败分类/今日幂等由协调器内部判。
                     wallpaper.maybeAutoPush(CURRENT_APP_VER);
                 }
@@ -2792,6 +2802,13 @@ public class MainActivity extends Activity {
         uiLog("墨水屏点词「" + word + "」，查询中……"
                 + (bookId != 0L ? "（上下文：书 0x" + Long.toHexString(bookId)
                         + " @ " + pos + "B）" : ""));
+        // .31 解耦处理器：缺 key 不再阻断连接，也不空等重试（16s 期限无意义），
+        // 直接回一张「未配置 AI」提示卡，让点词这一动作有确定回应。
+        if (aiConfig().apiKey.trim().isEmpty()) {
+            uiLog("点词「" + word + "」降级：未配置 AI key，回提示卡（不发起请求）");
+            sendAiResult(word, "未配置 AI：请在手机 App 点「AI 设置」填写 API key 后重试。");
+            return;
+        }
         // M1.3：新点词接管——旧计划立即作废（其迟到回调被 isFinished 挡回），
         // 未决快速重试由 cancelAiRetry 撤回，防止两次点词互相抢发。
         // M1.3: a new word takes over; the old plan is marked finished so its

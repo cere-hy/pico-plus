@@ -45,18 +45,41 @@ public final class MeteoIconPaths {
      * 【硬判据】text=晴 → 必为 clear-day（太阳），不得因 code 缺失回退 cloudy。
      */
     public static String resolveIconName(int code, String text) {
+        return resolveIconName(code, text, -1);  // 无时刻信息：按 code 原样（兼容旧调用）
+    }
+
+    /**
+     * .31 O-14 昼夜判据重载：hour 为 0..23 的本地小时；<0 表示未知，不改写。
+     * 夜间（hour<6 或 hour>=18）把晴/晴间多云的昼图标换成月亮系列，
+     * 因为 100（晴）出现在夜画面上同样是错的，不能只靠 150 这种显式夜码。
+     */
+    public static String resolveIconName(int code, String text, int hour) {
         String byCode = iconNameFor(code);   // 主通道：未知码返回 null
-        if (byCode != null) return byCode;
-        return iconNameForText(text);        // 兜底通道
+        if (byCode == null) byCode = iconNameForText(text); // 兜底通道
+        if (byCode == null) return null;
+        if (isNight(hour)) {
+            if ("clear-day".equals(byCode)) return "clear-night";
+            if ("partly-cloudy-day".equals(byCode)) return "partly-cloudy-night";
+        }
+        return byCode;
+    }
+
+    /** .31：本地小时是否夜间（6:00~18:00 为昼，其余为夜）。hour<0 视为未知→昼。 */
+    public static boolean isNight(int hour) {
+        return hour >= 0 && (hour < 6 || hour >= 18);
     }
 
     /**
      * 和风原始 icon code → 图标名。未知码返回 null（不再默认 cloudy，防档位错位画成云）。
      * 判定顺序固定，和风分段官方口径；昼/夜由调用方按时间另行选 clear-night。
+     * .31 O-14：150/151/153 晴夜→clear-night；152 多云夜→partly-cloudy-night。
      */
     public static String iconNameFor(int code) {
         if (code == 100) return "clear-day";
         if (code == 101) return "partly-cloudy-day";
+        // .31 O-14：和风夜间码段 150~153 显式回到月亮系列（不看 text 的「晴」兜底）。
+        if (code == 150 || code == 151 || code == 153) return "clear-night";
+        if (code == 152) return "partly-cloudy-night";
         if (code >= 102 && code <= 105) return "cloudy";
         if (code >= 300 && code <= 399) {
             if (code >= 304 && code <= 307) return "thunderstorms";
@@ -90,7 +113,7 @@ public final class MeteoIconPaths {
 
     /** 映射表覆盖的全部图标名（用于完整性单测）。 */
     public static final String[] ALL_ICONS = {
-            "clear-day", "clear-night", "partly-cloudy-day", "cloudy",
+            "clear-day", "clear-night", "partly-cloudy-day", "partly-cloudy-night", "cloudy",
             "rain", "snow", "thunderstorms", "fog"
     };
 
@@ -134,6 +157,11 @@ public final class MeteoIconPaths {
             L(24.89f,18.11f,27.13f,15.87f), L(10.87f,31.13f,13.11f,28.89f),
             L(26f,19f,29.5f,19f), L(7f,19f,10.5f,19f),
             L(20.5f,43f,20.5f,46.5f), L(41.5f,43f,41.5f,46.5f),
+        });
+        // ==== partly-cloudy-night (.31 O-14：月牙 + 云，复用 clear-night 月牙与 cloudy 云形) ====
+        DATA.put("partly-cloudy-night", new String[] {
+            P("M34.5,29.2A9.5,9.5,0,0,1,25.1,19.9a9.3,9.3,0,0,1,.3-2.4A9.45,9.45,0,1,0,36.8,29C36.1,29.1,35.3,29.2,34.5,29.2Z"),
+            P("M47.5,45.5H50a6,6,0,0,0,0-12h-.4a9,9,0,0,0-16.4-6.4A6,6,0,0,0,21,29a6.5,6.5,0,0,0,.5,13.5Z"),
         });
         // ==== cloudy ====
         DATA.put("cloudy", new String[] {

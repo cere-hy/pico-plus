@@ -20,6 +20,8 @@ import com.cere.readpico.wallpaper.WeatherConfig;
 import com.cere.readpico.wallpaper.V3LayoutSpec;
 import com.cere.readpico.wallpaper.MeteoIconPaths;
 import com.cere.readpico.wallpaper.HourlySpec;
+import com.cere.readpico.wallpaper.WallpaperProtoPolicy;
+import dev.readpico.push.PushProto;
 
 public final class WallpaperLogicTest {
     private static int pass = 0;
@@ -657,6 +659,85 @@ public final class WallpaperLogicTest {
                 ".30 PUSH_OUT：ver=30 + proto=W1 帧版本标记");
         check(Math.abs(HourlySpec.clampToSegment(2f, 0f, 1f) - 1f) < 0.001f,
                 ".30 钳制复用：帧版本改动未触碰插值钳制（回归）");
+
+        // ==================== .31 解耦件新增断言 ====================
+        // ---- 令二 O-14：夜间码单独映射 + 按当前时刻判昼夜（五码 × 昼/夜两态）----
+        check("clear-night".equals(MeteoIconPaths.iconNameFor(150)),
+                ".31 O-14：150 晴夜 → clear-night（非八芒太阳）");
+        check("clear-night".equals(MeteoIconPaths.iconNameFor(151)),
+                ".31 O-14：151 晴夜 → clear-night");
+        check("partly-cloudy-night".equals(MeteoIconPaths.iconNameFor(152)),
+                ".31 O-14：152 多云夜 → partly-cloudy-night（月亮加云）");
+        check("clear-night".equals(MeteoIconPaths.iconNameFor(153)),
+                ".31 O-14：153 晴夜 → clear-night");
+        check("clear-day".equals(MeteoIconPaths.iconNameFor(100)),
+                ".31 O-14：100 编码本身仍晴昼（昼夜由时刻重载决定）");
+        // 五码 × 昼/夜：夜间码不受 hour 影响恒为月；100/101 昼=太阳/多云昼，夜=月系列
+        check("clear-night".equals(MeteoIconPaths.resolveIconName(150, "晴", 10))
+                && "clear-night".equals(MeteoIconPaths.resolveIconName(150, "晴", 20)),
+                ".31 O-14：150 昼夜两态均月亮（显式夜码不被时刻改写）");
+        check("clear-day".equals(MeteoIconPaths.resolveIconName(100, "晴", 10)),
+                ".31 O-14：100 + 10:00 昼 → 太阳");
+        check("clear-night".equals(MeteoIconPaths.resolveIconName(100, "晴", 20)),
+                ".31 O-14：100 + 20:00 夜 → 月亮（关键修复：100 夜间不能画太阳）");
+        check("clear-day".equals(MeteoIconPaths.resolveIconName(100, "晴", 6)),
+                ".31 O-14：6:00 边界归昼 → 100 仍太阳");
+        check("clear-night".equals(MeteoIconPaths.resolveIconName(100, "晴", 5)),
+                ".31 O-14：5:00 归夜 → 100 画月亮");
+        check("partly-cloudy-day".equals(MeteoIconPaths.resolveIconName(101, "多云", 12))
+                && "partly-cloudy-night".equals(MeteoIconPaths.resolveIconName(101, "多云", 22)),
+                ".31 O-14：101 晴间多云 昼/夜两态");
+        check(MeteoIconPaths.isNight(5) && MeteoIconPaths.isNight(18)
+                && !MeteoIconPaths.isNight(6) && !MeteoIconPaths.isNight(17)
+                && !MeteoIconPaths.isNight(-1),
+                ".31 O-14：isNight 边界 6/18 与未知 -1");
+        boolean allIconsHaveStrokes = true;
+        for (String n : MeteoIconPaths.ALL_ICONS) {
+            if (MeteoIconPaths.strokes(n).isEmpty()) allIconsHaveStrokes = false;
+        }
+        check(allIconsHaveStrokes, ".31 O-14：含 partly-cloudy-night 在内全部图标有描边数据");
+
+        // ---- 令四：纯日程档版面两套比例（整数万分比精确比对，令四表格 74→68 更正）----
+        float[] normalR = V3LayoutSpec.ratios(false);
+        float[] pureR = V3LayoutSpec.ratios(true);
+        check(V3LayoutSpec.milleSum(false) == 10000,
+                ".31 版面：正常档 12/50/30/8 整数求和=10000（1.00）");
+        check(V3LayoutSpec.milleSum(true) == 10000,
+                ".31 版面：纯日程档 12/12/68/8 整数求和=10000（1.00，原表74系笔误已更正）");
+        check(V3LayoutSpec.exchangeConserved(),
+                ".31 版面：等量置换守恒——待办增量(+38) == 天气减量(38)");
+        check(Math.abs(pureR[1] - 0.12f) < 0.0001f && Math.abs(pureR[2] - 0.68f) < 0.0001f,
+                ".31 版面：纯日程档天气 12% / 待办 68%（原74更正68）");
+        check(pureR[2] >= normalR[2] * 2f,
+                ".31 版面：纯日程待办区像素高度 ≥ 正常档 2 倍（吃满语义不被微调削掉）");
+        check(Math.abs(pureR[0] - normalR[0]) < 0.0001f && Math.abs(pureR[3] - normalR[3]) < 0.0001f,
+                ".31 版面：顶带12%/底带8% 两档一致（不压 .30 已验日期/城市行）");
+        check(V3LayoutSpec.isPureSchedule(false, true)
+                && !V3LayoutSpec.isPureSchedule(true, true)
+                && !V3LayoutSpec.isPureSchedule(false, false),
+                ".31 版面：纯日程判据=天气失败且日程非空");
+
+        // ---- 令五：W1 从帧中撤出——帧 offset19 起不含 0x57 0x31（'W1'）----
+        // 标题槽偏移 19 = 83B BEGIN 帧头长（与 WallpaperPush.TITLE_OFFSET 同源，此处用字面量避免加载 org.json 类）。
+        final int titleOff = 19;
+        byte[] beginEmpty = PushProto.encodeBegin(1000L, 0L, 1L, 0x7824, 5, "");
+        boolean titleZero = true;
+        for (int i = titleOff; i < beginEmpty.length; i++) {
+            if (beginEmpty[i] != 0) titleZero = false;
+        }
+        check(titleZero, ".31 W1 撤出：空标题 BEGIN 帧 offset19 起全零（不含 57 31）");
+        byte[] beginW1 = PushProto.encodeBegin(1000L, 0L, 1L, 0x7824, 5, "W1");
+        check(beginW1[titleOff] == 0x57 && beginW1[titleOff + 1] == 0x31,
+                ".31 W1 撤出：对照——写 W1 时 offset19=0x57 0x31（证实判据有效）");
+        // 日志侧 proto=W1 仍由 PUSH_OUT 断言覆盖（见 .30 令三），撤帧不影响日志。
+
+        // ---- 令六：协议分派基础结构——三态均走 pico，STATUS 占位未实装 ----
+        check(WallpaperProtoPolicy.ackKindForCaps(0L, -1) == WallpaperProtoPolicy.AckKind.PICO_0x1E,
+                ".31 分派：能力位未知 → pico ACK（默认分支）");
+        check(WallpaperProtoPolicy.ackKindForCaps(0L, 5) == WallpaperProtoPolicy.AckKind.PICO_0x1E,
+                ".31 分派：能力位 0（旧帧） → pico ACK");
+        check(WallpaperProtoPolicy.ackKindForCaps(0xFFFFFFFFL, 10) == WallpaperProtoPolicy.AckKind.PICO_0x1E,
+                ".31 分派：能力位超集 → pico ACK（本件 STATUS 分支未实装）");
 
         System.out.println("WallpaperLogicTest: " + pass + " pass, " + fail + " fail");
         if (fail > 0) throw new AssertionError(fail + " checks failed");

@@ -43,8 +43,17 @@ public final class WallpaperPush {
     public static final int PUSH_TYPE_WALLPAPER = 5;
 
     /**
-     * .30 壁纸协议版本号：写在 BEGIN 帧 title 槽首字节（out[19]，固件 begin_check 不读 title，
-     * 向后兼容旧固件）。EEGO 侧首帧校验由 000-39 落地，不匹配拒上屏并回错误码。
+     * .31 协议分派基础结构（000-40A 二）：委托给零依赖的 WallpaperProtoPolicy，
+     * 便于宿主单测直接加载（本类依赖 org.json，宿主机不可直接引用）。
+     */
+    public static WallpaperProtoPolicy.AckKind ackKindForCaps(long capsBits, int capsLen) {
+        return WallpaperProtoPolicy.ackKindForCaps(capsBits, capsLen);
+    }
+
+    /**
+     * 壁纸协议版本号：.30 起用于日志 PUSH_OUT ... proto=W1（帧版本核对读数）。
+     * .31 修正：不再写进 BEGIN 帧 title 槽（EEGO 把该槽当标题显示），跨设备版本校验暂时失效，
+     * 等 000-39 定出正式版本字段再补回。本常量仅日志用途。
      */
     public static final String WALLPAPER_PROTO = "W1";
     /** BEGIN 帧 title 槽起始字节偏移（83B 帧：magic2+op+ver+type+token2+total4+crc4+sid4=19）。 */
@@ -62,10 +71,12 @@ public final class WallpaperPush {
     private static final String KEY_CAP = "cap_";
 
     /**
-     * BEGIN 的 title 槽：.30 起放壁纸协议版本标记 W1（EEGO 侧首帧校验读此处，偏移19）。
-     * 固件 begin_check 不读 title（只校 token/type/total_len），故旧固件照常落盘、向后兼容。
+     * BEGIN 的 title 槽：.30 曾放 W1（偏移19），但那是缺陷——EEGO push_proto.c:85-89
+     * 把该槽当文档标题读出来显示，W1 会污染标题栏。pico begin_check 不读 title 才没暴露。
+     * .31 修正（000-40A）：title 槽恢复为空（帧 offset19 起全零），版本只保留在日志
+     * PUSH_OUT ... proto=W1，不进帧。跨设备版本校验能力暂时失效，等 000-39 定正式字段再补。
      */
-    private static final String WALLPAPER_TITLE = WALLPAPER_PROTO;
+    private static final String WALLPAPER_TITLE = "";
 
     /**
      * BLE 传输通道：由 MainActivity 实现并注入，本类只依赖这 4 个原语。
@@ -385,8 +396,14 @@ public final class WallpaperPush {
             return;
         }
 
-        // 5) 等最终 ACK / ERR
-        st = waitFor(new int[]{ST_WALL_ACK, ST_ERR, ST_READY, ST_RESUME}, deadline, cb);
+        // 5) 等最终 ACK / ERR——.31 按设备能力位分派 ACK 等待策略。
+        // 本件 ackKindForCaps 恒为 PICO_0x1E，故 wanted 与 .30 完全一致（行为零变化）；
+        // STATUS_FRAME 分支为声明式占位，000-39 实装时在这里切换 wanted 与对账口径。
+        WallpaperProtoPolicy.AckKind ackKind = ackKindForCaps(devCapsBits, devCapsLen);
+        int[] finalWanted = ackKind == WallpaperProtoPolicy.AckKind.PICO_0x1E
+                ? new int[]{ST_WALL_ACK, ST_ERR, ST_READY, ST_RESUME}
+                : new int[]{ST_WALL_ACK, ST_ERR, ST_READY, ST_RESUME}; // STATUS_FRAME 占位：沿用，000-39 改
+        st = waitFor(finalWanted, deadline, cb);
         if (st == null) return;
         op = PushProto.statusOp(st);
         if (op == ST_ERR) { fail(DeviceCapMemory.Failure.REJECTED, cb); return; }

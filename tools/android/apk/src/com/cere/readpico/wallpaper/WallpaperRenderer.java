@@ -54,6 +54,7 @@ public final class WallpaperRenderer {
         public int[] hourlyTemps;  // .27 v4：12h 逐时温度；null=降级只画高低温+图标
         public int[] hourlyPops;   // .27 v4：12h 逐时降水概率
         public String[] hourlyTimes; // .27 v4：12h 逐时 fxTime（轴标签）
+        public int hour = -1;     // .31 O-14：本地小时 0..23 判昼夜；-1=未知不改写
 
         public Input() {}
 
@@ -108,10 +109,18 @@ public final class WallpaperRenderer {
         final float padY = S * V3LayoutSpec.MARGIN_Y;
         final float contentW = width - 2f * padX;
 
+        // .31 纯日程档版面重切：天气失败（无高低温）且日程非空 → 12/12/74/8；
+        // 正常档仍 12/50/30/8。判据与 drawTemp 内 hasHiLo 同源（tempHi/tempLo 空=失败）。
+        boolean hasHiLo = !TextUtils.isEmpty(in.tempHi) && !TextUtils.isEmpty(in.tempLo);
+        boolean hasTodos = (in.todos != null && !in.todos.isEmpty())
+                || (in.todosTomorrow != null && !in.todosTomorrow.isEmpty());
+        final boolean pureSchedule = V3LayoutSpec.isPureSchedule(hasHiLo, hasTodos);
+        final float[] ratios = V3LayoutSpec.ratios(pureSchedule);
+
         // 分区 Y 边界
-        final float topH = height * V3LayoutSpec.TOP_RATIO;
-        final float tempH = height * V3LayoutSpec.TEMP_RATIO;
-        final float todoH = height * V3LayoutSpec.TODO_RATIO;
+        final float topH = height * ratios[0];
+        final float tempH = height * ratios[1];
+        final float todoH = height * ratios[2];
         final float topBottom = padY + topH;
         final float tempBottom = topBottom + tempH;
         final float todoBottom = tempBottom + todoH;
@@ -146,8 +155,8 @@ public final class WallpaperRenderer {
             div.setStyle(Paint.Style.FILL);
             canvas.drawRect(padX, tempBottom, width - padX, tempBottom + V3LayoutSpec.DIVIDER_PX, div);
 
-            /* ---- 待办区 30%：三段式标题 + 最多 3 条，超出「其余 N 项」---- */
-            drawTodos(canvas, p, in, padX, tempBottom, todoBottom, todoSize, contentW);
+            /* ---- 待办区：正常 30% / 纯日程 74%：三段式标题 + 最多 3 条，超出「其余 N 项」---- */
+            drawTodos(canvas, p, in, padX, tempBottom, todoBottom, todoSize, contentW, pureSchedule);
 
             /* ---- 底带 8%：右下角 cere-hy 角标（0x80, +0.15em）---- */
             drawBrand(canvas, p, padX, height - padY, contentW, S);
@@ -299,7 +308,8 @@ public final class WallpaperRenderer {
         // 右上小图标（v4 缩小让位三层结构）
         // .28 双通道：主通道按和风原始 code，兜底按 text 关键字；未知 code 不再回退成云。
         int code = parseIntCode(in.icon);
-        String iconName = MeteoIconPaths.resolveIconName(code, in.weatherText);
+        // .31 O-14：带本地小时判昼夜；hour=-1（未知）时不改写，旧行为不变。
+        String iconName = MeteoIconPaths.resolveIconName(code, in.weatherText, in.hour);
         if (iconName != null) {
             float iconSize = zoneH * V3LayoutSpec.ICON_V4_RATIO;
             drawMeteoIcon(c, iconName,
@@ -496,7 +506,7 @@ public final class WallpaperRenderer {
     /** 待办区：三段式标题 + 最多 3 条，超出末行「其余 N 项」。 */
     private static void drawTodos(Canvas c, Paint p, Input in,
                                   float padX, float tempBottom, float todoBottom,
-                                  float size, float contentW) {
+                                  float size, float contentW, boolean pureSchedule) {
         int todayN = in.todos == null ? 0 : in.todos.size();
         int tomorrowN = in.todosTomorrow == null ? 0 : in.todosTomorrow.size();
         // .23：标题按日顺延，明日有事项时带「M-D 周X」日期标签。
@@ -516,7 +526,13 @@ public final class WallpaperRenderer {
         c.drawText(fit(p, title, contentW), padX, titleY, p);
 
         int shown = Math.min(list.length, V3LayoutSpec.TODO_MAX);
+        // .31 纯日程档：待办区扩到 74%，行距随之放大填充（正常档仍固定 size*1.35）。
+        // 让「日程多、天气少」这一数据形态真正反映到版面上，不再上/下半屏留白。
         float lineH = size * 1.35f;
+        if (pureSchedule && shown > 0) {
+            float avail = Math.max(0f, todoBottom - titleY - size);
+            lineH = Math.max(lineH, avail / (shown + 1));
+        }
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
         for (int i = 0; i < shown; i++) {
             float y = titleY + (i + 1) * lineH;

@@ -6,6 +6,7 @@ import android.os.Looper;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -290,6 +291,9 @@ public final class WallpaperCoordinator {
             }
         }
         in.todosTomorrow = todosTm;
+        // .31 O-14：昼夜判据取本地当前小时（6:00~18:00 昼，其余夜）。
+        // 按当前时刻判断，不只看 code——100（晴）在夜画面同样要画月亮。
+        in.hour = Calendar.getInstance(Locale.CHINA).get(Calendar.HOUR_OF_DAY);
         if (d.weather != null) {
             in.weatherText = d.weather.text;
             // .28 图标双通道：优先用和风原始 code（主通道查表），原始码缺失时渲染层按 text 兜底。

@@ -25,6 +25,8 @@ public class V3Preview {
     public static void main(String[] args) throws Exception {
         String out = args.length > 0 ? args[0] : "/workspace/v3-preview.png";
         boolean fail = args.length > 1 && "fail".equals(args[1]); // fail=故障态样张
+        int hour = -1; // .31 O-14：可选第三参=本地小时（0..23）出昼夜样张；缺省未知
+        if (args.length > 2) { try { hour = Integer.parseInt(args[2]); } catch (NumberFormatException ignored) {} }
 
         String date = "2026-11-24", weekday = "周二", city = "杨浦";
         String hi = "18", lo = "4", weather = "晴";
@@ -50,9 +52,11 @@ public class V3Preview {
         final float padX = S * V3LayoutSpec.MARGIN_X;
         final float padY = S * V3LayoutSpec.MARGIN_Y;
         final float contentW = W - 2f * padX;
-        final float topH = H * V3LayoutSpec.TOP_RATIO;
-        final float tempH = H * V3LayoutSpec.TEMP_RATIO;
-        final float todoH = H * V3LayoutSpec.TODO_RATIO;
+        // .31：fail(纯日程)样张走 12/12/74/8，正常档走 12/50/30/8。
+        final float[] ratios = V3LayoutSpec.ratios(fail);
+        final float topH = H * ratios[0];
+        final float tempH = H * ratios[1];
+        final float todoH = H * ratios[2];
         final float topBottom = padY + topH;
         final float tempBottom = topBottom + tempH;
         final float topSize = S * V3LayoutSpec.TOP_SIZE;
@@ -201,7 +205,8 @@ public class V3Preview {
         }
 
         // 图标（v4 缩小右上）：.30 纯日程档降级——天气失败时不画具体天气图标
-        String nm = fail ? null : MeteoIconPaths.iconNameFor(code);
+        // .31 O-14：带 hour 判昼夜，夜间晴/晴间多云改月亮系列（100 夜也画月亮）。
+        String nm = fail ? null : MeteoIconPaths.resolveIconName(code, weather, hour);
         float iconSize = zoneH * V3LayoutSpec.ICON_V4_RATIO;
         float ix = padX + contentW - iconSize, iy = topBottom + zoneH * 0.02f;
         float scale = iconSize / 64f;
@@ -220,7 +225,7 @@ public class V3Preview {
         g.setColor(new Color(gray(V3LayoutSpec.GRAY_DIVIDER)));
         g.fillRect((int) padX, (int) tempBottom, (int) (W - 2 * padX), V3LayoutSpec.DIVIDER_PX);
 
-        // 待办 30%
+        // 待办：正常 30% / .31 fail(纯日程) 74%
         g.setFont(cjk.deriveFont(todoSize));
         g.setColor(new Color(gray(V3LayoutSpec.GRAY_PRIMARY)));
         String title = V3LayoutSpec.todoTitle(todos.length, 0, "");
@@ -228,7 +233,14 @@ public class V3Preview {
         g.drawString(title, padX, titleY);
         g.setColor(new Color(gray(V3LayoutSpec.GRAY_SECOND)));
         float lineH = todoSize * 1.35f;
-        for (int i = 0; i < Math.min(todos.length, V3LayoutSpec.TODO_MAX); i++) {
+        int shown = Math.min(todos.length, V3LayoutSpec.TODO_MAX);
+        // .31 纯日程档：待办区扩到 74%，行距放大填充，与 WallpaperRenderer 同口径。
+        if (fail && shown > 0) {
+            float todoBottom = tempBottom + todoH;
+            float avail = Math.max(0f, todoBottom - titleY - todoSize);
+            lineH = Math.max(lineH, avail / (shown + 1));
+        }
+        for (int i = 0; i < shown; i++) {
             g.drawString(todos[i], padX, titleY + (i + 1) * lineH);
         }
 

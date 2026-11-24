@@ -28,6 +28,49 @@ public final class V3LayoutSpec {
     public static final float TODO_RATIO = 0.30f;
     public static final float BOTTOM_RATIO = 0.08f;
 
+    /* ---- .31 纯日程档比例（天气失败且日程非空）：天气区压到 12%，待办扩到 68% ----
+     * 正常档 12/50/30/8；纯日程档 12/12/68/8。两套各自求和 = 1.00（.27 0.96 教训）。
+     * 【令四表格数值更正】原表写 12/12/74/8（sum 1.06）系笔误：正常档天气 50→12（-38）、
+     * 待办 30→68（+38）才是等量置换守恒；74 误写为 68+6。需求侧裁定方案 2 = 12/12/68/8，
+     * 顶带 12%、底带 8% 完全不动（保 .30 已验「含日期/城市」，零字体改动）。
+     */
+    public static final float PURE_TOP_RATIO = 0.12f;
+    public static final float PURE_TEMP_RATIO = 0.12f;
+    public static final float PURE_TODO_RATIO = 0.68f;
+    public static final float PURE_BOTTOM_RATIO = 0.08f;
+
+    /* 整数千分比（万分位）精确常量：求和/守恒断言用整数比对，规避 float 的 0.96/1.06 类回归。 */
+    public static final int NORMAL_TOP_MILLE = 1200, NORMAL_TEMP_MILLE = 5000,
+            NORMAL_TODO_MILLE = 3000, NORMAL_BOTTOM_MILLE = 800;       // 12/50/30/8
+    public static final int PURE_TOP_MILLE = 1200, PURE_TEMP_MILLE = 1200,
+            PURE_TODO_MILLE = 6800, PURE_BOTTOM_MILLE = 800;           // 12/12/68/8
+
+    /** .31：按数据形态取分区比例，返回 {top, temp, todo, bottom}；两套求和均=1.00。 */
+    public static float[] ratios(boolean pureSchedule) {
+        if (pureSchedule) {
+            return new float[]{PURE_TOP_RATIO, PURE_TEMP_RATIO, PURE_TODO_RATIO, PURE_BOTTOM_RATIO};
+        }
+        return new float[]{TOP_RATIO, TEMP_RATIO, TODO_RATIO, BOTTOM_RATIO};
+    }
+
+    /** .31：整数万分比求和判据（两套各自须=10000）。 */
+    public static int milleSum(boolean pureSchedule) {
+        return pureSchedule
+                ? PURE_TOP_MILLE + PURE_TEMP_MILLE + PURE_TODO_MILLE + PURE_BOTTOM_MILLE
+                : NORMAL_TOP_MILLE + NORMAL_TEMP_MILLE + NORMAL_TODO_MILLE + NORMAL_BOTTOM_MILLE;
+    }
+
+    /** .31：等量置换守恒判据：待办增量 == 天气减量（+38 == +38，单位为百分点）。 */
+    public static boolean exchangeConserved() {
+        return (PURE_TODO_MILLE - NORMAL_TODO_MILLE)
+                == (NORMAL_TEMP_MILLE - PURE_TEMP_MILLE);
+    }
+
+    /** .31：纯日程档判据——无高低温（天气失败）且日程非空。 */
+    public static boolean isPureSchedule(boolean hasHiLo, boolean hasTodos) {
+        return !hasHiLo && hasTodos;
+    }
+
     /* ---- 安全边距（短边 S 的比例）---- */
     public static final float MARGIN_X = 0.07f;
     public static final float MARGIN_Y = 0.06f;
