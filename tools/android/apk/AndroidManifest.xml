@@ -11,8 +11,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.readpico.push"
-    android:versionCode="18"
-    android:versionName="1.6.6">
+    android:versionCode="30"
+    android:versionName="1.8.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -41,6 +41,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- 32批 天气/待办壁纸：读当日日历日程。运行时未授权按空处理（不崩溃）。 -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <!-- 32批：定位仅用于把坐标解析成城市（一次性 getLastKnownLocation，不持续定位）。
+         Android 12+（31+）需真正的定位权限；与 BLUETOOTH_SCAN 的 neverForLocation
+         解耦声明分开：那条只让 BLE 扫描不绑架定位，这条才是壁纸取城市用。 -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 

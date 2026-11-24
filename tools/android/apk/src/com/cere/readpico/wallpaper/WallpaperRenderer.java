@@ -1,0 +1,596 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 32批 §3.5 / §3.6：天气/待办壁纸的 Canvas 原生渲染器。
+ *
+ * APK 按设备上报的分辨率与色深，在端侧用 Canvas 画一张灰度壁纸 PNG，推给设备
+ * 解码落盘并设为锁屏/待机壁纸；设备端只解码，不改固件排版。本类零依赖数据类，
+ * 通过内部 Input POJO 与主代理的 WallpaperData.Result 解耦。
+ *
+ * 流程：Input -> ARGB_8888 Bitmap/Canvas 绘制 -> 灰度 byte[] -> 量化
+ *      (16 灰阶 / 1-bit 抖动) -> GrayPngEncoder 输出 8-bit 灰度 PNG。
+ */
+package com.cere.readpico.wallpaper;
+
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.text.TextUtils;
+
+import java.util.List;
+
+/**
+ * 天气/待办壁纸渲染器（无时钟）。
+ *
+ * 布局：顶部「城市 + 日期」，中部「天气图标 + 大字温度 + 天气文字 + 高低温/降水概率」
+ * （断网用缓存时追加观测日期），下部「待办列表」（上限 5 条，超出「＋N」，无事件
+ * 显示「今日无待办」，脱敏 title 为空时只显示条数）。两档模板按屏幕面积自动选。
+ */
+public final class WallpaperRenderer {
+
+    private WallpaperRenderer() {}
+
+    /* ----------------------------- 输入 POJO ----------------------------- */
+
+    /** 与 WallpaperData.Result 解耦的渲染输入。所有文本字段可为空。 */
+    public static class Input {
+        public String city;        // 城市
+        public String date;        // 顶部日期
+        public String weatherText; // 天气文字，如「晴」
+        public String temp;        // 当前温度，如「26」或「26°」
+        public String tempHi;      // 最高温
+        public String tempLo;      // 最低温
+        public String pop;         // 降水概率，如「30」或「30%」
+        public String icon;        // 天气图标码（中文/英文/数字，见 parseIcon）
+        public String obsDate;     // 观测日期（usedCache 时展示）
+        public List<Todo> todos;   // 今日待办列表
+        public List<Todo> todosTomorrow; // 明日待办列表（v3 三段式：今日空则显明日）
+        public int todosMore;      // 今日超出上限的待办条数 N
+        public int todosTomorrowMore; // .23 明日超出上限的条数 N
+        public String tomorrowLabel;  // .23 明日标签「M-D 周X」（今日空时进标题）
+        public boolean usedCache;  // 是否断网缓存天气
+        public String weekday;     // 星期（v3 顶带）
+        public int[] hourlyTemps;  // .27 v4：12h 逐时温度；null=降级只画高低温+图标
+        public int[] hourlyPops;   // .27 v4：12h 逐时降水概率
+        public String[] hourlyTimes; // .27 v4：12h 逐时 fxTime（轴标签）
+
+        public Input() {}
+
+        public Input(String city, String date, String weatherText, String temp,
+                     String tempHi, String tempLo, String pop, String icon,
+                     String obsDate, List<Todo> todos, int todosMore, boolean usedCache) {
+            this.city = city;
+            this.date = date;
+            this.weatherText = weatherText;
+            this.temp = temp;
+            this.tempHi = tempHi;
+            this.tempLo = tempLo;
+            this.pop = pop;
+            this.icon = icon;
+            this.obsDate = obsDate;
+            this.todos = todos;
+            this.todosMore = todosMore;
+            this.usedCache = usedCache;
+        }
+    }
+
+    /** 一条待办：时间 + 标题。title 为空表示脱敏。 */
+    public static class Todo {
+        public String title;
+        public String time;
+
+        public Todo() {}
+
+        public Todo(String title, String time) {
+            this.title = title;
+            this.time = time;
+        }
+    }
+
+    /* ----------------------------- 公开入口 ----------------------------- */
+
+    /**
+     * 渲染一张灰度壁纸并编码为 PNG。
+     *
+     * @param in         渲染输入，null 返回 null
+     * @param width      像素宽，<=0 返回 null
+     * @param height     像素高，<=0 返回 null
+     * @param dither1bit true 走 1-bit Floyd–Steinberg 抖动，false 走 16 灰阶直出
+     * @return 8-bit 灰度非隔行 PNG 字节；参数非法返回 null
+     */
+    public static byte[] render(Input in, int width, int height, boolean dither1bit) {
+        if (in == null || width <= 0 || height <= 0) return null;
+
+        /* ---- 单一入口：预览(P9)与推送(BLE)都调此函数，逐字节一致 ---- */
+        final float S = Math.min(width, height);              // 短边基准
+        final float padX = S * V3LayoutSpec.MARGIN_X;
+        final float padY = S * V3LayoutSpec.MARGIN_Y;
+        final float contentW = width - 2f * padX;
+
+        // 分区 Y 边界
+        final float topH = height * V3LayoutSpec.TOP_RATIO;
+        final float tempH = height * V3LayoutSpec.TEMP_RATIO;
+        final float todoH = height * V3LayoutSpec.TODO_RATIO;
+        final float topBottom = padY + topH;
+        final float tempBottom = topBottom + tempH;
+        final float todoBottom = tempBottom + todoH;
+
+        final float topSize = S * V3LayoutSpec.TOP_SIZE;
+        final float tempNumSize = S * V3LayoutSpec.TEMP_NUM_SIZE;
+        final float tempSubSize = S * V3LayoutSpec.TEMP_SUB_SIZE;
+        final float todoSize = S * V3LayoutSpec.TODO_SIZE;
+
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(0xFFFFFFFF); // 底色 0xFF
+
+            Paint p = new Paint();
+            p.setAntiAlias(true);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+
+            /* ---- 顶带 12%：左 日期+星期（主黑），右 城市（0x40）---- */
+            String dateCity = join(in.date, in.weekday);
+            drawTop(canvas, p, dateCity, safeCity(in.city), padX, padY, topBottom,
+                    topSize, contentW);
+
+            /* ---- 温度区 50%（.28 补 4%）：三层（高低温主数字 / 12h 曲线 / 降水概率柱）---- */
+            drawTemp(canvas, p, in, padX, topBottom, tempBottom, tempNumSize, tempSubSize,
+                    contentW, S, dither1bit);
+
+            /* ---- 分隔线 1px 0x80（温度/待办之间）---- */
+            Paint div = new Paint();
+            div.setColor(gray(V3LayoutSpec.GRAY_DIVIDER));
+            div.setStyle(Paint.Style.FILL);
+            canvas.drawRect(padX, tempBottom, width - padX, tempBottom + V3LayoutSpec.DIVIDER_PX, div);
+
+            /* ---- 待办区 30%：三段式标题 + 最多 3 条，超出「其余 N 项」---- */
+            drawTodos(canvas, p, in, padX, tempBottom, todoBottom, todoSize, contentW);
+
+            /* ---- 底带 8%：右下角 cere-hy 角标（0x80, +0.15em）---- */
+            drawBrand(canvas, p, padX, height - padY, contentW, S);
+
+            /* ---- ARGB -> 灰度 byte[] ---- */
+            int[] pixels = new int[width * height];
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+            byte[] grayBytes = new byte[pixels.length];
+            for (int i = 0; i < pixels.length; i++) {
+                int px = pixels[i];
+                int r = (px >>> 16) & 0xFF;
+                int g = (px >>> 8) & 0xFF;
+                int b = px & 0xFF;
+                grayBytes[i] = (byte) ((r * 299 + g * 587 + b * 114) / 1000);
+            }
+
+            /* ---- 量化 + PNG 编码：v3 走灰阶四档直出，1bit 设备仍走抖动 ---- */
+            byte[] quantized = dither1bit
+                    ? GrayQuantizer.to1BitDither(grayBytes, width, height)
+                    : GrayQuantizer.to4Levels(grayBytes);
+            return GrayPngEncoder.encode(width, height, quantized);
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+
+    /* ============================ v3 绘制辅助 ============================ */
+
+    /** 灰阶常量转 ARGB（四档均为不透明灰）。 */
+    private static int gray(int g) { return 0xFF000000 | (g << 16) | (g << 8) | g; }
+
+    /** .22：城市缺失（空 / 旧占位 "--"）走「获取失败」口径，不留裸 --。 */
+    private static String safeCity(String s) {
+        return TextUtils.isEmpty(s) || "--".equals(s) ? "城市获取失败" : s;
+    }
+
+    private static String join(String a, String b) {
+        if (TextUtils.isEmpty(a) && TextUtils.isEmpty(b)) return "";
+        if (TextUtils.isEmpty(a)) return b;
+        if (TextUtils.isEmpty(b)) return a;
+        return a + "  " + b;
+    }
+
+    /** 带省略号的单行绘制，返回下一行建议 top。 */
+    private static float line(Canvas c, Paint p, String text, float x, float top,
+                              Paint.Align align, float spacing, float maxW) {
+        String s = fit(p, text, maxW);
+        p.setTextAlign(align);
+        Paint.FontMetrics fm = p.getFontMetrics();
+        c.drawText(s, x, top - fm.ascent, p);
+        return top + (fm.descent - fm.ascent) * spacing;
+    }
+
+    private static String fit(Paint p, String s, float maxW) {
+        if (TextUtils.isEmpty(s)) return "";
+        if (maxW <= 0 || p.measureText(s) <= maxW) return s;
+        int n = p.breakText(s, true, maxW, null);
+        if (n <= 0) return "";
+        if (n >= s.length()) return s;
+        return s.substring(0, n - 1) + "…";
+    }
+
+    /** 顶带：左日期+星期（主黑），右城市（次灰 0x40），底部贴分区线。 */
+    private static void drawTop(Canvas c, Paint p, String dateWeek, String city,
+                                float padX, float padY, float topBottom,
+                                float size, float contentW) {
+        p.setTextSize(size);
+        p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        float y = padY + size;
+        line(c, p, dateWeek, padX, y, Paint.Align.LEFT, 1.0f, contentW * 0.62f);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        line(c, p, city, padX + contentW, y, Paint.Align.RIGHT, 1.0f, contentW * 0.38f);
+    }
+
+    /**
+     * .27 v4 温度区三层结构：
+     *   ① 高低温主数字（高温大字 / 低温降档）+ 天气文字；now.temp 删除出场资格。
+     *   ② 12h 气温曲线：标题 + 0x00 折线 + 圆点 + 4 个绝对时刻。
+     *   ③ 降水概率柱：标题 + pop 柱条（0x40/0x80），与曲线共享横轴、贴底。
+     * 降级：hourly 缺失/字段不足 → 只画 ① + 图标，主图照出（与 B1 同原则）。
+     */
+    private static void drawTemp(Canvas c, Paint p, Input in,
+                                 float padX, float topBottom, float tempBottom,
+                                 float numSize, float subSize, float contentW, float S,
+                                 boolean dither1bit) {
+        float zoneH = tempBottom - topBottom;
+        boolean hasHiLo = !TextUtils.isEmpty(in.tempHi) && !TextUtils.isEmpty(in.tempLo);
+        boolean hasHourly = in.hourlyTemps != null && in.hourlyPops != null
+                && in.hourlyTemps.length >= HourlySpec.SAMPLE_COUNT
+                && in.hourlyPops.length >= HourlySpec.SAMPLE_COUNT;
+
+        /* ---------- 层①：高低温主数字 + 天气文字 ---------- */
+        p.setTextAlign(Paint.Align.LEFT);
+        if (!hasHiLo) {
+            // 无高低温（天气整体失败）：v4 不再用 now.temp 顶替，直接显降级文案。
+            p.setTextSize(subSize * 1.4f);
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            Paint.FontMetrics fm = p.getFontMetrics();
+            c.drawText("天气获取失败", padX,
+                    topBottom + zoneH * V3LayoutSpec.MAIN_NUM_RATIO * 0.62f - fm.ascent, p);
+        } else {
+            float layer1H = zoneH * V3LayoutSpec.MAIN_NUM_RATIO;
+            float hiSize = numSize * V3LayoutSpec.HI_SIZE_RATIO;
+            float loSize = numSize * V3LayoutSpec.LO_SIZE_RATIO;
+            // 高温大字：主黑 0x00
+            p.setTextSize(hiSize);
+            p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+            Paint.FontMetrics fHi = p.getFontMetrics();
+            // baseline = 顶部 - ascent（ascent 为负），使大字墨迹顶部贴在 topBottom，
+            // 不把数字整体压低到层② 边界（旧算法 topBottom+hiSize-ascent 会多降一个字号高）。
+            float hiBaseline = topBottom - fHi.ascent;
+            String hiText = fit(p, withDegree(in.tempHi), contentW * 0.50f);
+            c.drawText(hiText, padX, hiBaseline, p);
+            float hiRight = padX + p.measureText(hiText);
+
+            // 低温降一档：次灰 0x40，接在高温右缘之后，显式 gap（复用次行 gap 标量）。
+            p.setTextSize(loSize);
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            Paint.FontMetrics fLo = p.getFontMetrics();
+            float loX = V3LayoutSpec.concatX(hiRight, 0f, V3LayoutSpec.sublineGap(loSize) * 0.6f);
+            float loBaseline = hiBaseline - (hiSize - loSize) * 0.16f; // 低温略降、近基线
+            String loText = fit(p, withDegree(in.tempLo),
+                    Math.max(0f, padX + contentW * 0.60f - loX));
+            if (!loText.isEmpty()) c.drawText(loText, loX, loBaseline, p);
+
+            // 天气文字：次灰，紧贴高温数字下缘，留在层① 内部（不与层② 曲线标题撞位）。
+            // 用 sublineTop 固定语义（返回 top → drawText 传 baseline = top - ascent）。
+            if (!TextUtils.isEmpty(in.weatherText)) {
+                p.setTextSize(subSize);
+                p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+                Paint.FontMetrics fSub = p.getFontMetrics();
+                float subTop = V3LayoutSpec.sublineTop(
+                        hiBaseline + fHi.descent, hiSize, subSize); // 返回 top
+                float subY = subTop - fSub.ascent;                  // 传参 baseline
+                c.drawText(fit(p, in.weatherText, contentW * 0.50f), padX, subY, p);
+            }
+            // 断网缓存时标注观测日期（沿用旧语义），次灰小字，贴层① 右。
+            if (in.usedCache && !TextUtils.isEmpty(in.obsDate)) {
+                p.setTextSize(subSize * V3LayoutSpec.AXIS_LABEL_RATIO);
+                p.setColor(gray(V3LayoutSpec.GRAY_DIVIDER));
+                Paint.FontMetrics fObs = p.getFontMetrics();
+                c.drawText(fit(p, in.obsDate, contentW * 0.30f),
+                        padX + contentW - p.measureText(in.obsDate),
+                        subTopOf(layer1H, topBottom) - fObs.ascent, p);
+            }
+        }
+
+        // 右上小图标（v4 缩小让位三层结构）
+        // .28 双通道：主通道按和风原始 code，兜底按 text 关键字；未知 code 不再回退成云。
+        int code = parseIntCode(in.icon);
+        String iconName = MeteoIconPaths.resolveIconName(code, in.weatherText);
+        if (iconName != null) {
+            float iconSize = zoneH * V3LayoutSpec.ICON_V4_RATIO;
+            drawMeteoIcon(c, iconName,
+                    padX + contentW - iconSize, topBottom + zoneH * 0.02f,
+                    iconSize, V3LayoutSpec.GRAY_PRIMARY);
+        }
+
+        /* ---------- 层②③：曲线 + 降水柱（仅有逐时数据时画；否则留白=降级）---------- */
+        if (hasHourly) {
+            float curveTop = topBottom + zoneH * V3LayoutSpec.MAIN_NUM_RATIO;
+            // .28：曲线+柱共用一段「趋势区」高度 = 温度区剩余全部（MAIN_NUM_RATIO 之外）。
+            // 降水整块隐藏时这段全给曲线（底锚到分区底），有降水时底部切 18% 专用柱带。
+            float trendH = zoneH * (1f - V3LayoutSpec.MAIN_NUM_RATIO);
+            drawHourly(c, p, in, padX, curveTop, trendH, contentW, S, subSize, dither1bit);
+        }
+    }
+
+    /** 层① 底部参考 y（供缓存观测日期定位）。 */
+    private static float subTopOf(float layer1H, float topBottom) {
+        return topBottom + layer1H;
+    }
+
+    /**
+     * .28 层②③「趋势条」：一条单调三次插值曲线 + 4 节点 + 4 温度数字 + 4 绝对时刻，
+     * 加可选的降水概率柱专用带。彻底去图表化——无网格、无 y 轴刻度、无面积填充、无图例。
+     *
+     * 空间隔离：曲线区底部预留 BAR_BAND_RATIO(18%) 专用带只给柱条，曲线不下探，两者永不重叠。
+     * 整块隐藏：maxPop==0/字段缺失 → 不画柱标题与柱区，这段高度全回填给曲线（底锚分区底），
+     *            杜绝「只有标题没有柱」的空城计。
+     * 取点/映射/插值纯逻辑均由 HourlySpec 保证，宿主断言覆盖；此处只做 Canvas 落笔。
+     */
+    private static void drawHourly(Canvas c, Paint p, Input in,
+                                   float padX, float curveTop, float trendH,
+                                   float contentW, float S, float subSize, boolean dither1bit) {
+        int[] temps = in.hourlyTemps;
+        int[] pops = in.hourlyPops;
+        float chartL = padX + contentW * 0.02f;   // 首末节点不贴边
+        float chartR = padX + contentW * 0.98f;
+        float trendBottom = curveTop + trendH;    // 分区底
+
+        float axisSize = subSize * V3LayoutSpec.AXIS_LABEL_RATIO;
+        float axisH = axisSize * 1.4f;            // 标题行/轴标行高度
+        boolean hidePrecip = HourlySpec.shouldHidePrecip(pops);
+        int maxPop = HourlySpec.maxPop(pops);
+
+        /* ---- 纵向分配 ---- */
+        // 柱带只在有降水时切出，曲线 plotBottom 上抬让开；隐藏时 plotBottom 落到分区底（回填）。
+        float bandH = hidePrecip ? 0f : trendH * V3LayoutSpec.BAR_BAND_RATIO;
+        float curveAreaTop = curveTop + axisH * 1.1f;          // 标题之下的绘图起点
+        // 轴标与柱标题各占一行：有柱时把曲线底再上抬，留出 axisH*1.7 的间隙
+        // （上半放 4 时刻轴标、下半贴柱带顶放降水标题），两者不再叠压；无柱时底锚分区底。
+        float plotBottom = trendBottom - bandH - axisH * (hidePrecip ? 0.9f : 1.7f);
+        float curvePlotH = plotBottom - curveAreaTop;
+        if (curvePlotH < 1f) curvePlotH = 1f;
+
+        /* ---- ① 标题（次灰小字，不带「未来」）---- */
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setTextSize(axisSize);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        Paint.FontMetrics fTitle = p.getFontMetrics();
+        c.drawText("12 小时气温", chartL, curveTop - fTitle.ascent, p);
+
+        /* ---- ② .29 曲线光顺 ----
+         * 先对 12 原值做三点轻平滑（端点固定），再 Catmull-Rom 每段 12 点采样 + 逐段钳制：
+         * 圆滑、无单调插值的出峰斜率突变/同值水平平台，且绝不越过相邻两点造假峰谷。
+         * 只改画线路径；节点与温度标注仍取原始 temps，min/max 也用原值（平滑值域⊆原值域，不越界）。 */
+        int min = temps[0], max = temps[0];
+        for (int i = 1; i < HourlySpec.SAMPLE_COUNT; i++) {
+            if (temps[i] < min) min = temps[i];
+            if (temps[i] > max) max = temps[i];
+        }
+        float[] xs = HourlySpec.curveXs(chartL, chartR);
+        float[] sm = HourlySpec.smooth3(temps);
+        float[] sampleYs = HourlySpec.catmullRomSamples(sm, HourlySpec.SAMPLES_PER_SEGMENT);
+        int segN = sampleYs.length - 1;
+
+        Paint line = new Paint();
+        line.setColor(gray(V3LayoutSpec.GRAY_PRIMARY)); // 线 0x00
+        line.setStyle(Paint.Style.STROKE);
+        line.setStrokeWidth(Math.max(V3LayoutSpec.CURVE_LINE_MIN_PX,
+                S * V3LayoutSpec.CURVE_LINE_RATIO));
+        line.setAntiAlias(true);
+        line.setStrokeCap(Paint.Cap.ROUND);
+        line.setStrokeJoin(Paint.Join.ROUND);
+        for (int j = 0; j + 1 <= segN; j++) {
+            float x1 = chartL + (chartR - chartL) * j / segN;
+            float x2 = chartL + (chartR - chartL) * (j + 1) / segN;
+            float y1 = HourlySpec.curveY(sampleYs[j], min, max, curveAreaTop, plotBottom);
+            float y2 = HourlySpec.curveY(sampleYs[j + 1], min, max, curveAreaTop, plotBottom);
+            c.drawLine(x1, y1, x2, y2, line);
+        }
+
+        /* ---- ③ 4 个节点：16 灰阶空心圆(r=5,描边1.5px) / 1-bit 3×3 实心方块 ----
+         * .30 节点贴线：节点 y 用平滑值 sm[idx] 的 curveY，与折线采样同一口径同一点位，
+         * 杜绝「节点在 temps[i]、线在 s[i]」的偏离；标注数字仍显原始实况 temps[idx]。 */
+        Paint node = new Paint();
+        node.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        node.setAntiAlias(!dither1bit);
+        if (dither1bit) {
+            node.setStyle(Paint.Style.FILL);
+            float half = V3LayoutSpec.NODE_SQUARE_PX / 2f;
+            for (int idx : HourlySpec.NODE_INDEX) {
+                float nx = xs[idx];
+                float ny = HourlySpec.curveY(sm[idx], min, max, curveAreaTop, plotBottom);
+                c.drawRect(nx - half, ny - half, nx + half, ny + half, node);
+            }
+        } else {
+            node.setStyle(Paint.Style.STROKE);
+            node.setStrokeWidth(V3LayoutSpec.NODE_STROKE_PX);
+            for (int idx : HourlySpec.NODE_INDEX) {
+                float nx = xs[idx];
+                float ny = HourlySpec.curveY(sm[idx], min, max, curveAreaTop, plotBottom);
+                c.drawCircle(nx, ny, V3LayoutSpec.NODE_R_PX, node);
+            }
+        }
+
+        /* ---- ④ 4 节点温度标注：.30 按局部走势避让，数字仍是原始实况 temps[idx] ----
+         * 上方(极值)居中 / 下行段放右侧 / 上行段放左侧；偏移 0.5×标注字号，
+         * 标签盒与相邻两段折线无交叠（判据由 HourlySpec 纯函数 + 宿主断言保证）。 */
+        float labelSize = S * V3LayoutSpec.NODE_TEMP_RATIO;
+        p.setTextSize(labelSize);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        Paint.FontMetrics fNode = p.getFontMetrics();
+        float labelGap = labelSize * V3LayoutSpec.LABEL_OFFSET_EM; // 0.5×字号
+        for (int idx : HourlySpec.NODE_INDEX) {
+            float nx = xs[idx];
+            float ny = HourlySpec.curveY(sm[idx], min, max, curveAreaTop, plotBottom);
+            String label = withDegree(String.valueOf(temps[idx]));
+            float textW = p.measureText(label);
+            int side = HourlySpec.labelSide(sm, idx);
+            if (side == HourlySpec.LABEL_ABOVE) {
+                p.setTextAlign(Paint.Align.CENTER);
+                float ax = HourlySpec.labelAnchorX(nx, textW, labelGap, side);
+                c.drawText(label, ax, ny - V3LayoutSpec.NODE_TEMP_GAP_PX - fNode.descent, p);
+            } else {
+                // 放右侧→左对齐（文字向右展开）；放左侧→右对齐（文字向左展开）
+                p.setTextAlign(side == HourlySpec.LABEL_RIGHT
+                        ? Paint.Align.LEFT : Paint.Align.RIGHT);
+                float ax = HourlySpec.labelAnchorX(nx, textW, labelGap, side);
+                // 侧向放置时与节点同高略上提，避免压在线上；上方仍留半个行高
+                float ay = ny - labelSize * 0.25f - fNode.descent;
+                c.drawText(label, ax, ay, p);
+            }
+        }
+        p.setTextAlign(Paint.Align.LEFT);
+
+        /* ---- ⑤ 4 个绝对时刻轴标（0x40 灰）---- */
+        String[] labels = HourlySpec.axisLabels(in.hourlyTimes);
+        p.setTextSize(axisSize);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        Paint.FontMetrics fAxis = p.getFontMetrics();
+        // .28 空间隔离：有柱时轴标落在 plotBottom 与 bandTop 之间的间隙，柱带标题另起一行、
+        // 贴 bandTop 下方——两者不同高，杜绝「23」与「降水概率·峰值」叠压。
+        float axisY = hidePrecip ? trendBottom - fAxis.descent
+                : plotBottom + axisSize * 1.15f - fAxis.descent;
+        for (int i = 0; i < HourlySpec.AXIS_INDEX.length; i++) {
+            if (TextUtils.isEmpty(labels[i])) continue;
+            float lx = xs[HourlySpec.AXIS_INDEX[i]];
+            p.setTextAlign(Paint.Align.CENTER);
+            c.drawText(labels[i], lx, axisY, p);
+        }
+        p.setTextAlign(Paint.Align.LEFT);
+
+        /* ---- ⑥ 降水概率柱专用带（仅 maxPop>0 时画，否则整块隐藏）----
+         * 带内再切两行：标题行贴带顶，柱条只在标题之下的净区贴底生长。
+         * 标题/轴标/柱三者纵向分离，杜绝「23」与「降水概率·峰值」叠压。 */
+        if (!hidePrecip) {
+            float bandTop = trendBottom - bandH;
+            float titleSize = axisSize * 0.9f;
+            String pTitle = HourlySpec.precipTitle(maxPop); // 「降水概率 · 峰值 N%」
+            p.setTextSize(titleSize);
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            Paint.FontMetrics fBarTitle = p.getFontMetrics();
+            float titleBaseline = bandTop - fBarTitle.ascent; // 文字顶部贴带顶
+            c.drawText(pTitle, chartL, titleBaseline, p);
+
+            float titleLineH = titleSize * 1.15f;            // 标题占带内一行
+            float barAreaTop = bandTop + titleLineH;
+            float barAreaH = Math.max(0f, trendBottom - barAreaTop); // 柱净区（贴底）
+            float barBase = trendBottom;
+            float barMax = barAreaH;                         // 柱只在标题之下生长，不碰标题
+            float barW = (chartR - chartL) / HourlySpec.SAMPLE_COUNT * V3LayoutSpec.BAR_WIDTH_RATIO;
+            Paint bar = new Paint();
+            bar.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < HourlySpec.SAMPLE_COUNT; i++) {
+                float h = HourlySpec.visibleBarHeight(pops[i], barMax, V3LayoutSpec.BAR_MIN_H_PX);
+                if (h <= 0f) continue;
+                bar.setColor(gray(HourlySpec.precipGray(pops[i])));
+                c.drawRect(xs[i] - barW / 2f, barBase - h, xs[i] + barW / 2f, barBase, bar);
+            }
+        }
+    }
+
+    /** 待办区：三段式标题 + 最多 3 条，超出末行「其余 N 项」。 */
+    private static void drawTodos(Canvas c, Paint p, Input in,
+                                  float padX, float tempBottom, float todoBottom,
+                                  float size, float contentW) {
+        int todayN = in.todos == null ? 0 : in.todos.size();
+        int tomorrowN = in.todosTomorrow == null ? 0 : in.todosTomorrow.size();
+        // .23：标题按日顺延，明日有事项时带「M-D 周X」日期标签。
+        String title = V3LayoutSpec.todoTitle(todayN, tomorrowN, in.tomorrowLabel);
+        String[] list = V3LayoutSpec.pickTodos(
+                toStringArray(in.todos), toStringArray(in.todosTomorrow));
+        // .23：more 取「实际显示的那一天」的超出数，避免今日/明日串加。
+        int dayMore = todayN > 0 ? in.todosMore : in.todosTomorrowMore;
+
+        float zoneH = todoBottom - tempBottom;
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setTextSize(size);
+        p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        Paint.FontMetrics fm = p.getFontMetrics();
+        float titleY = tempBottom + size - fm.ascent;
+        // O-10：所有动态文本统一过 fit，超宽截断为「…」，右缘不越 width-padX。
+        c.drawText(fit(p, title, contentW), padX, titleY, p);
+
+        int shown = Math.min(list.length, V3LayoutSpec.TODO_MAX);
+        float lineH = size * 1.35f;
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        for (int i = 0; i < shown; i++) {
+            float y = titleY + (i + 1) * lineH;
+            c.drawText(fit(p, list[i], contentW), padX, y, p);
+        }
+        int more = list.length - shown + Math.max(0, dayMore);
+        if (more > 0) {
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            c.drawText(fit(p, "其余 " + more + " 项", contentW), padX,
+                    titleY + (shown + 1) * lineH, p);
+        }
+    }
+
+    /** 底带：右下角 cere-hy 角标（0x80，字距 +0.15em，字号 ≤ 2.6% S）。 */
+    private static void drawBrand(Canvas c, Paint p, float padX, float bottomY,
+                                  float contentW, float shortSide) {
+        String brand = V3LayoutSpec.BRAND;
+        p.setTextSize(V3LayoutSpec.brandSize(shortSide)); // 字号 ≤ 2.6% S
+        p.setColor(gray(V3LayoutSpec.GRAY_DIVIDER));
+        p.setTextAlign(Paint.Align.RIGHT);
+        // 字距 +0.15em：逐字绘制累加字宽
+        float em = p.getTextSize();
+        float step = em * (1f + V3LayoutSpec.BRAND_TRACKING_EM);
+        float total = brand.length() * step;
+        float x = padX + contentW - total;
+        p.setTextAlign(Paint.Align.LEFT);
+        for (int i = 0; i < brand.length(); i++) {
+            c.drawText(String.valueOf(brand.charAt(i)), x + i * step, bottomY, p);
+        }
+    }
+
+    /** 用 Meteocons 官方折线数据绘制图标（描边统一 GRAY_PRIMARY，viewBox 0..64 等比缩放）。 */
+    private static void drawMeteoIcon(Canvas c, String name, float left, float top,
+                                      float size, int color) {
+        List<MeteoIconPaths.Stroke> strokes = MeteoIconPaths.strokes(name);
+        if (strokes.isEmpty()) return;
+        Paint ip = new Paint();
+        ip.setColor(gray(color));
+        ip.setStyle(Paint.Style.STROKE);
+        ip.setStrokeWidth(Math.max(1.5f, size * 0.045f));
+        ip.setAntiAlias(true);
+        ip.setStrokeCap(Paint.Cap.ROUND);
+        ip.setStrokeJoin(Paint.Join.ROUND);
+        float scale = size / 64f;
+        for (MeteoIconPaths.Stroke st : strokes) {
+            float[] pts = st.pts;
+            for (int i = 0; i + 3 < pts.length; i += 2) {
+                c.drawLine(left + pts[i] * scale, top + pts[i + 1] * scale,
+                        left + pts[i + 2] * scale, top + pts[i + 3] * scale, ip);
+            }
+        }
+    }
+
+    private static String[] toStringArray(List<Todo> list) {
+        if (list == null || list.isEmpty()) return new String[0];
+        String[] out = new String[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            Todo t = list.get(i);
+            if (t == null) { out[i] = ""; continue; }
+            String s = TextUtils.isEmpty(t.time) ? "" : t.time;
+            out[i] = TextUtils.isEmpty(t.title) ? s : (s.isEmpty() ? t.title : s + " " + t.title);
+        }
+        return out;
+    }
+
+    private static int parseIntCode(String icon) {
+        if (TextUtils.isEmpty(icon)) return -1;
+        String s = icon.trim();
+        try { return Integer.parseInt(s); } catch (NumberFormatException e) { return -1; }
+    }
+
+    private static String withDegree(String s) {
+        if (TextUtils.isEmpty(s)) return s;
+        String t = s.trim();
+        return t.matches("-?\\d+(\\.\\d+)?") ? t + "°" : s;
+    }
+}

@@ -1,0 +1,223 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 中文：32批 代码令六 D 组——极简 v3 版面规格常量（零 android 依赖，可宿主测）。
+ * 全部版面数值常量化：分区占比、灰阶四档、字号、边距、图标占比、字距、角标上限。
+ * 以短边 S 为基准，分辨率无关；改常量重出图不动结构。
+ *
+ * 版面（占比和）：.27 v4 顶带 12% / 温度区 46% / 待办区 30% / 底带 8%。
+ *   （v3 旧值 20/44/26/10：温度区拿 44% 却只堆左上角、待办区遇空列表全空 → 白纸写两笔。）
+ *   温度区改三层结构：高低温主数字 / 12h 气温曲线 / 降水概率柱，三样填满。
+ * 安全边距：左右 7% S、上下 6% S；单一左基线，仅图标与角标右对齐。
+ * 灰阶四档：主文字/温度/曲线 0x00；次要/降水柱深档 0x40；分隔线/角标/降水柱浅档 0x80；底色 0xFF。
+ */
+package com.cere.readpico.wallpaper;
+
+public final class V3LayoutSpec {
+
+    private V3LayoutSpec() {}
+
+    /* ---- 分区占比 ----
+     * .27 v4：20/44/26/10 重切为 12/46/30/8（合计 0.96，余 4% 底部留白）。
+     * .28：把那 4% 余量补进温度区（46→50），消除底部空白与角标「悬得过高」，
+     *      合计 12/50/30/8 = 1.00。温度区多出的 4% 全给曲线（降水隐藏时回填）。
+     */
+    public static final float TOP_RATIO = 0.12f;
+    public static final float TEMP_RATIO = 0.50f;
+    public static final float TODO_RATIO = 0.30f;
+    public static final float BOTTOM_RATIO = 0.08f;
+
+    /* ---- 安全边距（短边 S 的比例）---- */
+    public static final float MARGIN_X = 0.07f;
+    public static final float MARGIN_Y = 0.06f;
+
+    /* ---- 字号（短边 S 的比例）---- */
+    public static final float TOP_SIZE = 0.040f;       // 顶带日期/星期/城市
+    public static final float TEMP_NUM_SIZE = 0.160f;  // 温度主数字
+    public static final float TEMP_SUB_SIZE = 0.032f;  // 次行 天气名·体感
+    public static final float TODO_SIZE = 0.034f;      // 待办
+    public static final float BRAND_SIZE_MAX = 0.026f; // 角标字号上限
+    public static final float BRAND_TRACKING_EM = 0.15f;// 角标字距 +0.15em
+
+    /* ---- .27 v4 温度区三层内部结构（占温度区高度 tempH 的比例）---- */
+    public static final float MAIN_NUM_RATIO = 0.34f;  // 高低温主数字层高占比
+    public static final float CURVE_RATIO = 0.42f;     // 12h 气温曲线层高占比
+    public static final float BAR_RATIO = 0.16f;       // 降水概率柱层高占比
+    public static final float HI_SIZE_RATIO = 1.00f;   // 高温字号 = TEMP_NUM_SIZE × 1.00（大字）
+    public static final float LO_SIZE_RATIO = 0.62f;   // 低温字号 = TEMP_NUM_SIZE × 0.62（降一档）
+    public static final float AXIS_LABEL_RATIO = 0.55f;// 轴时刻字号 = TEMP_SUB_SIZE × 0.55
+    public static final float NODE_RADIUS_RATIO = 0.018f; // 折线节点半径 = 短边 S × 比例
+    public static final float STROKE_RATIO = 0.005f;   // 折线描边宽 = 短边 S × 比例（1px 起）
+
+    /* ---- .28 趋势条重绘常量（去图表化，只留一条线+4 节点+4 数字）---- */
+    public static final float CURVE_LINE_RATIO = 0.003f; // 线宽 = max(2px, 0.003×S)
+    public static final float CURVE_LINE_MIN_PX = 2f;    // 线宽下限 2px
+    public static final float NODE_R_PX = 5f;            // 16 灰阶空心圆半径 5px
+    public static final float NODE_STROKE_PX = 1.5f;     // 空心圆描边 1.5px
+    public static final int NODE_SQUARE_PX = 3;          // 1-bit 实心方块 3×3
+    public static final float NODE_TEMP_RATIO = 0.022f;  // 4 节点温度字号 = 2.2%×S
+    public static final float NODE_TEMP_GAP_PX = 6f;     // 温度标注在节点上方 6px（极值位）
+    public static final float LABEL_OFFSET_EM = 0.5f;    // .30 侧向避让偏移 = 0.5×标注字号
+    public static final float BAR_BAND_RATIO = 0.18f;    // 柱带占曲线区高度 18%（专用带，曲线不下探）
+    public static final float BAR_WIDTH_RATIO = 0.5f;    // 柱宽 = 0.5×步距
+    public static final float BAR_MIN_H_PX = 2f;         // 柱最小可见高 2px
+
+    /* ---- 图标 / 分隔线 ---- */
+    public static final float ICON_TEMP_RATIO = 0.45f; // 图标占温度区高度比（旧 v3 用；v4 主数字占左，图标缩到右上）
+    public static final float ICON_V4_RATIO = 0.22f;   // .27 v4：图标占温度区高度比（缩小让位三层结构）
+    public static final int DIVIDER_PX = 1;            // 分隔线 1px 实线
+
+    /* ---- 灰阶四档（严格不越档）---- */
+    public static final int GRAY_PRIMARY = 0x00;   // 主文字/温度/图标
+    public static final int GRAY_SECOND = 0x40;    // 次要信息
+    public static final int GRAY_DIVIDER = 0x80;   // 分隔线/角标
+    public static final int GRAY_BG = 0xFF;        // 底色
+
+    /** 待办最多显示条数（超出末行「其余 N 项」）。 */
+    public static final int TODO_MAX = 3;
+
+    /** 品牌角标文本。 */
+    public static final String BRAND = "cere-hy";
+
+    /**
+     * .26 文案改口：三段式日程标题（判定顺序固定，不留白页）。仅 UI 文案由「待办」改「日程」，
+     * 内部命名（todos/todoTitle）保留不动。旧两参签名已删除——令编译器兜出漏改调用点。
+     * 今日有 → 今日日程；今日空、明日有 →「明日 M-D 周X」；均无 → 暂无日程。
+     * tomorrowLabel 形如「11-24 周二」，为空时退回「明日日程」。
+     */
+    public static String todoTitle(int todayCount, int tomorrowCount, String tomorrowLabel) {
+        if (todayCount > 0) return "今日日程";
+        if (tomorrowCount > 0) {
+            return (tomorrowLabel == null || tomorrowLabel.isEmpty())
+                    ? "明日日程" : "明日 " + tomorrowLabel;
+        }
+        return "暂无日程";
+    }
+
+    /** 选择待办列表：今日优先，今日空则取明日；都空返回空数组。 */
+    public static String[] pickTodos(String[] today, String[] tomorrow) {
+        if (today != null && today.length > 0) return today;
+        if (tomorrow != null && tomorrow.length > 0) return tomorrow;
+        return new String[0];
+    }
+
+    /**
+     * 灰阶四档映射（非等距，分段阈值）。输入 0..255 → 恰好 0x00/0x40/0x80/0xFF 之一。
+     * 阈值：v<0x20→00；v<0x60→40；v<0xC0→80；else→FF。
+     */
+    public static int to4Levels(int v) {
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        if (v < 0x20) return GRAY_PRIMARY;
+        if (v < 0x60) return GRAY_SECOND;
+        if (v < 0xC0) return GRAY_DIVIDER;
+        return GRAY_BG;
+    }
+
+    /** 校验值是否落在四档之内（宿主断言用）。 */
+    public static boolean isGrayLevel(int v) {
+        return v == GRAY_PRIMARY || v == GRAY_SECOND || v == GRAY_DIVIDER || v == GRAY_BG;
+    }
+
+    /** 角标字号（像素）：按短边 S 计算，且不超过上限比例对应的像素。 */
+    public static float brandSize(float shortSide) {
+        return shortSide * BRAND_SIZE_MAX;
+    }
+
+    /* ---- .22 宽高转置修正（真机 26374 日志）----
+     * 固件 0x18 CAPS 上报的是横屏逻辑帧 epd_width()×epd_height() = 1216×684，
+     * 而面板物理帧是竖屏 684×1216，P9 预览也按 684 宽出图。APK 直接用上报值
+     * 渲染会得到 1216×684 横图 → 684 宽面板拿到横图缩放/裁切后成白纸。
+     * 归一化规则：壁纸恒按竖屏出图 = 短边作宽、长边作高（幂等，横/竖两种上报都归到 684×1216）。
+     */
+    /** 竖屏归一化尺寸：返回 {宽=短边, 高=长边}；非法值兜底 684×1216。 */
+    public static int[] portraitExtent(int w, int h) {
+        if (w <= 0 || h <= 0) return new int[]{684, 1216};
+        int shortSide = Math.min(w, h);
+        int longSide = Math.max(w, h);
+        return new int[]{shortSide, longSide};
+    }
+
+    /** 上报值是否为横屏（宽>高），用于 D2 RES 日志标注 transposed。 */
+    public static boolean isTransposed(int w, int h) { return w > h; }
+
+    /* ---- .24 次行叠加：gap 定标量（不再用隐式字号比例）----
+     * .23 只做到两段起点分离，但 gap 传的是 subSize*0.18（≈3.9px），真机仍压字。
+     * .24 把 gap 定为「次行字号 × 标量」的显式常量，标量 0.8，一眼可核、可测。
+     */
+    public static final float SUBLINE_GAP_EM = 0.8f; // gap = 次行字号 × 0.8（明确标量）
+
+    /**
+     * .23 次行叠加修复：两段串接的段二起点 x = 段一起点 + 段一实际推进宽度 + 段间距。
+     * 纯函数以便宿主断言：段二必在段一右缘之外，杜绝叠加。
+     */
+    public static float concatX(float startX, float seg1Width, float gap) {
+        return startX + Math.max(0f, seg1Width) + Math.max(0f, gap);
+    }
+
+    /**
+     * .24：段一（天气名）实际推进宽度 = measureText 测量宽 + 字距扩展。
+     * 字距扩展 = trackingEm × textSize × (字数 - 1)，与 Canvas 逐字绘制口径一致。
+     * 次行当前 trackingEm=0（源码从未 setLetterSpacing），故扩展项为 0；
+     * 但把公式显式化，将来若给次行加字距，测量与绘制同步，不再漏算。
+     */
+    public static float seg1Advance(float measuredWidth, int charCount,
+                                    float textSize, float trackingEm) {
+        float extra = charCount > 1 ? trackingEm * textSize * (charCount - 1) : 0f;
+        return Math.max(0f, measuredWidth) + Math.max(0f, extra);
+    }
+
+    /** .24：次行 gap 像素 = 次行字号 × SUBLINE_GAP_EM。 */
+    public static float sublineGap(float subSize) {
+        return Math.max(0f, subSize) * SUBLINE_GAP_EM;
+    }
+
+    /* ---- .28 O-10：日程文本截断的最大宽度判据（纯函数，宿主可断言）---- */
+    /** 文本可用最大宽度 = width - 2×padX（左右各留 padX）。 */
+    public static float todoTextMaxW(int width, float padX) {
+        return width - 2f * Math.max(0f, padX);
+    }
+
+    /** 文本右缘 = 起点 x + 实际绘制宽度。 */
+    public static float textRightEdge(float startX, float drawnW) {
+        return startX + Math.max(0f, drawnW);
+    }
+
+    /**
+     * O-10 判据：文本右缘 ≤ width - padX。fit() 把绘制宽钳到 todoTextMaxW
+     * （=width-2padX），起点 padX，故右缘 = width-padX，恰不越界。
+     */
+    public static boolean withinRightPad(float rightEdge, int width, float padX) {
+        return rightEdge <= width - Math.max(0f, padX) + 0.001f;
+    }
+
+    /* ---- 次行纵向基线（.26 引入，.27 固定语义并改 max 公式）----
+     * 旧实现按 zoneH*0.72 自算次行 y，与主数字下缘相嵌（真机「阴 14°/5°」压进 13°）。
+     *
+     * 【语义钉死】sublineTop 返回的是「次行顶部 top 坐标」，不是 baseline。
+     *   drawTemp 里 baseline = top - fm2.ascent（Canvas.drawText 的 y 参数是 baseline）。
+     *   回执口径：sublineTop 返回 top，drawTemp 传参 = top - fm2.ascent。
+     *
+     * 【间距公式 .27】gap = max(0.08×主字号, 0.4×次行字号)。
+     *   双因子取大：主数字很大时按主字号比例撑开；v4 主数字改双数字布局高度会变，
+     *   此时次行字号因子兜底，避免「系数碰巧够大」在版式改动后失效。
+     */
+    public static final float SUBLINE_TOP_MAIN_EM = 0.08f; // gap 主字号因子
+    public static final float SUBLINE_TOP_SUB_EM = 0.40f;  // gap 次行字号因子
+
+    /**
+     * .27：次行顶部 y = 主数字墨迹底 + max(0.08×主字号, 0.4×次行字号)。
+     * 纯函数，返回 top（非 baseline）；宿主断言 gap 下界为正。
+     */
+    public static float sublineTop(float mainBottom, float mainSize, float subSize) {
+        float gap = Math.max(Math.max(0f, mainSize) * SUBLINE_TOP_MAIN_EM,
+                Math.max(0f, subSize) * SUBLINE_TOP_SUB_EM);
+        return Math.max(0f, mainBottom) + gap;
+    }
+
+    /** 旧两参委托兼容（次行字号按 0，仅走主字号因子）。 */
+    public static float sublineTop(float mainBottom, float mainSize) {
+        return sublineTop(mainBottom, mainSize, 0f);
+    }
+}

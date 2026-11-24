@@ -24,7 +24,7 @@ echo "== 1/7 编译（Java 8，对表 android.jar）"
 rm -rf "$HERE/build"
 mkdir -p "$HERE/build/obj" "$HERE/build/apk" "$HERE/build/test"
 javac --release 8 -encoding UTF-8 -nowarn \
-    -classpath "$AJ" -d "$HERE/build/obj" \
+    -classpath "$AJ" -sourcepath "$HERE/src" -d "$HERE/build/obj" \
     "$HERE/src/dev/readpico/push/PushProto.java" \
     "$HERE/src/dev/readpico/push/AiClient.java" \
     "$HERE/src/dev/readpico/push/CompanionReqGuard.java" \
@@ -35,7 +35,8 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/SceneReassembler.java" \
     "$HERE/src/dev/readpico/push/TtsKeepAliveService.java" \
     "$HERE/src/dev/readpico/push/TtsSpeaker.java" \
-    "$HERE/src/dev/readpico/push/MainActivity.java"
+    "$HERE/src/dev/readpico/push/MainActivity.java" \
+    $(find "$HERE/src/com/cere/readpico/wallpaper" -name '*.java')
 
 echo "== 2/7 宿主机对表测试（对表 push_pico.py）"
 python3 "$HERE/test/gen-vectors.py"
@@ -68,6 +69,11 @@ echo "== 2f/7 UpdateChecker 更新检测测试（步 5 最小集 + 失败口径�
 javac --release 8 -encoding UTF-8 -nowarn \
     -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/UpdateCheckerTest.java"
 java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.UpdateCheckerTest
+
+echo "== 2g/7 壁纸纯逻辑测试（32批：分流四态/失败分类/量化/PNG格式，纯逻辑，零 android 依赖）"
+javac --release 8 -encoding UTF-8 -nowarn \
+    -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/WallpaperLogicTest.java"
+java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.WallpaperLogicTest
 
 echo "== 3/7 d8 -> classes.dex"
 "$BT/d8" --release --min-api 26 --lib "$AJ" \

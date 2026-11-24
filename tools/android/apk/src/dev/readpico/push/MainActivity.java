@@ -62,8 +62,10 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.method.ScrollingMovementMethod;
+import android.graphics.Rect;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -75,8 +77,10 @@ import android.widget.Toast;
 import android.app.AlertDialog;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.MessageDigest;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -104,6 +108,8 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 3;    // SAF 打开模板库 JSON
     private static final int REQ_EXPORT = 4;    // SAF 创建模板库 JSON
     private static final int REQ_NOTIF = 5;     // M1.3：POST_NOTIFICATIONS（拒绝不阻塞）
+    // .26：壁纸日历/定位权限请求码（原硬编码 7788，onRequestPermissionsResult 从未处理 → 无反馈）
+    private static final int REQ_WALLPAPER_PERMS = 7788;
     private static final long SCAN_TIMEOUT_MS = 12000;
     private static final long CONNECT_TIMEOUT_MS = 20000;
     private static final long STEP_TIMEOUT_MS = 20000;
@@ -147,6 +153,14 @@ public class MainActivity extends Activity {
     private volatile boolean listenMode = false;
     private volatile long devCaps = -1L;              // 设备能力位图（0x18 上报）
     private volatile BluetoothGattCharacteristic cCtrlAi = null; // 回 0x07 用的 CTRL 特征
+    // 32批 天气/待办壁纸：协调器 + 当前连接写特征（壁纸会话复用已连接 GATT）。
+    private com.cere.readpico.wallpaper.WallpaperCoordinator wallpaper;
+    private volatile BluetoothGattCharacteristic wpCtrl = null;   // 壁纸 BEGIN/END 写特征
+    private volatile BluetoothGattCharacteristic wpData = null;   // 壁纸 DATA 写特征
+    private volatile String connectedName = "";                  // 当前连接设备名（onCaps 分流用）
+    private Button btnWallpaper = null;                          // 壁纸入口按钮（gate 决定显隐）
+    private volatile boolean wpGateSupport = false;              // 设备能力 gate（与配置完整性叠加决定显隐）
+    private int c3BaseBottomPad = -1;                            // C3：root 原始底部 padding（首次 insets 时采样）
     /** BLE 写串行锁：GATT 同时只容一个操作，AI 回帧与推送不得并发。 */
     private final Object writeLock = new Object();
     // M1.2 ①：导出模板库时的暂存 JSON 串（onActivityResult 里写盘用）。
@@ -259,6 +273,9 @@ public class MainActivity extends Activity {
     private final Handler mTtsIdleHandler = new Handler(Looper.getMainLooper());
     private Runnable mTtsIdleStop = null;
 
+    /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
+    private static final String CURRENT_APP_VER = "1.8.0";
+
     private static final String PREF = "ai";
     private static final String PREF_KEY = "api_key";
     private static final String PREF_BASE = "base_url";
@@ -333,6 +350,8 @@ public class MainActivity extends Activity {
                         companionReqKey = null;
                         companionReqSnapshot = null;
                         refreshTtsStatus();
+                        // 32批：断连清壁纸能力门，按钮退出 UI 树；下次重连重探。
+                        if (wallpaper != null) wallpaper.onDisconnected();
                     }
                 });
             }
@@ -363,6 +382,16 @@ public class MainActivity extends Activity {
                 svcStatus = status;
                 svcDone = true;
                 lock.notifyAll();
+            }
+            // 32批：服务发现成功后留存壁纸写特征（既有推送/监听路径零动）。
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                try {
+                    BluetoothGattService wps = g.getService(UUID.fromString(PushProto.SERVICE_UUID));
+                    if (wps != null) {
+                        wpCtrl = wps.getCharacteristic(UUID.fromString(PushProto.CTRL_UUID));
+                        wpData = wps.getCharacteristic(UUID.fromString(PushProto.DATA_UUID));
+                    }
+                } catch (Throwable ignored) { }
             }
         }
 
@@ -417,7 +446,9 @@ public class MainActivity extends Activity {
             if (name == null && result.getDevice() != null) {
                 name = result.getDevice().getName();
             }
-            Integer token = PushProto.tokenFromAdvName(name);
+            // 32批：扫描过滤器双向放行 PicoPush- 与 eego-（eego 改名后仍能扫到连上）。
+            // 用新包 DeviceKind 的判据，PushProto.tokenFromAdvName 既有方法零动。
+            Integer token = com.cere.readpico.wallpaper.DeviceKind.tokenFromName(name);
             if (token != null && result.getDevice() != null) {
                 // gen22 防串台：不再「第一个命中就收工」。全部收集起来（按地址去重），
                 // 由 scanForDevice 在宽限期后统一挑选——多台并存时交给用户点选，
@@ -531,8 +562,26 @@ public class MainActivity extends Activity {
         input.setTextSize(16);
         input.setBackgroundColor(0xFFF3F4F6);
         input.setPadding(dp(10), dp(10), dp(10), dp(10));
+        // C2：输入框固定最大高度 160dp（≤240dp），大段文字在框内自滚，不挤压底部按钮；
+        // isScrollContainer=true 让输入框自身可滚；C4 获焦滚到可见。
+        input.setScrollContainer(true);
+        input.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override public void onFocusChange(View v, boolean hasFocus) {
+                if (hasFocus) {
+                    v.post(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                Rect r = new Rect();
+                                v.getFocusedRect(r);
+                                v.requestRectangleOnScreen(r, true);
+                            } catch (Throwable ignored) { /* 不影响输入 */ }
+                        }
+                    });
+                }
+            }
+        });
         root.addView(input, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(160)));
 
         wordCard = new CheckBox(this);
         wordCard.setText("单词卡模式（正文忽略，title 即单词）");
@@ -671,7 +720,43 @@ public class MainActivity extends Activity {
         });
         rowUpdate.addView(btnUpdate, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // 32批：壁纸入口按钮——初始 GONE，不进可见 UI；0x18 gate 通过才显示。
+        btnWallpaper = new Button(this);
+        btnWallpaper.setText("推送今日壁纸");
+        btnWallpaper.setVisibility(View.GONE);
+        btnWallpaper.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // .30 B1 纯日程档：配置缺项不再拦截——壁纸照出（天气区失败文案、日程照常），
+                // 不写设备记忆、不影响老功能。缺项仅提示一次，不阻断出图。
+                String missing = wallpaperConfigMissing();
+                if (missing != null) {
+                    uiLog("壁纸纯日程档：天气配置缺项=" + missing
+                            + "，天气区显示失败文案、日程照常推送");
+                }
+                ensureWallpaperPermissions();
+                if (wallpaper != null) wallpaper.manualPush(CURRENT_APP_VER);
+            }
+        });
+        rowUpdate.addView(btnWallpaper, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button btnWpSettings = new Button(this);
+        btnWpSettings.setText("壁纸设置");
+        btnWpSettings.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showWallpaperSettings(); }
+        });
+        rowUpdate.addView(btnWpSettings, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(rowUpdate, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // P9：离线出图预览（不连蓝牙）——渲染 v3 版式直接存相册，供视觉快速迭代/真机对照。
+        Button btnPreview = new Button(this);
+        btnPreview.setText("预览今日壁纸（存相册，无需连接）");
+        btnPreview.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { offlineWallpaperPreview(); }
+        });
+        root.addView(btnPreview, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         logScroll = new ScrollView(this);
@@ -684,7 +769,38 @@ public class MainActivity extends Activity {
         root.addView(logScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        setContentView(root);
+        // C2：根布局套原生 ScrollView（无 AndroidX），fillViewport=true 让内部 weight 生效。
+        final ScrollView rootScroll = new ScrollView(this);
+        rootScroll.setFillViewport(true);
+        root.setLayoutParams(new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
+        rootScroll.addView(root);
+        setContentView(rootScroll);
+
+        // C3：IME insets 转 root 底部 padding（不依赖系统 resize）。
+        // API30+ 用 WindowInsets.Type.ime()；低版本用 getRootWindowInsets 兜底。取 ime/nav 较大者。
+        if (Build.VERSION.SDK_INT >= 30) {
+            rootScroll.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                    int nav = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+                    applyC3Padding(v, Math.max(ime, nav));
+                    return insets; // 交还给系统继续分发
+                }
+            });
+        } else {
+            // API26-29 兜底：用 systemWindowInsetBottom（此时 ime 常计入 system inset）。
+            final View decor = getWindow().getDecorView();
+            decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    applyC3Padding(rootScroll, insets.getSystemWindowInsetBottom());
+                    return insets;
+                }
+            });
+        }
+
+        // 32批：天气/待办壁纸协调器（UI 与 BLE 桥接都在方法内，老代码零结构改动）。
+        initWallpaper();
 
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         adapter = (bm == null) ? null : bm.getAdapter();
@@ -693,6 +809,7 @@ public class MainActivity extends Activity {
         }
 
         loadClipboard();
+        reportApkIdentity(); // 附录三：APK 启动自报自身指纹（与 PNG pngSha8 分离）
         uiLog("就绪。在墨水屏上开启「接收推送」后，点「发送到墨水屏」。");
         refreshLocationBanner(); // gen23：进入 App 检测一次定位服务/权限
         refreshAiStatus();       // gen26 M1：AI 状态行（key 是否配置 / 是否在监听）
@@ -1643,6 +1760,42 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        // .26：壁纸日历/定位权限结果（原 7788 从未处理 → 点按钮无反馈）。
+        if (requestCode == REQ_WALLPAPER_PERMS) {
+            boolean calGranted = false;
+            boolean anyDenied = false;
+            for (int i = 0; i < permissions.length && i < grantResults.length; i++) {
+                boolean g = grantResults[i] == PackageManager.PERMISSION_GRANTED;
+                if (android.Manifest.permission.READ_CALENDAR.equals(permissions[i])) calGranted = g;
+                if (!g) anyDenied = true;
+            }
+            if (!anyDenied) {
+                uiLog("壁纸权限已授予，请再次点击预览/推送");
+            } else {
+                // 永久拒绝 = 被拒且 shouldShowRequestPermissionRationale 为 false（系统不再弹窗）。
+                boolean forever = false;
+                for (int i = 0; i < permissions.length; i++) {
+                    if (grantResults[i] != PackageManager.PERMISSION_GRANTED
+                            && !shouldShowRequestPermissionRationale(permissions[i])) {
+                        forever = true;
+                    }
+                }
+                if (forever) {
+                    uiLog(com.cere.readpico.wallpaper.WallpaperDiag.permReq("denied_forever"));
+                    uiLog("日历/定位权限被永久拒绝：请在系统设置中手动开启（已尝试打开应用详情）");
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName())));
+                    } catch (Throwable t) {
+                        uiLog("无法打开设置页，请手动：系统设置 → 应用 → 本应用 → 权限");
+                    }
+                } else {
+                    uiLog("日历/定位权限被拒：本次壁纸日程/定位可能为空，可再次点击重试");
+                }
+            }
+            uiLog("壁纸权限结果：日历=" + (calGranted ? "已授予" : "未授予"));
+            return;
+        }
         if (requestCode != REQ_PERMS) {
             return;
         }
@@ -2088,6 +2241,22 @@ public class MainActivity extends Activity {
                 uiLog("设备能力上报：AI 查词" + (ai ? "已支持" : "不支持")
                         + "（bits=0x" + Long.toHexString(bits) + "）");
                 refreshAiStatus();
+            }
+            // 32批：壁纸能力二次确认（名字 PicoPush- + bit5 + 帧长10 才放行）。
+            // eego- 名字在此直接判 false，壁纸路径完全不进。先记 caps 后 gate。
+            if (wallpaper != null) {
+                wallpaper.onCaps(foundName == null ? "" : foundName, frame);
+                // .30 自动推送开关：默认开；关闭后连接不发起自动推送（无 ENTER/D4/壁纸帧），
+                // 手动「发送到墨水屏」不受影响。未来与设备偏好合并时取两端任一关闭即不推。
+                if (!wallpaperAutoPushEnabled()) {
+                    uiLog("壁纸自动推送已关闭：本次连接不推送（手动发送不受影响）");
+                } else if (wallpaperConfigMissing() != null) {
+                    // B1 降级保持：配置缺项不自动推故障壁纸；纯日程档仍可手动点按出图。
+                    uiLog("壁纸自动推送降级：配置未完整（不影响查词，可手动出纯日程档）");
+                } else {
+                    // 锚点挂 0x18 就绪之后；失败分类/今日幂等由协调器内部判。
+                    wallpaper.maybeAutoPush(CURRENT_APP_VER);
+                }
             }
             return;
         }
@@ -3524,6 +3693,298 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /**
+     * 32批：壁纸功能初始化。所有新逻辑收在协调器内，本方法只做一次性装配。
+     * 老代码只加了这一处调用 + 0x18 分支的 onCaps + 扫描放行，结构零改。
+     */
+    private void initWallpaper() {
+        wallpaper = new com.cere.readpico.wallpaper.WallpaperCoordinator(this,
+                new com.cere.readpico.wallpaper.WallpaperCoordinator.Sink() {
+                    @Override public void log(String s) { uiLog("壁纸：" + s); }
+                    @Override public void onGate(boolean support, boolean suspected) {
+                        wpGateSupport = support;
+                        refreshWallpaperGate();
+                    }
+                    @Override public void onNeedPermissions() {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() { ensureWallpaperPermissions(); }
+                        });
+                    }
+                });
+        wallpaper.setBridge(new com.cere.readpico.wallpaper.WallpaperCoordinator.Bridge() {
+            @Override public boolean writeCtrl(byte[] b) {
+                return wpCtrl != null && gatt != null && writeChar(wpCtrl, b);
+            }
+            @Override public boolean writeData(byte[] b) {
+                return wpData != null && gatt != null && writeChar(wpData, b);
+            }
+            @Override public byte[] waitStatus(int[] wanted, long timeoutMs) {
+                return MainActivity.this.waitStatus(wanted, timeoutMs);
+            }
+            @Override public boolean isConnected() {
+                return gatt != null;
+            }
+            @Override public String currentMac() { return foundAddr; }
+            @Override public boolean ready() { return wpCtrl != null && gatt != null; }
+        });
+    }
+
+    /** C3：把 IME/导航 insets 高度叠加到 root 底部 padding，键盘弹起时底部按钮可达。 */
+    private void applyC3Padding(View root, int bottomInset) {
+        if (c3BaseBottomPad < 0) c3BaseBottomPad = root.getPaddingBottom();
+        root.setPadding(root.getPaddingLeft(), root.getPaddingTop(),
+                root.getPaddingRight(), c3BaseBottomPad + Math.max(0, bottomInset));
+    }
+
+    /** P9：离线出图——渲染 v3 版式存相册，不连蓝牙；与推送共用 WallpaperRenderer 单一入口。 */
+    private void offlineWallpaperPreview() {
+        uiLog("P9：生成离线预览图……");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final int w = 684, h = 1216; // 与 Pico 上报分辨率一致的预览尺寸
+                    byte[] png = wallpaper != null ? wallpaper.renderPreview(w, h, false) : null;
+                    if (png == null || png.length == 0) {
+                        runOnUiThread(new Runnable() { @Override public void run() {
+                            uiLog("P9：预览生成失败（数据聚合或渲染异常）");
+                        }});
+                        return;
+                    }
+                    String name = "wallpaper_preview_" + System.currentTimeMillis() + ".png";
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name);
+                    cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png");
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                                android.os.Environment.DIRECTORY_PICTURES + "/ReadPico");
+                    }
+                    android.net.Uri uri = getContentResolver().insert(
+                            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                    if (uri == null) throw new IllegalStateException("相册插入失败");
+                    OutputStream os = getContentResolver().openOutputStream(uri);
+                    if (os == null) throw new IllegalStateException("相册流打开失败");
+                    try { os.write(png); os.flush(); } finally { os.close(); }
+                    final int bytes = png.length;
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        uiLog("P9：预览已存入相册 Pictures/ReadPico（" + bytes + " 字节 / " + w + "×" + h + "）");
+                    }});
+                } catch (final Throwable t) {
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        uiLog("P9：存相册失败：" + t.getMessage());
+                    }});
+                }
+            }
+        }, "wp-preview").start();
+    }
+
+    /** .30：自动推送壁纸开关——默认开；关闭后连接不发起自动推送，手动发送不受影响。 */
+    private static final String PREF_WP_AUTO_PUSH = "auto_push_wallpaper";
+
+    /** .30：读自动推送开关（缺省开，与「现状自动推」兼容）。 */
+    private boolean wallpaperAutoPushEnabled() {
+        return getSharedPreferences("wallpaper", MODE_PRIVATE)
+                .getBoolean(PREF_WP_AUTO_PUSH, true);
+    }
+
+    /** B1：读壁纸三项配置，返回缺失/非法项名；全部合法返回 null。 */
+    private String wallpaperConfigMissing() {
+        android.content.SharedPreferences wsp = getSharedPreferences("wallpaper", MODE_PRIVATE);
+        String host = wsp.getString("qweather_host", "");
+        String key = wsp.getString("qweather_key", "");
+        String mode = wsp.getString("qweather_param_mode", "");
+        return com.cere.readpico.wallpaper.WeatherConfig.validate(host, key, mode);
+    }
+
+    /** B1：配置缺项提示——含缺失项名 + host 获取指引。 */
+    private void showConfigError(String missing) {
+        String msg = "壁纸配置缺项：" + missing + "\n" + com.cere.readpico.wallpaper.WeatherConfig.HOST_GUIDE;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("壁纸功能未配置")
+                .setMessage(msg)
+                .setPositiveButton("去设置", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        showWallpaperSettings();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+        uiLog("壁纸降级：" + msg);
+    }
+
+    /**
+     * .30 B1 纯日程档：壁纸入口显隐只看设备能力 gate，不再叠加配置完整度——
+     * 配置和风三项缺失时入口照常可见，点按出「天气失败 + 日程照常」的纯日程档。
+     * 配置缺项只在设置页/点按时提示，不置灰、不阻断。仅影响壁纸按钮，不动老功能。
+     */
+    private void refreshWallpaperGate() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (btnWallpaper == null) return;
+                btnWallpaper.setVisibility(wpGateSupport ? View.VISIBLE : View.GONE);
+            }
+        });
+    }
+
+    /**
+     * 附录三：APK 启动自报自身指纹。
+     * 读自身 APK（sourceDir）算 SHA-256 前 8 位，与交付件 sha256 前 8 位一致，
+     * 真机截图即可辨「跑的是哪个件」；与 PNG 内容指纹 pngSha8 语义分离。
+     * 后台线程算，避免大文件阻塞 UI；失败报 "-"，绝不影响启动。
+     */
+    private void reportApkIdentity() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String apkSha8 = "-";
+                try {
+                    String src = getApplicationInfo().sourceDir;
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    FileInputStream in = new FileInputStream(src);
+                    try {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+                    } finally {
+                        in.close();
+                    }
+                    byte[] d = md.digest();
+                    StringBuilder sb = new StringBuilder(8);
+                    for (int i = 0; i < 4; i++) {
+                        sb.append(Character.forDigit((d[i] >> 4) & 0xF, 16));
+                        sb.append(Character.forDigit(d[i] & 0xF, 16));
+                    }
+                    apkSha8 = sb.toString();
+                } catch (Throwable ignored) {
+                    // 指纹取不到只影响辨识，不影响任何功能
+                }
+                final String line = com.cere.readpico.wallpaper.PushDedup.formatApkInfo(
+                        dev.readpico.push.UpdateChecker.CURRENT_VERSION_NAME,
+                        dev.readpico.push.UpdateChecker.CURRENT_VERSION_CODE, apkSha8);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { uiLog(line); }
+                });
+            }
+        }, "apk-identity").start();
+    }
+
+    /** 32批：壁纸设置——和风 key（只存本机）、隐私脱敏开关、清除设备能力记忆。 */
+    private void showWallpaperSettings() {
+        final android.content.SharedPreferences wsp =
+                getSharedPreferences("wallpaper", MODE_PRIVATE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        box.setPadding(p, p, p, p);
+
+        final EditText edHost = new EditText(this);
+        edHost.setHint("和风专属 host（如 xxx.re.qweatherapi.com）");
+        edHost.setText(wsp.getString("qweather_host", ""));
+        edHost.setSingleLine(true);
+        box.addView(edHost);
+
+        final EditText edKey = new EditText(this);
+        edKey.setHint("和风天气 API key（只存本机，不进仓库）");
+        edKey.setText(wsp.getString("qweather_key", ""));
+        edKey.setSingleLine(true);
+        box.addView(edKey);
+
+        // B2：传参方式二选一（RadioGroup 原生，无 AndroidX）
+        final android.widget.RadioGroup rgMode = new android.widget.RadioGroup(this);
+        rgMode.setOrientation(android.widget.RadioGroup.HORIZONTAL);
+        final android.widget.RadioButton rbQuery = new android.widget.RadioButton(this);
+        rbQuery.setText("URL 参数 ?key=");
+        rbQuery.setId(android.view.View.generateViewId());
+        final android.widget.RadioButton rbHeader = new android.widget.RadioButton(this);
+        rbHeader.setText("请求头 X-QW-Api-Key");
+        rbHeader.setId(android.view.View.generateViewId());
+        rgMode.addView(rbQuery);
+        rgMode.addView(rbHeader);
+        String savedMode = wsp.getString("qweather_param_mode", "query");
+        if ("header".equals(savedMode)) rgMode.check(rbHeader.getId());
+        else rgMode.check(rbQuery.getId());
+        box.addView(rgMode);
+
+        final CheckBox cbPrivacy = new CheckBox(this);
+        cbPrivacy.setText("隐私脱敏（壁纸日程只显条数、不显内容）"); // .26 文案：待办→日程
+        cbPrivacy.setChecked(wsp.getBoolean("privacy_mask", false));
+        box.addView(cbPrivacy);
+
+        // .30 自动推送壁纸开关（默认开）：关后连接不自动推，手动发送不受影响。
+        final CheckBox cbAutoPush = new CheckBox(this);
+        cbAutoPush.setText("连接后自动推送壁纸（默认开；关闭后仅手动发送）");
+        cbAutoPush.setChecked(wsp.getBoolean(PREF_WP_AUTO_PUSH, true));
+        box.addView(cbAutoPush);
+
+        TextView hint = new TextView(this);
+        hint.setTextSize(12);
+        hint.setPadding(0, dp(6), 0, dp(6));
+        hint.setText(com.cere.readpico.wallpaper.WeatherConfig.HOST_GUIDE
+                + "\n三项须全部填写；缺任一项壁纸功能降级（不影响查词等老功能）。"
+                + "天气取不到时显示「天气获取失败」，日程照常推送。"); // .26 文案：待办→日程
+        box.addView(hint);
+
+        Button btnResetCap = new Button(this);
+        btnResetCap.setText("重新检测此设备能力（清除记忆）");
+        btnResetCap.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (wallpaper != null && foundAddr != null) {
+                    wallpaper.getPush().resetCapability(foundAddr);
+                    uiLog("已清除设备能力记忆，重连后重新探测");
+                }
+            }
+        });
+        box.addView(btnResetCap);
+
+        final android.content.SharedPreferences.Editor ed = wsp.edit();
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("天气/日程壁纸设置") // .26 文案：待办→日程
+                .setView(box)
+                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        String host = edHost.getText().toString().trim();
+                        String key = edKey.getText().toString().trim();
+                        String mode = rgMode.getCheckedRadioButtonId() == rbHeader.getId()
+                                ? "header" : "query";
+                        String missing = com.cere.readpico.wallpaper.WeatherConfig.validate(host, key, mode);
+                        ed.putString("qweather_host", host);
+                        ed.putString("qweather_key", key);
+                        ed.putString("qweather_param_mode", mode);
+                        ed.putBoolean("privacy_mask", cbPrivacy.isChecked());
+                        ed.putBoolean(PREF_WP_AUTO_PUSH, cbAutoPush.isChecked()); // .30
+                        ed.apply();
+                        // B1：配置缺项只提示 + 降级壁纸功能，不全局失败、不影响老功能。
+                        refreshWallpaperGate();
+                        if (missing == null) {
+                            uiLog("壁纸设置已保存（配置完整）");
+                        } else {
+                            uiLog("壁纸配置缺项：" + missing + "——" + com.cere.readpico.wallpaper.WeatherConfig.HOST_GUIDE);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 32批：壁纸所需运行时权限（日历 + 定位），首次触发时引导一次。
+     *  .26：READ_CALENDAR 自 API 23 即危险权限，门控由 33 降为 23（6~12 上也申请）；
+     *  申请前打 D1 permReq=shown，永久拒绝在 onRequestPermissionsResult 跳系统设置。 */
+    private void ensureWallpaperPermissions() {
+        java.util.List<String> need = new java.util.ArrayList<String>();
+        if (android.os.Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.READ_CALENDAR)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            need.add(android.Manifest.permission.READ_CALENDAR);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            need.add(android.Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (!need.isEmpty()) {
+            uiLog(com.cere.readpico.wallpaper.WallpaperDiag.permReq("shown")); // D1 permReq=shown
+            requestPermissions(need.toArray(new String[0]), REQ_WALLPAPER_PERMS);
+        }
     }
 
     private void uiLog(final String s) {
