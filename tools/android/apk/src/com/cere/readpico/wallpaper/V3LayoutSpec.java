@@ -141,15 +141,23 @@ public final class V3LayoutSpec {
     }
 
     /**
-     * .31a：显示/汇总条数。count<=fit → visible=count, overflow=0；
-     * count>fit → visible=fit-1（留一行画汇总），overflow=count-visible；
-     * visible 再封顶 cap，封顶后多出的全部进 overflow。恒有 visible+overflow==count。
-     * 返回 {visible, overflow}。
+     * .31a（回改显式化）：显示/汇总条数。恒有 visible+overflow==count。
+     *   count<=fit → visible=min(count,cap), overflow=0（空间够全显，但仍受 cap 保护）；
+     *   count>fit  → visible=min(cap,fit-1)（联合约束：先为汇总行留一行，再封顶），overflow=count-visible。
+     * 联合约束 min(cap,fit-1) 一次覆盖三个方向：cap<fit 时封顶生效；cap>fit 时 cap 自动失效；
+     * fit==cap 时 visible=fit-1、汇总行占第 fit 行，末行不越区块底。返回 {visible, overflow}。
      */
     public static int[] todoVisibleOverflow(int count, int fit, int cap) {
         if (count <= 0) return new int[]{0, 0};
-        int visible = (count <= fit) ? count : fit - 1;
-        if (visible > cap) visible = cap;
+        int visible;
+        if (count <= fit) {
+            visible = Math.min(count, cap);
+        } else {
+            // 回改：联合约束写成一行——count>fit 时 visible = min(cap, fit-1)。
+            // 旧写法先算 fit-1 再 cap，读数等价但「两条规则并列」易被误读为 cap 未减 1；
+            // 此处显式取小，把「先留汇总行、再封顶、cap>fit 时失效」钉在一处，杜绝误读空档。
+            visible = Math.min(cap, fit - 1);
+        }
         if (visible < 0) visible = 0;
         return new int[]{visible, count - visible};
     }

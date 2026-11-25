@@ -754,10 +754,34 @@ public final class WallpaperLogicTest {
         check(over[0] == 4 && over[1] == 5,
                 ".31a 判据2：9条fit=5 → visible=4 overflow=5（其余5项）");
 
-        // 判据3：封顶生效 count=20 fit=10 上限8 → visible=8 汇总「其余 12 项」
-        int[] capped = V3LayoutSpec.todoVisibleOverflow(20, 10, cap);
-        check(capped[0] == 8 && capped[1] == 12,
-                ".31a 判据3：20条fit=10上限8 → visible=8 overflow=12（封顶生效）");
+        // 判据3（三方向参数化，回改）：联合约束 min(cap,fit-1) 的三个方向一次覆盖。
+        //   a cap 不压 fit（fit==cap）：count=12 fit=8 cap=8 → visible=7 汇总「其余 5 项」
+        //   b cap 小于 fit（封顶生效）：count=20 fit=10 cap=8 → visible=8 汇总「其余 12 项」
+        //   c cap 大于 fit（cap 失效）：count=20 fit=6 cap=8 → visible=5 汇总「其余 15 项」
+        int[][] threeWay = {
+                {12, 8, 8, 7, 5},   // {count, fit, cap, expVisible, expOverflow}
+                {20, 10, 8, 8, 12},
+                {20, 6, 8, 5, 15},
+        };
+        String[] threeWayName = {"a cap不压fit(fit==cap)", "b cap小于fit(封顶生效)", "c cap大于fit(cap失效)"};
+        for (int i = 0; i < threeWay.length; i++) {
+            int[] tc = threeWay[i];
+            int[] got = V3LayoutSpec.todoVisibleOverflow(tc[0], tc[1], tc[2]);
+            check(got[0] == tc[3] && got[1] == tc[4],
+                    ".31a 判据3" + threeWayName[i] + "：count=" + tc[0] + " fit=" + tc[1]
+                            + " cap=" + tc[2] + " → visible=" + tc[3] + " overflow=" + tc[4]);
+        }
+
+        // 判据3d（回改新增）：cap不压fit 临界样本末行不越界——count=12 fit=8 cap=8 时
+        // visible=7、汇总行落在第 8 行，末行 baseline ≤ 区块底−下padding。
+        // 构造恰容 8 行的区块：avail=8*rowH → zoneH=titleH+8*rowH+botPad+safety。
+        int twTitleH = 24, twBotPad = V3LayoutSpec.TODO_BOTTOM_PAD_PX, twSafety = V3LayoutSpec.TODO_SAFETY_PX;
+        int twRowH = 32;
+        int twZoneH = twTitleH + 8 * twRowH + twBotPad + twSafety; // = 24+256+4+4
+        int[] twCritical = V3LayoutSpec.todoLayout(twZoneH, twTitleH, 0, twBotPad, twSafety, twRowH, 12, cap);
+        check(twCritical[0] == 8 && twCritical[1] == 7 && twCritical[2] == 5
+                        && twCritical[4] <= twZoneH - twBotPad,
+                ".31a 判据3d：fit==cap==8,count=12 → visible=7 汇总占第8行、末行≤底−padding（回改新增）");
 
         // 判据4：不越界——末行 baseline ≤ 区块底-下padding，count 从1递增到上限全程断言（整数像素）
         int zoneH = 365, titleH = 24, topPad = 0, botPad = V3LayoutSpec.TODO_BOTTOM_PAD_PX;
