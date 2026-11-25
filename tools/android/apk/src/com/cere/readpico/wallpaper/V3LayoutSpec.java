@@ -117,8 +117,61 @@ public final class V3LayoutSpec {
     public static final int GRAY_DIVIDER = 0x80;   // 分隔线/角标
     public static final int GRAY_BG = 0xFF;        // 底色
 
-    /** 待办最多显示条数（超出末行「其余 N 项」）。 */
+    /** 待办显示条数旧硬上限（.31 及之前）。.31a 起不再用于行数决策，保留仅供历史对照。 */
     public static final int TODO_MAX = 3;
+
+    /* ---- .31a 待办区自适应行数（修正 .31 已交付件缺陷）----
+     * 缺陷：行数写死 TODO_MAX=3，todos=4 时出 3+1，区块下方余 ~40% 高度闲置；
+     *       与可用高度无关，4 条恰好卡在边界样本上逃过验收（O-18）。
+     * 修正：由可用高度反推 fit=floor(avail/rowH)，visible 随 count/fit 自适应，
+     *       cap 封顶防超长，末行留「其余 N 项」兜底。全整数像素，宿主可精确断言。
+     */
+    /** visible 硬封顶：防 40 条短事件把区块拉伸越过底带。 */
+    public static final int TODO_VISIBLE_CAP = 8;
+    /** 行距系数（实测常量）：rowH = 字号 × 1.35，非按区块高度百分比推算。 */
+    public static final float TODO_LINE_SPACING = 1.35f;
+    /** 待办区下 padding / 安全余量（整数像素）。 */
+    public static final int TODO_BOTTOM_PAD_PX = 4;
+    public static final int TODO_SAFETY_PX = 4;
+
+    /** .31a：可用高度反推可容纳行数 fit = floor(avail/rowH)；avail 或 rowH 非正 → 0。 */
+    public static int todoFit(int availPx, int rowHPx) {
+        if (availPx <= 0 || rowHPx <= 0) return 0;
+        return availPx / rowHPx;
+    }
+
+    /**
+     * .31a：显示/汇总条数。count<=fit → visible=count, overflow=0；
+     * count>fit → visible=fit-1（留一行画汇总），overflow=count-visible；
+     * visible 再封顶 cap，封顶后多出的全部进 overflow。恒有 visible+overflow==count。
+     * 返回 {visible, overflow}。
+     */
+    public static int[] todoVisibleOverflow(int count, int fit, int cap) {
+        if (count <= 0) return new int[]{0, 0};
+        int visible = (count <= fit) ? count : fit - 1;
+        if (visible > cap) visible = cap;
+        if (visible < 0) visible = 0;
+        return new int[]{visible, count - visible};
+    }
+
+    /**
+     * .31a：完整布局（整数像素），返回 {fit, visible, overflow, titleBaselineY, lastBaselineY, rows}。
+     * avail = max(0, zoneH - titleH - topPad - bottomPad - safety)；
+     * 行向下生长：titleBaselineY = topPad + titleH（与 count 无关 → 标题不动）；
+     * lastBaselineY = titleBaselineY + rows*rowH，rows = visible + (overflow>0?1:0)。
+     * 因 fit*rowH<=avail，恒有 lastBaselineY<=zoneH-bottomPad-safety<=zoneH-bottomPad（不越界）。
+     */
+    public static int[] todoLayout(int zoneH, int titleH, int topPad, int bottomPad,
+                                   int safety, int rowH, int count, int cap) {
+        int avail = Math.max(0, zoneH - titleH - topPad - bottomPad - safety);
+        int fit = todoFit(avail, rowH);
+        int[] vo = todoVisibleOverflow(count, fit, cap);
+        int visible = vo[0], overflow = vo[1];
+        int rows = visible + (overflow > 0 ? 1 : 0);
+        int titleBaselineY = topPad + titleH;
+        int lastBaselineY = titleBaselineY + rows * rowH;
+        return new int[]{fit, visible, overflow, titleBaselineY, lastBaselineY, rows};
+    }
 
     /** 品牌角标文本。 */
     public static final String BRAND = "cere-hy";

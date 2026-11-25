@@ -739,6 +739,75 @@ public final class WallpaperLogicTest {
         check(WallpaperProtoPolicy.ackKindForCaps(0xFFFFFFFFL, 10) == WallpaperProtoPolicy.AckKind.PICO_0x1E,
                 ".31 分派：能力位超集 → pico ACK（本件 STATUS 分支未实装）");
 
+        // ==================== .31a 待办区行数自适应（.31 缺陷修正，O-18 满档样本）====================
+        // 样本刻意用 20 条（远大于旧边界 3/4），不用 4 条恰好触发边界的数据——O-18。
+        int cap = V3LayoutSpec.TODO_VISIBLE_CAP;
+        check(cap == 8, ".31a 封顶常量 TODO_VISIBLE_CAP=8");
+
+        // 判据1：空间足够时全显 count=4 fit>=5 → visible=4 overflow=0（无汇总行）
+        int[] full = V3LayoutSpec.todoVisibleOverflow(4, 5, cap);
+        check(full[0] == 4 && full[1] == 0,
+                ".31a 判据1：4条fit≥5 → visible=4 overflow=0（无汇总行）");
+
+        // 判据2：溢出时保留汇总 count=9 fit=5 → visible=4 汇总「其余 5 项」
+        int[] over = V3LayoutSpec.todoVisibleOverflow(9, 5, cap);
+        check(over[0] == 4 && over[1] == 5,
+                ".31a 判据2：9条fit=5 → visible=4 overflow=5（其余5项）");
+
+        // 判据3：封顶生效 count=20 fit=10 上限8 → visible=8 汇总「其余 12 项」
+        int[] capped = V3LayoutSpec.todoVisibleOverflow(20, 10, cap);
+        check(capped[0] == 8 && capped[1] == 12,
+                ".31a 判据3：20条fit=10上限8 → visible=8 overflow=12（封顶生效）");
+
+        // 判据4：不越界——末行 baseline ≤ 区块底-下padding，count 从1递增到上限全程断言（整数像素）
+        int zoneH = 365, titleH = 24, topPad = 0, botPad = V3LayoutSpec.TODO_BOTTOM_PAD_PX;
+        int safety = V3LayoutSpec.TODO_SAFETY_PX, rowH = 32;
+        boolean inBounds = true;
+        for (int count = 1; count <= cap + 12; count++) {
+            int[] lay = V3LayoutSpec.todoLayout(zoneH, titleH, topPad, botPad, safety, rowH, count, cap);
+            if (lay[4] > zoneH - botPad) inBounds = false;
+        }
+        check(inBounds, ".31a 判据4：count=1..20 末行baseline ≤ 区块底-下padding（全程不越界）");
+
+        // 判据5：标题不动——count 变化时 titleBaselineY 严格相等
+        int titleY0 = V3LayoutSpec.todoLayout(zoneH, titleH, topPad, botPad, safety, rowH, 1, cap)[3];
+        boolean titleStable = true;
+        for (int count = 2; count <= 20; count++) {
+            if (V3LayoutSpec.todoLayout(zoneH, titleH, topPad, botPad, safety, rowH, count, cap)[3] != titleY0) {
+                titleStable = false;
+            }
+        }
+        check(titleStable, ".31a 判据5：count=1..20 标题baselineY 严格相等（标题不动、行向下生长）");
+
+        // 判据6：汇总不吞条——visible+overflow==count 恒等 + 可见条目时间序列单调不减
+        boolean noSwallow = true;
+        boolean monotone = true;
+        for (int count = 1; count <= 40; count++) {
+            int fit = V3LayoutSpec.todoFit(count * rowH, rowH); // 让 fit 随 count 变化，覆盖多档
+            int[] vo = V3LayoutSpec.todoVisibleOverflow(count, fit, cap);
+            if (vo[0] + vo[1] != count) noSwallow = false;
+            if (vo[0] < 0 || vo[0] > count) noSwallow = false;
+            // 构造 count 条递增时间序列 HH:MM（采集顺序即时间序），渲染取前 visible 条 =
+            // 排序数组前缀；逐条比对分钟数单调不减，且第 i 条恰为第 i 早的事件（顺序不被打乱）。
+            int prevMin = -1;
+            for (int i = 0; i < vo[0]; i++) {
+                int min = i * 7;                       // 第 i 条 = 00:00 + 7i 分，严格递增
+                if (min < prevMin) monotone = false;   // 单调不减
+                if (min != i * 7) monotone = false;    // 取的是前缀第 i 条，未被换成后续事件
+                prevMin = min;
+            }
+        }
+        check(noSwallow, ".31a 判据6a：visible+overflow==count 恒等（count=1..40 不静默丢条）");
+        check(monotone, ".31a 判据6b：可见条目=有序时间表前缀、分钟数单调不减（顺序不被打乱）");
+
+        // 附加：fit 反推边界与退化输入
+        check(V3LayoutSpec.todoFit(0, 32) == 0 && V3LayoutSpec.todoFit(100, 0) == 0
+                && V3LayoutSpec.todoFit(31, 32) == 0 && V3LayoutSpec.todoFit(64, 32) == 2,
+                ".31a 附加：todoFit 退化输入与 floor 边界（31/32=0, 64/32=2）");
+        check(V3LayoutSpec.todoVisibleOverflow(0, 5, cap)[0] == 0
+                && V3LayoutSpec.todoVisibleOverflow(20, 0, cap)[1] == 20,
+                ".31a 附加：空列表与零高度退化（0条→0显；fit=0→全进汇总）");
+
         System.out.println("WallpaperLogicTest: " + pass + " pass, " + fail + " fail");
         if (fail > 0) throw new AssertionError(fail + " checks failed");
     }

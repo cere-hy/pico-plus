@@ -27,10 +27,22 @@ public class V3Preview {
         boolean fail = args.length > 1 && "fail".equals(args[1]); // fail=故障态样张
         int hour = -1; // .31 O-14：可选第三参=本地小时（0..23）出昼夜样张；缺省未知
         if (args.length > 2) { try { hour = Integer.parseInt(args[2]); } catch (NumberFormatException ignored) {} }
+        // .31a：可选第四参 todos=N 生成 N 条递增时间样本，满档验证自适应行数（O-18）。
+        int todosN = 0;
+        if (args.length > 3) { try { todosN = Integer.parseInt(args[3]); } catch (NumberFormatException ignored) {} }
 
         String date = "2026-11-24", weekday = "周二", city = "杨浦";
         String hi = "18", lo = "4", weather = "晴";
-        String[] todos = {"13:30  做费用", "16:30  明天签约"};
+        String[] todos;
+        if (todosN > 0) {
+            todos = new String[todosN];
+            for (int i = 0; i < todosN; i++) {
+                int hh = 8 + i, mm = (i * 7) % 60;
+                todos[i] = String.format("%02d:%02d  事项%02d", hh % 24, mm, i + 1);
+            }
+        } else {
+            todos = new String[]{"13:30  做费用", "16:30  明天签约"};
+        }
         int code = 100; // 晴
         // v4：12 整点温度/降水概率样张（首时刻 23 点，跨日到次日）
         int[] temps = {14,13,12,11,10,10,11,13,16,18,17,15};
@@ -232,16 +244,21 @@ public class V3Preview {
         float titleY = tempBottom + todoSize + todoSize * 0.8f;
         g.drawString(title, padX, titleY);
         g.setColor(new Color(gray(V3LayoutSpec.GRAY_SECOND)));
-        float lineH = todoSize * 1.35f;
-        int shown = Math.min(todos.length, V3LayoutSpec.TODO_MAX);
-        // .31 纯日程档：待办区扩到 74%，行距放大填充，与 WallpaperRenderer 同口径。
-        if (fail && shown > 0) {
-            float todoBottom = tempBottom + todoH;
-            float avail = Math.max(0f, todoBottom - titleY - todoSize);
-            lineH = Math.max(lineH, avail / (shown + 1));
-        }
-        for (int i = 0; i < shown; i++) {
+        // .31a：行数由可用高度反推，与 WallpaperRenderer 同口径（替换写死 TODO_MAX=3）。
+        int zoneHPx = Math.max(0, Math.round(todoH));
+        int titleHPx = Math.max(1, Math.round(todoSize));
+        int rowHPx = Math.max(1, Math.round(todoSize * V3LayoutSpec.TODO_LINE_SPACING));
+        int[] layout = V3LayoutSpec.todoLayout(zoneHPx, titleHPx, 0,
+                V3LayoutSpec.TODO_BOTTOM_PAD_PX, V3LayoutSpec.TODO_SAFETY_PX,
+                rowHPx, todos.length, V3LayoutSpec.TODO_VISIBLE_CAP);
+        int visible = layout[1];
+        int overflow = layout[2];
+        float lineH = rowHPx;
+        for (int i = 0; i < visible; i++) {
             g.drawString(todos[i], padX, titleY + (i + 1) * lineH);
+        }
+        if (overflow > 0) {
+            g.drawString("其余 " + overflow + " 项", padX, titleY + (visible + 1) * lineH);
         }
 
         // 角标

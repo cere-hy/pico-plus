@@ -525,24 +525,27 @@ public final class WallpaperRenderer {
         // O-10：所有动态文本统一过 fit，超宽截断为「…」，右缘不越 width-padX。
         c.drawText(fit(p, title, contentW), padX, titleY, p);
 
-        int shown = Math.min(list.length, V3LayoutSpec.TODO_MAX);
-        // .31 纯日程档：待办区扩到 74%，行距随之放大填充（正常档仍固定 size*1.35）。
-        // 让「日程多、天气少」这一数据形态真正反映到版面上，不再上/下半屏留白。
-        float lineH = size * 1.35f;
-        if (pureSchedule && shown > 0) {
-            float avail = Math.max(0f, todoBottom - titleY - size);
-            lineH = Math.max(lineH, avail / (shown + 1));
-        }
+        // .31a：行数由可用高度反推（替换写死的 TODO_MAX=3）。整数像素口径，与宿主判据同源。
+        // 标题 titleY 固定、行向下生长；可见数封顶 8，末行留「其余 N 项」，不越区块底。
+        int zoneHPx = Math.max(0, Math.round(zoneH));
+        int titleHPx = Math.max(1, Math.round(size)); // 标题行高 = 字号
+        int rowHPx = Math.max(1, Math.round(size * V3LayoutSpec.TODO_LINE_SPACING));
+        int[] layout = V3LayoutSpec.todoLayout(zoneHPx, titleHPx, 0,
+                V3LayoutSpec.TODO_BOTTOM_PAD_PX, V3LayoutSpec.TODO_SAFETY_PX,
+                rowHPx, list.length, V3LayoutSpec.TODO_VISIBLE_CAP);
+        int visible = layout[1];
+        int overflow = layout[2];
+        float lineH = rowHPx;
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
-        for (int i = 0; i < shown; i++) {
+        for (int i = 0; i < visible; i++) {
             float y = titleY + (i + 1) * lineH;
             c.drawText(fit(p, list[i], contentW), padX, y, p);
         }
-        int more = list.length - shown + Math.max(0, dayMore);
+        int more = overflow + Math.max(0, dayMore);
         if (more > 0) {
             p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
             c.drawText(fit(p, "其余 " + more + " 项", contentW), padX,
-                    titleY + (shown + 1) * lineH, p);
+                    titleY + (visible + 1) * lineH, p);
         }
     }
 

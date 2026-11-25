@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.8.1";
+    private static final String CURRENT_APP_VER = "1.8.2";
 
     private static final String PREF = "ai";
     private static final String PREF_KEY = "api_key";
