@@ -12,4 +12,6 @@
     <string name="shortcut_push_short">一键推流</string>
     <string name="shortcut_push_long">一键推流（读取剪贴板并推送到墨水屏）</string>
     <string name="shortcut_push_disabled">一键推流暂不可用</string>
+    <!-- 000-43 .32 遥控件：无障碍服务描述（系统设置页展示） -->
+    <string name="remote_a11y_desc">ReadPico 遥控手势：翻页、返回、主页。仅响应用户显式开启后的设备遥控事件，不读取屏幕内容。</string>
 </resources>

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 mindreset
+  SPDX-License-Identifier: Apache-2.0
+
+  000-43 .32 遥控件：无障碍服务配置。只用全局动作与手势派发（翻页/返回/主页），
+  不监听事件流、不取屏幕内容——canRetrieveWindowContent=false 保持最小权限面。
+  用户须在系统设置→无障碍中手动开启；App 不主动申请。
+-->
+<accessibility-service
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="100"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/remote_a11y_desc" />

@@ -274,7 +274,12 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.8.2";
+    private static final String CURRENT_APP_VER = "1.9.0";
+
+    /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
+     * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
+     * 默认关闭、显式开启；无障碍手势需用户系统设置手动开，App 不主动弹授权框。 */
+    private RemoteControlPanel remotePanel = null;
 
     private static final String PREF = "ai";
     private static final String PREF_KEY = "api_key";
@@ -757,6 +762,19 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { offlineWallpaperPreview(); }
         });
         root.addView(btnPreview, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // 000-43 .32 遥控件：自测面板入口（接收侧半件，本地注入验通路；默认关闭）。
+        Button btnRemote = new Button(this);
+        btnRemote.setText("遥控自测面板（.32 半件）");
+        btnRemote.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (remotePanel == null) remotePanel = new RemoteControlPanel(MainActivity.this);
+                remotePanel.setConnected(listenMode || gatt != null);
+                remotePanel.show();
+            }
+        });
+        root.addView(btnRemote, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         logScroll = new ScrollView(this);
@@ -2234,6 +2252,12 @@ public class MainActivity extends Activity {
 
     /** 分发设备来的状态帧：0x18 记能力位，0x17 触发查词，0x19 听书页文本。 */
     private void dispatchAiStatus(byte[] frame) {
+        // 000-43 .32 遥控件：遥控帧 magic 'PR' 首字节 0x50，与壁纸 BEGIN 'PC'(0x50 0x43)
+        // 不同字、也不命中任何 ST_* op。开关关闭/magic 不符一律静默忽略，零副作用。
+        // 前置 B 确认固件无上行通道，此分支是「接收侧结构预留」，不影响既有分派一字节。
+        if (remotePanel != null && remotePanel.onRemoteFrame(frame)) {
+            return;
+        }
         int op = frame.length > 0 ? (frame[0] & 0xFF) : 0;
         if (op == PushProto.ST_CAPS) {
             long bits = PushProto.capsBits(frame);

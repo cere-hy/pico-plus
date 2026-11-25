@@ -11,8 +11,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.readpico.push"
-    android:versionCode="32"
-    android:versionName="1.8.2">
+    android:versionCode="33"
+    android:versionName="1.9.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -48,6 +48,9 @@
          Android 12+（31+）需真正的定位权限；与 BLUETOOTH_SCAN 的 neverForLocation
          解耦声明分开：那条只让 BLE 扫描不绑架定位，这条才是壁纸取城市用。 -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 000-43 .32 遥控件：无障碍手势服务绑定权限。系统级敏感权限，服务默认 disabled，
+         仅在用户于系统设置手动开启后才运行；App 不主动申请、不弹授权框。 -->
+    <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
@@ -75,6 +78,19 @@
             android:name=".TtsKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <!-- 000-43 .32 遥控件：无障碍手势服务（翻页/返回/主页）。显式 opt-in：
+             App 只探测是否已开启，绝不主动拉起或弹授权框；未开启时手势降级为日志。 -->
+        <service
+            android:name=".RemoteGestureService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/remote_a11y_config" />
+        </service>
         <activity
             android:name=".MainActivity"
             android:exported="true"

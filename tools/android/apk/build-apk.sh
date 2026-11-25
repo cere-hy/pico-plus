@@ -35,6 +35,9 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/SceneReassembler.java" \
     "$HERE/src/dev/readpico/push/TtsKeepAliveService.java" \
     "$HERE/src/dev/readpico/push/TtsSpeaker.java" \
+    "$HERE/src/dev/readpico/push/RemoteMediaBridge.java" \
+    "$HERE/src/dev/readpico/push/RemoteGestureService.java" \
+    "$HERE/src/dev/readpico/push/RemoteControlPanel.java" \
     "$HERE/src/dev/readpico/push/MainActivity.java" \
     $(find "$HERE/src/com/cere/readpico/wallpaper" -name '*.java')
 
@@ -74,6 +77,11 @@ echo "== 2g/7 壁纸纯逻辑测试（32批：分流四态/失败分类/量化/P
 javac --release 8 -encoding UTF-8 -nowarn \
     -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/WallpaperLogicTest.java"
 java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.WallpaperLogicTest
+
+echo "== 2h/7 遥控纯逻辑测试（000-43 .32：协议编解码/分派/降级/断连/满档样本，零 android 依赖）"
+javac --release 8 -encoding UTF-8 -nowarn \
+    -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RemoteControlTest.java"
+java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RemoteControlTest
 
 echo "== 3/7 d8 -> classes.dex"
 "$BT/d8" --release --min-api 26 --lib "$AJ" \

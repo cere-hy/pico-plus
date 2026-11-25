@@ -1,0 +1,278 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 中文：000-43 批 `.32` 遥控件 —— 注入式自测面板 + 能力探测 + 开关（Android 适配）。
+ *
+ * 这是「半件」的唯一验证手段：固件无上行遥控事件通道，故面板本地伪造事件帧
+ * （RemoteEventProto.encode）喂进真实分派器，验接收→解析→分派全通路。
+ *
+ * 面板四功能（开工令 §二·3）：
+ *  ① 注入假事件（九种事件按钮）
+ *  ② 查看最近 N 条分派日志（RemoteDispatcher.LOG_CAP）
+ *  ③ 显示能力位三态（媒体 / 无障碍 / 连接）
+ *  ④ 清空日志
+ *
+ * 开关与默认值（开工令 §二·4）：遥控默认关闭（SharedPreferences 缺省 false）。
+ * 开启前显式能力探测 + 文本提示，绝不默认弹授权框——无障碍是系统级敏感权限。
+ * 开启时不主动跳系统设置页申请，仅在面板内提示「需在系统设置开启无障碍服务」。
+ *
+ * 本类只做 Android UI 与系统 APIs 编排，业务判定全在纯逻辑层（RemoteDispatcher /
+ * RemoteEventProto），已被 RemoteControlTest 覆盖。
+ *
+ * English: injected self-test panel for the .32 remote half-piece. The device has no
+ * uplink event channel, so the panel forges frames locally to exercise the full path.
+ */
+package dev.readpico.push;
+
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.view.View;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.cere.readpico.wallpaper.RemoteDispatcher;
+import com.cere.readpico.wallpaper.RemoteEventProto;
+
+public final class RemoteControlPanel {
+
+    private static final String PREF = "remote";
+    private static final String KEY_ENABLED = "enabled";
+
+    private final Context ctx;
+    private final RemoteDispatcher dispatcher;
+    private final RemoteMediaBridge media;
+    private AlertDialog dialog;
+    private TextView capsView;
+    private TextView logView;
+
+    public RemoteControlPanel(Context ctx) {
+        this.ctx = ctx;
+        this.dispatcher = new RemoteDispatcher();
+        this.media = new RemoteMediaBridge(ctx);
+        // 开关默认关闭：读缺省 false，绝不因首次启动而打开/弹框。
+        SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        setEnabled(sp.getBoolean(KEY_ENABLED, false));
+        // 能力探测：两通道独立。媒体看 AudioManager；无障碍看系统设置里是否已启用本服务；
+        // 连接态由外部 setConnected() 按真实链路更新（面板注入时用「本地注入」态）。
+        dispatcher.setMediaCapable(media.isCapable());
+        dispatcher.setA11yCapable(isA11yEnabled());
+    }
+
+    /** 无障碍服务是否已由用户在系统设置手动开启（只探测、不申请）。 */
+    public boolean isA11yEnabled() {
+        try {
+            String raw = Settings.Secure.getString(ctx.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (TextUtils.isEmpty(raw)) return false;
+            return raw.contains(RemoteGestureService.COMPONENT);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public void setConnected(boolean v) { dispatcher.setConnected(v); }
+    public boolean isEnabled() { return dispatcher.isEnabled(); }
+
+    /** 开关：持久化 + 同步到分派器。开启时仅文本提示能力现状，不弹授权框、不跳设置页。 */
+    public void setEnabled(boolean v) {
+        dispatcher.setEnabled(v);
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, v).apply();
+    }
+
+    /** 能力位三态字符串（面板 ③）。 */
+    public String capabilityLine() {
+        return "媒体=" + (dispatcher.isMediaCapable() ? "就绪" : "未就绪")
+                + " | 无障碍=" + (isA11yEnabled() ? "已开启" : "未开启")
+                + " | 连接=" + (dispatcher.isConnected() ? "已连" : "未连");
+    }
+
+    /**
+     * 注入一个事件（面板 ①）。本地伪造帧 → 解码 → 分派 → 若投递则调 Android 桥。
+     * 注入时临时把连接态视为「本地注入」：无真机也能验通路；不改真实链路状态。
+     */
+    public String inject(int event) {
+        byte[] frame = RemoteEventProto.encode(event, System.currentTimeMillis(), 0L, seqNext++);
+        RemoteEventProto.Event parsed = RemoteEventProto.decode(frame);
+        boolean prevConn = dispatcher.isConnected();
+        dispatcher.setConnected(true); // 本地注入：验通路用，不代表真实 BLE 连接
+        RemoteDispatcher.Result r = dispatcher.dispatch(parsed, System.currentTimeMillis());
+        dispatcher.setConnected(prevConn);
+        if (r.delivered) {
+            if (r.channel == RemoteDispatcher.Channel.MEDIA) media.perform(r.action);
+            else if (r.channel == RemoteDispatcher.Channel.GESTURE) performGesture(r.action);
+        }
+        refresh();
+        return r.log.isEmpty() ? "（开关关闭，零处理）" : r.log;
+    }
+
+    /**
+     * 真实 STATUS notify 收到遥控帧时的入口（接收侧结构预留）。
+     * 前置 B 已确认固件无上行事件通道，故正常不会走到这里；一旦将来固件件补上通道，
+     * 本方法是唯一接盘点：开关关闭或 magic 不符一律静默忽略，绝不抛错、不打断既有分派。
+     * @return 是否消费了该帧（true=遥控帧已处理，调用方应 return 不再走既有分支）
+     */
+    public boolean onRemoteFrame(byte[] frame) {
+        if (frame == null || !RemoteEventProto.looksLike(frame)) return false;
+        if (!isEnabled()) return true; // 开关关闭：静默吞掉遥控帧，零日志噪音
+        RemoteEventProto.Event parsed = RemoteEventProto.decode(frame);
+        if (parsed == null) return true; // 截断/版本不符：解析层已降级
+        setConnected(true); // notify 到达即处于连接态
+        RemoteDispatcher.Result r = dispatcher.dispatch(parsed, System.currentTimeMillis());
+        if (r.delivered) {
+            if (r.channel == RemoteDispatcher.Channel.MEDIA) media.perform(r.action);
+            else if (r.channel == RemoteDispatcher.Channel.GESTURE) performGesture(r.action);
+        }
+        if (!r.log.isEmpty()) uiLogBridge(r.log);
+        return true;
+    }
+
+    /** 把分派日志送到 MainActivity 的 uiLog（由构造时传入回调，避免持有 Activity 强引用面）。 */
+    private android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private void uiLogBridge(final String s) {
+        uiHandler.post(new Runnable() {
+            @Override public void run() { android.widget.Toast.makeText(ctx, s, android.widget.Toast.LENGTH_SHORT).show(); }
+        });
+    }
+
+    private long seqNext = 1;
+
+    private void performGesture(RemoteDispatcher.Action action) {
+        // 无障碍服务由系统绑定；这里经 onBind 持有的实例派发，未开启则由分派器降级。
+        RemoteGestureService svc = RemoteGestureServiceHolder.get();
+        if (svc != null) svc.perform(action);
+    }
+
+    /** 最近 N 条日志（面板 ②）。 */
+    public String recentLogs() {
+        java.util.List<String> logs = dispatcher.getLogs();
+        if (logs.isEmpty()) return "（暂无日志）";
+        StringBuilder sb = new StringBuilder();
+        for (String s : logs) sb.append(s).append('\n');
+        return sb.toString();
+    }
+
+    /** 清空日志（面板 ④）。 */
+    public void clearLogs() { dispatcher.clearLogs(); refresh(); }
+
+    /** 打开设置页内的调试面板。 */
+    public void show() {
+        LinearLayout root = new LinearLayout(ctx);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        root.setPadding(pad, pad, pad, pad);
+
+        capsView = new TextView(ctx);
+        capsView.setTextSize(14);
+        capsView.setPadding(0, 0, 0, dp(8));
+        root.addView(capsView);
+
+        TextView hint = new TextView(ctx);
+        hint.setTextSize(12);
+        hint.setText("遥控功能默认关闭。开启仅在本地验通路；"
+                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。");
+        hint.setPadding(0, 0, 0, dp(8));
+        root.addView(hint);
+
+        final Button toggle = new Button(ctx);
+        root.addView(toggle);
+
+        // ① 注入假事件：九种事件按钮，三列排布。
+        TextView injTitle = new TextView(ctx);
+        injTitle.setText("注入假事件：");
+        injTitle.setTextSize(13);
+        root.addView(injTitle);
+        int[] events = {
+                RemoteEventProto.EV_PLAY, RemoteEventProto.EV_PAUSE, RemoteEventProto.EV_PREV,
+                RemoteEventProto.EV_NEXT, RemoteEventProto.EV_VOL_UP, RemoteEventProto.EV_VOL_DOWN,
+                RemoteEventProto.EV_PAGE, RemoteEventProto.EV_BACK, RemoteEventProto.EV_HOME
+        };
+        LinearLayout grid = null;
+        for (int i = 0; i < events.length; i++) {
+            if (i % 3 == 0) {
+                grid = new LinearLayout(ctx);
+                grid.setOrientation(LinearLayout.HORIZONTAL);
+                root.addView(grid);
+            }
+            final int ev = events[i];
+            Button b = new Button(ctx);
+            b.setText(RemoteEventProto.eventName(ev));
+            b.setTextSize(11);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    String out = inject(ev);
+                    Toast.makeText(ctx, out, Toast.LENGTH_SHORT).show();
+                }
+            });
+            grid.addView(b, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+
+        // ② 日志 + ③ 能力位（实时刷新）
+        logView = new TextView(ctx);
+        logView.setTextSize(12);
+        ScrollView sv = new ScrollView(ctx);
+        sv.addView(logView);
+        root.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(220)));
+
+        final Button clear = new Button(ctx);
+        clear.setText("清空日志");
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { clearLogs(); }
+        });
+        root.addView(clear);
+
+        toggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean next = !isEnabled();
+                setEnabled(next);
+                if (next && !isA11yEnabled()) {
+                    Toast.makeText(ctx, "已开启遥控（本地验通路）。无障碍未开启：手势只记日志，媒体照常。",
+                            Toast.LENGTH_LONG).show();
+                }
+                refresh();
+            }
+        });
+        refresh();
+
+        dialog = new AlertDialog.Builder(ctx)
+                .setTitle("遥控自测面板（.32 半件）")
+                .setView(root)
+                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) { d.dismiss(); }
+                })
+                .create();
+        dialog.show();
+        refresh();
+    }
+
+    private void refresh() {
+        if (capsView != null) {
+            capsView.setText("能力位：" + capabilityLine()
+                    + "\n开关：" + (isEnabled() ? "开" : "关（默认）")
+                    + " | 投递=" + dispatcher.getCountDelivered()
+                    + " 日志态=" + dispatcher.getCountLogOnly()
+                    + " 未知=" + dispatcher.getCountUnknown());
+        }
+        if (logView != null) logView.setText(recentLogs());
+    }
+
+    private int dp(int v) {
+        return Math.round(v * ctx.getResources().getDisplayMetrics().density);
+    }
+
+    /** 系统绑定的无障碍服务实例持有者（RemoteGestureService.onServiceConnected 里登记）。 */
+    public static final class RemoteGestureServiceHolder {
+        private static volatile RemoteGestureService instance;
+        public static void set(RemoteGestureService s) { instance = s; }
+        public static RemoteGestureService get() { return instance; }
+    }
+}
