@@ -832,6 +832,17 @@ public final class WallpaperLogicTest {
                 && V3LayoutSpec.todoVisibleOverflow(20, 0, cap)[1] == 20,
                 ".31a 附加：空列表与零高度退化（0条→0显；fit=0→全进汇总）");
 
+        // §十 欠账补断言（000-39A 前置3）：两条区间样本，据实登记 drawTodos 汇总判定。
+        // 源码事实：drawTodos 汇总行判定为 `int more = overflow + max(0, dayMore); if (more > 0)`，
+        // 不是纯 `overflow > 0`（dayMore=今日更多 也参与）。这两条只钉 todoVisibleOverflow 的
+        // overflow 值本身；dayMore 通道由判据6b 的顺序断言覆盖，不在本层重复。
+        int[] pureSched = V3LayoutSpec.todoVisibleOverflow(9, 25, cap);   // 纯日程档 fit≈25
+        check(pureSched[0] == 8 && pureSched[1] == 1,
+                ".31a §十：count=9 fit=25 cap=8 → visible=8 overflow=1（纯日程档大fit仍受cap，其余1项）");
+        int[] normalFit = V3LayoutSpec.todoVisibleOverflow(10, 10, cap);  // 正常档 fit=10
+        check(normalFit[0] == 8 && normalFit[1] == 2,
+                ".31a §十：count=10 fit=10 cap=8 → visible=8 overflow=2（count==fit 封顶生效，其余2项）");
+
         System.out.println("WallpaperLogicTest: " + pass + " pass, " + fail + " fail");
         if (fail > 0) throw new AssertionError(fail + " checks failed");
     }

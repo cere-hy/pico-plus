@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.0";
+    private static final String CURRENT_APP_VER = "1.9.1";
 
     /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
      * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
@@ -2272,8 +2272,9 @@ public class MainActivity extends Activity {
                         + "（bits=0x" + Long.toHexString(bits) + "）");
                 refreshAiStatus();
             }
-            // 32批：壁纸能力二次确认（名字 PicoPush- + bit5 + 帧长10 才放行）。
-            // eego- 名字在此直接判 false，壁纸路径完全不进。先记 caps 后 gate。
+            // 壁纸能力二次确认（判定统一在 DeviceKind.supportWallpaperPush）：
+            // PicoPush- + bit5 + 帧长10；000-39A 起 eego- + bit5 + 帧长5 也放行。
+            // 名字只做归属分流，能力位 bit5 才是总闸。先记 caps 后 gate。
             if (wallpaper != null) {
                 wallpaper.onCaps(foundName == null ? "" : foundName, frame);
                 // .30 自动推送开关：默认开；关闭后连接不发起自动推送（无 ENTER/D4/壁纸帧），

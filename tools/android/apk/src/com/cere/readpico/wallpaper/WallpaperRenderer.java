@@ -101,6 +101,49 @@ public final class WallpaperRenderer {
      * @return 8-bit 灰度非隔行 PNG 字节；参数非法返回 null
      */
     public static byte[] render(Input in, int width, int height, boolean dither1bit) {
+        byte[] gray = renderGray(in, width, height, dither1bit);
+        if (gray == null) return null;
+        // 既有行为零改：1bit 设备走 FS 抖动，其余走 v3 四档直出。
+        byte[] quantized = dither1bit
+                ? GrayQuantizer.to1BitDither(gray, width, height)
+                : GrayQuantizer.to4Levels(gray);
+        return GrayPngEncoder.encode(width, height, quantized);
+    }
+
+    /**
+     * 000-39A：参数化渲染入口。绘制层与既有 render 完全共用（renderGray），
+     * 只把「量化 + PNG 编码」按 RenderSpec 分派：
+     *   PALETTE → ORDERED 量化到索引 → PalettePngEncoder（IHDR ct3 + PLTE）
+     *   GRAY8   → 按 spec.dither 选 ORDERED / 最近级 → GrayPngEncoder（IHDR ct0）
+     * 同 spec + 同数据 ⇒ 逐字节相等（确定性）；不同 spec ⇒ 哈希不同。
+     */
+    public static byte[] render(Input in, int width, int height, RenderSpec spec) {
+        if (spec == null) return null;
+        // 绘制层的 dither1bit 只影响节点形状（16灰阶空心圆 vs 1bit 方块）；
+        // 000-39A 沿用既有开关：NONE→false，ORDERED/FS→true。此映射不回写旧 render。
+        boolean dither1bit = spec.dither != RenderSpec.Dither.NONE;
+        byte[] gray = renderGray(in, width, height, dither1bit);
+        if (gray == null) return null;
+        byte[] out;
+        if (spec.colorType == RenderSpec.ColorType.PALETTE) {
+            // palette：ORDERED 抖动量化到 levels，再映射为索引 0..N-1。
+            byte[] q = spec.dither == RenderSpec.Dither.NONE
+                    ? GrayQuantizer.quantizeLevels(gray, spec.levels)
+                    : GrayQuantizer.quantizeOrdered(gray, width, height, spec.levels);
+            byte[] idx = PalettePngEncoder.toIndices(q, spec.levels);
+            out = PalettePngEncoder.encode(width, height, idx, spec.levels);
+        } else {
+            // GRAY8：按 dither 选有序/最近级，8-bit 灰度承载量化值。
+            byte[] q = spec.dither == RenderSpec.Dither.ORDERED
+                    ? GrayQuantizer.quantizeOrdered(gray, width, height, spec.levels)
+                    : GrayQuantizer.quantizeLevels(gray, spec.levels);
+            out = GrayPngEncoder.encode(width, height, q);
+        }
+        return out;
+    }
+
+    /** 既有绘制主体：ARGB 画布 → 灰度 byte[]。原 render 与 000-39A 参数化入口共用，逐字节一致。 */
+    private static byte[] renderGray(Input in, int width, int height, boolean dither1bit) {
         if (in == null || width <= 0 || height <= 0) return null;
 
         /* ---- 单一入口：预览(P9)与推送(BLE)都调此函数，逐字节一致 ---- */
@@ -173,11 +216,8 @@ public final class WallpaperRenderer {
                 grayBytes[i] = (byte) ((r * 299 + g * 587 + b * 114) / 1000);
             }
 
-            /* ---- 量化 + PNG 编码：v3 走灰阶四档直出，1bit 设备仍走抖动 ---- */
-            byte[] quantized = dither1bit
-                    ? GrayQuantizer.to1BitDither(grayBytes, width, height)
-                    : GrayQuantizer.to4Levels(grayBytes);
-            return GrayPngEncoder.encode(width, height, quantized);
+            /* ---- 灰度位图产出；量化+编码交由调用方（原 render / 000-39A render(spec)）---- */
+            return grayBytes;
         } finally {
             bitmap.recycle();
         }

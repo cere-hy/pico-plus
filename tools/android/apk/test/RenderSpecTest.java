@@ -1,0 +1,224 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 中文：000-39A 批 EEGO 壁纸编码器参数化宿主机断言（纯逻辑，零 android 依赖）。
+ * 测 RenderSpec / PalettePngEncoder / GrayQuantizer / RenderPolicy / WallpaperProtoPolicy /
+ * DeviceKind / PushProto.capsBits 的真实实现，不依赖 Bitmap（故走与 render(spec) 同一量化编码链）。
+ *
+ * 满档样本：16 级与 4 级各出 3 张不同数据（晴/阴/纯日程形态），逐张比哈希。
+ */
+package dev.readpico.push;
+
+import com.cere.readpico.wallpaper.*;
+import java.util.*;
+
+public final class RenderSpecTest {
+    private static int pass = 0, fail = 0;
+    private static void check(boolean cond, String msg) {
+        if (cond) { pass++; System.out.println("  [PASS] " + msg); }
+        else { fail++; System.out.println("  [FAIL] " + msg); }
+    }
+
+    /** 与 render(spec) 内部完全一致的量化+编码链（PALETTE/GRAY8 两路），供宿主断言。 */
+    private static byte[] encode(int w, int h, byte[] gray, RenderSpec spec) {
+        if (spec.colorType == RenderSpec.ColorType.PALETTE) {
+            byte[] q = spec.dither == RenderSpec.Dither.NONE
+                    ? GrayQuantizer.quantizeLevels(gray, spec.levels)
+                    : GrayQuantizer.quantizeOrdered(gray, w, h, spec.levels);
+            byte[] idx = PalettePngEncoder.toIndices(q, spec.levels);
+            return PalettePngEncoder.encode(w, h, idx, spec.levels);
+        }
+        byte[] q = spec.dither == RenderSpec.Dither.ORDERED
+                ? GrayQuantizer.quantizeOrdered(gray, w, h, spec.levels)
+                : GrayQuantizer.quantizeLevels(gray, spec.levels);
+        return GrayPngEncoder.encode(w, h, q);
+    }
+
+    /** 造一张有梯度的确定性灰度图（按 seed 变数据）。 */
+    private static byte[] gradient(int w, int h, int seed) {
+        byte[] g = new byte[w * h];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            g[y * w + x] = (byte) ((x * 7 + y * 3 + seed * 29) & 0xFF);
+        }
+        return g;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("RenderSpecTest（000-39A，纯逻辑，零 android 依赖）:");
+
+        // ============ 组1：RenderSpec 值域闭包（≥6 条） ============
+        check(RenderSpec.PICO.levels.length == 16, "pico levels=16 级");
+        check(RenderSpec.PICO.levels[0] == 0x00 && RenderSpec.PICO.levels[15] == 0xFF,
+                "pico 数组首0x00末0xFF");
+        check(RenderSpec.EEGO.levels.length == 4, "EEGO levels=4 级");
+        check(RenderSpec.EEGO.levels[0] == 0x00 && RenderSpec.EEGO.levels[1] == 0x55
+                && RenderSpec.EEGO.levels[2] == 0xAA && RenderSpec.EEGO.levels[3] == 0xFF,
+                "EEGO 数组=00/55/AA/FF（均匀步长85）");
+        boolean picoInc = true, eegoInc = true;
+        for (int i = 1; i < 16; i++) if (RenderSpec.PICO.levels[i] <= RenderSpec.PICO.levels[i-1]) picoInc = false;
+        for (int i = 1; i < 4; i++) if (RenderSpec.EEGO.levels[i] <= RenderSpec.EEGO.levels[i-1]) eegoInc = false;
+        check(picoInc, "pico levels 严格递增");
+        check(eegoInc, "EEGO levels 严格递增");
+        boolean ctorReject = false;
+        try { RenderSpec.create(RenderSpec.ColorType.GRAY8, new int[]{0, 100, 200}, RenderSpec.Dither.NONE); }
+        catch (IllegalArgumentException e) { ctorReject = true; }
+        check(ctorReject, "levels 末值!=0xFF 构造抛错（值域闭包强制）");
+        check(RenderSpec.EEGO_GRAY8.colorType == RenderSpec.ColorType.GRAY8
+                && RenderSpec.EEGO_GRAY8.levels.length == 4, "降级规格 GRAY8+4级");
+        check(RenderSpec.PICO.dither == RenderSpec.Dither.NONE
+                && RenderSpec.EEGO.dither == RenderSpec.Dither.ORDERED, "pico=NONE / EEGO=ORDERED");
+
+        // ============ 组2：palette PNG 编码规格（≥8 条） ============
+        int W = 64, H = 40; // 宿主用小图，满档体积另测
+        byte[] gray = gradient(W, H, 1);
+        byte[] pal = encode(W, H, gray, RenderSpec.EEGO);
+        check(pal != null && pal.length > 0, "palette PNG 产出非空");
+        PalettePngEncoder.Parsed p = PalettePngEncoder.parse(pal);
+        check(p != null, "palette PNG 可被标准 zlib 解出（parse 成功）");
+        check(p != null && p.width == W && p.height == H, "IHDR 宽高正确");
+        check(p != null && p.colorType == 3, "IHDR colorType=3（indexed）");
+        check(p != null && p.bitDepth == 8, "IHDR bit depth=8（固件无需解包）");
+        check(p != null && p.interlace == 0, "IHDR interlace=0（不隔行）");
+        check(p != null && p.compression == 0 && p.filter == 0, "IHDR compression=0 filter=0");
+        check(p != null && p.plte != null && p.plte.length == 4
+                && p.plte[0] == 0 && p.plte[1] == 0x55 && p.plte[2] == 0xAA && p.plte[3] == 0xFF,
+                "PLTE 4 项 = 00/55/AA/FF");
+        check(p != null && p.indices.length == W * H, "IDAT 解压索引长度=W*H");
+        boolean noTrns = true;
+        // 扫 chunk type 序列，确认无 tRNS
+        int off = 8;
+        while (off + 12 <= pal.length) {
+            int len = ((pal[off]&255)<<24)|((pal[off+1]&255)<<16)|((pal[off+2]&255)<<8)|(pal[off+3]&255);
+            String t = new String(pal, off+4, 4, java.nio.charset.StandardCharsets.ISO_8859_1);
+            if ("tRNS".equals(t)) noTrns = false;
+            if ("IEND".equals(t)) break;
+            off += 12 + len;
+        }
+        check(noTrns, "无 tRNS chunk");
+
+        // ============ 组3：palette 索引自往返（≥3 条） ============
+        byte[] indices = PalettePngEncoder.toIndices(gray, RenderSpec.EEGO.levels);
+        // 用已知索引数组直接编码，再 parse 回读逐字节比对（与 ORDERED 抖动无关）。
+        byte[] palDirect = PalettePngEncoder.encode(W, H, indices, RenderSpec.EEGO.levels);
+        PalettePngEncoder.Parsed pDirect = PalettePngEncoder.parse(palDirect);
+        boolean roundTrip = pDirect != null && pDirect.indices.length == indices.length;
+        if (roundTrip) for (int i = 0; i < indices.length; i++) {
+            if (pDirect.indices[i] != indices[i]) { roundTrip = false; break; }
+        }
+        check(roundTrip, "解码回读索引 == 输入索引（逐字节自往返）");
+        boolean idxRange = true;
+        for (byte b : indices) if ((b & 0xFF) > 3) idxRange = false;
+        check(idxRange, "palette 索引全在 0..3");
+        boolean idxLevelMatch = true;
+        for (int i = 0; i < indices.length; i++) {
+            if (RenderSpec.EEGO.levels[indices[i] & 0xFF] != (p == null ? -1 : quantLut(gray[i]&0xFF, RenderSpec.EEGO.levels)))
+                { idxLevelMatch = false; break; }
+        }
+        check(idxLevelMatch, "索引查表值 == 量化目标值（levels 一致）");
+
+        // ============ 组4：四档规格哈希互异（≥4 条） ============
+        RenderSpec[] specs = {
+                RenderSpec.create(RenderSpec.ColorType.GRAY8, RenderSpec.levelsUniform(16), RenderSpec.Dither.NONE),   // 16/GRAY8/NONE
+                RenderSpec.create(RenderSpec.ColorType.GRAY8, RenderSpec.levelsUniform(8),  RenderSpec.Dither.NONE),   // 8/GRAY8/NONE
+                RenderSpec.create(RenderSpec.ColorType.GRAY8, RenderSpec.levelsUniform(4),  RenderSpec.Dither.ORDERED),// 4/GRAY8/ORDERED
+                RenderSpec.EEGO                                                                                          // 4/PALETTE/ORDERED
+        };
+        String[] hashes = new String[4];
+        for (int i = 0; i < 4; i++) hashes[i] = PushDedup.sha8(encode(W, H, gray, specs[i]));
+        Set<String> uniq = new HashSet<>(Arrays.asList(hashes));
+        check(uniq.size() == 4, "四档规格各出图、pngSha8 互不相同（参数真传到编码器）");
+        check(!hashes[0].equals(hashes[1]), "16级 != 8级");
+        check(!hashes[1].equals(hashes[2]), "8级 != 4级ORDERED");
+        check(!hashes[2].equals(hashes[3]), "4级GRAY8 != 4级PALETTE");
+
+        // ============ 组5：同规格确定性（≥2 条） ============
+        check(PushDedup.sha8(encode(W, H, gray, RenderSpec.EEGO))
+                .equals(PushDedup.sha8(encode(W, H, gray, RenderSpec.EEGO))),
+                "同 spec 同数据两次 pngSha8 严格相等（ORDERED 确定性）");
+        check(PushDedup.sha8(encode(W, H, gray, RenderSpec.PICO))
+                .equals(PushDedup.sha8(encode(W, H, gray, RenderSpec.PICO))),
+                "pico 16级同数据两次相等");
+
+        // ============ 组6：pico/EEGO 量化确实不同（≥2 条） ============
+        check(!PushDedup.sha8(encode(W, H, gray, RenderSpec.PICO))
+                .equals(PushDedup.sha8(encode(W, H, gray, RenderSpec.EEGO))),
+                "pico 16级 != EEGO 4级（规格参数生效）");
+        byte[] q16 = GrayQuantizer.quantizeLevels(gray, RenderSpec.PICO.levels);
+        byte[] q4 = GrayQuantizer.quantizeLevels(gray, RenderSpec.EEGO.levels);
+        int diffPx = 0;
+        for (int i = 0; i < q16.length; i++) if (q16[i] != q4[i]) diffPx++;
+        check(diffPx > 0, "16级与4级量化输出存在逐像素差异（值表互不串味）");
+
+        // ============ 组7：设备分派（≥4 条） ============
+        check(RenderPolicy.forDevice("eego-5678") == RenderSpec.EEGO, "eego- 前缀 → PALETTE spec");
+        check(RenderPolicy.forDevice("PicoPush-7824") == RenderSpec.PICO, "PicoPush- 前缀 → GRAY8 16级 spec");
+        check(RenderPolicy.forDevice("unknown-001") == null, "未识别 → null（不抛错）");
+        check(RenderPolicy.forDevice(null) == null, "null 设备名 → null（不抛错）");
+
+        // ============ 组8：ACK 分派（≥4 条） ============
+        check(WallpaperProtoPolicy.ackKindForDevice("PicoPush-7824", 0, 10)
+                == WallpaperProtoPolicy.AckKind.PICO_0x1E, "pico → PICO_0x1E");
+        check(WallpaperProtoPolicy.ackKindForDevice("eego-5678", 0, 5)
+                == WallpaperProtoPolicy.AckKind.STATUS_FRAME, "eego → STATUS_FRAME");
+        check(WallpaperProtoPolicy.ackKindForDevice("eego-5678", 0, 10)
+                == WallpaperProtoPolicy.AckKind.STATUS_FRAME, "eego 帧长10 仍 STATUS_FRAME（按名字非帧长）");
+        int[] wanted = WallpaperProtoPolicy.statusFrameWanted();
+        check(wanted.length == 4 && wanted[0] == 0x12 && wanted[1] == 0x13,
+                "STATUS wanted = DONE(0x12)/ERR(0x13)/READY/RESUME");
+        boolean no1E = true;
+        for (int w0 : wanted) if (w0 == 0x1E) no1E = false;
+        check(no1E, "STATUS wanted 不含 0x1E（0x1E 仅 pico）");
+
+        // ============ 组9：CAPS 帧长口径（≥4 条） ============
+        byte[] caps5 = PushProto.encodeCaps(1 << 5);
+        check(caps5.length == 5, "EEGO CAPS 帧长=5（op+u32 LE）");
+        check(PushProto.capsBits(caps5) == (1L << 5), "5B 帧不拒（capsBits 正常解析）");
+        check(PushProto.capsBits(Arrays.copyOf(caps5, 4)) == -1L, "4B 帧拒（返回 -1）");
+        check(PushProto.capsBits(Arrays.copyOf(caps5, 10)) == (1L << 5), "10B 帧不拒（pico 扩展帧兼容）");
+        check(DeviceKind.supportWallpaperPush("eego-5678", 5, 1L<<5), "eego + bit5 + 5B → gate 放行");
+        check(!DeviceKind.supportWallpaperPush("eego-5678", 10, 1L<<5), "eego 帧长10 → gate 拒（须恰好5B）");
+        check(DeviceKind.supportWallpaperPush("PicoPush-7824", 10, 1L<<5), "pico + bit5 + 10B → gate 放行（不变）");
+        check(!DeviceKind.supportWallpaperPush("eego-5678", 5, 0), "eego bit5 未报 → gate 拒");
+
+        // ============ 组10：降级日志与不可递归（≥3 条） ============
+        check(RenderPolicy.degrade(RenderSpec.EEGO) == RenderSpec.EEGO_GRAY8, "palette 降级 → GRAY8 4级");
+        check(RenderPolicy.degrade(RenderSpec.EEGO_GRAY8) == RenderSpec.EEGO_GRAY8,
+                "降级不可递归（GRAY8 再 degrade 不变，绝不降到1级）");
+        String log = RenderPolicy.specLog(RenderSpec.EEGO_GRAY8, true);
+        check(log.contains("colorType=GRAY8") && log.contains("levels=4")
+                && log.contains("specDegraded=palette→gray8"), "降级日志留痕 specDegraded");
+        check(RenderPolicy.specLog(RenderSpec.EEGO, false).contains("colorType=PALETTE|levels=4|dither=ORDERED"),
+                "正常规格日志 WALLPAPER|spec 格式");
+
+        // ============ 组11：满档样本 16级/4级各3张（≥6 条） ============
+        int FW = 768, FH = 552; // EEGO 逻辑帧尺寸
+        String[] h16 = new String[3], h4 = new String[3];
+        for (int s = 0; s < 3; s++) {
+            byte[] g = gradient(FW, FH, s + 1); // 三张不同数据（seed 1/2/3）
+            h16[s] = PushDedup.sha8(encode(FW, FH, g, RenderSpec.PICO));
+            h4[s]  = PushDedup.sha8(encode(FW, FH, g, RenderSpec.EEGO));
+        }
+        check(new HashSet<>(Arrays.asList(h16)).size() == 3, "16级三张不同数据哈希互不相同");
+        check(new HashSet<>(Arrays.asList(h4)).size() == 3, "4级三张不同数据哈希互不相同");
+        for (int s = 0; s < 3; s++) check(!h16[s].equals(h4[s]), "第"+(s+1)+"张 16级 != 4级");
+
+        // ============ 组12：体积实测（768×552 满帧，≥2 条） ============
+        byte[] gFull = gradient(FW, FH, 7);
+        byte[] png16 = encode(FW, FH, gFull, RenderSpec.PICO);
+        byte[] png4  = encode(FW, FH, gFull, RenderSpec.EEGO);
+        System.out.println("  [INFO] 体积实测 768×552：16级=" + png16.length + " B, palette4=" + png4.length + " B");
+        check(png4.length <= 32 * 1024, "palette4 满帧 ≤32KB（实测 " + png4.length + " B）");
+        check(png16.length > 0, "16级满帧产出（实测 " + png16.length + " B，体积分级另见回执）");
+
+        System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
+                + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
+        if (fail > 0) System.exit(1);
+    }
+
+    private static int quantLut(int v, int[] levels) {
+        int best = levels[0], d0 = Integer.MAX_VALUE;
+        for (int lv : levels) { int d = Math.abs(v - lv); if (d < d0) { d0 = d; best = lv; } if (d==0) break; }
+        return best;
+    }
+}

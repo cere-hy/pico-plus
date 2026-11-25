@@ -8,9 +8,13 @@ package com.cere.readpico.wallpaper;
  * 禁止任何「按名字猜测能力」的代码。
  *
  * 分流表：
- *   PicoPush-XXXX → PICO（老功能全开；壁纸由 0x18 能力位二次确认）
- *   eego-XXXX     → EEGO（老功能全开；壁纸路径完全不进、一帧不发）
+ *   PicoPush-XXXX → PICO（老功能全开；壁纸由 0x18 能力位二次确认，帧长10）
+ *   eego-XXXX     → EEGO（老功能全开；000-39A 起壁纸路径开，但须 bit5 + 帧长5，
+ *                          且走 PALETTE/4级 spec + STATUS ACK；未报能力前一帧不发）
  *   其它/未识别    → UNKNOWN（只走老功能，绝不发壁纸帧）
+ *
+ * 000-39A 注：按名字前缀分派 RenderSpec 是临时判据；长期应由 CAPS 能力位
+ * （如 bit6 = 4 级 palette 支持）声明，避免名字约定失效。
  */
 public final class DeviceKind {
     public enum Kind { PICO, EEGO, UNKNOWN }
@@ -29,9 +33,13 @@ public final class DeviceKind {
     }
 
     /**
-     * 壁纸推送总闸：只有 PICO 名字 + 0x18 位图含 WALLPAPER 位 + 帧长==10 才放行。
-     * EEGO 名字 → 直接 false，不经能力位判定（防 eego 固件被改出多余能力）。
-     * UNKNOWN → false。其余一切（未收到 0x18、解析异常）调用方传 false 即可。
+     * 壁纸推送总闸（000-39A 修订）：
+     *   PICO 名字 + bit5 + 0x18 帧长==10 → 放行（既有口径，零改动）；
+     *   EEGO 名字 + bit5 + 0x18 帧长==5 → 放行（39A 新开 gate，仅 CAPS 报 bit5 后才推）；
+     *   UNKNOWN → false；帧长不符（pico 非10 / eego 非5）或 bit5 未报 → false。
+     *
+     * 关键：0x18 CAPS 口径 pico=10B、EEGO=5B（op + u32 LE）。判据是「eego 恰好 5B」，
+     * 不得写成统一 length>=10——那会把 EEGO 的 5B 帧误拒。
      *
      * @param name      广播名
      * @param capsLen   0x18 帧实际字节数；未收到传 -1
@@ -39,9 +47,12 @@ public final class DeviceKind {
      * @return 是否允许进入壁纸代码路径
      */
     public static boolean supportWallpaperPush(String name, int capsLen, long capsBits) {
-        if (fromName(name) != Kind.PICO) return false;
         final long WALLPAPER_BIT = 1L << 5;
-        return capsLen == 10 && (capsBits & WALLPAPER_BIT) != 0;
+        if ((capsBits & WALLPAPER_BIT) == 0) return false;
+        Kind k = fromName(name);
+        if (k == Kind.PICO) return capsLen == 10;
+        if (k == Kind.EEGO) return capsLen == 5;  // 000-39A：EEGO 5B 帧
+        return false;
     }
 
     /** 解析 PicoPush-XXXX 或 eego-XXXX 的 token（后缀 4 位十六进制）；非法返回 null。 */

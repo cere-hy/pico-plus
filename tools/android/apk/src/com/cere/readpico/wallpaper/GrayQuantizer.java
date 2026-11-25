@@ -61,5 +61,50 @@ public final class GrayQuantizer {
         return out;
     }
 
+    /**
+     * 000-39A：按 RenderSpec 的显式 levels 数组量化（不按步长推导）。
+     * 输出 8-bit 承载的灰度值（取 levels 中的值）；供 GRAY8 规格使用。
+     */
+    public static byte[] quantizeLevels(byte[] gray, int[] levels) {
+        if (gray == null || levels == null || levels.length == 0) return null;
+        byte[] out = new byte[gray.length];
+        for (int i = 0; i < gray.length; i++) {
+            out[i] = (byte) nearest(gray[i] & 0xFF, levels);
+        }
+        return out;
+    }
+
+    /**
+     * 000-39A：按 levels 量化 + 有序（Bayer 4×4）抖动，输出 levels 中的值（8-bit 承载）。
+     * 与 Floyd–Steinberg 不同，ORDERED 是确定性的逐像素查表，无误差扩散状态。
+     */
+    public static byte[] quantizeOrdered(byte[] gray, int width, int height, int[] levels) {
+        if (gray == null || levels == null || levels.length == 0
+                || width <= 0 || height <= 0 || gray.length != width * height) return null;
+        // Bayer 4×4 矩阵，值 0..15 → 归一化到 ±0.5 级距
+        final int[] bayer = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        byte[] out = new byte[gray.length];
+        int span = levels.length > 1 ? (levels[levels.length - 1] - levels[0]) / (levels.length - 1) : 0;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int i = y * width + x;
+                int v = gray[i] & 0xFF;
+                int bias = (int) Math.round(((bayer[(y & 3) * 4 + (x & 3)] + 0.5) / 16.0 - 0.5) * span);
+                out[i] = (byte) nearest(clamp(v + bias), levels);
+            }
+        }
+        return out;
+    }
+
+    private static int nearest(int v, int[] levels) {
+        int best = levels[0], dist = Integer.MAX_VALUE;
+        for (int i = 0; i < levels.length; i++) {
+            int d = Math.abs(v - levels[i]);
+            if (d < dist) { dist = d; best = levels[i]; }
+            if (d == 0) break;
+        }
+        return best;
+    }
+
     private static int clamp(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 }

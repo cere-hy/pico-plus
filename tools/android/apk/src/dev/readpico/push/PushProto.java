@@ -333,7 +333,12 @@ public final class PushProto {
         return out;
     }
 
-    /** 解 STATUS 0x18 → 能力位图；帧不是 0x18 或不足 5 字节返回 -1。 */
+    /**
+     * 解 STATUS 0x18 → 能力位图；帧不是 0x18 或不足 5 字节返回 -1。
+     * 000-39A CAPS 帧长口径：pico 0x18 为 10B，EEGO 为 5B（op + u32 LE 能力位）；
+     * APK 判 length < 5 才拒，不得写 length >= 10（否则 EEGO 的 5B 帧被误拒）。
+     * 扩展区（pico 宽/高/色深，偏移 5..9）只在帧长 10 时读，见 WallpaperPush.onCaps。
+     */
     public static long capsBits(byte[] frame) {
         if (frame == null || frame.length < 5 || (frame[0] & 0xFF) != ST_CAPS) {
             return -1L;

@@ -83,6 +83,11 @@ javac --release 8 -encoding UTF-8 -nowarn \
     -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RemoteControlTest.java"
 java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RemoteControlTest
 
+echo "== 2i/7 壁纸编码器参数化测试（000-39A：RenderSpec/palette PNG/规格分派/ACK/CAPS/满档体积，零 android 依赖）"
+javac --release 8 -encoding UTF-8 -nowarn \
+    -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RenderSpecTest.java"
+java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RenderSpecTest
+
 echo "== 3/7 d8 -> classes.dex"
 "$BT/d8" --release --min-api 26 --lib "$AJ" \
     --output "$HERE/build/apk" \

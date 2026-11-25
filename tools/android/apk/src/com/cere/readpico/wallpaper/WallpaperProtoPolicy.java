@@ -25,11 +25,33 @@ public final class WallpaperProtoPolicy {
     }
 
     /**
-     * 按能力位分派 ACK 类型。默认 pico；STATUS_FRAME 预留给 000-39。
-     * 本件不实装 STATUS 分支，故恒返回 PICO_0x1E（EEGO 尚未接入、零壁纸帧）。
+     * 按能力位分派 ACK 类型（兼容 .31 签名）。默认 pico。
+     * 000-39A 起 EEGO 走 STATUS_FRAME，但需设备名，故实际分派用 ackKindForDevice；
+     * 本重载保留供 .31 既有调用点，恒 PICO_0x1E 的行为不再改变既有 pico 链路。
      */
     public static AckKind ackKindForCaps(long capsBits, int capsLen) {
-        // TODO(000-39): 能力位声明 STATUS 型时返回 STATUS_FRAME 并实装等待/对账逻辑。
         return AckKind.PICO_0x1E;
+    }
+
+    /**
+     * 000-39A §二.4：按设备名 + 能力位分派 ACK 等待策略（零 Android 依赖，宿主可断言）。
+     *   pico  → PICO_0x1E（等 0x1E + session_id 对账，既有链路，保留不删）
+     *   eego  → STATUS_FRAME（等 ST_DONE 0x12 / ST_ERR 0x13，不依赖 session_id）
+     *   未知/null → 默认 PICO_0x1E（不抛错；未识别设备本就进不了壁纸路径）
+     *
+     * 注：能力位 bit5 是「是否允许壁纸推送」的总闸，由 DeviceKind.supportWallpaperPush
+     * 在 gate 处判定；本方法只决定「允许推送之后用哪种 ACK」，两者正交。
+     */
+    public static AckKind ackKindForDevice(String deviceName, long capsBits, int capsLen) {
+        if (DeviceKind.fromName(deviceName) == DeviceKind.Kind.EEGO) return AckKind.STATUS_FRAME;
+        return AckKind.PICO_0x1E;
+    }
+
+    /**
+     * STATUS_FRAME 的等待 opcode 集：DONE(0x12)/ERR(0x13)/READY/RESUME。
+     * 与 WallpaperPush 的 ST_* 常量同值；此处以纯 int 数组给出便于宿主断言。
+     */
+    public static int[] statusFrameWanted() {
+        return new int[]{0x12, 0x13, 0x10, 0x11};
     }
 }

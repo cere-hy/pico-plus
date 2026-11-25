@@ -122,6 +122,7 @@ public final class WallpaperPush {
     private int devDepth = 0;         // 灰阶级数
     private boolean supportWallpaperPush = false;
     private int curToken = 0;         // BEGIN token，取广播名后缀（固件 begin_check 要校验）
+    private String curDeviceName = "";// 000-39A：当前设备名，供 ACK 策略按 pico/eego 分派
 
     /* ---- 当前推送目标上下文（由 shouldAutoPush / setTarget 落定，供 push 记账用） ---- */
     private String curMac = "";
@@ -166,6 +167,7 @@ public final class WallpaperPush {
         devHeight = 0;
         devDepth = 0;
         supportWallpaperPush = false;
+        curDeviceName = deviceName == null ? "" : deviceName;
         Integer t = DeviceKind.tokenFromName(deviceName);
         curToken = t == null ? 0 : t.intValue();
 
@@ -396,17 +398,26 @@ public final class WallpaperPush {
             return;
         }
 
-        // 5) 等最终 ACK / ERR——.31 按设备能力位分派 ACK 等待策略。
-        // 本件 ackKindForCaps 恒为 PICO_0x1E，故 wanted 与 .30 完全一致（行为零变化）；
-        // STATUS_FRAME 分支为声明式占位，000-39 实装时在这里切换 wanted 与对账口径。
-        WallpaperProtoPolicy.AckKind ackKind = ackKindForCaps(devCapsBits, devCapsLen);
+        // 5) 等最终 ACK / ERR——000-39A：按设备分派 ACK 等待策略。
+        // pico → 等 0x1E + session_id 对账（既有链路，保留不删）；
+        // eego → 等 ST_DONE(0x12)/ST_ERR(0x13)，不依赖 session_id、不占 0x1E。
+        // 严格串行由本类 sessionActive 保证：单张在途，收到 STATUS 或超时才发下一张。
+        WallpaperProtoPolicy.AckKind ackKind = WallpaperProtoPolicy.ackKindForDevice(
+                curDeviceName, devCapsBits, devCapsLen);
+        final int ST_DONE = 0x12;
         int[] finalWanted = ackKind == WallpaperProtoPolicy.AckKind.PICO_0x1E
                 ? new int[]{ST_WALL_ACK, ST_ERR, ST_READY, ST_RESUME}
-                : new int[]{ST_WALL_ACK, ST_ERR, ST_READY, ST_RESUME}; // STATUS_FRAME 占位：沿用，000-39 改
+                : new int[]{ST_DONE, ST_ERR, ST_READY, ST_RESUME}; // STATUS_FRAME：DONE/ERR，不含 0x1E
         st = waitFor(finalWanted, deadline, cb);
         if (st == null) return;
         op = PushProto.statusOp(st);
         if (op == ST_ERR) { fail(DeviceCapMemory.Failure.REJECTED, cb); return; }
+        if (op == ST_DONE) {
+            // STATUS 型 DONE：按 opcode 命中即成功，不读 body、不校验 session_id。
+            // 固件 DONE body 的 1B 结果码当前不被 APK 消费（跨端已确认可补字节）。
+            succeed(cb);
+            return;
+        }
         if (op == ST_WALL_ACK) {
             if (ackMatches(st, sessionId)) succeed(cb);
             else fail(DeviceCapMemory.Failure.NO_REPLY, cb);
