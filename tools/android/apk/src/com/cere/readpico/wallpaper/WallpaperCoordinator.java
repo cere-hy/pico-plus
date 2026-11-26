@@ -49,6 +49,8 @@ public final class WallpaperCoordinator {
     /** SharedPreferences 文件名与开关键：wallpaper/render_spec_16，boolean，缺省 false。 */
     public static final String SP_NAME = "wallpaper";
     public static final String KEY_RENDER_SPEC_16 = "render_spec_16";
+    /** §九 回改第1项：最近一次 onCaps 的设备名，仅供 P9 离线预览解析规格；绝不参与 gate 判断。 */
+    public static final String KEY_LAST_DEVICE = "last_device";
     /** 会话级决策锁：一次出图流程只解析一次，P9 与推送共用同一 decision 引用。 */
     private final RenderDecisionResolver specResolver = new RenderDecisionResolver();
     /** 当前设备名（onCaps 落定），供 P9 与推送按同一设备解析规格。 */
@@ -71,13 +73,18 @@ public final class WallpaperCoordinator {
      * 000-39A-3 §一.1：唯一的开关读取 + 规格解析点。
      * 全工程只有本方法调 getBoolean(KEY_RENDER_SPEC_16)。会话内经 resolver 锁定同一 decision，
      * 中途改开关不影响本次；会话结束 clear() 后下次重新解析（回退即时生效）。
-     * 注意：P9 离线出图（未连接、无设备名）时 deviceName 为空 → resolve 落 LEGACY 旧路，
-     * 与 ver35 完全一致；开关开的效果须在连接 pico 设备时由真机验收。
+     *
+     * §九 回改第1项（方案 B）：设备名 = 活跃会话名优先，无活跃会话时用持久化的 last_device。
+     * P9 离线出图（未连接）时不再落 DEFAULT 规格（00/55/AA/FF+ORDERED），而是按"上次那台设备"
+     * 解析——预览与推送同值表/同抖动，§六第4步 P9 对拍才成立。last_device 只进规格解析，
+     * 绝不参与 supportWallpaperPush 的 gate 判断。
      */
     private RenderDecision decision() {
         SharedPreferences sp = ctx.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE);
         boolean spec16 = sp.getBoolean(KEY_RENDER_SPEC_16, false);
-        return specResolver.resolve(curDeviceName, spec16);
+        String lastDevice = sp.getString(KEY_LAST_DEVICE, "");
+        String deviceName = RenderPolicy.chooseDeviceName(curDeviceName, lastDevice);
+        return specResolver.resolve(deviceName, spec16);
     }
 
     /** 开关变化（设置页保存）时调用：清会话决策锁，使下一次出图立即按新开关取值。 */
@@ -94,6 +101,9 @@ public final class WallpaperCoordinator {
     public byte[] renderPreview(int width, int height, boolean dither1bit) {
         if (width <= 0 || height <= 0) return null;
         final long tsEnter = System.currentTimeMillis();
+        // §九 回改第2项：出图流程入口解析一次 decision，局部变量贯穿本流程。
+        // 流程中途即使设置页触发 invalidateSpec，本次 d 不变（下一流程入口才重新解析）。
+        final RenderDecision d = decision();
         int verCode = dev.readpico.push.UpdateChecker.CURRENT_VERSION_CODE;
         // .26：P9 离线出图与推送走同一份诊断入口——断网、不连设备点 P9 也打完整 D1 五段。
         WallpaperData.Result data = collectWithDiag();
@@ -102,8 +112,7 @@ public final class WallpaperCoordinator {
         WallpaperRenderer.Input in = toInput(data);
         // .28 令五：P9 也补 D2 RES depth 行（P9 固定 16 灰阶直出，report=out=目标尺寸）。
         postLog(WallpaperDiag.res(width, height, width, height, 16));
-        // 000-39A-3：P9 与推送走同一决策锁——同一会话内取同一 spec，绝不各自读开关。
-        RenderDecision d = decision();
+        // §九 回改第2项：渲染用流程入口已取到的局部变量 d，不在渲染点二次调用 decision()。
         byte[] png = RenderPolicy.useSpecPath(d)
                 ? WallpaperRenderer.render(in, width, height, d.spec)   // 开关开：16 级
                 : WallpaperRenderer.render(in, width, height, dither1bit); // 开关关/离线：原路径 4 值
@@ -123,9 +132,12 @@ public final class WallpaperCoordinator {
     /** 连接后收到 0x18：解析能力、刷新 gate。 */
     public void onCaps(String deviceName, byte[] capsFrame) {
         push.onCaps(deviceName, capsFrame);
-        // 000-39A-3：会话开始——落定设备名并解析一次规格，P9 与推送在本会话内共用。
+        // §九 回改第1项：实时设备名持久化到 last_device（仅供 P9 离线规格解析，绝不参与 gate）。
+        // §九 回改第2项：新会话入口清一次规格锁；decision() 只在出图流程入口取一次。
         curDeviceName = deviceName == null ? "" : deviceName;
-        decision();
+        ctx.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAST_DEVICE, curDeviceName).apply();
+        specResolver.clear();
         boolean support = push.isSupportWallpaperPush();
         String mac = bridge != null ? bridge.currentMac() : "";
         boolean suspected = mac != null && !mac.isEmpty()
@@ -139,6 +151,7 @@ public final class WallpaperCoordinator {
         // 000-39A-3：会话结束——清规格决策锁，下次连接/出图按当前开关重新解析（回退即时生效）。
         specResolver.clear();
         curDeviceName = "";
+        // §九 回改第1项：last_device 是持久化值，特意不清——P9 离线预览要按"上次那台设备"解析。
         if (sink != null) sink.onGate(false, false);
     }
 
@@ -188,6 +201,9 @@ public final class WallpaperCoordinator {
             public void run() {
                 final long tsEnter = System.currentTimeMillis();
                 int verCode = dev.readpico.push.UpdateChecker.CURRENT_VERSION_CODE;
+                // §九 回改第2项：推送流程入口解析一次 decision，局部变量贯穿本流程。
+                // 与 P9 经 resolver 会话锁取同一决策；流程中途 invalidateSpec 不影响本次。
+                final RenderDecision d = decision();
                 try {
                     // P3 诊断①：生成入口
                     postLog(WallpaperPush.diag("ENTER", tsEnter, 0, verCode, ""));
@@ -207,8 +223,7 @@ public final class WallpaperCoordinator {
                     // D2 RES：转置 + depth 一眼可见（.28：depth 是对拍 sha8 的判据）
                     postLog(WallpaperDiag.res(repW, repH, w, h, push.getDevDepth()));
                     WallpaperRenderer.Input in = toInput(data);
-                    // 000-39A-3：与 P9 共用同一决策锁（会话入口已解析），两路径同一 spec。
-                    RenderDecision d = decision();
+                    // §九 回改第2项：渲染用流程入口已取到的局部变量 d，不在渲染点二次调用 decision()。
                     byte[] png = RenderPolicy.useSpecPath(d)
                             ? WallpaperRenderer.render(in, w, h, d.spec)             // 开关开：16 级
                             : WallpaperRenderer.render(in, w, h, push.getDevDepth() <= 1); // 开关关：原路径

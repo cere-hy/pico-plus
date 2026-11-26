@@ -323,6 +323,46 @@ public final class RenderSpecTest {
         }
         check(legacyLevelsOnly, "39A-3 旧路不变：开关关的值域恒 00/40/80/FF（与 ver35 同，不串16级）");
 
+        // ============ 组15（000-39A-3 §九 回改第1/2项）：P9 离线设备名方案B + 流程入口单次解析 ============
+        // --- 第1项：chooseDeviceName 活跃会话优先、无会话用 last_device 兜底（方案 B） ---
+        check("PicoPush-7824".equals(RenderPolicy.chooseDeviceName("PicoPush-7824", "eego-5678")),
+                "39A-3-回改 设备名：活跃会话优先于 last_device（推送用实时名）");
+        check("eego-5678".equals(RenderPolicy.chooseDeviceName("", "eego-5678")),
+                "39A-3-回改 设备名：无活跃会话(P9离线)用 last_device 兜底");
+        check("".equals(RenderPolicy.chooseDeviceName(null, "")),
+                "39A-3-回改 设备名：从未连接过(双空)→空串，落 DEFAULT 合理边界");
+        // P9 离线按 last_device=pico 解析 → 不再落 DEFAULT，与推送同值表/同抖动。
+        RenderDecision p9off = RenderPolicy.resolve(
+                RenderPolicy.chooseDeviceName("", "PicoPush-7824"), false);
+        check(p9off.source == RenderDecision.Source.LEGACY && !p9off.use16,
+                "39A-3-回改 P9离线：last_device=pico+关 → LEGACY（非 DEFAULT，与推送同路）");
+        RenderDecision p9off16 = RenderPolicy.resolve(
+                RenderPolicy.chooseDeviceName("", "PicoPush-7824"), true);
+        check(p9off16.source == RenderDecision.Source.LEVELS16 && p9off16.spec == RenderSpec.PICO,
+                "39A-3-回改 P9离线：last_device=pico+开 → LEVELS16（与推送同 16 级）");
+        // gate 不受 last_device 影响：持久化设备名不参与 supportWallpaperPush 判据。
+        // 未连接(last_device 有值)时 gate 只由实时 caps 参数决定——此处钉住 gate 判据不含存储读取。
+        check(!DeviceKind.supportWallpaperPush("", 5, 0),
+                "39A-3-回改 gate：设备名为空+bit5未报 → 拒（last_device 不会绕过 gate）");
+        check(!DeviceKind.supportWallpaperPush("PicoPush-7824", 4, 1L<<5),
+                "39A-3-回改 gate：pico 名字+4B 帧 → 拒（gate 只认实时 caps，不认持久化名）");
+
+        // --- 第2项：一次出图流程入口解析一次、局部变量贯穿；中途 invalidate(clear) 不影响本次 ---
+        RenderDecisionResolver flow = new RenderDecisionResolver();
+        RenderDecision entry = flow.resolve(
+                RenderPolicy.chooseDeviceName("", "PicoPush-7824"), true); // 流程入口取一次
+        String entryLog = entry.logLine(14257); // 渲染 + 日志都复用 entry 局部变量
+        flow.clear(); // 模拟流程中途设置页触发 invalidateSpec()
+        RenderDecision reused = flow.peek(); // 已 clear：本流程不应再回读（局部变量仍有效）
+        check(reused == null && entry.source == RenderDecision.Source.LEVELS16
+                && entryLog.contains("source=16lvl"),
+                "39A-3-回改 流程贯穿：入口取一次后中途 clear，本次 decision 仍为入口那次(16lvl)");
+        // 下一流程入口重新解析：开关关 → 回 4 值，回退即时生效（无需重启/重装）。
+        RenderDecision nextEntry = flow.resolve(
+                RenderPolicy.chooseDeviceName("", "PicoPush-7824"), false);
+        check(nextEntry.source == RenderDecision.Source.LEGACY && nextEntry != entry,
+                "39A-3-回改 回退：下一流程入口重新解析，开关关立即回 4 值");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);

@@ -43,6 +43,21 @@ public final class RenderPolicy {
         return new RenderDecision(RenderSpec.DEFAULT, RenderDecision.Source.DEFAULT, false, deviceName);
     }
 
+    /**
+     * 000-39A-3 §九 回改第1项：出图设备名选择（纯逻辑，零 Android 依赖，宿主可断言）。
+     *
+     * 有活跃会话（activeName 非空）→ 用实时设备名；会话尚未建立（如 P9 离线预览）→ 用持久化的
+     * last_device，让预览代表"上次那台设备"的规格（方案 B）。这样 P9 不再落 DEFAULT 规格，
+     * 与推送出图同值表/同抖动，§六第4步对拍才成立。
+     *
+     * 关键约束：本函数只供规格解析（RenderPolicy.resolve）使用。持久化的 last_device
+     * 绝不参与 supportWallpaperPush 的 gate 判断——gate 只用实时 onCaps 参数 + bridge.ready()。
+     */
+    public static String chooseDeviceName(String activeName, String lastDevice) {
+        if (activeName != null && !activeName.isEmpty()) return activeName;
+        return lastDevice == null ? "" : lastDevice;
+    }
+
     /** 该决策是否走 16 级 render(spec) 入口（供出图分支与断言单一判据）。 */
     public static boolean useSpecPath(RenderDecision d) {
         return d != null && d.use16 && d.spec != null;
