@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.3";
+    private static final String CURRENT_APP_VER = "1.9.4";
 
     /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
      * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
@@ -3809,8 +3809,12 @@ public class MainActivity extends Activity {
                     if (os == null) throw new IllegalStateException("相册流打开失败");
                     try { os.write(png); os.flush(); } finally { os.close(); }
                     final int bytes = png.length;
+                    // 000-39A-4 第1项：P9 日志补 pngSha8——用与 ENCODED 行同一函数、同一最终落盘数组。
+                    // 规格贯穿判据：开关开时 P9 的 pngSha8 须与推送 ENCODED 的 pngSha8 严格相等。
+                    final String pngSha8 = com.cere.readpico.wallpaper.PushDedup.sha8(png);
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        uiLog("P9：预览已存入相册 Pictures/ReadPico（" + bytes + " 字节 / " + w + "×" + h + "）");
+                        uiLog("P9：预览已存入相册 Pictures/ReadPico（" + bytes + " 字节 / " + w + "×" + h
+                                + "|pngSha8=" + pngSha8 + "）");
                     }});
                 } catch (final Throwable t) {
                     runOnUiThread(new Runnable() { @Override public void run() {
@@ -3958,10 +3962,11 @@ public class MainActivity extends Activity {
         cbAutoPush.setChecked(wsp.getBoolean(PREF_WP_AUTO_PUSH, true));
         box.addView(cbAutoPush);
 
-        // 000-39A-3：16 级灰度实验开关（默认关）——尚未真机验收观感，文案须含「实验」。
+        // 000-39A-4 第3项：16 级灰度实验开关（默认关）——已真机验证观感无差异，判定不启用。
         // 关：走 ver35 原路径 4 值；开：pico 走 16 级。EEGO/未知设备不消费本开关。
+        // 文案已去掉旧版"没验过"的表述（现已验过、判定不启用）；保留作将来内容变化时的实验入口。
         final CheckBox cbSpec16 = new CheckBox(this);
-        cbSpec16.setText("壁纸使用 16 级灰度（实验，默认关；尚未真机验收）");
+        cbSpec16.setText("壁纸使用 16 级灰度（实验；当前版面为文字线条，实测与 4 值无可见差异，默认关闭）");
         cbSpec16.setChecked(wsp.getBoolean(
                 com.cere.readpico.wallpaper.WallpaperCoordinator.KEY_RENDER_SPEC_16, false));
         box.addView(cbSpec16);

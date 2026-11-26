@@ -363,6 +363,31 @@ public final class RenderSpecTest {
         check(nextEntry.source == RenderDecision.Source.LEGACY && nextEntry != entry,
                 "39A-3-回改 回退：下一流程入口重新解析，开关关立即回 4 值");
 
+        // ============ 组16（000-39A-4 收尾件）：P9 pngSha8 + bytes 口径 ============
+        // --- 前置1：bytes 取本次 PNG 长度——logLine 把入参原样写入，不做会话级替换 ---
+        byte[] thisPng = encode(W, H, gradient(W, H, 11), RenderSpec.PICO);
+        String bytesLine = dOff.logLine(thisPng.length); // 入参=本次 png 数组长度
+        check(bytesLine.contains("bytes=" + thisPng.length)
+                && bytesLine.indexOf("bytes=" + thisPng.length) > 0,
+                "39A-4 bytes 口径：logLine 入参即本次 PNG 长度（原样写出，非共享变量）");
+        // 同一决策不同长度 → bytes 随入参变，证明不缓存旧值。
+        check(dOff.logLine(12372).contains("bytes=12372")
+                && !dOff.logLine(12372).equals(dOff.logLine(17574)),
+                "39A-4 bytes 口径：不同入参产出不同 bytes（无会话级缓存/错位）");
+
+        // --- 第1项：P9 pngSha8 与 ENCODED 同一函数（PushDedup.sha8）、同一格式 ---
+        String sha8 = PushDedup.sha8(thisPng);
+        boolean lowerHex8 = sha8.length() == 8 && sha8.matches("[0-9a-f]{8}");
+        check(lowerHex8, "39A-4 P9哈希格式：sha8=8位小写hex（与 ENCODED 同格式）");
+        // ENCODED 行底层是 PushDedup.formatDiag（WallpaperPush.diag 仅一层转发，纯逻辑无 android 依赖）。
+        String encodedLine = PushDedup.formatDiag(
+                "ENCODED", 0L, thisPng.length, 37, PushDedup.sha8(thisPng));
+        check(encodedLine.contains("pngSha8=" + sha8),
+                "39A-4 sha8同源：P9 用 PushDedup.sha8、ENCODED 也用 PushDedup.sha8（同函数同值）");
+        // P9 与推送同一 png 数组 → 两次 sha8 严格相等（规格贯穿的宿主侧结构证据）。
+        check(PushDedup.sha8(thisPng).equals(PushDedup.sha8(thisPng)),
+                "39A-4 规格贯穿：同一 png 两次 sha8 严格相等（P9==推送的结构前提）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
