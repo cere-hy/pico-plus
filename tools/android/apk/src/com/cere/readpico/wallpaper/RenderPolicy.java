@@ -16,12 +16,35 @@ public final class RenderPolicy {
 
     private RenderPolicy() {}
 
-    /** 按设备名选规格；未识别返回 null（不抛错）。 */
+    /**
+     * 按设备名选规格（000-39A-2 第2项：未识别不再返回 null，改走保守默认）。
+     *   eego- → EEGO（PALETTE / 4 / ORDERED）
+     *   pico- → PICO（GRAY8 / 16 / NONE）
+     *   其它/空/null → DEFAULT（GRAY8 / 4 / ORDERED，日志 spec=default）
+     * 理由：16 级是「设备声明了才给」的能力，不是默认待遇；给未知 4 级屏发
+     * 16 档图等于让固件二次量化，破「APK 保证最终值域、固件不二次量化」契约。
+     */
     public static RenderSpec forDevice(String deviceName) {
         DeviceKind.Kind k = DeviceKind.fromName(deviceName);
         if (k == DeviceKind.Kind.EEGO) return RenderSpec.EEGO;
         if (k == DeviceKind.Kind.PICO) return RenderSpec.PICO;
-        return null;
+        return RenderSpec.DEFAULT;
+    }
+
+    /** 该设备名是否走了保守默认分支（供日志判定 spec=default）。 */
+    public static boolean isDefaultDevice(String deviceName) {
+        return DeviceKind.fromName(deviceName) == DeviceKind.Kind.UNKNOWN;
+    }
+
+    /** 规格日志串；默认分支打 spec=default|device=<实际设备名>，供出件留痕。 */
+    public static String specLogForDevice(String deviceName) {
+        RenderSpec spec = forDevice(deviceName);
+        if (isDefaultDevice(deviceName)) {
+            return "WALLPAPER|spec=default|device=" + (deviceName == null ? "" : deviceName)
+                    + "|colorType=" + spec.colorType + "|levels=" + spec.levels.length
+                    + "|dither=" + spec.dither;
+        }
+        return specLog(spec, false);
     }
 
     /**

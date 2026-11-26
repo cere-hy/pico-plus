@@ -163,6 +163,22 @@ public final class V3LayoutSpec {
     }
 
     /**
+     * 000-39A-2 第4项：汇总行触发判定（把 drawTodos 内联公式提取为可断言的纯函数，逐字等价）。
+     *   more = overflow + max(0, dayMore)；more>0 才画汇总行。
+     * dayMore = 今日/明日超出上限的提示条数（今日优先取今日，否则取明日）。
+     * max(0,·) 守卫是重点：dayMore 为负（无提示/字段缺失）时不得贡献汇总。
+     * @return 汇总行显示的条数（=overflow + max(0,dayMore)）
+     */
+    public static int todosSummaryMore(int overflow, int dayMore) {
+        return overflow + Math.max(0, dayMore);
+    }
+
+    /** 是否画汇总行：todosSummaryMore(overflow, dayMore) > 0。 */
+    public static boolean shouldDrawSummary(int overflow, int dayMore) {
+        return todosSummaryMore(overflow, dayMore) > 0;
+    }
+
+    /**
      * .31a：完整布局（整数像素），返回 {fit, visible, overflow, titleBaselineY, lastBaselineY, rows}。
      * avail = max(0, zoneH - titleH - topPad - bottomPad - safety)；
      * 行向下生长：titleBaselineY = topPad + titleH（与 count 无关 → 标题不动）；

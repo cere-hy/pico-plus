@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.1";
+    private static final String CURRENT_APP_VER = "1.9.2";
 
     /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
      * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。

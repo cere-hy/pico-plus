@@ -581,7 +581,8 @@ public final class WallpaperRenderer {
             float y = titleY + (i + 1) * lineH;
             c.drawText(fit(p, list[i], contentW), padX, y, p);
         }
-        int more = overflow + Math.max(0, dayMore);
+        // 000-39A-2 第4项：公式提取为 V3LayoutSpec 纯函数供宿主断言（逐字等价，绘制零变化）。
+        int more = V3LayoutSpec.todosSummaryMore(overflow, dayMore);
         if (more > 0) {
             p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
             c.drawText(fit(p, "其余 " + more + " 项", contentW), padX,

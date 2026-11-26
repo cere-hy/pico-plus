@@ -54,9 +54,11 @@ public final class WallpaperLogicTest {
         // 旧 eego：旧位图5B、无bit5 → false（名字也非 Pico）
         check(!DeviceKind.supportWallpaperPush("eego-5678", 5, 0x0E),
                 "旧 eego 5B 无 bit5 → false");
-        // 态④：名字 eego- + bit5 + 帧长10 → 仍 false（专防 eego 被改出多余能力）
-        check(!DeviceKind.supportWallpaperPush("eego-5678", 10, WALL | 0x0E),
-                "态④ eego+bit5+len10 → false（名字挡死）");
+        // 态④（000-39A-2 第3项口径变更）：名字 eego- + bit5 + 帧长>=5 → true。
+        // 旧口径「恰好5B、len10 挡死」已作废：判据只拒太短不拒太长，只读前5字节。
+        // 总闸仍是 bit5——下方「eego bit5 未报 → false」继续守。
+        check(DeviceKind.supportWallpaperPush("eego-5678", 10, WALL | 0x0E),
+                "态④ eego+bit5+len10 → true（39A-2 判据>=5，非恰好5B）");
         // Pico 但帧长不是10 → false
         check(!DeviceKind.supportWallpaperPush("PicoPush-7824", 5, WALL),
                 "Pico 但 len5 → false（帧长硬判据）");
@@ -842,6 +844,28 @@ public final class WallpaperLogicTest {
         int[] normalFit = V3LayoutSpec.todoVisibleOverflow(10, 10, cap);  // 正常档 fit=10
         check(normalFit[0] == 8 && normalFit[1] == 2,
                 ".31a §十：count=10 fit=10 cap=8 → visible=8 overflow=2（count==fit 封顶生效，其余2项）");
+
+        // 000-39A-2 第4项：dayMore 路径断言（源码 more=overflow+max(0,dayMore) 已提取为纯函数）。
+        // 样本：count=4 fit=10 → 今日4条全显、overflow=0；dayMore=5（明日另有安排）→ 汇总独立触发。
+        int[] dmVo = V3LayoutSpec.todoVisibleOverflow(4, 10, cap);
+        check(dmVo[0] == 4 && dmVo[1] == 0,
+                "39A-2 dayMore：count=4 fit=10 → visible=4 overflow=0（今日全显）");
+        check(V3LayoutSpec.todosSummaryMore(dmVo[1], 5) == 5
+                && V3LayoutSpec.shouldDrawSummary(dmVo[1], 5),
+                "39A-2 dayMore：overflow=0 dayMore=5 → more=5、画汇总行（明日5项）");
+        // max(0,·) 守卫：dayMore 为负/字段缺失时不得贡献汇总，也不误触发。
+        check(V3LayoutSpec.todosSummaryMore(0, -3) == 0
+                && !V3LayoutSpec.shouldDrawSummary(0, -3),
+                "39A-2 dayMore 守卫：dayMore=-3 → more=0、不画汇总（max(0,·) 生效）");
+        // 末行不越界：汇总行落在 visible+1 行，末行 baseline ≤ 区块底−padding。
+        int dmZoneH = 365, dmTitleH = 24, dmRowH = 32;
+        int[] dmLayout = V3LayoutSpec.todoLayout(dmZoneH, dmTitleH, 0,
+                V3LayoutSpec.TODO_BOTTOM_PAD_PX, V3LayoutSpec.TODO_SAFETY_PX,
+                dmRowH, 4, cap);
+        int dmLastRow = dmLayout[1] + (V3LayoutSpec.shouldDrawSummary(dmLayout[2], 5) ? 1 : 0);
+        int dmLastBaseline = dmLayout[3] + dmLastRow * dmRowH;
+        check(dmLastBaseline <= dmZoneH - V3LayoutSpec.TODO_BOTTOM_PAD_PX,
+                "39A-2 dayMore：汇总行末行 baseline ≤ 区块底−padding（不越界）");
 
         System.out.println("WallpaperLogicTest: " + pass + " pass, " + fail + " fail");
         if (fail > 0) throw new AssertionError(fail + " checks failed");

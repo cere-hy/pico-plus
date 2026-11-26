@@ -153,8 +153,22 @@ public final class RenderSpecTest {
         // ============ 组7：设备分派（≥4 条） ============
         check(RenderPolicy.forDevice("eego-5678") == RenderSpec.EEGO, "eego- 前缀 → PALETTE spec");
         check(RenderPolicy.forDevice("PicoPush-7824") == RenderSpec.PICO, "PicoPush- 前缀 → GRAY8 16级 spec");
-        check(RenderPolicy.forDevice("unknown-001") == null, "未识别 → null（不抛错）");
-        check(RenderPolicy.forDevice(null) == null, "null 设备名 → null（不抛错）");
+        // 000-39A-2 第2项：未知/null 不再 null，走保守默认 GRAY8/4/ORDERED。
+        check(RenderPolicy.forDevice("unknown-001") == RenderSpec.DEFAULT,
+                "未识别 → DEFAULT（GRAY8/4/ORDERED，不抛错）");
+        check(RenderPolicy.forDevice(null) == RenderSpec.DEFAULT, "null 设备名 → DEFAULT（不抛错）");
+        check(RenderPolicy.forDevice("") == RenderSpec.DEFAULT, "空设备名 → DEFAULT（不抛错）");
+        check(RenderSpec.DEFAULT.colorType == RenderSpec.ColorType.GRAY8
+                && RenderSpec.DEFAULT.levels.length == 4
+                && RenderSpec.DEFAULT.dither == RenderSpec.Dither.ORDERED,
+                "DEFAULT 规格=GRAY8/4/ORDERED（16级不外放给未知设备）");
+        check(RenderPolicy.isDefaultDevice("unknown-001") && !RenderPolicy.isDefaultDevice("eego-5678")
+                && !RenderPolicy.isDefaultDevice("PicoPush-7824"), "默认分支判定：仅未知设备命中");
+        String defLog = RenderPolicy.specLogForDevice("unknown-001");
+        check(defLog.contains("spec=default") && defLog.contains("device=unknown-001"),
+                "默认分支日志含 spec=default|device=<实际名>");
+        check(!RenderPolicy.specLogForDevice("eego-5678").contains("spec=default"),
+                "已识别设备日志不含 spec=default");
 
         // ============ 组8：ACK 分派（≥4 条） ============
         check(WallpaperProtoPolicy.ackKindForDevice("PicoPush-7824", 0, 10)
@@ -177,7 +191,10 @@ public final class RenderSpecTest {
         check(PushProto.capsBits(Arrays.copyOf(caps5, 4)) == -1L, "4B 帧拒（返回 -1）");
         check(PushProto.capsBits(Arrays.copyOf(caps5, 10)) == (1L << 5), "10B 帧不拒（pico 扩展帧兼容）");
         check(DeviceKind.supportWallpaperPush("eego-5678", 5, 1L<<5), "eego + bit5 + 5B → gate 放行");
-        check(!DeviceKind.supportWallpaperPush("eego-5678", 10, 1L<<5), "eego 帧长10 → gate 拒（须恰好5B）");
+        // 000-39A-2 第3项：判据只拒太短不拒太长——6B/10B 放行，4B 拒。
+        check(DeviceKind.supportWallpaperPush("eego-5678", 6, 1L<<5), "eego 帧长6 → gate 放行（>=5）");
+        check(DeviceKind.supportWallpaperPush("eego-5678", 10, 1L<<5), "eego 帧长10 → gate 放行（>=5，只读前5B）");
+        check(!DeviceKind.supportWallpaperPush("eego-5678", 4, 1L<<5), "eego 帧长4 → gate 拒（<5）");
         check(DeviceKind.supportWallpaperPush("PicoPush-7824", 10, 1L<<5), "pico + bit5 + 10B → gate 放行（不变）");
         check(!DeviceKind.supportWallpaperPush("eego-5678", 5, 0), "eego bit5 未报 → gate 拒");
 
@@ -210,6 +227,32 @@ public final class RenderSpecTest {
         System.out.println("  [INFO] 体积实测 768×552：16级=" + png16.length + " B, palette4=" + png4.length + " B");
         check(png4.length <= 32 * 1024, "palette4 满帧 ≤32KB（实测 " + png4.length + " B）");
         check(png16.length > 0, "16级满帧产出（实测 " + png16.length + " B，体积分级另见回执）");
+
+        // ============ 组13（000-39A-2 第1项）：8级写死值表 + 回归 ============
+        // 8 级值表写死 round(i*255/7)，255/7 不整除，必须显式端点+严格递增。
+        check(RenderSpec.LEVELS_8.length == 8
+                && RenderSpec.LEVELS_8[0] == 0x00 && RenderSpec.LEVELS_8[7] == 0xFF,
+                "8级值表=8元素、首0x00末0xFF（写死）");
+        boolean inc8 = true;
+        for (int i = 1; i < 8; i++) if (RenderSpec.LEVELS_8[i] <= RenderSpec.LEVELS_8[i-1]) inc8 = false;
+        check(inc8, "8级值表严格递增（0x00/24/49/6D/92/B6/DB/FF）");
+        boolean roundOk = true;
+        for (int i = 0; i < 8; i++)
+                if (RenderSpec.LEVELS_8[i] != (int) Math.round(i * 255.0 / 7)) roundOk = false;
+        check(roundOk, "8级值表每级 == round(i*255/7)（非步长推导）");
+        // 回归：4 级与 16 级值表互不串味，8 级常量不影响既有 4/16 输出。
+        check(RenderSpec.PICO.levels.length == 16 && RenderSpec.EEGO.levels.length == 4,
+                "8级常量落地后 16级/4级值表长度不变（不串味）");
+        byte[] q8 = GrayQuantizer.quantizeLevels(gFull, RenderSpec.LEVELS_8);
+        byte[] png8 = GrayPngEncoder.encode(FW, FH, q8);
+        boolean q8InLevels = true;
+        for (byte b : q8) {
+            int v = b & 0xFF, hit = 0;
+            for (int lv : RenderSpec.LEVELS_8) if (v == lv) { hit = 1; break; }
+            if (hit == 0) { q8InLevels = false; break; }
+        }
+        check(png8.length > 0 && q8InLevels,
+                "8级量化输出值域全落在写死值表内（实测 8级=" + png8.length + " B，非空）");
 
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));

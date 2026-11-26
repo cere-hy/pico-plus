@@ -9,8 +9,8 @@ package com.cere.readpico.wallpaper;
  *
  * 分流表：
  *   PicoPush-XXXX → PICO（老功能全开；壁纸由 0x18 能力位二次确认，帧长10）
- *   eego-XXXX     → EEGO（老功能全开；000-39A 起壁纸路径开，但须 bit5 + 帧长5，
- *                          且走 PALETTE/4级 spec + STATUS ACK；未报能力前一帧不发）
+ *   eego-XXXX     → EEGO（老功能全开；000-39A 起壁纸路径开，须 bit5 + 帧长>=5，
+ *                          只读前5字节忽略其余；走 PALETTE/4级 spec + STATUS ACK；未报能力前一帧不发）
  *   其它/未识别    → UNKNOWN（只走老功能，绝不发壁纸帧）
  *
  * 000-39A 注：按名字前缀分派 RenderSpec 是临时判据；长期应由 CAPS 能力位
@@ -35,10 +35,11 @@ public final class DeviceKind {
     /**
      * 壁纸推送总闸（000-39A 修订）：
      *   PICO 名字 + bit5 + 0x18 帧长==10 → 放行（既有口径，零改动）；
-     *   EEGO 名字 + bit5 + 0x18 帧长==5 → 放行（39A 新开 gate，仅 CAPS 报 bit5 后才推）；
-     *   UNKNOWN → false；帧长不符（pico 非10 / eego 非5）或 bit5 未报 → false。
+     *   EEGO 名字 + bit5 + 0x18 帧长>=5 → 放行（39A-2 起：只读前5字节，其余忽略）；
+     *   UNKNOWN → false；帧长不符（pico 非10 / eego<5）或 bit5 未报 → false。
      *
-     * 关键：0x18 CAPS 口径 pico=10B、EEGO=5B（op + u32 LE）。判据是「eego 恰好 5B」，
+     * 关键：0x18 CAPS 口径 pico=10B、EEGO=5B 起（op + u32 LE）。判据只拒「太短」不拒
+     * 「太长」——eego length>=5，与 capsBits 的 length<5 才拒一致；pico 仍严格 ==10，
      * 不得写成统一 length>=10——那会把 EEGO 的 5B 帧误拒。
      *
      * @param name      广播名
@@ -51,7 +52,10 @@ public final class DeviceKind {
         if ((capsBits & WALLPAPER_BIT) == 0) return false;
         Kind k = fromName(name);
         if (k == Kind.PICO) return capsLen == 10;
-        if (k == Kind.EEGO) return capsLen == 5;  // 000-39A：EEGO 5B 帧
+        // 000-39A-2 第3项：判据只拒「太短」，不拒「太长」——统一 length>=5，
+        // 只读前 5 字节（op+u32 LE），其余忽略。EEGO 扩到 6B/10B 不再被误判为不支持。
+        // 与 PushProto.capsBits 的 length<5 才拒口径一致；pico 的 length==10 分支不动。
+        if (k == Kind.EEGO) return capsLen >= 5;
         return false;
     }
 

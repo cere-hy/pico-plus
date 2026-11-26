@@ -26,6 +26,21 @@ public final class RenderSpec {
     /** EEGO 降级：palette 编不出/设备拒收时改 8-bit 灰度 4 级，仍是均匀值（绝不退回 00/40/80/FF）。 */
     public static final RenderSpec EEGO_GRAY8 = new RenderSpec(ColorType.GRAY8, levelsUniform(4), Dither.ORDERED);
 
+    /**
+     * 000-39A-2 第2项：未知/空设备的保守默认规格 GRAY8 / 4 级 / ORDERED。
+     * 16 级是「设备声明了才给」的能力，不是默认待遇——给未知 4 级屏发 16 档图
+     * 等于让固件二次量化，破「APK 保证最终值域、固件不二次量化」契约。
+     * 语义独立于 EEGO_GRAY8（那是 palette 降级）；二者参数相同但来源不同。
+     */
+    public static final RenderSpec DEFAULT = new RenderSpec(ColorType.GRAY8, levelsUniform(4), Dither.ORDERED);
+
+    /**
+     * 000-39A-2 第1项：8 级写死值表 = round(i*255/7)，255/7 不整除故显式给出，
+     * 不用步长常量推导（避免各写各的）。仅当真实版面实测落入 >32KB 降级档时启用；
+     * 本批实测 16 级 14257 B < 20KB，该表写死备查、降级不启用。
+     */
+    public static final int[] LEVELS_8 = {0x00, 0x24, 0x49, 0x6D, 0x92, 0xB6, 0xDB, 0xFF};
+
     public final ColorType colorType;
     public final int[] levels;      // 量化目标值（0..255），显式数组
     public final Dither dither;
