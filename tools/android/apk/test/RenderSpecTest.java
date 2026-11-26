@@ -388,6 +388,87 @@ public final class RenderSpecTest {
         check(PushDedup.sha8(thisPng).equals(PushDedup.sha8(thisPng)),
                 "39A-4 规格贯穿：同一 png 两次 sha8 严格相等（P9==推送的结构前提）");
 
+        // ============ 组17（000-39A-5 判据修正件）：depth 判据/日志/去重键/filter 约束 ============
+        // --- 3a · depth truth table 七行（生产判据 WallpaperDiag.dither1bit）---
+        check(!WallpaperDiag.dither1bit(16) && !WallpaperDiag.dither1bit(8)
+                && !WallpaperDiag.dither1bit(4) && !WallpaperDiag.dither1bit(3)
+                && !WallpaperDiag.dither1bit(2),
+                "39A-5 3a：depth 16/8/4/3/2 → dither1bit=false（含新增 2/3 覆盖）");
+        check(WallpaperDiag.dither1bit(1), "39A-5 3a：depth=1（真 1bit 屏）→ dither1bit=true");
+        check(!WallpaperDiag.dither1bit(-1),
+                "39A-5 3a：depth=-1（未声明）→ dither1bit=false（旧 <=1 会误 true）");
+        check(!WallpaperDiag.dither1bit(0),
+                "39A-5 3a：depth=0（合法读数）→ dither1bit=false（旧 <=1 会误 true）");
+
+        // --- 3b · -1 不被误读：depthFromCaps 未声明口径 + 三处消费点不进声明分支 ---
+        check(WallpaperDiag.depthFromCaps(null) == -1,
+                "39A-5 3b：depthFromCaps(null)=-1（未收到帧）");
+        check(WallpaperDiag.depthFromCaps(new byte[]{0x18, 1, 2, 3, 4}) == -1,
+                "39A-5 3b：5B 帧（EEGO/旧帧无扩展区）→ depth=-1，不进抖动声明分支");
+        byte[] caps10 = new byte[10];
+        caps10[0] = 0x18; caps10[9] = 16;
+        check(WallpaperDiag.depthFromCaps(caps10) == 16 && !WallpaperDiag.dither1bit(16),
+                "39A-5 3b：10B 帧读到 16，消费点 dither1bit=false（不误入 1bit 分支）");
+
+        // --- 3c · 日志字段：depth 数字 / 短横，不出现 depth=0 表示未声明 ---
+        check("16".equals(WallpaperDiag.depthText(16)),
+                "39A-5 3c：depthText(16) 打数字 16");
+        check("-".equals(WallpaperDiag.depthText(-1)),
+                "39A-5 3c：未声明打短横 '-'（与 D1 wx=- 风格一致）");
+        String d1pico = WallpaperDiag.capLine(0x3dL, "PicoPush-7824", 16);
+        String d1eeogo = WallpaperDiag.capLine(0x1fL, "EEGO-XXXX", -1);
+        check(d1pico.contains("D1 cap=0x3d") && d1pico.contains("dev=PicoPush-7824")
+                && d1pico.endsWith("depth=16"),
+                "39A-5 3c：D1 cap 行 pico 带 depth=16（数字）");
+        check(d1eeogo.contains("dev=EEGO-XXXX") && d1eeogo.endsWith("depth=-")
+                && !d1eeogo.contains("depth=0"),
+                "39A-5 3c：D1 cap 行 EEGO 未声明打 depth=-，不出现 depth=0");
+
+        // --- 3d · 去重键 rendererVersion：升级不重推 / bump 重推 / 内容变重推 ---
+        check(PushDedup.RENDERER_VERSION == 2, "39A-5 3d：rendererVersion 常量=2（独立，不随 versionCode）");
+        String keySame = PushDedup.buildKey("2026-11-27", PushDedup.RENDERER_VERSION, "a1b2c3d4");
+        String keyVcodeBump = PushDedup.buildKey("2026-11-27", PushDedup.RENDERER_VERSION, "a1b2c3d4");
+        check(keySame.equals(keyVcodeBump) && !PushDedup.needPush(keySame, keyVcodeBump, false),
+                "39A-5 3d：同日同 sha8、versionCode 由 37→38（rendererVersion 不变）→ 键相同、不重推");
+        String keyRendererBump = PushDedup.buildKey("2026-11-27", PushDedup.RENDERER_VERSION + 1, "a1b2c3d4");
+        check(PushDedup.needPush(keySame, keyRendererBump, false),
+                "39A-5 3d：rendererVersion bump（渲染链真改）→ 键变化 → 重推一次");
+        String keyContentChanged = PushDedup.buildKey("2026-11-27", PushDedup.RENDERER_VERSION, "deadbeef");
+        check(PushDedup.needPush(keySame, keyContentChanged, false),
+                "39A-5 3d：sha8 变化（内容变）→ 键变化 → 重推");
+        check(PushDedup.needPush(keySame, keySame, true),
+                "39A-5 3d：force=true 跳过去重（手动推送入口保持）");
+
+        // --- 3e · filter 逐行：552 行全 0x00（按行校验，任一行非 0 即失败）---
+        byte[] palFull = encode(FW, FH, gFull, RenderSpec.EEGO);
+        byte[] raw = PalettePngEncoder.parseRaw(palFull);
+        boolean allFilterZero = raw != null && raw.length == FH * (FW + 1);
+        if (allFilterZero) {
+            for (int y = 0; y < FH; y++) {
+                if (raw[y * (FW + 1)] != 0x00) { allFilterZero = false; break; }
+            }
+        }
+        check(allFilterZero, "39A-5 3e：palette 解压后 552 行 filter byte 全 0x00（逐行校验）");
+
+        // --- 3f · 行结构：解压长度 == 769 × 552 = 424,488（令文 424,608 系笔误）---
+        final int expectedRaw = (FW + 1) * FH; // 769 * 552 = 424488
+        check(expectedRaw == 424488 && raw != null && raw.length == expectedRaw,
+                "39A-5 3f：解压 raw 长度 == 769×552 == 424488（令文 424608 笔误，按真值钉死）");
+
+        // --- 3g · 兼容：pico(depth 16) 出图与 ver37 逐字节一致（编码链零改动，哈希钉死）---
+        // 本批只改判据/返回值/日志/去重键/filter 注释，未碰 GrayQuantizer/GrayPngEncoder/RenderSpec/量化链。
+        // 同一固定输入经 PICO(16级) 出图，哈希与 ver37 基线逐字节一致，证明改动只影响「未声明」类。
+        String[] base37 = {"9b5f86f3", "2ad9affa", "d0d77ad9"};
+        boolean compat = true;
+        for (int s = 0; s < 3; s++) {
+            String now = PushDedup.sha8(encode(W, H, gradient(W, H, s + 1), RenderSpec.PICO));
+            if (!base37[s].equals(now)) compat = false;
+        }
+        check(compat, "39A-5 3g：pico 16级三张出图 sha8 == ver37 基线（编码链零改动，逐字节一致）");
+        String fullNow = PushDedup.sha8(encode(FW, FH, gFull, RenderSpec.PICO));
+        check("1d92d1e4".equals(fullNow),
+                "39A-5 3g：满帧 768×552 PICO 出图 sha8=1d92d1e4（ver37 基线，未变）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);

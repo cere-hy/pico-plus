@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.4";
+    private static final String CURRENT_APP_VER = "1.9.5";
 
     /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
      * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
@@ -2263,8 +2263,10 @@ public class MainActivity extends Activity {
             long bits = PushProto.capsBits(frame);
             // .31 解耦：能力位只记事实、绝不阻断连接。0 / 未知(<0) / 超集三态都往下走。
             // 统一 D1 cap= 读数便于真机核对；缺 caps 或能力位为 0 都不进异常分支。
-            uiLog("D1 cap=" + (bits < 0 ? "unknown" : "0x" + Long.toHexString(bits))
-                    + " dev=" + (foundName == null ? "unknown" : foundName));
+            // 39A-5 第3项：补 depth= 字段（未声明打 "-"），与 WallpaperPush.onCaps 同一 depthFromCaps 口径。
+            uiLog(com.cere.readpico.wallpaper.WallpaperDiag.capLine(
+                    bits, foundName,
+                    com.cere.readpico.wallpaper.WallpaperDiag.depthFromCaps(frame)));
             if (bits >= 0) {
                 devCaps = bits;
                 boolean ai = (bits & PushProto.CAP_AI_QUERY) != 0;

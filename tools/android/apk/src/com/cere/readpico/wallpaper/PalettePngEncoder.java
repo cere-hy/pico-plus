@@ -71,9 +71,12 @@ public final class PalettePngEncoder {
         // 不带 tRNS（固件全工程不解析 tRNS，带了只是无意义字节）。
 
         // IDAT：每行前置 filter byte 0（NONE），整幅 zlib 压缩。
+        // 39A-5 第5项：filter=0 从「碰巧是全 0」升为硬约束——每行 filter byte 必须 0x00，
+        // 逐行字节断言见 RenderSpecTest 组17（stride=width+1=769，552 行全 0，任一行非 0 即失败）。
+        // 解压后 raw 长度恒 == height*(width+1)；不改编码行为，只钉死既有事实。
         byte[] raw = new byte[height * (width + 1)];
         for (int y = 0; y < height; y++) {
-            raw[y * (width + 1)] = 0;
+            raw[y * (width + 1)] = 0;   // NONE，逐行硬约束
             System.arraycopy(indices, y * width, raw, y * (width + 1) + 1, width);
         }
         Deflater def = new Deflater(Deflater.DEFAULT_COMPRESSION, false); // RFC1950 zlib，非裸 deflate
@@ -181,6 +184,44 @@ public final class PalettePngEncoder {
             System.arraycopy(raw, y * stride + 1, idx, y * w, w);
         }
         return new Parsed(w, h, bd, ct, cm, fm, il, plte, idx);
+    }
+
+    /**
+     * 39A-5 第5项断言辅助：返回 IDAT 解压后的原始行流（含每行首 filter byte，未剥离），
+     * 供宿主逐行校验 filter==0x00 与行结构长度。仅解析、不改编码行为。
+     * 合法 PNG 返回 byte[height*(width+1)]，非法返回 null。
+     */
+    public static byte[] parseRaw(byte[] png) {
+        if (png == null || png.length < 45) return null;
+        byte[] sig = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+        for (int i = 0; i < 8; i++) if (png[i] != sig[i]) return null;
+        int off = 8, w = 0, h = 0;
+        byte[] z = null;
+        while (off + 12 <= png.length) {
+            int len = u32(png, off);
+            String type = new String(png, off + 4, 4, java.nio.charset.StandardCharsets.ISO_8859_1);
+            int dataOff = off + 8;
+            if (dataOff + len + 4 > png.length) return null;
+            if ("IHDR".equals(type) && len == 13) { w = u32(png, dataOff); h = u32(png, dataOff + 4); }
+            else if ("IDAT".equals(type)) { z = new byte[len]; System.arraycopy(png, dataOff, z, 0, len); }
+            else if ("IEND".equals(type)) break;
+            off = dataOff + len + 4;
+        }
+        if (z == null || w <= 0 || h <= 0) return null;
+        java.util.zip.Inflater inf = new java.util.zip.Inflater();
+        inf.setInput(z);
+        ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        try {
+            while (!inf.finished()) {
+                int k;
+                try { k = inf.inflate(buf); }
+                catch (java.util.zip.DataFormatException e) { inf.end(); return null; }
+                if (k <= 0) break;
+                rawOut.write(buf, 0, k);
+            }
+        } finally { inf.end(); }
+        return rawOut.toByteArray();
     }
 
     private static void writeChunk(ByteArrayOutputStream out, String type, byte[] data) {

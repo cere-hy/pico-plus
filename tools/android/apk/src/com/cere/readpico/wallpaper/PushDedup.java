@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 中文：32批 APK 修订代码令 P1/P2/P3 的纯逻辑下沉（零 android / 零 org.json 依赖）。
- *   P1 去重键由「日期」升级为三元组：date|versionCode|contentFingerprint，任一项变化即需重推；
+ *   P1 去重键由「日期」升级为三元组：date|rendererVersion|contentFingerprint，任一项变化即需重推；
+ *   39A-5 起中段由 versionCode 改为 rendererVersion：只在渲染链真改时 bump，纯日志/文案版本升级不触发重推；
  *   P2 force 标志：置位时跳过全部去重判断，强制重新生成并推送；
  *   P3 诊断行：生成链三处统一格式，带 ts/bytes/versionCode/sha256前8位，
  *      用于独立证明「本次是否真的重新编码」。
@@ -16,17 +17,27 @@ import java.security.NoSuchAlgorithmException;
 
 public final class PushDedup {
 
-    /** 三元组去重键的分隔符。版本或内容任一变化 → 键变化 → 需重推。 */
+    /** 三元组去重键的分隔符。渲染版本或内容任一变化 → 键变化 → 需重推。 */
     private static final String SEP = "|";
+
+    /**
+     * 渲染链版本号（去重键中段）：**只在渲染链真正改动时 bump**，不随 APK versionCode 变化。
+     * bump 理由登记：
+     *   1 = 初代（date|versionCode|sha8 时代，未独立）；
+     *   2 = 39A-5：从 versionCode 独立出来，16 级接入后当前渲染链。
+     * 纯日志/文案改动（39A-4、39A-5 本批）不 bump → 升级不改键 → 当日同图不重推。
+     */
+    public static final int RENDERER_VERSION = 2;
 
     private PushDedup() {}
 
     /**
-     * P1：构造三元组去重键 = 日期|versionCode|内容指纹。
+     * P1：构造三元组去重键 = 日期|rendererVersion|内容指纹。
      * 内容指纹取 PNG 字节的 sha256 前 8 位（正文一变指纹必变）。
+     * 39A-5：中段由调用方传 rendererVersion（渲染链版本），改为 APK 版本时不再触发重推。
      */
-    public static String buildKey(String date, int versionCode, String contentFp) {
-        return (date == null ? "" : date) + SEP + versionCode + SEP + (contentFp == null ? "" : contentFp);
+    public static String buildKey(String date, int rendererVersion, String contentFp) {
+        return (date == null ? "" : date) + SEP + rendererVersion + SEP + (contentFp == null ? "" : contentFp);
     }
 
     /**

@@ -119,7 +119,7 @@ public final class WallpaperPush {
     private long devCapsBits = 0L;    // bit 位图 u32
     private int devWidth = 0;         // 屏宽 u16
     private int devHeight = 0;        // 屏高 u16
-    private int devDepth = 0;         // 灰阶级数
+    private int devDepth = -1;        // 灰阶级数；-1=未收到 0x18 depth（39A-5 显式未知，0 是合法灰阶读数）
     private boolean supportWallpaperPush = false;
     private int curToken = 0;         // BEGIN token，取广播名后缀（固件 begin_check 要校验）
     private String curDeviceName = "";// 000-39A：当前设备名，供 ACK 策略按 pico/eego 分派
@@ -165,7 +165,7 @@ public final class WallpaperPush {
         devCapsBits = 0L;
         devWidth = 0;
         devHeight = 0;
-        devDepth = 0;
+        devDepth = -1;   // 39A-5：先复位为「未知」，只有收到 10B 扩展帧才覆盖为真实读数
         supportWallpaperPush = false;
         curDeviceName = deviceName == null ? "" : deviceName;
         Integer t = DeviceKind.tokenFromName(deviceName);
@@ -176,11 +176,12 @@ public final class WallpaperPush {
             devCapsLen = capsFrame.length;
             if (capsFrame.length >= 5 && (capsFrame[0] & 0xFF) == PushProto.ST_CAPS) {
                 devCapsBits = readU32LE(capsFrame, 1);
-                // 只有恰好 10B（且带 bit5）才读扩展区；5B 旧帧宽高色深保持 0
+                // 只有恰好 10B（且带 bit5）才读扩展区；5B 旧帧宽高保持 0、depth 保持 -1（未声明）。
+                // 39A-5：depth 经 WallpaperDiag.depthFromCaps 单一口径解析，与 D1 cap 日志同源。
                 if (capsFrame.length == 10) {
                     devWidth = readU16LE(capsFrame, 5);
                     devHeight = readU16LE(capsFrame, 7);
-                    devDepth = capsFrame[9] & 0xFF;
+                    devDepth = WallpaperDiag.depthFromCaps(capsFrame);
                 }
             }
         }
@@ -241,7 +242,10 @@ public final class WallpaperPush {
 
     /**
      * P1+P2：渲染完成后判定是否（重新）推送。
-     * 三元组键 = date|versionCode|sha8(png)；任一项变化即需重推。
+     * 三元组键 = date|rendererVersion|sha8(png)；任一项变化即需重推。
+     * 39A-5：中段由 versionCode 改为 rendererVersion 常量——只在渲染链真改时 bump，
+     *        纯日志/文案升级（versionCode 变、渲染不变）不再触发次日重推。
+     *        诊断行 ver= 仍用真实 versionCode，两者语义分离，互不影响。
      * force=true（P2 测试/手动入口）跳过全部去重，强制重生成。
      * 兼容迁移：若旧键 last_success_{mac}_{date} 在位且新键为空，按「当天已推」处理一次，
      * 但 succeed() 会把旧键删除、写入新键，确保旧键不残留挡路。
@@ -249,8 +253,9 @@ public final class WallpaperPush {
     public synchronized boolean shouldRegenerate(String mac, String date, int versionCode,
                                                   String contentFp, boolean force) {
         if (mac == null || mac.isEmpty()) return false;
+        final int rendererVersion = PushDedup.RENDERER_VERSION;
         if (force) {
-            curDedupKey = PushDedup.buildKey(date, versionCode, contentFp);
+            curDedupKey = PushDedup.buildKey(date, rendererVersion, contentFp);
             return true;
         }
         String lastKey = sp.getString(KEY_DEDUP + mac, "");
@@ -259,8 +264,8 @@ public final class WallpaperPush {
             return false;
         }
         boolean need = PushDedup.needPush(lastKey,
-                PushDedup.buildKey(date, versionCode, contentFp), false);
-        if (need) curDedupKey = PushDedup.buildKey(date, versionCode, contentFp);
+                PushDedup.buildKey(date, rendererVersion, contentFp), false);
+        if (need) curDedupKey = PushDedup.buildKey(date, rendererVersion, contentFp);
         return need;
     }
 
@@ -499,7 +504,8 @@ public final class WallpaperPush {
             DeviceCapMemory.onSuccess(r, date);
             saveRecord(mac, r);
             // P1：写新三元组键 + 删旧日期键，同一 edit().apply() 完成，避免旧键残留继续挡路。
-            String key = curDedupKey.isEmpty() ? PushDedup.buildKey(date, -1, "") : curDedupKey;
+            String key = curDedupKey.isEmpty()
+                    ? PushDedup.buildKey(date, PushDedup.RENDERER_VERSION, "") : curDedupKey;
             sp.edit()
                     .putString(KEY_DEDUP + mac, key)
                     .remove(KEY_SUCCESS + mac + "_" + date)

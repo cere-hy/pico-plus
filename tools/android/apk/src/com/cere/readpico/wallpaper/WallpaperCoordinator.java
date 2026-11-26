@@ -226,7 +226,10 @@ public final class WallpaperCoordinator {
                     // §九 回改第2项：渲染用流程入口已取到的局部变量 d，不在渲染点二次调用 decision()。
                     byte[] png = RenderPolicy.useSpecPath(d)
                             ? WallpaperRenderer.render(in, w, h, d.spec)             // 开关开：16 级
-                            : WallpaperRenderer.render(in, w, h, push.getDevDepth() <= 1); // 开关关：原路径
+                            // 39A-5 第1项：<=1 改 ==1（判据下沉 WallpaperDiag.dither1bit，truth table 直测生产判据）。
+                            // 未声明 depth=-1（及 0）不再误入抖动分支；EEGO 不靠名字特判，靠 depth 事实。
+                            : WallpaperRenderer.render(in, w, h,
+                                    WallpaperDiag.dither1bit(push.getDevDepth())); // 开关关：原路径
                     if (png == null || png.length == 0) {
                         postLog("壁纸渲染失败");
                         release();

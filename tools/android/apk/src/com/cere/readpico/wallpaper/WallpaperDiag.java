@@ -20,6 +20,47 @@ public final class WallpaperDiag {
     private WallpaperDiag() {}
 
     /**
+     * 39A-5 第3项：D1 cap 行的 depth 字段格式化。
+     * 未收到 depth（-1）打短横 "-"，与既有 D1 wx=- / city=- 风格一致；
+     *  legitimate 读数（含 0、1、4、8、16）一律打十进制数字。绝不把「未声明」打成 0。
+     */
+    public static String depthText(int depth) {
+        return depth < 0 ? "-" : Integer.toString(depth);
+    }
+
+    /**
+     * 39A-5 第3项：D1 cap 整行统一组装，供 MainActivity 直接调用。
+     * 形如：D1 cap=0x3d dev=PicoPush-7824 depth=16 / D1 cap=0x1f dev=EEGO-XXXX depth=-
+     * @param bits  能力位图；<0 打 unknown
+     * @param dev   设备名；null/空打 unknown
+     * @param depth 设备上报灰阶级数；-1 打 "-"
+     */
+    public static String capLine(long bits, String dev, int depth) {
+        return "D1 cap=" + (bits < 0 ? "unknown" : "0x" + Long.toHexString(bits))
+                + " dev=" + (dev == null || dev.isEmpty() ? "unknown" : dev)
+                + " depth=" + depthText(depth);
+    }
+
+    /**
+     * 39A-5 第2项：从 0x18 CAPS 帧解析 depth，单一口径。
+     * 只有恰好 10B 且 op=0x18 才带扩展区（frame[9]=灰阶）；5B 旧帧/EEGO 无 depth → -1（未声明）。
+     * MainActivity 的 D1 cap 行与 WallpaperPush.onCaps 共用本法，确保「未声明」在三处都是 -1。
+     */
+    public static int depthFromCaps(byte[] frame) {
+        if (frame == null || frame.length < 10 || (frame[0] & 0xFF) != 0x18) return -1;
+        return frame[9] & 0xFF;
+    }
+
+    /**
+     * 39A-5 第1项：抖动判据单一实现——只有真 1bit 屏（depth==1）才做抖动补偿。
+     * 改动前是 depth<=1，把「未声明」(-1/0) 误并入抖动；改 ==1 后，未声明与新 depth 值
+     * 一律不抖动。等价令文 `push.getDevDepth() == 1`，下沉为纯函数供宿主 truth table 直测。
+     */
+    public static boolean dither1bit(int depth) {
+        return depth == 1;
+    }
+
+    /**
      * D1：渲染入口 data 关键字段是否存在。hasTemp 指 weather 是否非空。
      * .24：补明日两字段——todos_tomorrow=N（明日待办条数）、
      * label=明日 M-D 周X（顺延标题日期标签），让「真无日程」与「顺延失效」在日志可区分。
