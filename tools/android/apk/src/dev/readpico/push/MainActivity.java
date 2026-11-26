@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.2";
+    private static final String CURRENT_APP_VER = "1.9.3";
 
     /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
      * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
@@ -3958,6 +3958,14 @@ public class MainActivity extends Activity {
         cbAutoPush.setChecked(wsp.getBoolean(PREF_WP_AUTO_PUSH, true));
         box.addView(cbAutoPush);
 
+        // 000-39A-3：16 级灰度实验开关（默认关）——尚未真机验收观感，文案须含「实验」。
+        // 关：走 ver35 原路径 4 值；开：pico 走 16 级。EEGO/未知设备不消费本开关。
+        final CheckBox cbSpec16 = new CheckBox(this);
+        cbSpec16.setText("壁纸使用 16 级灰度（实验，默认关；尚未真机验收）");
+        cbSpec16.setChecked(wsp.getBoolean(
+                com.cere.readpico.wallpaper.WallpaperCoordinator.KEY_RENDER_SPEC_16, false));
+        box.addView(cbSpec16);
+
         TextView hint = new TextView(this);
         hint.setTextSize(12);
         hint.setPadding(0, dp(6), 0, dp(6));
@@ -3994,7 +4002,11 @@ public class MainActivity extends Activity {
                         ed.putString("qweather_param_mode", mode);
                         ed.putBoolean("privacy_mask", cbPrivacy.isChecked());
                         ed.putBoolean(PREF_WP_AUTO_PUSH, cbAutoPush.isChecked()); // .30
+                        // 000-39A-3：写 16 级实验开关；保存后立即清规格决策锁，使回退无需重启。
+                        ed.putBoolean(com.cere.readpico.wallpaper.WallpaperCoordinator.KEY_RENDER_SPEC_16,
+                                cbSpec16.isChecked());
                         ed.apply();
+                        if (wallpaper != null) wallpaper.invalidateSpec();
                         // B1：配置缺项只提示 + 降级壁纸功能，不全局失败、不影响老功能。
                         refreshWallpaperGate();
                         if (missing == null) {

@@ -254,6 +254,75 @@ public final class RenderSpecTest {
         check(png8.length > 0 && q8InLevels,
                 "8级量化输出值域全落在写死值表内（实测 8级=" + png8.length + " B，非空）");
 
+        // ============ 组14（000-39A-3）：16级接生产 + 开关，纯逻辑可断言 ============
+        // 令文命名注释：本批令文写 resolve()/PICO_16，源码实际是 resolve()/RenderSpec.PICO
+        // （PICO 即 16 级 GRAY8/NONE）。按源码事实落地，此处钉住别名一致。
+        check(RenderSpec.PICO.levels.length == 16
+                && RenderSpec.PICO.colorType == RenderSpec.ColorType.GRAY8
+                && RenderSpec.PICO.dither == RenderSpec.Dither.NONE,
+                "39A-3 16级规格=RenderSpec.PICO（令文 PICO_16 的源码实体）");
+
+        // --- 规格解析三态（唯一解析点 RenderPolicy.resolve） ---
+        RenderDecision dOn = RenderPolicy.resolve("PicoPush-7824", true);
+        RenderDecision dOff = RenderPolicy.resolve("PicoPush-7824", false);
+        RenderDecision dEego = RenderPolicy.resolve("eego-5678", true);
+        RenderDecision dUnk = RenderPolicy.resolve("xxx-0001", true);
+        check(dOn.source == RenderDecision.Source.LEVELS16 && dOn.use16 && dOn.spec == RenderSpec.PICO,
+                "39A-3 解析：pico+开关开 → LEVELS16/PICO（走 spec）");
+        check(dOff.source == RenderDecision.Source.LEGACY && !dOff.use16 && dOff.spec == null,
+                "39A-3 解析：pico+开关关 → LEGACY（走 render(boolean) 旧路）");
+        check(dEego.spec == RenderSpec.EEGO && !dEego.use16,
+                "39A-3 解析：eego 仍返回 EEGO 规格但 use16=false（本批不消费）");
+        check(dUnk.source == RenderDecision.Source.DEFAULT && dUnk.spec == RenderSpec.DEFAULT && !dUnk.use16,
+                "39A-3 解析：未知 → DEFAULT、source=default、不消费");
+        check(RenderPolicy.resolve(null, true).source == RenderDecision.Source.DEFAULT
+                && RenderPolicy.resolve("", true).source == RenderDecision.Source.DEFAULT,
+                "39A-3 解析：null/空设备名 → DEFAULT");
+
+        // --- 开关默认 false：resolve(false) 必走旧路 ---
+        check(!RenderPolicy.useSpecPath(RenderPolicy.resolve("PicoPush-7824", false)),
+                "39A-3 开关默认 false：缺省关闭时走旧路（useSpecPath=false）");
+
+        // --- 日志 source 三态 + bytes（令文 §二.3 固定格式） ---
+        String log16 = dOn.logLine(14257);
+        String logLegacy = dOff.logLine(10186);
+        String logDefault = dUnk.logLine(1000);
+        check(log16.equals("WALLPAPER|spec|levels=16|dither=NONE|colorType=GRAY8|source=16lvl|bytes=14257"),
+                "39A-3 日志 16lvl：levels=16/dither=NONE/colorType=GRAY8/bytes=长度");
+        check(logLegacy.equals("WALLPAPER|spec|levels=4|dither=NONE|colorType=GRAY8|source=legacy|bytes=10186"),
+                "39A-3 日志 legacy：levels=4/source=legacy/bytes=长度");
+        check(logDefault.equals("WALLPAPER|spec|levels=4|dither=ORDERED|colorType=GRAY8|source=default|bytes=1000"),
+                "39A-3 日志 default：source=default（可区分三态）");
+        check(log16.contains("source=16lvl") && logLegacy.contains("source=legacy")
+                && logDefault.contains("source=default"),
+                "39A-3 日志：source 三态互不相同（一条日志即可辨路径）");
+
+        // --- 规格贯穿：会话内解析一次，中途改开关不影响本次 ---
+        RenderDecisionResolver rr = new RenderDecisionResolver();
+        RenderDecision first = rr.resolve("PicoPush-7824", true);
+        RenderDecision second = rr.resolve("PicoPush-7824", false); // 模拟会话中途改开关
+        check(first == second && rr.isResolved(),
+                "39A-3 规格贯穿：会话内二次 resolve 返回同一引用，中途改开关不影响本次");
+        rr.clear();
+        RenderDecision third = rr.resolve("PicoPush-7824", false);
+        check(third != first && !RenderPolicy.useSpecPath(third),
+                "39A-3 回退：会话结束 clear 后重新解析，下一次出图回 4 值");
+
+        // --- 仅量化不同：同一 grayBytes，4值(旧路) 与 16级 编码 PNG 不同 ---
+        byte[] sameGray = gradient(W, H, 9);
+        byte[] pngLegacy = GrayPngEncoder.encode(W, H, GrayQuantizer.to4Levels(sameGray)); // 旧路量化
+        byte[] pngL16 = GrayPngEncoder.encode(W, H, GrayQuantizer.quantizeLevels(sameGray, RenderSpec.PICO.levels));
+        check(!PushDedup.sha8(pngLegacy).equals(PushDedup.sha8(pngL16)),
+                "39A-3 仅量化不同：同一 gray 旧路4值 ≠ 16级（证明参数真生效）");
+
+        // --- 旧路不变：4 值值域恒为 00/40/80/FF（ver35 口径），16 级不串入 ---
+        boolean legacyLevelsOnly = true;
+        for (byte b : GrayQuantizer.to4Levels(sameGray)) {
+            int v = b & 0xFF;
+            if (v != 0x00 && v != 0x40 && v != 0x80 && v != 0xFF) { legacyLevelsOnly = false; break; }
+        }
+        check(legacyLevelsOnly, "39A-3 旧路不变：开关关的值域恒 00/40/80/FF（与 ver35 同，不串16级）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);

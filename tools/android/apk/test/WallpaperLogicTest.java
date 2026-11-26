@@ -867,6 +867,24 @@ public final class WallpaperLogicTest {
         check(dmLastBaseline <= dmZoneH - V3LayoutSpec.TODO_BOTTOM_PAD_PX,
                 "39A-2 dayMore：汇总行末行 baseline ≤ 区块底−padding（不越界）");
 
+        // ---- 000-39A-3：16 级接生产 + 开关（令文 §二.4）----
+        // 依赖 com.cere.readpico.wallpaper.RenderDecision / RenderDecisionResolver / RenderPolicy.resolve
+        // 说明：灰度同源的最强证明在源码结构上——两条路共用 renderGray(in,w,h,dither1bit)，
+        // 且 PICO.dither=NONE ⇒ render(spec) 内 dither1bit=false，与旧路 render(false) 同参，
+        // 故同一 Input 抽出的 grayBytes 逐字节相同。此处钉住该结构性前提 + 决策锁。
+        check(com.cere.readpico.wallpaper.RenderSpec.PICO.dither
+                        == com.cere.readpico.wallpaper.RenderSpec.Dither.NONE,
+                "39A-3 灰度同源前提：PICO dither=NONE ⇒ render(spec) 的 dither1bit=false，与旧路同参");
+        com.cere.readpico.wallpaper.RenderDecisionResolver rr3 =
+                new com.cere.readpico.wallpaper.RenderDecisionResolver();
+        com.cere.readpico.wallpaper.RenderDecision a3 = rr3.resolve("PicoPush-7824", true);
+        com.cere.readpico.wallpaper.RenderDecision b3 = rr3.resolve("PicoPush-7824", false);
+        check(a3 == b3 && a3.use16,
+                "39A-3 规格贯穿：会话内两路径取同一 decision 引用（P9 与推送出同图）");
+        check(!com.cere.readpico.wallpaper.RenderPolicy
+                        .resolve("eego-5678", true).use16,
+                "39A-3 EEGO 隔离：开关开也不消费 16 级本批（零壁纸帧）");
+
         System.out.println("WallpaperLogicTest: " + pass + " pass, " + fail + " fail");
         if (fail > 0) throw new AssertionError(fail + " checks failed");
     }

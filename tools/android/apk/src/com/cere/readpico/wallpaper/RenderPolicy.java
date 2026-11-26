@@ -17,6 +17,38 @@ public final class RenderPolicy {
     private RenderPolicy() {}
 
     /**
+     * 000-39A-3 §一.1：唯一规格解析点——返回一次出图流程的 RenderDecision。
+     *
+     * 只在此处把「设备名 + 16级开关」折算成决策；P9 与推送在会话内共用同一 decision 引用
+     * （经 RenderDecisionResolver 锁定），杜绝两路各自读开关造成的时间差。
+     *
+     *   pico + 开关开 → LEVELS16（PICO spec / render(spec)）
+     *   pico + 开关关 → LEGACY（render(boolean,false)，4 值，与 ver35 逐字节相同）
+     *   eego          → 仍返回 EEGO 规格，但 use16=false：本批不消费、走旧路（零壁纸帧）
+     *   未知/null/空  → DEFAULT 规格，use16=false，日志 source=default（仅测试可见，生产走旧路）
+     *
+     * 开关缺省 false：SharedPreferences.getBoolean(KEY, false) 由调用方读，本方法不碰存储。
+     */
+    public static RenderDecision resolve(String deviceName, boolean spec16Enabled) {
+        DeviceKind.Kind k = DeviceKind.fromName(deviceName);
+        if (k == DeviceKind.Kind.PICO) {
+            return spec16Enabled
+                    ? new RenderDecision(RenderSpec.PICO, RenderDecision.Source.LEVELS16, true, deviceName)
+                    : new RenderDecision(null, RenderDecision.Source.LEGACY, false, deviceName);
+        }
+        if (k == DeviceKind.Kind.EEGO) {
+            // 令文 §二.2：resolve 对 eego 仍返回 EEGO 规格，但生产链本批不消费。
+            return new RenderDecision(RenderSpec.EEGO, RenderDecision.Source.LEGACY, false, deviceName);
+        }
+        return new RenderDecision(RenderSpec.DEFAULT, RenderDecision.Source.DEFAULT, false, deviceName);
+    }
+
+    /** 该决策是否走 16 级 render(spec) 入口（供出图分支与断言单一判据）。 */
+    public static boolean useSpecPath(RenderDecision d) {
+        return d != null && d.use16 && d.spec != null;
+    }
+
+    /**
      * 按设备名选规格（000-39A-2 第2项：未识别不再返回 null，改走保守默认）。
      *   eego- → EEGO（PALETTE / 4 / ORDERED）
      *   pico- → PICO（GRAY8 / 16 / NONE）

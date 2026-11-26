@@ -1,6 +1,7 @@
 package com.cere.readpico.wallpaper;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -44,6 +45,15 @@ public final class WallpaperCoordinator {
     private volatile Bridge bridge;
     private volatile boolean running = false;
 
+    /* ---- 000-39A-3：16 级实验开关 + 唯一规格解析点 ---- */
+    /** SharedPreferences 文件名与开关键：wallpaper/render_spec_16，boolean，缺省 false。 */
+    public static final String SP_NAME = "wallpaper";
+    public static final String KEY_RENDER_SPEC_16 = "render_spec_16";
+    /** 会话级决策锁：一次出图流程只解析一次，P9 与推送共用同一 decision 引用。 */
+    private final RenderDecisionResolver specResolver = new RenderDecisionResolver();
+    /** 当前设备名（onCaps 落定），供 P9 与推送按同一设备解析规格。 */
+    private volatile String curDeviceName = "";
+
     public WallpaperCoordinator(Context ctx, Sink sink) {
         this.ctx = ctx.getApplicationContext();
         this.sink = sink;
@@ -56,6 +66,25 @@ public final class WallpaperCoordinator {
     }
 
     public WallpaperPush getPush() { return push; }
+
+    /**
+     * 000-39A-3 §一.1：唯一的开关读取 + 规格解析点。
+     * 全工程只有本方法调 getBoolean(KEY_RENDER_SPEC_16)。会话内经 resolver 锁定同一 decision，
+     * 中途改开关不影响本次；会话结束 clear() 后下次重新解析（回退即时生效）。
+     * 注意：P9 离线出图（未连接、无设备名）时 deviceName 为空 → resolve 落 LEGACY 旧路，
+     * 与 ver35 完全一致；开关开的效果须在连接 pico 设备时由真机验收。
+     */
+    private RenderDecision decision() {
+        SharedPreferences sp = ctx.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE);
+        boolean spec16 = sp.getBoolean(KEY_RENDER_SPEC_16, false);
+        return specResolver.resolve(curDeviceName, spec16);
+    }
+
+    /** 开关变化（设置页保存）时调用：清会话决策锁，使下一次出图立即按新开关取值。 */
+    public void invalidateSpec() { specResolver.clear(); }
+
+    /** 当前会话是否已锁定规格决策（供诊断/断言）。 */
+    public boolean isSpecResolved() { return specResolver.isResolved(); }
 
     /**
      * P9：离线出图（不连蓝牙）。与推送走同一份 collect→toInput→render 单一入口，
@@ -73,8 +102,14 @@ public final class WallpaperCoordinator {
         WallpaperRenderer.Input in = toInput(data);
         // .28 令五：P9 也补 D2 RES depth 行（P9 固定 16 灰阶直出，report=out=目标尺寸）。
         postLog(WallpaperDiag.res(width, height, width, height, 16));
-        byte[] png = WallpaperRenderer.render(in, width, height, dither1bit);
+        // 000-39A-3：P9 与推送走同一决策锁——同一会话内取同一 spec，绝不各自读开关。
+        RenderDecision d = decision();
+        byte[] png = RenderPolicy.useSpecPath(d)
+                ? WallpaperRenderer.render(in, width, height, d.spec)   // 开关开：16 级
+                : WallpaperRenderer.render(in, width, height, dither1bit); // 开关关/离线：原路径 4 值
         if (png == null || png.length == 0) return null;
+        // 000-39A-3 §二.3：出图日志 source 三态 + bytes=最终 PNG 长度。
+        postLog(d.logLine(png.length));
         final long tsRendered = System.currentTimeMillis();
         final String fp = PushDedup.sha8(png);
         final long tsEncoded = System.currentTimeMillis();
@@ -88,6 +123,9 @@ public final class WallpaperCoordinator {
     /** 连接后收到 0x18：解析能力、刷新 gate。 */
     public void onCaps(String deviceName, byte[] capsFrame) {
         push.onCaps(deviceName, capsFrame);
+        // 000-39A-3：会话开始——落定设备名并解析一次规格，P9 与推送在本会话内共用。
+        curDeviceName = deviceName == null ? "" : deviceName;
+        decision();
         boolean support = push.isSupportWallpaperPush();
         String mac = bridge != null ? bridge.currentMac() : "";
         boolean suspected = mac != null && !mac.isEmpty()
@@ -98,6 +136,9 @@ public final class WallpaperCoordinator {
 
     /** 断连：清能力态，按钮隐藏（下次重连重新探测）。 */
     public void onDisconnected() {
+        // 000-39A-3：会话结束——清规格决策锁，下次连接/出图按当前开关重新解析（回退即时生效）。
+        specResolver.clear();
+        curDeviceName = "";
         if (sink != null) sink.onGate(false, false);
     }
 
@@ -166,12 +207,18 @@ public final class WallpaperCoordinator {
                     // D2 RES：转置 + depth 一眼可见（.28：depth 是对拍 sha8 的判据）
                     postLog(WallpaperDiag.res(repW, repH, w, h, push.getDevDepth()));
                     WallpaperRenderer.Input in = toInput(data);
-                    byte[] png = WallpaperRenderer.render(in, w, h, push.getDevDepth() <= 1);
+                    // 000-39A-3：与 P9 共用同一决策锁（会话入口已解析），两路径同一 spec。
+                    RenderDecision d = decision();
+                    byte[] png = RenderPolicy.useSpecPath(d)
+                            ? WallpaperRenderer.render(in, w, h, d.spec)             // 开关开：16 级
+                            : WallpaperRenderer.render(in, w, h, push.getDevDepth() <= 1); // 开关关：原路径
                     if (png == null || png.length == 0) {
                         postLog("壁纸渲染失败");
                         release();
                         return;
                     }
+                    // 000-39A-3 §二.3：出图日志 source 三态 + bytes=最终 PNG 长度。
+                    postLog(d.logLine(png.length));
                     final long tsRendered = System.currentTimeMillis();
                     final String fp = PushDedup.sha8(png);
                     final long tsEncoded = System.currentTimeMillis();
