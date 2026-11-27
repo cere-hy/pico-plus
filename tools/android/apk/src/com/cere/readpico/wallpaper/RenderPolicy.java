@@ -110,4 +110,32 @@ public final class RenderPolicy {
         if (spec == null) return "WALLPAPER|spec|none";
         return spec.specLine() + (degraded ? "|specDegraded=palette→gray8" : "");
     }
+
+    /* ---- 000-39B-2：规格分派接入尺寸维度（纯函数，零 Android 依赖，宿主可断言）----
+     * 令 §二.5 分派表（沿用 39A-3「单点解析、渲染点不各自猜」原则）：
+     *   eego-   → 768×552 横版（规格 EEGO: PALETTE / 4 级 00-55-AA-FF / ORDERED）
+     *   pico-   → 684×1216 竖版（规格 GRAY8 / legacy 16 级不启用）
+     *   未知     → 684×1216 竖版（规格 DEFAULT）
+     *
+     * 关键：本函数只解析「设备→尺寸」，与既有 resolve()/forDevice() 完全正交——
+     * 不改任何既有分派规则（红线）；生产链 EEGO 本批仍零壁纸帧、不消费，
+     * 尺寸解析供出图预览/宿主断言使用，绝不改 supportWallpaperPush 的 gate。
+     */
+    public static int[] resolveExtent(String deviceName) {
+        DeviceKind.Kind k = DeviceKind.fromName(deviceName);
+        if (k == DeviceKind.Kind.EEGO) {
+            return new int[]{V3LayoutSpec.LAND_W, V3LayoutSpec.LAND_H};
+        }
+        // pico 与未知都走竖版 684×1216（pico=legacy 16级不启用，未知=DEFAULT，规格由 resolve 决定）。
+        return new int[]{684, 1216};
+    }
+
+    /**
+     * 设备 + 尺寸联合解析：返回 {w,h,landscape}，供「三设备各走对应尺寸」一次断言。
+     * 设备名决定尺寸，尺寸再经 V3LayoutSpec.forSize 得横/竖标志；两处同一口径，杜绝各自猜。
+     */
+    public static int[] resolveWithExtent(String deviceName) {
+        int[] ext = resolveExtent(deviceName);
+        return V3LayoutSpec.forSize(ext[0], ext[1]);
+    }
 }

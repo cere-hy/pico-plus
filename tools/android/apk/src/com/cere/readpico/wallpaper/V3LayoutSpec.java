@@ -340,4 +340,125 @@ public final class V3LayoutSpec {
     public static float sublineTop(float mainBottom, float mainSize) {
         return sublineTop(mainBottom, mainSize, 0f);
     }
+
+    /* ============================================================================
+     * 000-39B-2：768×552 横版版面（EEGO 专用；pico 竖版路径零改）
+     * ---------------- 以下全部为新增常量/方法，上面任何既有常量与方法一行未动 ----------------
+     * 设计依据：阶段零设计稿 + 阶段一代码令 §一（两项收口拍板）。
+     *  - 55/45 左右分栏：左 381px / 右 311px；右栏文本区 279px（内边距 16）。
+     *  - 左栏纵向五分区（可用高 486 = 552-2×33）：66/180/210/30，另余角标带。
+     *  - 整数万分比 sum==10000，且 ×486 还原到像素误差 ≤1px。
+     *  - 字号用绝对值（横向约束下不能按短边比例搬）：高温 104（-12°降 88）/低温 64/
+     *    日程 22/轴标 16px；中文硬线 20px。
+     * ========================================================================== */
+
+    /** 横版尺寸（唯一入口判据）：仅 w==768 && h==552 走横版；其余（含 684×1216）走竖版原路径。 */
+    public static final int LAND_W = 768, LAND_H = 552;
+    public static boolean isLandscapeSize(int w, int h) { return w == LAND_W && h == LAND_H; }
+
+    /** 横版安全边距（整数像素）：padX=38、padY=33；内容宽 692、左栏可用高 486。 */
+    public static final int LAND_PAD_X = 38, LAND_PAD_Y = 33;
+    public static final int LAND_CONTENT_W = 692;   // 768-2×38
+    public static final int LAND_LEFT_W = 381;      // 692×0.55
+    public static final int LAND_RIGHT_W = 311;     // 692×0.45
+    public static final int LAND_USABLE_H = 486;    // 552-2×33
+    public static final int LAND_TEXT_PAD = 16;     // 右栏内边距
+    public static final int LAND_TEXT_W = 279;      // 311-2×16
+
+    /** 横版左栏纵向四分区像素与整数万分比（合计 486 / 10000）。 */
+    public static final int LAND_DATE_PX = 66, LAND_TEMP_PX = 180,
+            LAND_CURVE_PX = 210, LAND_TICK_PX = 30;
+    public static final int LAND_DATE_MILLE = 1358, LAND_TEMP_MILLE = 3704,
+            LAND_CURVE_MILLE = 4321, LAND_TICK_MILLE = 617;
+
+    /** 横版右栏三分区（标题/条目/汇总，可用高 486）：标题 43、条目 343、汇总余量。 */
+    public static final int LAND_SCHED_TITLE_PX = 43, LAND_SCHED_ITEMS_PX = 343;
+
+    /** 横版字号（绝对值 px，非短边比例）。 */
+    public static final float LAND_TEMP_HI_PX = 104f;   // 高温 3 字
+    public static final float LAND_TEMP_HI4_PX = 88f;   // 高温 4 字（-12°）动态降档
+    public static final float LAND_TEMP_LO_PX = 64f;    // 低温
+    public static final float LAND_TODO_PX = 22f;       // 日程正文（≥20px 中文硬线）
+    public static final float LAND_AXIS_PX = 16f;       // 轴标/时间刻度（数字）
+    public static final float LAND_NODE_LABEL_PX = 16f; // 曲线节点温度标注（数字）
+    public static final float LAND_TOP_PX = 24f;        // 日期/城市
+    public static final float LAND_BRAND_PX = 16f;      // 角标
+
+    /** 横版行程行数封顶：正常 10、纯日程 14（名义，实出受 min(cap,fit-1) 约束）。 */
+    public static final int LAND_CAP_NORMAL = 10, LAND_CAP_PURE = 14;
+
+    /** 横版整数万分比求和判据（须==10000）。 */
+    public static int landMilleSum() {
+        return LAND_DATE_MILLE + LAND_TEMP_MILLE + LAND_CURVE_MILLE + LAND_TICK_MILLE;
+    }
+
+    /**
+     * 万分比 × 可用高还原到像素（整数四舍五入）。令 §一.3：新增断言——
+     * 每个分区比例 × 486 还原后与硬编码像素差 ≤1px。
+     */
+    public static int landRestorePx(int mille, int usableH) {
+        return (int) Math.floor(usableH * mille / 10000.0 + 0.5);
+    }
+
+    /** 四分区各自还原误差 ≤1px 且 sum==10000 的合判据（宿主断言单点）。 */
+    public static boolean landRatiosConsistent() {
+        int[] mille = {LAND_DATE_MILLE, LAND_TEMP_MILLE, LAND_CURVE_MILLE, LAND_TICK_MILLE};
+        int[] px = {LAND_DATE_PX, LAND_TEMP_PX, LAND_CURVE_PX, LAND_TICK_PX};
+        if (landMilleSum() != 10000) return false;
+        for (int i = 0; i < mille.length; i++) {
+            if (Math.abs(landRestorePx(mille[i], LAND_USABLE_H) - px[i]) > 1) return false;
+        }
+        // 横向 55/45 也须 sum==10000 且还原到 381/311 误差 ≤1。
+        int left = landRestorePx(5500, LAND_CONTENT_W);
+        int right = landRestorePx(4500, LAND_CONTENT_W);
+        return left == LAND_LEFT_W && right == LAND_RIGHT_W;
+    }
+
+    /** 横版尺寸分派：{w,h,landscape}。684×1216 及未知一律竖版（landscape=false）。 */
+    public static int[] forSize(int w, int h) {
+        return new int[]{w, h, isLandscapeSize(w, h) ? 1 : 0};
+    }
+
+    /** forSize 带 pureSchedule 重载（纯日程档只影响横版内部拓扑，不改尺寸判定）。 */
+    public static int[] forSize(int w, int h, boolean pureSchedule) {
+        int[] s = forSize(w, h);
+        if (s[2] == 1) s[2] = pureSchedule ? 2 : 1; // 1=横版正常档 2=横版纯日程档
+        return s;
+    }
+
+    /**
+     * 高温字号动态降档：3 字（如 19°）用 104px；4 字（如 -12°）用 88px。
+     * 判据按「去掉 ° 后的字符数」：含负号且两位数 → 4 字 → 降档。低温固定 64px 不折行。
+     */
+    public static float landHiFontSize(String hiWithDegree) {
+        if (hiWithDegree == null) return LAND_TEMP_HI_PX;
+        String t = hiWithDegree.trim();
+        if (t.endsWith("°")) t = t.substring(0, t.length() - 1);
+        return t.length() >= 3 ? LAND_TEMP_HI4_PX : LAND_TEMP_HI_PX;
+    }
+
+    /**
+     * 单行截断（按像素宽，不按字符数）：超长保留前 N-1 字 + '…'，不退化成半个字。
+     * measureW(char) 由调用方按真实 Paint/字体测宽（纯函数无法测字体，故以回调注入）。
+     * 返回原串（未超宽）或截断串；'…' 计一个字符宽。
+     */
+    public static String landTruncate(String s, float maxW, WidthMeasure measure) {
+        if (s == null || s.isEmpty()) return "";
+        if (maxW <= 0) return "";
+        if (measure.width(s) <= maxW) return s;
+        float ellipsisW = measure.width("…");
+        StringBuilder sb = new StringBuilder();
+        float used = ellipsisW;
+        for (int i = 0; i < s.length(); i++) {
+            float cw = measure.width(String.valueOf(s.charAt(i)));
+            if (used + cw > maxW) break;
+            sb.append(s.charAt(i));
+            used += cw;
+        }
+        if (sb.length() == 0) return "…";
+        return sb.append('…').toString();
+    }
+
+    /** 单行截宽度量回调（隔离 android Paint 依赖，便于宿主注入等宽/真实字宽）。 */
+    public interface WidthMeasure { float width(String s); }
 }

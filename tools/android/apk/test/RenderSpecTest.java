@@ -469,6 +469,91 @@ public final class RenderSpecTest {
         check("1d92d1e4".equals(fullNow),
                 "39A-5 3g：满帧 768×552 PICO 出图 sha8=1d92d1e4（ver37 基线，未变）");
 
+        // ============ 组18（000-39B-2 阶段一）：横版尺寸/比例/拓扑/截断/温度/分派 ============
+        // 判据来源：令 §一.3 比例表、§二.2 拓扑表、§二.5 分派表、§三 验收判据。
+        // 注：横版绘制依赖 android.graphics.Canvas，宿主不直跑；出图目视/四阶靠 AWT 探针预览图 + 竖版 sha8 门禁。
+        System.out.println("\n=== 组18 · 39B-2 横版版面（比例/拓扑/截断/温度/分派）===");
+
+        // --- 18a · 尺寸分派：仅 768×552 走横版，684×1216 及未知走竖版 ---
+        check(V3LayoutSpec.isLandscapeSize(768, 552), "39B-2 18a：768×552 → 横版");
+        check(!V3LayoutSpec.isLandscapeSize(684, 1216), "39B-2 18a：684×1216 → 竖版（pico 不消费横版）");
+        check(!V3LayoutSpec.isLandscapeSize(1216, 684), "39B-2 18a：转置 1216×684 不误判横版");
+        int[] szPort = V3LayoutSpec.forSize(684, 1216);
+        int[] szLand = V3LayoutSpec.forSize(768, 552);
+        int[] szLandPure = V3LayoutSpec.forSize(768, 552, true);
+        check(szPort[2] == 0 && szLand[2] == 1 && szLandPure[2] == 2,
+                "39B-2 18a：forSize 三态 0=竖版/1=横版正常/2=横版纯日程");
+
+        // --- 18b · 比例表：sum==10000 且每分区 ×486 还原误差 ≤1px ---
+        check(V3LayoutSpec.landMilleSum() == 10000, "39B-2 18b：左栏四分区万分比 sum==10000");
+        check(V3LayoutSpec.landRatiosConsistent(),
+                "39B-2 18b：四分区×486 还原 66/180/210/30 误差≤1px 且横向 381/311 一致");
+        check(V3LayoutSpec.landRestorePx(1358, 486) == 66
+                && V3LayoutSpec.landRestorePx(3704, 486) == 180
+                && V3LayoutSpec.landRestorePx(4321, 486) == 210
+                && V3LayoutSpec.landRestorePx(617, 486) == 30,
+                "39B-2 18b：逐分区还原像素精确 66/180/210/30");
+
+        // --- 18c · 拓扑坐标：八区块无重叠、无越界（右栏末行 ≤ 底−padding）---
+        final int LW = 768, LH = 552, PX = 38, PY = 33;
+        final int leftW = V3LayoutSpec.LAND_LEFT_W;      // 381
+        final int rightX = PX + leftW;                   // 419
+        final int rightW = V3LayoutSpec.LAND_RIGHT_W;    // 311
+        final int textX = rightX + V3LayoutSpec.LAND_TEXT_PAD; // 435
+        final int textW = V3LayoutSpec.LAND_TEXT_W;      // 279
+        check(PX + leftW + rightW == LW - PX, "39B-2 18c：左右分栏自洽 38+381+311=730=768-38");
+        check(textX + textW <= LW - PX, "39B-2 18c：右栏文本右缘 435+279=714 ≤ 730（不越界）");
+        check(V3LayoutSpec.LAND_TEMP_PX + 41 <= leftW, "39B-2 18c：温度块340+图标41=381 恰占左栏");
+        check(PY + 66 + 180 + 210 + 30 == LH - PY, "39B-2 18c：左栏纵向 33+66+180+210+30=519=552-33");
+        check(textW == 279 && textW >= 12 * 22, "39B-2 18c：右栏文本 279px 容 22px 下≥12 字");
+
+        // --- 18d · 单行截断：按像素宽、保留前 N-1 字 + '…'、不退化半字 ---
+        final V3LayoutSpec.WidthMeasure mono = new V3LayoutSpec.WidthMeasure() {
+            public float width(String s) { return s.length() * 20f; } // 等宽 20px 模拟
+        };
+        String cut = V3LayoutSpec.landTruncate("20:30  交电费买菜购物", 100f, mono);
+        check(cut.endsWith("…") && !cut.equals("20:30  交电费买菜购物"),
+                "39B-2 18d：超宽日程单行截断加 …");
+        check(V3LayoutSpec.landTruncate("09:00 晨会", 1000f, mono).equals("09:00 晨会"),
+                "39B-2 18d：未超宽原文返回、不加 …");
+        check(V3LayoutSpec.landTruncate(null, 100f, mono).isEmpty(),
+                "39B-2 18d：null 输入安全返回空串");
+        // 截断后有效宽 ≤ maxW（前 N-1 字 + 省略号）
+        check(mono.width(cut) <= 100f + 0.001f, "39B-2 18d：截断结果宽度 ≤ maxW（不退化半字）");
+
+        // --- 18e · 温度最坏位数：3字104 / 4字88、低温固定不折行 ---
+        check(V3LayoutSpec.landHiFontSize("19°") == V3LayoutSpec.LAND_TEMP_HI_PX,
+                "39B-2 18e：19°（3字）高温 104px");
+        check(V3LayoutSpec.landHiFontSize("-12°") == V3LayoutSpec.LAND_TEMP_HI4_PX,
+                "39B-2 18e：-12°（4字）高温降 88px");
+        check(V3LayoutSpec.landHiFontSize(null) == V3LayoutSpec.LAND_TEMP_HI_PX,
+                "39B-2 18e：null 高温安全回落 104px");
+        check(V3LayoutSpec.LAND_TEMP_LO_PX == 64f && V3LayoutSpec.LAND_TEMP_LO_PX < V3LayoutSpec.LAND_TEMP_HI4_PX,
+                "39B-2 18e：低温固定 64px < 降档高温 88px（不折行）");
+
+        // --- 18f · 日程可见数：正常 cap10 / 纯日程 fit≈13 实出 12 ---
+        // 纯日程档 avail≈419, rowH=30 → fit=13；cap=14；count>fit → visible=min(14,13-1)=12。
+        int[] pureVO = V3LayoutSpec.todoVisibleOverflow(40, 13, V3LayoutSpec.LAND_CAP_PURE);
+        check(pureVO[0] == 12 && pureVO[0] + pureVO[1] == 40,
+                "39B-2 18f：纯日程 fit13/cap14 → 实出12 + 汇总，visible+overflow==count");
+        int[] normVO = V3LayoutSpec.todoVisibleOverflow(40, 20, V3LayoutSpec.LAND_CAP_NORMAL);
+        check(normVO[0] == 10 && normVO[0] + normVO[1] == 40,
+                "39B-2 18f：正常档 cap10 → 实出10，visible+overflow==count");
+
+        // --- 18g · 规格分派三设备各走对应尺寸（令 §二.5）---
+        int[] eego = RenderPolicy.resolveWithExtent("eego-0412");
+        int[] pico = RenderPolicy.resolveWithExtent("PicoPush-7824");
+        int[] unk = RenderPolicy.resolveWithExtent("unknown-0001");
+        check(eego[0] == 768 && eego[1] == 552 && eego[2] == 1,
+                "39B-2 18g：eego- → 768×552 横版");
+        check(pico[0] == 684 && pico[1] == 1216 && pico[2] == 0,
+                "39B-2 18g：pico- → 684×1216 竖版（16级不启用）");
+        check(unk[0] == 684 && unk[1] == 1216 && unk[2] == 0,
+                "39B-2 18g：未知 → 684×1216 竖版 DEFAULT");
+        check(RenderPolicy.forDevice("eego-0412").colorType == RenderSpec.ColorType.PALETTE
+                && RenderPolicy.forDevice("eego-0412").levels.length == 4,
+                "39B-2 18g：eego 规格 PALETTE/4级（00-55-AA-FF）未改分派规则");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);

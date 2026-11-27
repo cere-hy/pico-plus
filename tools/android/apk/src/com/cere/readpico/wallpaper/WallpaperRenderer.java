@@ -101,7 +101,11 @@ public final class WallpaperRenderer {
      * @return 8-bit 灰度非隔行 PNG 字节；参数非法返回 null
      */
     public static byte[] render(Input in, int width, int height, boolean dither1bit) {
-        byte[] gray = renderGray(in, width, height, dither1bit);
+        // 000-39B-2：尺寸单点分派。竖版(含 684×1216)继续走 renderGray，逐字节不变；
+        // 仅 768×552 走独立横版绘制，二者绘制代码完全隔离（不是共用 renderGray）。
+        byte[] gray = V3LayoutSpec.isLandscapeSize(width, height)
+                ? renderGrayLandscape(in, width, height, dither1bit)
+                : renderGray(in, width, height, dither1bit);
         if (gray == null) return null;
         // 既有行为零改：1bit 设备走 FS 抖动，其余走 v3 四档直出。
         byte[] quantized = dither1bit
@@ -122,7 +126,9 @@ public final class WallpaperRenderer {
         // 绘制层的 dither1bit 只影响节点形状（16灰阶空心圆 vs 1bit 方块）；
         // 000-39A 沿用既有开关：NONE→false，ORDERED/FS→true。此映射不回写旧 render。
         boolean dither1bit = spec.dither != RenderSpec.Dither.NONE;
-        byte[] gray = renderGray(in, width, height, dither1bit);
+        byte[] gray = V3LayoutSpec.isLandscapeSize(width, height)
+                ? renderGrayLandscape(in, width, height, dither1bit)
+                : renderGray(in, width, height, dither1bit);
         if (gray == null) return null;
         byte[] out;
         if (spec.colorType == RenderSpec.ColorType.PALETTE) {
@@ -220,6 +226,367 @@ public final class WallpaperRenderer {
             return grayBytes;
         } finally {
             bitmap.recycle();
+        }
+    }
+
+    /* ============================================================================
+     * 000-39B-2：768×552 横版绘制（EEGO 专用）
+     * 与竖版 renderGray 完全隔离——竖版路径一行未改；本函数只在 768×552 时被调用。
+     * 坐标全部取自 V3LayoutSpec.LAND_* 常量，八区块按令 §二.2 拓扑表；
+     * 曲线复用 HourlySpec 纯函数（12 采样/4 节点/labelSide 避让），线宽≥2px。
+     * ========================================================================== */
+    private static byte[] renderGrayLandscape(Input in, int width, int height, boolean dither1bit) {
+        if (in == null || width <= 0 || height <= 0) return null;
+        final int W = V3LayoutSpec.LAND_W, H = V3LayoutSpec.LAND_H;
+        final float padX = V3LayoutSpec.LAND_PAD_X, padY = V3LayoutSpec.LAND_PAD_Y;
+        final float contentW = V3LayoutSpec.LAND_CONTENT_W;   // 692
+        final float leftW = V3LayoutSpec.LAND_LEFT_W;         // 381
+        final float rightX = padX + leftW;                    // 419（右栏起点）
+        final float rightTextW = V3LayoutSpec.LAND_TEXT_W;    // 279
+
+        // 纯日程档判据：无高低温且日程非空 → 上下堆叠（顶带 44 + 日程 508 全宽）。
+        boolean hasHiLo = !TextUtils.isEmpty(in.tempHi) && !TextUtils.isEmpty(in.tempLo);
+        boolean hasTodos = (in.todos != null && !in.todos.isEmpty())
+                || (in.todosTomorrow != null && !in.todosTomorrow.isEmpty());
+        final boolean pure = V3LayoutSpec.isPureSchedule(hasHiLo, hasTodos);
+
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(0xFFFFFFFF);
+            Paint p = new Paint();
+            p.setAntiAlias(true);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+
+            if (pure) {
+                drawLandscapePure(canvas, p, in, W, H, padX, padY, contentW, dither1bit);
+            } else {
+                drawLandscapeNormal(canvas, p, in, W, H, padX, padY, contentW,
+                        leftW, rightX, rightTextW, dither1bit);
+            }
+
+            int[] pixels = new int[width * height];
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+            byte[] grayBytes = new byte[pixels.length];
+            for (int i = 0; i < pixels.length; i++) {
+                int px = pixels[i];
+                int r = (px >>> 16) & 0xFF, g = (px >>> 8) & 0xFF, b = px & 0xFF;
+                grayBytes[i] = (byte) ((r * 299 + g * 587 + b * 114) / 1000);
+            }
+            return grayBytes;
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    /** 横版正常档：55/45 左右分栏，左栏纵向四分区，右栏日程。 */
+    private static void drawLandscapeNormal(Canvas c, Paint p, Input in,
+                                            int W, int H, float padX, float padY, float contentW,
+                                            float leftW, float rightX, float rightTextW,
+                                            boolean dither1bit) {
+        // 左栏纵向分区（像素直接取常量，万分比已在 V3LayoutSpec 校验 +1px）。
+        final float dateBottom = padY + V3LayoutSpec.LAND_DATE_PX;        // 99
+        final float tempBottom = dateBottom + V3LayoutSpec.LAND_TEMP_PX;  // 279
+        final float curveBottom = tempBottom + V3LayoutSpec.LAND_CURVE_PX;// 489
+        final float tickBottom = curveBottom + V3LayoutSpec.LAND_TICK_PX; // 519
+
+        // ① 日期/城市行（x=38,y=33,w=381,h=66）
+        p.setTextSize(V3LayoutSpec.LAND_TOP_PX);
+        p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        p.setTextAlign(Paint.Align.LEFT);
+        Paint.FontMetrics fmTop = p.getFontMetrics();
+        String dateCity = join(in.date, in.weekday);
+        c.drawText(landTruncateText(p, dateCity, leftW * 0.62f), padX, dateBottom - fmTop.descent, p);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        p.setTextAlign(Paint.Align.RIGHT);
+        c.drawText(landTruncateText(p, safeCity(in.city), leftW * 0.38f),
+                padX + leftW, dateBottom - fmTop.descent, p);
+        p.setTextAlign(Paint.Align.LEFT);
+
+        // ② 温度块（x=38,y=99,w=340,h=180）：高温大字 + 低温 + 天气文字。
+        //    最坏位数按 V3LayoutSpec.landHiFontSize 动态降档，低温固定 64px 不折行。
+        p.setTextAlign(Paint.Align.LEFT);
+        if (!TextUtils.isEmpty(in.tempHi) && !TextUtils.isEmpty(in.tempLo)) {
+            float hiSize = V3LayoutSpec.landHiFontSize(withDegree(in.tempHi));
+            float loSize = V3LayoutSpec.LAND_TEMP_LO_PX;
+            p.setTextSize(hiSize);
+            p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+            Paint.FontMetrics fHi = p.getFontMetrics();
+            float hiBaseline = dateBottom + hiSize * 0.86f - fHi.ascent * 0.2f;
+            String hiText = withDegree(in.tempHi);
+            c.drawText(hiText, padX, hiBaseline, p);
+            float hiRight = padX + p.measureText(hiText);
+
+            p.setTextSize(loSize);
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            Paint.FontMetrics fLo = p.getFontMetrics();
+            float loX = hiRight + V3LayoutSpec.sublineGap(loSize) * 0.5f;
+            String loText = withDegree(in.tempLo);
+            // 温度块宽 340：高温右缘 + 低温不得越过 padX+340。
+            if (loX + p.measureText(loText) <= padX + 340f) {
+                c.drawText(loText, loX, hiBaseline - (hiSize - loSize) * 0.12f, p);
+            }
+            if (!TextUtils.isEmpty(in.weatherText)) {
+                p.setTextSize(V3LayoutSpec.LAND_TODO_PX);
+                p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+                Paint.FontMetrics fSub = p.getFontMetrics();
+                float subTop = V3LayoutSpec.sublineTop(hiBaseline + fHi.descent, hiSize,
+                        V3LayoutSpec.LAND_TODO_PX);
+                c.drawText(landTruncateText(p, in.weatherText, 340f),
+                        padX, subTop - fSub.ascent, p);
+            }
+        } else {
+            p.setTextSize(V3LayoutSpec.LAND_TODO_PX);
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            Paint.FontMetrics fm = p.getFontMetrics();
+            c.drawText("天气获取失败", padX, dateBottom + 40f - fm.ascent, p);
+        }
+
+        // ③ 天气图标：温度块右侧剩余区（x=378 起，宽 41，高 120）。
+        int code = parseIntCode(in.icon);
+        String iconName = MeteoIconPaths.resolveIconName(code, in.weatherText, in.hour);
+        if (iconName != null) {
+            float iconSize = 41f; // 令 §二.2：41~110
+            drawMeteoIcon(c, iconName, padX + 340f, dateBottom + 8f,
+                    iconSize, V3LayoutSpec.GRAY_PRIMARY);
+        }
+
+        // ④ 曲线区（x=38,y=279,w=381,h=210）：绘图宽 = 381×0.96≈366，标注间距 ≈133px。
+        drawLandscapeHourly(c, p, in, padX, tempBottom, leftW, V3LayoutSpec.LAND_CURVE_PX,
+                dither1bit);
+
+        // ⑤ 时间刻度行占位（x=38,y=489,w=381,h=30）：曲线轴标已在 ④ 内绘制，此处保留分区语义。
+
+        // ⑥⑦⑧ 右栏日程（标题 x=435,y=33,w=279；条目 y=76；汇总行 y=430 起）。
+        drawLandscapeSchedule(c, p, in, rightX, padY, rightTextW,
+                V3LayoutSpec.LAND_SCHED_TITLE_PX, V3LayoutSpec.LAND_SCHED_ITEMS_PX,
+                V3LayoutSpec.LAND_CAP_NORMAL, false);
+
+        // 角标（x=630,y=519,w=100,h=20）
+        drawLandscapeBrand(c, p, W - padX - 100f, curveBottom, V3LayoutSpec.LAND_BRAND_PX);
+    }
+
+    /** 横版纯日程档：顶带 44px（日期城市 + 失败占位）+ 日程区 508px 全宽，cap=14 实出 12。 */
+    private static void drawLandscapePure(Canvas c, Paint p, Input in,
+                                          int W, int H, float padX, float padY, float contentW,
+                                          boolean dither1bit) {
+        final float topH = H * 0.08f;    // 44
+        // 顶带：日期/城市 + 天气失败占位
+        // 顶带 44px 放两行：日期 baseline=28、失败占位 baseline=48（16px），
+        // 与日程标题 baseline=76（drawSchedule top=54+22）逐行拉开，杜绝叠压。
+        p.setTextSize(V3LayoutSpec.LAND_TOP_PX);
+        p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        p.setTextAlign(Paint.Align.LEFT);
+        c.drawText(landTruncateText(p, join(in.date, in.weekday), contentW * 0.62f),
+                padX, 28f, p);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        p.setTextAlign(Paint.Align.RIGHT);
+        c.drawText(landTruncateText(p, safeCity(in.city), contentW * 0.38f),
+                padX + contentW, 28f, p);
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setTextSize(V3LayoutSpec.LAND_AXIS_PX);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        c.drawText("天气获取失败", padX, 48f, p);
+
+        // 日程区全宽（x=38，标题 baseline≈76、条目≈106、cap=14）
+        drawLandscapeSchedule(c, p, in, padX, 54f, contentW,
+                V3LayoutSpec.LAND_SCHED_TITLE_PX, H - topH - 48f,
+                V3LayoutSpec.LAND_CAP_PURE, true);
+    }
+
+    /** 横版日程：三段式标题 + 单行截断条目 + 汇总行。pure=纯日程档（全宽）。 */
+    private static void drawLandscapeSchedule(Canvas c, Paint p, Input in,
+                                              float x, float top, float textW,
+                                              float titleH, float itemsH, int cap, boolean pure) {
+        int todayN = in.todos == null ? 0 : in.todos.size();
+        int tomorrowN = in.todosTomorrow == null ? 0 : in.todosTomorrow.size();
+        String title = V3LayoutSpec.todoTitle(todayN, tomorrowN, in.tomorrowLabel);
+        String[] list = V3LayoutSpec.pickTodos(toStringArray(in.todos), toStringArray(in.todosTomorrow));
+        int dayMore = todayN > 0 ? in.todosMore : in.todosTomorrowMore;
+
+        float size = V3LayoutSpec.LAND_TODO_PX;
+        p.setTextSize(size);
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        Paint.FontMetrics fm = p.getFontMetrics();
+        float titleY = top + size;
+        c.drawText(landTruncateText(p, title, textW), x, titleY, p);
+
+        int rowH = Math.max(1, Math.round(size * V3LayoutSpec.TODO_LINE_SPACING)); // 30
+        // fit 由可用高反推：正常档 itemsH=343 扣标题；纯日程档 fit≈13（可用 419/30）。
+        int avail = Math.max(0, Math.round(itemsH - titleH - V3LayoutSpec.TODO_BOTTOM_PAD_PX
+                - V3LayoutSpec.TODO_SAFETY_PX));
+        int fit = V3LayoutSpec.todoFit(avail, rowH);
+        int[] vo = V3LayoutSpec.todoVisibleOverflow(list.length, fit, cap);
+        int visible = vo[0], overflow = vo[1];
+
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        for (int i = 0; i < visible; i++) {
+            float y = titleY + (i + 1) * rowH;
+            c.drawText(landTruncateText(p, list[i], textW), x, y, p);
+        }
+        int more = V3LayoutSpec.todosSummaryMore(overflow, dayMore);
+        if (more > 0) {
+            c.drawText(landTruncateText(p, "其余 " + more + " 项", textW), x,
+                    titleY + (visible + 1) * rowH, p);
+        }
+    }
+
+    /** 横版曲线：12 采样 + 4 节点 + labelSide 避让；绘图宽≈366，线宽≥2px。 */
+    private static void drawLandscapeHourly(Canvas c, Paint p, Input in,
+                                            float padX, float curveTop, float leftW, float curveH,
+                                            boolean dither1bit) {
+        int[] temps = in.hourlyTemps;
+        int[] pops = in.hourlyPops;
+        if (temps == null || pops == null || temps.length < HourlySpec.SAMPLE_COUNT
+                || pops.length < HourlySpec.SAMPLE_COUNT) return; // 降级：留白，不画空城计
+
+        float chartL = padX + leftW * 0.02f;      // 38 + 7.62 = 45.62
+        float chartR = padX + leftW * 0.98f;      // 38 + 373.38 = 411.38 → 绘图宽≈366
+        float curveBottom = curveTop + curveH;
+
+        float axisSize = V3LayoutSpec.LAND_AXIS_PX;
+        float axisH = axisSize * 1.4f;
+        boolean hidePrecip = HourlySpec.shouldHidePrecip(pops);
+        int maxPop = HourlySpec.maxPop(pops);
+        float bandH = hidePrecip ? 0f : curveH * V3LayoutSpec.BAR_BAND_RATIO;
+        float curveAreaTop = curveTop + axisH * 1.15f;
+        float plotBottom = curveBottom - bandH - axisH * (hidePrecip ? 0.9f : 1.7f);
+        float plotH = Math.max(1f, plotBottom - curveAreaTop); // 净绘图≥150px（令 §三）
+
+        // 标题「12 小时气温」
+        p.setTextSize(axisSize);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        p.setTextAlign(Paint.Align.LEFT);
+        Paint.FontMetrics fTitle = p.getFontMetrics();
+        c.drawText("12 小时气温", chartL, curveTop - fTitle.ascent, p);
+
+        int min = temps[0], max = temps[0];
+        for (int i = 1; i < HourlySpec.SAMPLE_COUNT; i++) {
+            if (temps[i] < min) min = temps[i];
+            if (temps[i] > max) max = temps[i];
+        }
+        float[] xs = HourlySpec.curveXs(chartL, chartR);
+        float[] sm = HourlySpec.smooth3(temps);
+        float[] ys = HourlySpec.catmullRomSamples(sm, HourlySpec.SAMPLES_PER_SEGMENT);
+        int segN = ys.length - 1;
+
+        // 折线：线宽 max(2px, 0.003×S) = 2px（四阶下 1px 会断）。
+        Paint line = new Paint();
+        line.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        line.setStyle(Paint.Style.STROKE);
+        line.setStrokeWidth(Math.max(V3LayoutSpec.CURVE_LINE_MIN_PX,
+                V3LayoutSpec.LAND_H * V3LayoutSpec.CURVE_LINE_RATIO));
+        line.setAntiAlias(true);
+        line.setStrokeCap(Paint.Cap.ROUND);
+        line.setStrokeJoin(Paint.Join.ROUND);
+        for (int j = 0; j < segN; j++) {
+            float x1 = chartL + (chartR - chartL) * j / segN;
+            float x2 = chartL + (chartR - chartL) * (j + 1) / segN;
+            c.drawLine(x1, HourlySpec.curveY(ys[j], min, max, curveAreaTop, plotBottom),
+                    x2, HourlySpec.curveY(ys[j + 1], min, max, curveAreaTop, plotBottom), line);
+        }
+
+        // 4 节点：16 灰阶空心圆 / 1-bit 3×3 方块。
+        Paint node = new Paint();
+        node.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        node.setAntiAlias(!dither1bit);
+        if (dither1bit) {
+            node.setStyle(Paint.Style.FILL);
+            float half = V3LayoutSpec.NODE_SQUARE_PX / 2f;
+            for (int idx : HourlySpec.NODE_INDEX) {
+                float ny = HourlySpec.curveY(sm[idx], min, max, curveAreaTop, plotBottom);
+                c.drawRect(xs[idx] - half, ny - half, xs[idx] + half, ny + half, node);
+            }
+        } else {
+            node.setStyle(Paint.Style.STROKE);
+            node.setStrokeWidth(V3LayoutSpec.NODE_STROKE_PX);
+            for (int idx : HourlySpec.NODE_INDEX) {
+                float ny = HourlySpec.curveY(sm[idx], min, max, curveAreaTop, plotBottom);
+                c.drawCircle(xs[idx], ny, V3LayoutSpec.NODE_R_PX, node);
+            }
+        }
+
+        // 4 节点温度标注：labelSide 避让，字号 16px，最小间距≈133px > 标注宽≈44px。
+        float labelSize = V3LayoutSpec.LAND_NODE_LABEL_PX;
+        p.setTextSize(labelSize);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        Paint.FontMetrics fNode = p.getFontMetrics();
+        float labelGap = labelSize * V3LayoutSpec.LABEL_OFFSET_EM;
+        for (int idx : HourlySpec.NODE_INDEX) {
+            float ny = HourlySpec.curveY(sm[idx], min, max, curveAreaTop, plotBottom);
+            String lab = withDegree(String.valueOf(temps[idx]));
+            float tw = p.measureText(lab);
+            int side = HourlySpec.labelSide(sm, idx);
+            float ax = HourlySpec.labelAnchorX(xs[idx], tw, labelGap, side);
+            if (side == HourlySpec.LABEL_ABOVE) {
+                p.setTextAlign(Paint.Align.CENTER);
+                c.drawText(lab, ax, ny - V3LayoutSpec.NODE_TEMP_GAP_PX - fNode.descent, p);
+            } else {
+                p.setTextAlign(side == HourlySpec.LABEL_RIGHT
+                        ? Paint.Align.LEFT : Paint.Align.RIGHT);
+                c.drawText(lab, ax, ny - labelSize * 0.25f - fNode.descent, p);
+            }
+        }
+        p.setTextAlign(Paint.Align.LEFT);
+
+        // 4 绝对时刻轴标（落在时间刻度分区顶部）。
+        String[] labels = HourlySpec.axisLabels(in.hourlyTimes);
+        p.setTextSize(axisSize);
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        Paint.FontMetrics fAxis = p.getFontMetrics();
+        float axisY = hidePrecip ? curveBottom - fAxis.descent
+                : plotBottom + axisSize * 1.15f - fAxis.descent;
+        for (int i = 0; i < HourlySpec.AXIS_INDEX.length; i++) {
+            if (TextUtils.isEmpty(labels[i])) continue;
+            p.setTextAlign(Paint.Align.CENTER);
+            c.drawText(labels[i], xs[HourlySpec.AXIS_INDEX[i]], axisY, p);
+        }
+        p.setTextAlign(Paint.Align.LEFT);
+
+        // 降水柱专用带（maxPop>0 才画）。
+        if (!hidePrecip) {
+            float bandTop = curveBottom - bandH;
+            float titleSize = axisSize * 0.9f;
+            p.setTextSize(titleSize);
+            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+            Paint.FontMetrics fBT = p.getFontMetrics();
+            c.drawText(HourlySpec.precipTitle(maxPop), chartL, bandTop - fBT.ascent, p);
+            float barAreaTop = bandTop + titleSize * 1.15f;
+            float barMax = Math.max(0f, curveBottom - barAreaTop);
+            float barW = (chartR - chartL) / HourlySpec.SAMPLE_COUNT * V3LayoutSpec.BAR_WIDTH_RATIO;
+            Paint bar = new Paint();
+            bar.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < HourlySpec.SAMPLE_COUNT; i++) {
+                float bh = HourlySpec.visibleBarHeight(pops[i], barMax, V3LayoutSpec.BAR_MIN_H_PX);
+                if (bh <= 0f) continue;
+                bar.setColor(gray(HourlySpec.precipGray(pops[i])));
+                c.drawRect(xs[i] - barW / 2f, curveBottom - bh, xs[i] + barW / 2f, curveBottom, bar);
+            }
+        }
+    }
+
+    /** 横版日程单行截断：按像素宽，保留前 N-1 字 + '…'（与 V3LayoutSpec.landTruncate 同源）。 */
+    private static String landTruncateText(Paint p, String s, float maxW) {
+        if (TextUtils.isEmpty(s)) return "";
+        if (maxW <= 0) return "";
+        if (p.measureText(s) <= maxW) return s;
+        int n = p.breakText(s, true, maxW, null);
+        if (n <= 0) return "…";
+        if (n >= s.length()) return s;
+        return s.substring(0, n - 1) + "…";
+    }
+
+    /** 横版角标：右下 cere-hy，0x80，逐字 +0.15em 字距。 */
+    private static void drawLandscapeBrand(Canvas c, Paint p, float x, float bottomY, float size) {
+        String brand = V3LayoutSpec.BRAND;
+        p.setTextSize(size);
+        p.setColor(gray(V3LayoutSpec.GRAY_DIVIDER));
+        p.setTextAlign(Paint.Align.LEFT);
+        float step = size * (1f + V3LayoutSpec.BRAND_TRACKING_EM);
+        for (int i = 0; i < brand.length(); i++) {
+            c.drawText(String.valueOf(brand.charAt(i)), x + i * step, bottomY, p);
         }
     }
 
