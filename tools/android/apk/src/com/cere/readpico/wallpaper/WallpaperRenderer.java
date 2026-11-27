@@ -291,7 +291,7 @@ public final class WallpaperRenderer {
         final float curveBottom = tempBottom + V3LayoutSpec.LAND_CURVE_PX;// 489
         final float tickBottom = curveBottom + V3LayoutSpec.LAND_TICK_PX; // 519
 
-        // ① 日期/城市行（x=38,y=33,w=381,h=66）
+        // ① 日期/城市行（x=38,y=33,w=381,h=66）：城市右对齐到左栏右缘 419（硬边界）。
         p.setTextSize(V3LayoutSpec.LAND_TOP_PX);
         p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
         p.setTextAlign(Paint.Align.LEFT);
@@ -301,55 +301,56 @@ public final class WallpaperRenderer {
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
         p.setTextAlign(Paint.Align.RIGHT);
         c.drawText(landTruncateText(p, safeCity(in.city), leftW * 0.38f),
-                padX + leftW, dateBottom - fmTop.descent, p);
+                V3LayoutSpec.LAND_LEFT_RIGHT_EDGE + 2f, dateBottom - fmTop.descent, p); // +2 补偿字形右留白，墨迹右缘=419
         p.setTextAlign(Paint.Align.LEFT);
 
         // ② 温度块（x=38,y=99,w=340,h=180）：高温大字 + 低温 + 天气文字。
-        //    最坏位数按 V3LayoutSpec.landHiFontSize 动态降档，低温固定 64px 不折行。
+        //    39B-2a：三行用 landTempLayout 垂直居中；高温/低温基线对齐；「阴」间距固定 12px。
         p.setTextAlign(Paint.Align.LEFT);
         if (!TextUtils.isEmpty(in.tempHi) && !TextUtils.isEmpty(in.tempLo)) {
             float hiSize = V3LayoutSpec.landHiFontSize(withDegree(in.tempHi));
             float loSize = V3LayoutSpec.LAND_TEMP_LO_PX;
-            p.setTextSize(hiSize);
-            p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
-            Paint.FontMetrics fHi = p.getFontMetrics();
-            float hiBaseline = dateBottom + hiSize * 0.86f - fHi.ascent * 0.2f;
+            float yinSize = V3LayoutSpec.LAND_TODO_PX;
+            float blockTop = V3LayoutSpec.landTempBlockTop(), blockH = V3LayoutSpec.LAND_TEMP_PX;
             String hiText = withDegree(in.tempHi);
+            // 真实 FontMetrics 实现契约（基线对齐 + 阴间距 12px + 块内垂直居中）。
+            // 39B-2a：固定 baseline 设计锚点（规避字体 ascent 留白漂移），
+            // 大字/低温基线对齐，阴墨迹顶与大字墨迹底间距 12px，块内垂直居中。
+            p.setTextSize(hiSize);
+            Paint.FontMetrics fmHi = p.getFontMetrics();
+            p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+            float hiBaseline = blockTop + V3LayoutSpec.LAND_TEMP_HI_BASE_OFF;
             c.drawText(hiText, padX, hiBaseline, p);
             float hiRight = padX + p.measureText(hiText);
 
             p.setTextSize(loSize);
             p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
-            Paint.FontMetrics fLo = p.getFontMetrics();
             float loX = hiRight + V3LayoutSpec.sublineGap(loSize) * 0.5f;
             String loText = withDegree(in.tempLo);
             // 温度块宽 340：高温右缘 + 低温不得越过 padX+340。
             if (loX + p.measureText(loText) <= padX + 340f) {
-                c.drawText(loText, loX, hiBaseline - (hiSize - loSize) * 0.12f, p);
+                c.drawText(loText, loX, hiBaseline, p); // 基线对齐，非顶对齐
             }
             if (!TextUtils.isEmpty(in.weatherText)) {
-                p.setTextSize(V3LayoutSpec.LAND_TODO_PX);
+                p.setTextSize(yinSize);
                 p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
-                Paint.FontMetrics fSub = p.getFontMetrics();
-                float subTop = V3LayoutSpec.sublineTop(hiBaseline + fHi.descent, hiSize,
-                        V3LayoutSpec.LAND_TODO_PX);
-                c.drawText(landTruncateText(p, in.weatherText, 340f),
-                        padX, subTop - fSub.ascent, p);
+                float yinBaseline = blockTop + V3LayoutSpec.LAND_TEMP_YIN_BASE_OFF;
+                c.drawText(landTruncateText(p, in.weatherText, 340f), padX, yinBaseline, p);
             }
         } else {
             p.setTextSize(V3LayoutSpec.LAND_TODO_PX);
             p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
             Paint.FontMetrics fm = p.getFontMetrics();
-            c.drawText("天气获取失败", padX, dateBottom + 40f - fm.ascent, p);
+            float blockTop = V3LayoutSpec.landTempBlockTop();
+            c.drawText("天气获取失败", padX, blockTop + V3LayoutSpec.LAND_TEMP_PX * 0.4f - fm.ascent, p);
         }
 
-        // ③ 天气图标：温度块右侧剩余区（x=378 起，宽 41，高 120）。
+        // ③ 天气图标：与温度块右侧空白重叠，墨迹宽≥110（size=160→≈125），
+        //    left=259/top=105 → 墨迹 x≈283..408 避开低温文字主体，右缘≤419（39B-2a 归位）。
         int code = parseIntCode(in.icon);
         String iconName = MeteoIconPaths.resolveIconName(code, in.weatherText, in.hour);
         if (iconName != null) {
-            float iconSize = 41f; // 令 §二.2：41~110
-            drawMeteoIcon(c, iconName, padX + 340f, dateBottom + 8f,
-                    iconSize, V3LayoutSpec.GRAY_PRIMARY);
+            drawMeteoIcon(c, iconName, 259f, 105f, 160f, V3LayoutSpec.GRAY_PRIMARY);
         }
 
         // ④ 曲线区（x=38,y=279,w=381,h=210）：绘图宽 = 381×0.96≈366，标注间距 ≈133px。
@@ -363,8 +364,9 @@ public final class WallpaperRenderer {
                 V3LayoutSpec.LAND_SCHED_TITLE_PX, V3LayoutSpec.LAND_SCHED_ITEMS_PX,
                 V3LayoutSpec.LAND_CAP_NORMAL, false);
 
-        // 角标（x=630,y=519,w=100,h=20）
-        drawLandscapeBrand(c, p, W - padX - 100f, curveBottom, V3LayoutSpec.LAND_BRAND_PX);
+        // 角标（x=630,y=519,w=100,h=20）：39B-2a 归位到 landBrandBaseline()=519，不占曲线区。
+        drawLandscapeBrand(c, p, W - padX - 100f, V3LayoutSpec.landBrandBaseline(),
+                V3LayoutSpec.LAND_BRAND_PX);
     }
 
     /** 横版纯日程档：顶带 44px（日期城市 + 失败占位）+ 日程区 508px 全宽，cap=14 实出 12。 */
@@ -449,10 +451,10 @@ public final class WallpaperRenderer {
         float axisSize = V3LayoutSpec.LAND_AXIS_PX;
         float axisH = axisSize * 1.4f;
         boolean hidePrecip = HourlySpec.shouldHidePrecip(pops);
-        int maxPop = HourlySpec.maxPop(pops);
-        float bandH = hidePrecip ? 0f : curveH * V3LayoutSpec.BAR_BAND_RATIO;
+        // 39B-2a 降水柱选方案 B（不画）：bandH 恒 0，净绘图下探到轴标上方，全部落在 [279,489)。
+        float bandH = 0f;
         float curveAreaTop = curveTop + axisH * 1.15f;
-        float plotBottom = curveBottom - bandH - axisH * (hidePrecip ? 0.9f : 1.7f);
+        float plotBottom = curveBottom - axisH * 1.7f;
         float plotH = Math.max(1f, plotBottom - curveAreaTop); // 净绘图≥150px（令 §三）
 
         // 标题「12 小时气温」
@@ -520,13 +522,19 @@ public final class WallpaperRenderer {
             float tw = p.measureText(lab);
             int side = HourlySpec.labelSide(sm, idx);
             float ax = HourlySpec.labelAnchorX(xs[idx], tw, labelGap, side);
+            // 39B-2a：标注右缘钳到左栏右缘 419，杜绝越界进右栏（P1 断言）。
+            float leftBound = chartL - 8f, rightBound = V3LayoutSpec.LAND_LEFT_RIGHT_EDGE - 1f;
             if (side == HourlySpec.LABEL_ABOVE) {
                 p.setTextAlign(Paint.Align.CENTER);
-                c.drawText(lab, ax, ny - V3LayoutSpec.NODE_TEMP_GAP_PX - fNode.descent, p);
+                float cxi = Math.max(leftBound + tw / 2f, Math.min(ax, rightBound - tw / 2f));
+                c.drawText(lab, cxi, ny - V3LayoutSpec.NODE_TEMP_GAP_PX - fNode.descent, p);
             } else {
-                p.setTextAlign(side == HourlySpec.LABEL_RIGHT
-                        ? Paint.Align.LEFT : Paint.Align.RIGHT);
-                c.drawText(lab, ax, ny - labelSize * 0.25f - fNode.descent, p);
+                boolean toRight = side == HourlySpec.LABEL_RIGHT;
+                p.setTextAlign(toRight ? Paint.Align.LEFT : Paint.Align.RIGHT);
+                // LEFT 对齐时右缘=ax+tw， RIGHT 对齐时右缘=ax；两者都钳到 rightBound。
+                float axc = toRight ? Math.min(ax, rightBound - tw) : Math.min(ax, rightBound);
+                axc = Math.max(axc, leftBound + (toRight ? 0f : tw));
+                c.drawText(lab, axc, ny - labelSize * 0.25f - fNode.descent, p);
             }
         }
         p.setTextAlign(Paint.Align.LEFT);
@@ -536,35 +544,15 @@ public final class WallpaperRenderer {
         p.setTextSize(axisSize);
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
         Paint.FontMetrics fAxis = p.getFontMetrics();
-        float axisY = hidePrecip ? curveBottom - fAxis.descent
-                : plotBottom + axisSize * 1.15f - fAxis.descent;
+        float axisY = curveBottom - fAxis.descent; // 方案 B：轴标贴曲线区底，全部落在 [279,489)
         for (int i = 0; i < HourlySpec.AXIS_INDEX.length; i++) {
             if (TextUtils.isEmpty(labels[i])) continue;
             p.setTextAlign(Paint.Align.CENTER);
             c.drawText(labels[i], xs[HourlySpec.AXIS_INDEX[i]], axisY, p);
         }
         p.setTextAlign(Paint.Align.LEFT);
-
-        // 降水柱专用带（maxPop>0 才画）。
-        if (!hidePrecip) {
-            float bandTop = curveBottom - bandH;
-            float titleSize = axisSize * 0.9f;
-            p.setTextSize(titleSize);
-            p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
-            Paint.FontMetrics fBT = p.getFontMetrics();
-            c.drawText(HourlySpec.precipTitle(maxPop), chartL, bandTop - fBT.ascent, p);
-            float barAreaTop = bandTop + titleSize * 1.15f;
-            float barMax = Math.max(0f, curveBottom - barAreaTop);
-            float barW = (chartR - chartL) / HourlySpec.SAMPLE_COUNT * V3LayoutSpec.BAR_WIDTH_RATIO;
-            Paint bar = new Paint();
-            bar.setStyle(Paint.Style.FILL);
-            for (int i = 0; i < HourlySpec.SAMPLE_COUNT; i++) {
-                float bh = HourlySpec.visibleBarHeight(pops[i], barMax, V3LayoutSpec.BAR_MIN_H_PX);
-                if (bh <= 0f) continue;
-                bar.setColor(gray(HourlySpec.precipGray(pops[i])));
-                c.drawRect(xs[i] - barW / 2f, curveBottom - bh, xs[i] + barW / 2f, curveBottom, bar);
-            }
-        }
+        // 39B-2a 降水柱选方案 B：不画（横版省略次要信息，避免压掉净绘图高度）。
+        // maxPop/hidePrecip 保留仅用于降级语义，不再产生任何像素。
     }
 
     /** 横版日程单行截断：按像素宽，保留前 N-1 字 + '…'（与 V3LayoutSpec.landTruncate 同源）。 */

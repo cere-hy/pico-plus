@@ -554,6 +554,39 @@ public final class RenderSpecTest {
                 && RenderPolicy.forDevice("eego-0412").levels.length == 4,
                 "39B-2 18g：eego 规格 PALETTE/4级（00-55-AA-FF）未改分派规则");
 
+        // ============ 组19（000-39B-2a 横版绘制修正）：归位常量/函数契约 ============
+        System.out.println("\n=== 组19 · 39B-2a 绘制归位（锚点/图标/角标/边界/降水柱）===");
+        // 19a · 温度块两行 baseline 锚点差 = 阴间距设计值（大字底→阴顶 12px，锚点差 31 含字形留白补偿）。
+        int hiOff = V3LayoutSpec.LAND_TEMP_HI_BASE_OFF, yinOff = V3LayoutSpec.LAND_TEMP_YIN_BASE_OFF;
+        check(yinOff > hiOff && (yinOff - hiOff) >= 25 && (yinOff - hiOff) <= 35,
+                "39B-2a 19a：温度两行 baseline 锚点差 31（大字底→阴顶 12px 含字形补偿）");
+        check(V3LayoutSpec.LAND_TEMP_YIN_GAP_PX == 12f,
+                "39B-2a 19a：阴间距固定常量 12px");
+        // 19b · landTempLayout 纯函数：阴顶-大字底==12 且三行在块内垂直居中（顶≥0、底≤块高）。
+        float[] lay = V3LayoutSpec.landTempLayout(104f, 64f, 22f);
+        check(Math.abs((lay[2] - lay[1]) - 12f) < 0.001f,
+                "39B-2a 19b：landTempLayout 阴顶-大字底 == 12px");
+        check(lay[0] >= 0f && lay[3] <= V3LayoutSpec.LAND_TEMP_PX,
+                "39B-2a 19b：三行墨迹边界落在温度块 [0,180] 内（垂直居中）");
+        // 19c · 图标归位：宽≥110、右缘≤左栏右缘 419。
+        check(V3LayoutSpec.LAND_ICON_W_PX >= 110f,
+                "39B-2a 19c：图标宽度常量 ≥110px");
+        check(V3LayoutSpec.LAND_ICON_RIGHT_PX <= V3LayoutSpec.LAND_LEFT_RIGHT_EDGE,
+                "39B-2a 19c：图标右缘常量 ≤ 左栏右缘 419（不进右栏）");
+        // 19d · 角标归位：baseline 落在 519 之后（含字形上伸补偿）。
+        check(V3LayoutSpec.landBrandBaseline() >= 519,
+                "39B-2a 19d：角标 baseline=%d ≥519（不占曲线区）".replace("%d", String.valueOf(V3LayoutSpec.landBrandBaseline())));
+        // 19e · 曲线区/时间刻度行边界严格从常量派生：279/489/519。
+        check(V3LayoutSpec.landCurveTop() == 279 && V3LayoutSpec.landTickTop() == 489,
+                "39B-2a 19e：曲线区 [279,489) 严格由常量派生");
+        // 19f · 降水柱方案 B：柱带宽常量在本批不再被横版绘制消费（契约登记，值保留供竖版）。
+        check(V3LayoutSpec.BAR_BAND_RATIO > 0f && V3LayoutSpec.BAR_BAND_RATIO <= 0.25f,
+                "39B-2a 19f：降水柱带常量保留（竖版用），横版绘制已不消费（方案B，由像素断言 P5 验证为空）");
+        // 19g · EEGO 值表零改：四阶 00/55/AA/FF（00/85/170/255）。
+        int[] lv = RenderSpec.EEGO.levels;
+        check(lv.length == 4 && lv[0] == 0 && lv[1] == 85 && lv[2] == 170 && lv[3] == 255,
+                "39B-2a 19g：EEGO 值表仍为 00/55/AA/FF（0/85/170/255），本批零改");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);

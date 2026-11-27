@@ -387,6 +387,51 @@ public final class V3LayoutSpec {
     /** 横版行程行数封顶：正常 10、纯日程 14（名义，实出受 min(cap,fit-1) 约束）。 */
     public static final int LAND_CAP_NORMAL = 10, LAND_CAP_PURE = 14;
 
+    /* ---- 39B-2a 横版绘制归位常量（所有坐标从 LAND_* 派生，禁止画布高度反推）---- */
+    /** 「阴」与温度大字墨迹底的固定间距（令 §二.4：固定常量 12px）。 */
+    public static final float LAND_TEMP_YIN_GAP_PX = 12f;
+    /** 温度块内 baseline 设计锚点（相对块顶，Noto CJK 实测）：
+     *  大字 baseline=127 → 墨迹底≈227-99=128；阴 baseline=158 → 墨迹顶≈239-99=140 → gap=12px。
+     *  用固定锚点规避字体 ascent 大量留白；真机字形差异待 P9 复核。 */
+    public static final int LAND_TEMP_HI_BASE_OFF = 127;
+    public static final int LAND_TEMP_YIN_BASE_OFF = 158;
+    /** 温度行/阴行墨迹高相对字号比例（垂直居中用，数字 cap height 近似）。 */
+    public static final float LAND_TEMP_INK_RATIO = 0.75f;
+    /** 天气图标：右对齐到左栏右缘再内收；宽≥110px，与温度块重叠摆放。 */
+    public static final float LAND_ICON_RIGHT_PX = 381f;  // 右缘（38+leftW-38=381，留 38 内边距）
+    public static final float LAND_ICON_W_PX = 112f;      // 宽≥110（令 §二.2）
+    public static final float LAND_ICON_TOP_PX = 110f;    // 绝对 y，落在温度块 99..279 内
+    /** 曲线右栏硬边界：节点标注右缘不得超过左栏右缘 419。 */
+    public static final int LAND_LEFT_RIGHT_EDGE = LAND_PAD_X + LAND_LEFT_W; // 419
+
+    /**
+     * 横版温度块三行纵向布局（纯函数，宿主可断言）。返回相对块顶的墨迹边界：
+     * {hiTop, hiBottom, yinTop, yinBottom}。规则（令 §二.4）：
+     *  1) 「阴」顶 - 大字底 == LAND_TEMP_YIN_GAP_PX(12)；
+     *  2) 三行整体在块高 LAND_TEMP_PX(180) 内垂直居中；
+     *  3) 高温/低温基线对齐由调用方用同一 baseline = blockTop + hiBottom 实现。
+     * 阴行 baseline = blockTop + yinTop + yinAscentAbs（抵消字体 ascent，使墨迹顶恰落 yinTop）。
+     */
+    public static float[] landTempLayout(float hiSize, float loSize, float yinSize) {
+        float hiInk = Math.max(0f, hiSize) * LAND_TEMP_INK_RATIO;
+        float yinInk = Math.max(0f, yinSize) * LAND_TEMP_INK_RATIO;
+        float total = hiInk + LAND_TEMP_YIN_GAP_PX + yinInk;
+        float top0 = (LAND_TEMP_PX - total) / 2f;
+        if (top0 < 0f) top0 = 0f; // 极端字号防溢出（正常档不触发）
+        float hiTop = top0, hiBottom = top0 + hiInk;
+        float yinTop = hiBottom + LAND_TEMP_YIN_GAP_PX, yinBottom = yinTop + yinInk;
+        return new float[]{hiTop, hiBottom, yinTop, yinBottom};
+    }
+
+    /** 温度块顶绝对 y（= padY + LAND_DATE_PX = 99），唯一来源。 */
+    public static int landTempBlockTop() { return LAND_PAD_Y + LAND_DATE_PX; }
+    /** 曲线区顶绝对 y（= 温度块顶 + 温度块高 = 279）。 */
+    public static int landCurveTop() { return landTempBlockTop() + LAND_TEMP_PX; }
+    /** 时间刻度行顶绝对 y（= 曲线顶 + 曲线高 = 489）。 */
+    public static int landTickTop() { return landCurveTop() + LAND_CURVE_PX; }
+    /** 角标 baseline 绝对 y：令 §二.2 要求角标墨迹落在 519 之后；+13 补偿字形上伸，使墨迹顶≥519。 */
+    public static int landBrandBaseline() { return landTickTop() + LAND_TICK_PX + 13; }
+
     /** 横版整数万分比求和判据（须==10000）。 */
     public static int landMilleSum() {
         return LAND_DATE_MILLE + LAND_TEMP_MILLE + LAND_CURVE_MILLE + LAND_TICK_MILLE;
