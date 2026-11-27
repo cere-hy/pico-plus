@@ -568,11 +568,15 @@ public final class RenderSpecTest {
                 "39B-2a 19b：landTempLayout 阴顶-大字底 == 12px");
         check(lay[0] >= 0f && lay[3] <= V3LayoutSpec.LAND_TEMP_PX,
                 "39B-2a 19b：三行墨迹边界落在温度块 [0,180] 内（垂直居中）");
-        // 19c · 图标归位：宽≥110、右缘≤左栏右缘 419。
-        check(V3LayoutSpec.LAND_ICON_W_PX >= 110f,
-                "39B-2a 19c：图标宽度常量 ≥110px");
-        check(V3LayoutSpec.LAND_ICON_RIGHT_PX <= V3LayoutSpec.LAND_LEFT_RIGHT_EDGE,
-                "39B-2a 19c：图标右缘常量 ≤ 左栏右缘 419（不进右栏）");
+        // 19c · 图标归位（39B-2b 改口径）：框宽 100、框右缘 ≤419、墨迹宽 >0 且 <框宽。
+        check(V3LayoutSpec.LAND_ICON_W_PX == 100f,
+                "39B-2b 19c：图标框宽 100px（令 §三.3 由 110 降至 100）");
+        check(V3LayoutSpec.LAND_ICON_BOX_LEFT + V3LayoutSpec.LAND_ICON_W_PX
+                        <= V3LayoutSpec.LAND_LEFT_RIGHT_EDGE,
+                "39B-2b 19c：图标框 318+100=418 ≤ 左栏右缘 419（不进右栏）");
+        check(V3LayoutSpec.LAND_ICON_INK_W_PX > 0f
+                        && V3LayoutSpec.LAND_ICON_INK_W_PX < V3LayoutSpec.LAND_ICON_W_PX,
+                "39B-2b 19c：图标墨迹 69.5px 落在框内（viewBox 留白不画）");
         // 19d · 角标归位：baseline 落在 519 之后（含字形上伸补偿）。
         check(V3LayoutSpec.landBrandBaseline() >= 519,
                 "39B-2a 19d：角标 baseline=%d ≥519（不占曲线区）".replace("%d", String.valueOf(V3LayoutSpec.landBrandBaseline())));
@@ -587,9 +591,65 @@ public final class RenderSpecTest {
         check(lv.length == 4 && lv[0] == 0 && lv[1] == 85 && lv[2] == 170 && lv[3] == 255,
                 "39B-2a 19g：EEGO 值表仍为 00/55/AA/FF（0/85/170/255），本批零改");
 
+        // ============ 组20（000-39B-2b 图标重摆 + 实测宽降档）：常量与纯函数契约 ============
+        System.out.println("\n=== 组20 · 39B-2b 图标重摆 / 实测宽降档 / 两栏留白沟 ===");
+        // 20a · 温度行最右界由三个常量派生：419 − 16 − 69.5 − 8 = 325.5。
+        float maxRight = V3LayoutSpec.LAND_LEFT_RIGHT_EDGE - V3LayoutSpec.LAND_ICON_MIN_GAP_PX
+                - V3LayoutSpec.LAND_ICON_INK_W_PX - 8f;
+        check(Math.abs(V3LayoutSpec.LAND_TEMP_ROW_MAX_RIGHT - maxRight) < 0.01f
+                        && Math.abs(maxRight - 325.5f) < 0.01f,
+                "39B-2b 20a：温度行最右界 = 419−16−69.5−8 = 325.5（三常量派生）");
+        // 20b · 图标墨迹右缘到日程文本起点 435 的留白 ≥ 24。
+        float iconInkRight = V3LayoutSpec.LAND_ICON_BOX_LEFT + V3LayoutSpec.LAND_ICON_INK_W_PX;
+        float gutter = 435f - iconInkRight;
+        check(gutter >= V3LayoutSpec.LAND_GUTTER_MIN_PX,
+                "39B-2b 20b：图标墨迹右缘 " + fmt(iconInkRight) + " → 435 留白 " + fmt(gutter) + " ≥24");
+        // 20c · 图标墨迹左缘 ≥ 温度行最右界（advance 界）时，净空恒 ≥16。
+        check(V3LayoutSpec.LAND_ICON_BOX_LEFT + 14.06f > V3LayoutSpec.LAND_TEMP_ROW_MAX_RIGHT - 0.5f,
+                "39B-2b 20c：图标墨迹左缘 " + fmt(V3LayoutSpec.LAND_ICON_BOX_LEFT + 14.06f)
+                        + " 在温度 advance 界 325.5 之外");
+        // 20d..20g · 降档按实测宽：等宽 0.5em 模拟字体（可复算，不依赖宿主字体）。
+        final V3LayoutSpec.TextMeasure monoSize = new V3LayoutSpec.TextMeasure() {
+            public float width(String s, float size) { return s.length() * size * 0.5f; }
+        };
+        check(V3LayoutSpec.landHiFontSizeMeasured("19°", 96f, 64f, 38f, monoSize)
+                        == V3LayoutSpec.LAND_TEMP_HI_PX,
+                "39B-2b 20d：19°/10° 实测宽不超界 → 高温仍 104px");
+        check(V3LayoutSpec.landHiFontSizeMeasured("-12°", 82f, 64f, 38f, monoSize)
+                        == V3LayoutSpec.LAND_TEMP_HI4_PX,
+                "39B-2b 20e：-12° 实测宽 337.6 超 325.5 → 降 88px");
+        check(V3LayoutSpec.landHiFontSizeMeasured("-9°", 82f, 64f, 38f, monoSize)
+                        == V3LayoutSpec.LAND_TEMP_HI_PX,
+                "39B-2b 20f：-9°（3 字短串）实测宽 301.6 ≤325.5 → 仍 104px，不陪绑降档");
+        check(V3LayoutSpec.landHiFontSizeMeasured("1000°", 82f, 64f, 38f, monoSize)
+                        == V3LayoutSpec.LAND_TEMP_HI_MIN_PX,
+                "39B-2b 20g：超长 5 字串 104/88 都超界 → 80px 兜底");
+        // 20h · 三级字号严格递减且最小级高于低温 64（不折行、可读）。
+        check(V3LayoutSpec.LAND_TEMP_HI_PX > V3LayoutSpec.LAND_TEMP_HI4_PX
+                        && V3LayoutSpec.LAND_TEMP_HI4_PX > V3LayoutSpec.LAND_TEMP_HI_MIN_PX
+                        && V3LayoutSpec.LAND_TEMP_HI_MIN_PX > V3LayoutSpec.LAND_TEMP_LO_PX,
+                "39B-2b 20h：降档三级 104>88>80>低温64");
+        // 20i · null 安全：无高温串不降档。
+        check(V3LayoutSpec.landHiFontSizeMeasured(null, 82f, 64f, 38f, monoSize)
+                        == V3LayoutSpec.LAND_TEMP_HI_PX,
+                "39B-2b 20i：null 高温串安全回落 104px");
+        // 20j · 留白沟常量定值（令 §三.4：≥24px）。
+        check(V3LayoutSpec.LAND_GUTTER_MIN_PX == 24f,
+                "39B-2b 20j：两栏留白沟下限 24px");
+        // 20k · 图标顶绝对 y 落在温度块 [99,279) 内（不压曲线）。
+        check(V3LayoutSpec.LAND_ICON_TOP_PX >= 99f
+                        && V3LayoutSpec.LAND_ICON_TOP_PX + V3LayoutSpec.LAND_ICON_W_PX <= 279f,
+                "39B-2b 20k：图标框 y=[" + fmt(V3LayoutSpec.LAND_ICON_TOP_PX) + ","
+                        + fmt(V3LayoutSpec.LAND_ICON_TOP_PX + V3LayoutSpec.LAND_ICON_W_PX)
+                        + "] 落在温度块 [99,279) 内");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
+    }
+
+    private static String fmt(float v) {
+        return String.format(java.util.Locale.ROOT, "%.1f", v);
     }
 
     private static int quantLut(int v, int[] levels) {

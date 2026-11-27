@@ -300,19 +300,33 @@ public final class WallpaperRenderer {
         c.drawText(landTruncateText(p, dateCity, leftW * 0.62f), padX, dateBottom - fmTop.descent, p);
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
         p.setTextAlign(Paint.Align.RIGHT);
+        // 39B-2b：去掉上批的 +2 补偿（实测墨迹右缘因此到 421，压进两栏沟）。RIGHT 对齐
+        // 本身已贴墨迹右缘，直接对齐硬边界 419。
         c.drawText(landTruncateText(p, safeCity(in.city), leftW * 0.38f),
-                V3LayoutSpec.LAND_LEFT_RIGHT_EDGE + 2f, dateBottom - fmTop.descent, p); // +2 补偿字形右留白，墨迹右缘=419
+                V3LayoutSpec.LAND_LEFT_RIGHT_EDGE, dateBottom - fmTop.descent, p);
         p.setTextAlign(Paint.Align.LEFT);
 
         // ② 温度块（x=38,y=99,w=340,h=180）：高温大字 + 低温 + 天气文字。
         //    39B-2a：三行用 landTempLayout 垂直居中；高温/低温基线对齐；「阴」间距固定 12px。
         p.setTextAlign(Paint.Align.LEFT);
         if (!TextUtils.isEmpty(in.tempHi) && !TextUtils.isEmpty(in.tempLo)) {
-            float hiSize = V3LayoutSpec.landHiFontSize(withDegree(in.tempHi));
             float loSize = V3LayoutSpec.LAND_TEMP_LO_PX;
             float yinSize = V3LayoutSpec.LAND_TODO_PX;
             float blockTop = V3LayoutSpec.landTempBlockTop(), blockH = V3LayoutSpec.LAND_TEMP_PX;
             String hiText = withDegree(in.tempHi);
+            String loText = withDegree(in.tempLo);
+            // 39B-2b：降档改「实测宽超阈值」，不再按字数。先量低温串，再让高温逐级试
+            // 104→88→80，取第一个使「大字+间距+低温」不越过 325.5（=419-16-69.5-8）的字号。
+            p.setTextSize(loSize);
+            final float loW = p.measureText(loText);
+            final Paint mp = p;
+            float hiSize = V3LayoutSpec.landHiFontSizeMeasured(hiText, loW, loSize, padX,
+                    new V3LayoutSpec.TextMeasure() {
+                        public float width(String s, float size) {
+                            mp.setTextSize(size);
+                            return mp.measureText(s);
+                        }
+                    });
             // 真实 FontMetrics 实现契约（基线对齐 + 阴间距 12px + 块内垂直居中）。
             // 39B-2a：固定 baseline 设计锚点（规避字体 ascent 留白漂移），
             // 大字/低温基线对齐，阴墨迹顶与大字墨迹底间距 12px，块内垂直居中。
@@ -326,7 +340,6 @@ public final class WallpaperRenderer {
             p.setTextSize(loSize);
             p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
             float loX = hiRight + V3LayoutSpec.sublineGap(loSize) * 0.5f;
-            String loText = withDegree(in.tempLo);
             // 温度块宽 340：高温右缘 + 低温不得越过 padX+340。
             if (loX + p.measureText(loText) <= padX + 340f) {
                 c.drawText(loText, loX, hiBaseline, p); // 基线对齐，非顶对齐
@@ -345,12 +358,15 @@ public final class WallpaperRenderer {
             c.drawText("天气获取失败", padX, blockTop + V3LayoutSpec.LAND_TEMP_PX * 0.4f - fm.ascent, p);
         }
 
-        // ③ 天气图标：与温度块右侧空白重叠，墨迹宽≥110（size=160→≈125），
-        //    left=259/top=105 → 墨迹 x≈283..408 避开低温文字主体，右缘≤419（39B-2a 归位）。
+        // ③ 天气图标（39B-2b 重摆）：框宽 100（墨迹≈69.5），框左 318 → 墨迹 x≈332..402，
+        //    与温度文字墨迹净空 ≥16px，右缘距右栏 435 留白 ≈33px（令 §三.3/§三.4）。
+        //    坐标全部从 V3LayoutSpec 派生，不在函数内部硬编码。
         int code = parseIntCode(in.icon);
         String iconName = MeteoIconPaths.resolveIconName(code, in.weatherText, in.hour);
         if (iconName != null) {
-            drawMeteoIcon(c, iconName, 259f, 105f, 160f, V3LayoutSpec.GRAY_PRIMARY);
+            drawMeteoIcon(c, iconName, V3LayoutSpec.LAND_ICON_BOX_LEFT,
+                    V3LayoutSpec.LAND_ICON_TOP_PX, V3LayoutSpec.LAND_ICON_W_PX,
+                    V3LayoutSpec.GRAY_PRIMARY);
         }
 
         // ④ 曲线区（x=38,y=279,w=381,h=210）：绘图宽 = 381×0.96≈366，标注间距 ≈133px。
@@ -359,8 +375,10 @@ public final class WallpaperRenderer {
 
         // ⑤ 时间刻度行占位（x=38,y=489,w=381,h=30）：曲线轴标已在 ④ 内绘制，此处保留分区语义。
 
-        // ⑥⑦⑧ 右栏日程（标题 x=435,y=33,w=279；条目 y=76；汇总行 y=430 起）。
-        drawLandscapeSchedule(c, p, in, rightX, padY, rightTextW,
+        // ⑥⑦⑧ 右栏日程（标题 x=435 = 419 + LAND_TEXT_PAD，w=279；条目 y=76；汇总行 y=430 起）。
+        //    39B-2b：上批把 rightX(419) 直接当文本起点，右栏 16px 内边距形同虚设，
+        //    城市右缘 419 与日程左缘 419 贴死。此处补上 LAND_TEXT_PAD。
+        drawLandscapeSchedule(c, p, in, rightX + V3LayoutSpec.LAND_TEXT_PAD, padY, rightTextW,
                 V3LayoutSpec.LAND_SCHED_TITLE_PX, V3LayoutSpec.LAND_SCHED_ITEMS_PX,
                 V3LayoutSpec.LAND_CAP_NORMAL, false);
 

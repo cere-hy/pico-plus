@@ -397,12 +397,35 @@ public final class V3LayoutSpec {
     public static final int LAND_TEMP_YIN_BASE_OFF = 158;
     /** 温度行/阴行墨迹高相对字号比例（垂直居中用，数字 cap height 近似）。 */
     public static final float LAND_TEMP_INK_RATIO = 0.75f;
-    /** 天气图标：右对齐到左栏右缘再内收；宽≥110px，与温度块重叠摆放。 */
-    public static final float LAND_ICON_RIGHT_PX = 381f;  // 右缘（38+leftW-38=381，留 38 内边距）
-    public static final float LAND_ICON_W_PX = 112f;      // 宽≥110（令 §二.2）
-    public static final float LAND_ICON_TOP_PX = 110f;    // 绝对 y，落在温度块 99..279 内
     /** 曲线右栏硬边界：节点标注右缘不得超过左栏右缘 419。 */
     public static final int LAND_LEFT_RIGHT_EDGE = LAND_PAD_X + LAND_LEFT_W; // 419
+
+    /** 39B-2a 历史口径：图标右缘常量（本批不再用于绘制，仅保留旧断言引用）。 */
+    public static final float LAND_ICON_RIGHT_PX = 381f;
+
+    /* ---- 39B-2b 图标重摆（令 §三.3：框宽 110→100，与温度文字净空 ≥16px）---- */
+    /** 图标框宽 100px（viewBox 等比缩放，云纹墨迹实测 69.5px）。 */
+    public static final float LAND_ICON_W_PX = 100f;
+    /** 图标框左上角：框左 318 → 墨迹 x≈332..402；框顶 136 → 墨迹 y≈166..207（与大字中心对齐）。 */
+    public static final float LAND_ICON_BOX_LEFT = 318f;
+    public static final float LAND_ICON_TOP_PX = 136f;
+    /** size=100 时 cloudy 折线墨迹宽（viewBox x 9.00..53.49，×100/64）。宿主实测。 */
+    public static final float LAND_ICON_INK_W_PX = 69.5f;
+    /** 图标墨迹与温度文字墨迹的最小 x 间距（令 §三.2）。 */
+    public static final float LAND_ICON_MIN_GAP_PX = 16f;
+    /** 两栏留白沟：图标墨迹右缘到日程文本左缘的最小距离（令 §三.4）。 */
+    public static final float LAND_GUTTER_MIN_PX = 24f;
+    /**
+     * 温度行（大字 + 低温）允许的最右**advance**界：
+     *   419 − 16（图标净空）− 69.5（图标墨迹）− 8（advance 到墨迹的右留白余量）= 325.5。
+     * 降档判据用它：超界才降，不再按「字数」拍脑袋。
+     * 8px 余量来自宿主实测（19°/10°：advance 右缘 313.6，墨迹右缘 310，差 3.6px），
+     * 取 8px 覆盖真机字形差异，保证「advance 不超界」时墨迹与图标仍有 ≥16px 净空。
+     */
+    public static final float LAND_TEMP_ROW_MAX_RIGHT =
+            LAND_LEFT_RIGHT_EDGE - LAND_ICON_MIN_GAP_PX - LAND_ICON_INK_W_PX - 8f; // 325.5
+    /** 第三级降档（104 → 88 → 80）：实测宽仍超界时兜底。 */
+    public static final float LAND_TEMP_HI_MIN_PX = 80f;
 
     /**
      * 横版温度块三行纵向布局（纯函数，宿主可断言）。返回相对块顶的墨迹边界：
@@ -472,14 +495,40 @@ public final class V3LayoutSpec {
     }
 
     /**
-     * 高温字号动态降档：3 字（如 19°）用 104px；4 字（如 -12°）用 88px。
-     * 判据按「去掉 ° 后的字符数」：含负号且两位数 → 4 字 → 降档。低温固定 64px 不折行。
+     * 高温字号动态降档（旧口径，按字数）：3 字（如 19°）用 104px；4 字（如 -12°）用 88px。
+     * 39B-2b 起绘制改用 {@link #landHiFontSizeMeasured}（实测宽判据）；本方法保留给
+     * 纯逻辑断言与「无字体环境」兜底，不再作为绘制入口。
      */
     public static float landHiFontSize(String hiWithDegree) {
         if (hiWithDegree == null) return LAND_TEMP_HI_PX;
         String t = hiWithDegree.trim();
         if (t.endsWith("°")) t = t.substring(0, t.length() - 1);
         return t.length() >= 3 ? LAND_TEMP_HI4_PX : LAND_TEMP_HI_PX;
+    }
+
+    /** 带字号的文本量宽回调（隔离 android Paint；宿主注入真实 Paint 或等宽模拟）。 */
+    public interface TextMeasure { float width(String s, float textSize); }
+
+    /**
+     * 39B-2b：高温字号按**实测宽度**降档（令 §三.3）。
+     *
+     * 判据：padX + w(hi,size) + sublineGap(loSize)/2 + w(lo) ≤ LAND_TEMP_ROW_MAX_RIGHT(325.5)。
+     * 三级 104 → 88 → 80，取第一个不超界的；全超界用最小级。
+     *
+     * 与旧口径的差别：`-9°`（3 字短串）在 104px 下实测 132px，组合右缘 277.6 ≤ 325.5，
+     * 不降档；`-12°`（4 字）在 104px 下组合右缘 337.6 > 325.5，降 88px 后 307.6，通过。
+     * 即「降档由宽度决定，不由字数陪绑」。
+     */
+    public static float landHiFontSizeMeasured(String hiWithDegree, float loWidth,
+                                               float loSize, float padX, TextMeasure m) {
+        if (hiWithDegree == null || m == null) return LAND_TEMP_HI_PX;
+        float gap = sublineGap(loSize) * 0.5f;
+        float[] cand = {LAND_TEMP_HI_PX, LAND_TEMP_HI4_PX, LAND_TEMP_HI_MIN_PX};
+        for (int i = 0; i < cand.length; i++) {
+            float right = padX + m.width(hiWithDegree, cand[i]) + gap + loWidth;
+            if (right <= LAND_TEMP_ROW_MAX_RIGHT) return cand[i];
+        }
+        return LAND_TEMP_HI_MIN_PX;
     }
 
     /**
