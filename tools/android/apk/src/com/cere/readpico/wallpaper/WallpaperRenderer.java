@@ -301,9 +301,10 @@ public final class WallpaperRenderer {
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
         p.setTextAlign(Paint.Align.RIGHT);
         // 39B-2b：去掉上批的 +2 补偿（实测墨迹右缘因此到 421，压进两栏沟）。RIGHT 对齐
-        // 本身已贴墨迹右缘，直接对齐硬边界 419。
+        // 本身已贴墨迹右缘。39B-2c：右缘 419→403，与图标墨迹右缘同一竖线（令 §二.1）——
+        // 顶行间隙 16→32，与温度区 32 一致，眼睛能沿一条线读下来。
         c.drawText(landTruncateText(p, safeCity(in.city), leftW * 0.38f),
-                V3LayoutSpec.LAND_LEFT_RIGHT_EDGE, dateBottom - fmTop.descent, p);
+                V3LayoutSpec.LAND_CITY_RIGHT_EDGE, dateBottom - fmTop.descent, p);
         p.setTextAlign(Paint.Align.LEFT);
 
         // ② 温度块（x=38,y=99,w=340,h=180）：高温大字 + 低温 + 天气文字。
@@ -387,32 +388,69 @@ public final class WallpaperRenderer {
                 V3LayoutSpec.LAND_BRAND_PX);
     }
 
-    /** 横版纯日程档：顶带 44px（日期城市 + 失败占位）+ 日程区 508px 全宽，cap=14 实出 12。 */
+    /**
+     * 横版纯日程档（39B-2c 拓扑重定）：顶带 40（日期+城市一行）+ 左/右双栏 338 + 沟 16。
+     * 竖版单栏是「宽度不够」的产物；横版宽度富余、高度稀缺，单栏等于浪费宽度、丢掉高度。
+     * 「天气获取失败」不画：40px 顶带只够一行，状态挤进来会重演「小字注解」读感；
+     * 纯日程档本身即无天气可看，B1 降级日志仍按 hasHiLo/hasTodos 区分两档（见回执 §五）。
+     */
     private static void drawLandscapePure(Canvas c, Paint p, Input in,
                                           int W, int H, float padX, float padY, float contentW,
                                           boolean dither1bit) {
-        final float topH = H * 0.08f;    // 44
-        // 顶带：日期/城市 + 天气失败占位
-        // 顶带 44px 放两行：日期 baseline=28、失败占位 baseline=48（16px），
-        // 与日程标题 baseline=76（drawSchedule top=54+22）逐行拉开，杜绝叠压。
+        // ① 顶带 40：日期 + 城市（城市右缘 403，与正常档同一条竖线）
         p.setTextSize(V3LayoutSpec.LAND_TOP_PX);
         p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
         p.setTextAlign(Paint.Align.LEFT);
+        float topBaseline = V3LayoutSpec.LAND_PURE_TOP_PX - 12f;  // 28：墨迹 11..28，全落在顶带内
         c.drawText(landTruncateText(p, join(in.date, in.weekday), contentW * 0.62f),
-                padX, 28f, p);
+                padX, topBaseline, p);
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
         p.setTextAlign(Paint.Align.RIGHT);
         c.drawText(landTruncateText(p, safeCity(in.city), contentW * 0.38f),
-                padX + contentW, 28f, p);
+                V3LayoutSpec.LAND_CITY_RIGHT_EDGE, topBaseline, p);
         p.setTextAlign(Paint.Align.LEFT);
-        p.setTextSize(V3LayoutSpec.LAND_AXIS_PX);
-        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
-        c.drawText("天气获取失败", padX, 48f, p);
 
-        // 日程区全宽（x=38，标题 baseline≈76、条目≈106、cap=14）
-        drawLandscapeSchedule(c, p, in, padX, 54f, contentW,
-                V3LayoutSpec.LAND_SCHED_TITLE_PX, H - topH - 48f,
-                V3LayoutSpec.LAND_CAP_PURE, true);
+        // ② 标题「今日日程」：一行横跨全宽（两栏不重复标题）
+        int todayN = in.todos == null ? 0 : in.todos.size();
+        int tomorrowN = in.todosTomorrow == null ? 0 : in.todosTomorrow.size();
+        String title = V3LayoutSpec.todoTitle(todayN, tomorrowN, in.tomorrowLabel);
+        String[] list = V3LayoutSpec.pickTodos(toStringArray(in.todos), toStringArray(in.todosTomorrow));
+        int dayMore = todayN > 0 ? in.todosMore : in.todosTomorrowMore;
+
+        float size = V3LayoutSpec.LAND_TODO_PX;
+        p.setTextSize(size);
+        p.setColor(gray(V3LayoutSpec.GRAY_PRIMARY));
+        float titleY = V3LayoutSpec.pureTitleTop() + size;   // 56+22 = 78
+        c.drawText(landTruncateText(p, title, contentW), padX, titleY, p);
+
+        // ③ 双栏分配：先填左栏到 cap，左栏未满不启右栏
+        int rowH = Math.max(1, Math.round(size * V3LayoutSpec.TODO_LINE_SPACING)); // 30
+        int avail = V3LayoutSpec.LAND_PURE_ITEMS_PX - V3LayoutSpec.TODO_BOTTOM_PAD_PX
+                - V3LayoutSpec.TODO_SAFETY_PX;                  // 410-4-4 = 402
+        int fit = V3LayoutSpec.todoFit(avail, rowH);            // 13
+        int[] sp = V3LayoutSpec.pureSplit(list.length, V3LayoutSpec.LAND_PURE_CAP, fit);
+        // sp = {leftVisible, leftOverflow, rightVisible, rightOverflow}
+        float firstY = V3LayoutSpec.pureItemsTop() + rowH;      // 92+30 = 122
+        float colW = V3LayoutSpec.LAND_PURE_COL_W;              // 338
+
+        p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
+        drawPureColumn(c, p, list, 0, sp[0], sp[1], padX, firstY, colW, rowH, 0);
+        drawPureColumn(c, p, list, sp[0], sp[2], sp[3], V3LayoutSpec.pureRightX(),
+                firstY, colW, rowH, dayMore);
+    }
+
+    /** 纯日程单栏绘制：visible 条 + 溢出时一行汇总。dayMore 只加在右栏，避免两栏重复计数。 */
+    private static void drawPureColumn(Canvas c, Paint p, String[] list, int from, int visible,
+                                       int overflow, float x, float firstY, float textW,
+                                       int rowH, int dayMore) {
+        for (int i = 0; i < visible && from + i < list.length; i++) {
+            c.drawText(landTruncateText(p, list[from + i], textW), x, firstY + i * rowH, p);
+        }
+        int more = V3LayoutSpec.todosSummaryMore(overflow, dayMore);
+        if (more > 0) {
+            c.drawText(landTruncateText(p, "其余 " + more + " 项", textW), x,
+                    firstY + visible * rowH, p);
+        }
     }
 
     /** 横版日程：三段式标题 + 单行截断条目 + 汇总行。pure=纯日程档（全宽）。 */

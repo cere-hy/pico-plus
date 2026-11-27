@@ -365,11 +365,12 @@ public final class V3LayoutSpec {
     public static final int LAND_TEXT_PAD = 16;     // 右栏内边距
     public static final int LAND_TEXT_W = 279;      // 311-2×16
 
-    /** 横版左栏纵向四分区像素与整数万分比（合计 486 / 10000）。 */
-    public static final int LAND_DATE_PX = 66, LAND_TEMP_PX = 180,
-            LAND_CURVE_PX = 210, LAND_TICK_PX = 30;
-    public static final int LAND_DATE_MILLE = 1358, LAND_TEMP_MILLE = 3704,
-            LAND_CURVE_MILLE = 4321, LAND_TICK_MILLE = 617;
+    /** 横版左栏纵向四分区像素与整数万分比（合计 486 / 10000）。
+     *  39B-2c：温度块 180→150、曲线区 210→240（温度内容止于 y≈198，块内 45px 双内边距叠加）。 */
+    public static final int LAND_DATE_PX = 66, LAND_TEMP_PX = 150,
+            LAND_CURVE_PX = 240, LAND_TICK_PX = 30;
+    public static final int LAND_DATE_MILLE = 1358, LAND_TEMP_MILLE = 3087,
+            LAND_CURVE_MILLE = 4938, LAND_TICK_MILLE = 617;
 
     /** 横版右栏三分区（标题/条目/汇总，可用高 486）：标题 43、条目 343、汇总余量。 */
     public static final int LAND_SCHED_TITLE_PX = 43, LAND_SCHED_ITEMS_PX = 343;
@@ -391,14 +392,21 @@ public final class V3LayoutSpec {
     /** 「阴」与温度大字墨迹底的固定间距（令 §二.4：固定常量 12px）。 */
     public static final float LAND_TEMP_YIN_GAP_PX = 12f;
     /** 温度块内 baseline 设计锚点（相对块顶，Noto CJK 实测）：
-     *  大字 baseline=127 → 墨迹底≈227-99=128；阴 baseline=158 → 墨迹顶≈239-99=140 → gap=12px。
-     *  用固定锚点规避字体 ascent 大量留白；真机字形差异待 P9 复核。 */
-    public static final int LAND_TEMP_HI_BASE_OFF = 127;
-    public static final int LAND_TEMP_YIN_BASE_OFF = 158;
+     *  39B-2c 块高 180→150 后重算（Measure39B2c 像素实测）：
+     *  大字墨迹高 81、阴 20、gap 12 → 内容 113，上留白 (150-113)/2=18；
+     *  大字 baseline=18+80=98（墨迹 117..198），阴 baseline=18+81+12+18=129（墨迹 210..230）→ gap=12px。
+     *  旧块 180 的 127/158 是偏下的（上留白 47 vs 下留白 20），本批一并回到居中。 */
+    public static final int LAND_TEMP_HI_BASE_OFF = 98;
+    public static final int LAND_TEMP_YIN_BASE_OFF = 129;
     /** 温度行/阴行墨迹高相对字号比例（垂直居中用，数字 cap height 近似）。 */
     public static final float LAND_TEMP_INK_RATIO = 0.75f;
     /** 曲线右栏硬边界：节点标注右缘不得超过左栏右缘 419。 */
     public static final int LAND_LEFT_RIGHT_EDGE = LAND_PAD_X + LAND_LEFT_W; // 419
+    /**
+     * 39B-2c：城市墨迹右缘 = 图标墨迹右缘 403（宿主实测，框左 318 + viewBox 右缘 53.49×100/64
+     * + 线宽）。顶行与温度区因此共用同一条竖线：城市→日程 32px、图标→日程 32px。
+     */
+    public static final int LAND_CITY_RIGHT_EDGE = 403;
 
     /** 39B-2a 历史口径：图标右缘常量（本批不再用于绘制，仅保留旧断言引用）。 */
     public static final float LAND_ICON_RIGHT_PX = 381f;
@@ -454,6 +462,46 @@ public final class V3LayoutSpec {
     public static int landTickTop() { return landCurveTop() + LAND_CURVE_PX; }
     /** 角标 baseline 绝对 y：令 §二.2 要求角标墨迹落在 519 之后；+13 补偿字形上伸，使墨迹顶≥519。 */
     public static int landBrandBaseline() { return landTickTop() + LAND_TICK_PX + 13; }
+
+    /* ============================================================================
+     * 39B-2c：纯日程档双栏拓扑（令 §三）
+     * 竖版是「宽度不够 → 单栏」；横版宽度富余、高度稀缺，单栏等于浪费宽度、丢掉高度。
+     * 顶带 40 只放日期+城市一行；日程区 512 = 上 pad16 + 标题36 + 条目410 + 汇总30 + 底pad4 + 16。
+     * 横向：内容 692 = 338 + 16 沟 + 338（等分 5000/5000，沟单独计）。
+     * ========================================================================== */
+    public static final int LAND_PURE_TOP_PX = 40;      // 顶带高（40/552 = 725 万分比）
+    public static final int LAND_PURE_PAD_TOP_PX = 16;  // 日程区上内边距
+    public static final int LAND_PURE_TITLE_PX = 36;    // 「今日日程」一行
+    public static final int LAND_PURE_ITEMS_PX = 410;   // 每栏条目区（410/30 → fit=13）
+    public static final int LAND_PURE_SUMMARY_PX = 30;  // 每栏汇总行（仅溢出时出现）
+    public static final int LAND_PURE_BOTTOM_PAD_PX = 4;
+    public static final int LAND_PURE_GUTTER_PX = 16;   // 双栏沟
+    public static final int LAND_PURE_COL_W =
+            (LAND_CONTENT_W - LAND_PURE_GUTTER_PX) / 2; // 338
+    public static final int LAND_PURE_CAP = 10;         // 每栏封顶：20 条 → 10/10、两栏都满、无汇总
+    public static final int LAND_PURE_TOP_MILLE = 725, LAND_PURE_BODY_MILLE = 9275; // sum=10000
+    public static final int LAND_PURE_COL_MILLE = 5000; // 两栏等分；沟 16 不计入
+
+    /** 日程区标题行顶（绝对 y = 40 + 16 = 56）。 */
+    public static int pureTitleTop() { return LAND_PURE_TOP_PX + LAND_PURE_PAD_TOP_PX; }
+    /** 条目区顶（绝对 y = 56 + 36 = 92），也是第一条 baseline 的上界。 */
+    public static int pureItemsTop() { return pureTitleTop() + LAND_PURE_TITLE_PX; }
+    /** 右栏文本左缘（= 38 + 338 + 16 = 392）。 */
+    public static int pureRightX() { return LAND_PAD_X + LAND_PURE_COL_W + LAND_PURE_GUTTER_PX; }
+
+    /**
+     * 纯日程双栏分配：**先填左栏到 cap，左栏未满不启右栏**。
+     * 返回 {leftVisible, leftOverflow, rightVisible, rightOverflow}，恒有
+     * leftVisible+leftOverflow+rightVisible = count（右栏不再溢出到第三栏）。
+     * 20 条 × cap10 → {10,0,10,0}（两栏都满，无汇总行）。
+     */
+    public static int[] pureSplit(int count, int cap, int fit) {
+        if (count <= 0) return new int[]{0, 0, 0, 0};
+        int leftN = Math.min(count, Math.max(0, cap));
+        int[] l = todoVisibleOverflow(leftN, fit, cap);
+        int[] r = todoVisibleOverflow(count - leftN, fit, cap);
+        return new int[]{l[0], l[1], r[0], r[1]};
+    }
 
     /** 横版整数万分比求和判据（须==10000）。 */
     public static int landMilleSum() {

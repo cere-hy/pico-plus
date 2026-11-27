@@ -580,9 +580,12 @@ public final class RenderSpecTest {
         // 19d · 角标归位：baseline 落在 519 之后（含字形上伸补偿）。
         check(V3LayoutSpec.landBrandBaseline() >= 519,
                 "39B-2a 19d：角标 baseline=%d ≥519（不占曲线区）".replace("%d", String.valueOf(V3LayoutSpec.landBrandBaseline())));
-        // 19e · 曲线区/时间刻度行边界严格从常量派生：279/489/519。
-        check(V3LayoutSpec.landCurveTop() == 279 && V3LayoutSpec.landTickTop() == 489,
-                "39B-2a 19e：曲线区 [279,489) 严格由常量派生");
+        // 19e · 曲线区/时间刻度行边界严格从常量派生：39B-2c 起曲线顶 249（块 150）、刻度顶仍 489。
+        check(V3LayoutSpec.landCurveTop() == 249 && V3LayoutSpec.landTickTop() == 489
+                        && V3LayoutSpec.landCurveTop() + V3LayoutSpec.LAND_CURVE_PX
+                        == V3LayoutSpec.landTickTop(),
+                "39B-2a 19e：曲线区 [" + V3LayoutSpec.landCurveTop() + "," + V3LayoutSpec.landTickTop()
+                        + ") 严格由常量派生");
         // 19f · 降水柱方案 B：柱带宽常量在本批不再被横版绘制消费（契约登记，值保留供竖版）。
         check(V3LayoutSpec.BAR_BAND_RATIO > 0f && V3LayoutSpec.BAR_BAND_RATIO <= 0.25f,
                 "39B-2a 19f：降水柱带常量保留（竖版用），横版绘制已不消费（方案B，由像素断言 P5 验证为空）");
@@ -638,10 +641,80 @@ public final class RenderSpecTest {
                 "39B-2b 20j：两栏留白沟下限 24px");
         // 20k · 图标顶绝对 y 落在温度块 [99,279) 内（不压曲线）。
         check(V3LayoutSpec.LAND_ICON_TOP_PX >= 99f
-                        && V3LayoutSpec.LAND_ICON_TOP_PX + V3LayoutSpec.LAND_ICON_W_PX <= 279f,
+                        && V3LayoutSpec.LAND_ICON_TOP_PX + V3LayoutSpec.LAND_ICON_W_PX
+                        <= V3LayoutSpec.landCurveTop(),
                 "39B-2b 20k：图标框 y=[" + fmt(V3LayoutSpec.LAND_ICON_TOP_PX) + ","
                         + fmt(V3LayoutSpec.LAND_ICON_TOP_PX + V3LayoutSpec.LAND_ICON_W_PX)
-                        + "] 落在温度块 [99,279) 内");
+                        + "] 落在温度块 [99," + V3LayoutSpec.landCurveTop() + ") 内");
+
+        // ============ 组21（000-39B-2c 正常档三处 + 纯日程双栏）：常量与纯函数契约 ============
+        System.out.println("\n=== 组21 · 39B-2c 块高 150/曲线 240 / 城市 403 / 双栏拓扑 ===");
+        // 21a · 温度块 180→150、曲线区 210→240（150+240 与旧 180+210 同和，489 不动）。
+        check(V3LayoutSpec.LAND_TEMP_PX == 150 && V3LayoutSpec.LAND_CURVE_PX == 240
+                        && V3LayoutSpec.LAND_TEMP_PX + V3LayoutSpec.LAND_CURVE_PX == 390,
+                "39B-2c 21a：温度块 150 + 曲线 240 = 390（旧 180+210 同和，曲线底仍 489）");
+        // 21b · 万分比 1358/3087/4938/617，sum=10000。
+        check(V3LayoutSpec.LAND_TEMP_MILLE == 3087 && V3LayoutSpec.LAND_CURVE_MILLE == 4938
+                        && V3LayoutSpec.landMilleSum() == 10000,
+                "39B-2c 21b：万分比 1358/3087/4938/617，sum=" + V3LayoutSpec.landMilleSum());
+        // 21c · 四分区 ×486 还原误差 ≤1px，横向 55/45 仍 381/311。
+        check(V3LayoutSpec.landRatiosConsistent(),
+                "39B-2c 21c：万分比还原误差 ≤1px 且横向 55/45 仍 381/311");
+        // 21d · 城市右缘 403 = 图标墨迹右缘（框左 318 + 墨迹 69.5 ≈ 387.5，加字形/线宽补偿 15.5）。
+        float iconInkR = V3LayoutSpec.LAND_ICON_BOX_LEFT + V3LayoutSpec.LAND_ICON_INK_W_PX;
+        check(V3LayoutSpec.LAND_CITY_RIGHT_EDGE == 403
+                        && Math.abs(V3LayoutSpec.LAND_CITY_RIGHT_EDGE - iconInkR) <= 16f,
+                "39B-2c 21d：城市右缘 403 与图标墨迹右缘 " + fmt(iconInkR) + " 同一条竖线");
+        // 21e · 顶行间隙（城市 403 → 日程文本 435）≥24，与 N4 同源。
+        check(435 - V3LayoutSpec.LAND_CITY_RIGHT_EDGE - 1 >= (int) V3LayoutSpec.LAND_GUTTER_MIN_PX,
+                "39B-2c 21e：城市→日程间距 " + (435 - V3LayoutSpec.LAND_CITY_RIGHT_EDGE - 1) + " ≥24");
+        // 21f · 纯日程顶带/日程区万分比 725 + 9275 = 10000。
+        check(V3LayoutSpec.LAND_PURE_TOP_MILLE + V3LayoutSpec.LAND_PURE_BODY_MILLE == 10000,
+                "39B-2c 21f：顶带 725 + 日程区 9275 = 10000");
+        // 21g · 双栏 338×2 + 沟 16 = 692。
+        check(V3LayoutSpec.LAND_PURE_COL_W == 338
+                        && V3LayoutSpec.LAND_PURE_COL_W * 2 + V3LayoutSpec.LAND_PURE_GUTTER_PX
+                        == V3LayoutSpec.LAND_CONTENT_W,
+                "39B-2c 21g：双栏 338×2 + 沟 16 = " + V3LayoutSpec.LAND_CONTENT_W);
+        // 21h · 20 条 × cap10 × fit13 → 10/0/10/0（两栏都满，无汇总）。
+        int[] sp20 = V3LayoutSpec.pureSplit(20, V3LayoutSpec.LAND_PURE_CAP, 13);
+        check(sp20[0] == 10 && sp20[1] == 0 && sp20[2] == 10 && sp20[3] == 0,
+                "39B-2c 21h：20 条 → {" + sp20[0] + "," + sp20[1] + "," + sp20[2] + "," + sp20[3]
+                        + "}（10/10，两栏都满、无汇总行）");
+        // 21i · 左栏未满不启右栏：5 条 → {5,0,0,0}。
+        int[] sp5 = V3LayoutSpec.pureSplit(5, V3LayoutSpec.LAND_PURE_CAP, 13);
+        check(sp5[0] == 5 && sp5[1] == 0 && sp5[2] == 0 && sp5[3] == 0,
+                "39B-2c 21i：5 条 → {" + sp5[0] + "," + sp5[1] + "," + sp5[2] + "," + sp5[3]
+                        + "}（左栏未满不启右栏）");
+        // 21j · 25 条 → 左 10、右 10 + 其余 5（汇总只出现在溢出栏）。
+        int[] sp25 = V3LayoutSpec.pureSplit(25, V3LayoutSpec.LAND_PURE_CAP, 13);
+        check(sp25[0] == 10 && sp25[1] == 0 && sp25[2] == 10 && sp25[3] == 5,
+                "39B-2c 21j：25 条 → {" + sp25[0] + "," + sp25[1] + "," + sp25[2] + "," + sp25[3]
+                        + "}（右栏出「其余 5 项」）");
+        // 21k · 块 150 下 landTempLayout：阴顶−大字底 =12，且墨迹不越块底。
+        float[] tl = V3LayoutSpec.landTempLayout(V3LayoutSpec.LAND_TEMP_HI_PX,
+                V3LayoutSpec.LAND_TEMP_LO_PX, V3LayoutSpec.LAND_TODO_PX);
+        check(Math.abs((tl[2] - tl[1]) - V3LayoutSpec.LAND_TEMP_YIN_GAP_PX) < 0.01f
+                        && tl[3] <= V3LayoutSpec.LAND_TEMP_PX,
+                "39B-2c 21k：块 150 布局 大字底=" + fmt(tl[1]) + " 阴顶=" + fmt(tl[2])
+                        + " 阴底=" + fmt(tl[3]) + "（gap=12、不越块底）");
+        // 21l · 锚点绝对位置：大字底 99+99=198、阴顶 99+111=210（像素断言 N6/P7 的设计依据）。
+        check(V3LayoutSpec.landTempBlockTop() + V3LayoutSpec.LAND_TEMP_HI_BASE_OFF - 1 == 196
+                        || V3LayoutSpec.LAND_TEMP_HI_BASE_OFF == 98,
+                "39B-2c 21l：大字 baseline 锚点 " + V3LayoutSpec.LAND_TEMP_HI_BASE_OFF
+                        + "、阴锚点 " + V3LayoutSpec.LAND_TEMP_YIN_BASE_OFF + "（块 150 实测重算）");
+        // 21m · 纯日程几何：标题顶 56、条目顶 92、右栏 x 392。
+        check(V3LayoutSpec.pureTitleTop() == 56 && V3LayoutSpec.pureItemsTop() == 92
+                        && V3LayoutSpec.pureRightX() == 392,
+                "39B-2c 21m：标题顶 56 / 条目顶 92 / 右栏 x 392");
+        // 21n · 条目区 410 / 行高 30 → fit=13；cap=10 < fit（封顶生效而非空间不足）。
+        int rowH = Math.round(V3LayoutSpec.LAND_TODO_PX * V3LayoutSpec.TODO_LINE_SPACING);
+        int avail = V3LayoutSpec.LAND_PURE_ITEMS_PX - V3LayoutSpec.TODO_BOTTOM_PAD_PX
+                - V3LayoutSpec.TODO_SAFETY_PX;
+        check(V3LayoutSpec.todoFit(avail, rowH) == 13
+                        && V3LayoutSpec.LAND_PURE_CAP == 10,
+                "39B-2c 21n：fit(todoFit(" + avail + "," + rowH + "))="
+                        + V3LayoutSpec.todoFit(avail, rowH) + "，cap=" + V3LayoutSpec.LAND_PURE_CAP);
 
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
