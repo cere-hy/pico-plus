@@ -366,11 +366,12 @@ public final class V3LayoutSpec {
     public static final int LAND_TEXT_W = 279;      // 311-2×16
 
     /** 横版左栏纵向四分区像素与整数万分比（合计 486 / 10000）。
+     *  39B-2d：曲线区 240→270、取消 30px 空带（LAND_TICK_PX=0）；轴标贴曲线区底 519。
      *  39B-2c：温度块 180→150、曲线区 210→240（温度内容止于 y≈198，块内 45px 双内边距叠加）。 */
     public static final int LAND_DATE_PX = 66, LAND_TEMP_PX = 150,
-            LAND_CURVE_PX = 240, LAND_TICK_PX = 30;
-    public static final int LAND_DATE_MILLE = 1358, LAND_TEMP_MILLE = 3087,
-            LAND_CURVE_MILLE = 4938, LAND_TICK_MILLE = 617;
+            LAND_CURVE_PX = 270, LAND_TICK_PX = 0;
+    public static final int LAND_DATE_MILLE = 1358, LAND_TEMP_MILLE = 3086,
+            LAND_CURVE_MILLE = 5556, LAND_TICK_MILLE = 0;
 
     /** 横版右栏三分区（标题/条目/汇总，可用高 486）：标题 43、条目 343、汇总余量。 */
     public static final int LAND_SCHED_TITLE_PX = 43, LAND_SCHED_ITEMS_PX = 343;
@@ -456,11 +457,11 @@ public final class V3LayoutSpec {
 
     /** 温度块顶绝对 y（= padY + LAND_DATE_PX = 99），唯一来源。 */
     public static int landTempBlockTop() { return LAND_PAD_Y + LAND_DATE_PX; }
-    /** 曲线区顶绝对 y（= 温度块顶 + 温度块高 = 279）。 */
+    /** 曲线区顶绝对 y（= 温度块顶 + 温度块高 = 249）。 */
     public static int landCurveTop() { return landTempBlockTop() + LAND_TEMP_PX; }
-    /** 时间刻度行顶绝对 y（= 曲线顶 + 曲线高 = 489）。 */
+    /** 空带顶绝对 y（39B-2d：LAND_TICK_PX=0，空带取消）= 曲线顶 + 曲线高 = 519。 */
     public static int landTickTop() { return landCurveTop() + LAND_CURVE_PX; }
-    /** 角标 baseline 绝对 y：令 §二.2 要求角标墨迹落在 519 之后；+13 补偿字形上伸，使墨迹顶≥519。 */
+    /** 角标 baseline 绝对 y：519 + 0 + 13 = 532，与 2c 相同（曲线+30 抵消空带-30），角标不动。 */
     public static int landBrandBaseline() { return landTickTop() + LAND_TICK_PX + 13; }
 
     /* ============================================================================
@@ -478,7 +479,9 @@ public final class V3LayoutSpec {
     public static final int LAND_PURE_GUTTER_PX = 16;   // 双栏沟
     public static final int LAND_PURE_COL_W =
             (LAND_CONTENT_W - LAND_PURE_GUTTER_PX) / 2; // 338
-    public static final int LAND_PURE_CAP = 10;         // 每栏封顶：20 条 → 10/10、两栏都满、无汇总
+    /** 39B-2d：cap 由常量改为随可用高推导的 fit（每栏容量），不再硬编码 10。
+     *  实际容量 = min(fit, LAND_PURE_CAP_CEIL)，此处仅保留一个名义上界注释用途，
+     *  split 一律由 fit 决定；右栏溢出时留一行给汇总 → 可见 fit-1。 */
     public static final int LAND_PURE_TOP_MILLE = 725, LAND_PURE_BODY_MILLE = 9275; // sum=10000
     public static final int LAND_PURE_COL_MILLE = 5000; // 两栏等分；沟 16 不计入
 
@@ -489,18 +492,54 @@ public final class V3LayoutSpec {
     /** 右栏文本左缘（= 38 + 338 + 16 = 392）。 */
     public static int pureRightX() { return LAND_PAD_X + LAND_PURE_COL_W + LAND_PURE_GUTTER_PX; }
 
+    /** 39B-2d：条目区可用高（=410-4-4=402）与行高（=round(22×1.35)=30）单点。 */
+    public static int pureAvail() {
+        return LAND_PURE_ITEMS_PX - TODO_BOTTOM_PAD_PX - TODO_SAFETY_PX;
+    }
+    public static int pureRowH() {
+        return Math.max(1, Math.round(LAND_TODO_PX * TODO_LINE_SPACING));
+    }
+    /** 纯日程条目 22px 墨迹相对 baseline 的上下缘（Measure39B2d 宿主 Noto 实测）：inkY=[-19,2]。 */
+    public static final int LAND_PURE_ITEM_INK_TOP = -19;
+    public static final int LAND_PURE_ITEM_INK_BOTTOM = 2;
+    /** 小 count 垂直居中阈值：可见行数 ≤6 居中，>6 顶对齐（令 §一第4项）。 */
+    public static final int LAND_PURE_CENTER_MAX_ROWS = 6;
     /**
-     * 纯日程双栏分配：**先填左栏到 cap，左栏未满不启右栏**。
-     * 返回 {leftVisible, leftOverflow, rightVisible, rightOverflow}，恒有
-     * leftVisible+leftOverflow+rightVisible = count（右栏不再溢出到第三栏）。
-     * 20 条 × cap10 → {10,0,10,0}（两栏都满，无汇总行）。
+     * 条目区首行 baseline：≤6 行时令「首行墨迹顶到区顶」==「末行墨迹底到区底」，
+     * 否则顶对齐（pureItemsTop()+rowH）。两栏共用同一 firstY 以保持首行对齐。
      */
+    public static float pureFirstBaseline(int rows, int rowH) {
+        int itemsTop = pureItemsTop();
+        int itemsBottom = itemsTop + LAND_PURE_ITEMS_PX;
+        if (rows <= 0 || rows > LAND_PURE_CENTER_MAX_ROWS) return itemsTop + rowH;
+        return (itemsTop + itemsBottom - LAND_PURE_ITEM_INK_TOP
+                - LAND_PURE_ITEM_INK_BOTTOM - (rows - 1) * rowH) / 2f;
+    }
+
+    /**
+     * 纯日程双栏分配（39B-2d：**ceil(count/2)** 均分，替换「左栏优先」）。
+     * 返回 {leftVisible, leftOverflow, rightVisible, rightOverflow}。
+     * 左栏 L = min(fit, ceil(count/2)) 永不溢出；右栏 R = count - L，
+     * 溢出时留一行给汇总（可见 fit-1、溢出 R-(fit-1)），否则全显。
+     * 令 §一伪代码：
+     *   L = min(fit, (count+1)/2); R = count-L;
+     *   Rvis = R>fit ? fit-1 : R;  Rovf = R>fit ? R-(fit-1) : 0;
+     * 5→{3,0,2,0}；20→{10,0,10,0}；25→{13,0,12,0}；30→{13,0,12,5}。
+     * 注意令 §一表格/§二断言写「25→13/12+其余1」，与其自带伪代码矛盾（25-13=12≤fit，不溢出）；
+     * 按伪代码实测 25 条无汇总行，据实登记。
+     */
+    public static int[] pureSplit(int count, int fit) {
+        if (count <= 0 || fit <= 0) return new int[]{0, 0, 0, 0};
+        int L = Math.min(fit, (count + 1) / 2);   // ceil(count/2)，左栏永不溢出
+        int R = count - L;
+        int Rvis = (R > fit) ? fit - 1 : R;
+        int Rovf = (R > fit) ? R - (fit - 1) : 0;
+        return new int[]{L, 0, Rvis, Rovf};
+    }
+
+    /** 兼容旧三参数调用（cap 已退化为 fit，参数忽略）。 */
     public static int[] pureSplit(int count, int cap, int fit) {
-        if (count <= 0) return new int[]{0, 0, 0, 0};
-        int leftN = Math.min(count, Math.max(0, cap));
-        int[] l = todoVisibleOverflow(leftN, fit, cap);
-        int[] r = todoVisibleOverflow(count - leftN, fit, cap);
-        return new int[]{l[0], l[1], r[0], r[1]};
+        return pureSplit(count, fit);
     }
 
     /** 横版整数万分比求和判据（须==10000）。 */

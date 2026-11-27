@@ -26,9 +26,9 @@ public final class UpdateChecker {
     /** 发现新版本。 */
     public static final int UPDATE_AVAILABLE = 1;
 
-    /** 当前 APK 版本，与 AndroidManifest.xml 对齐（versionCode=42 / versionName=1.9.9，000-39B-2c 正常档三处+纯日程双栏；固件侧仍为 .40，本批 APK 独立编号）。 */
-    public static final int CURRENT_VERSION_CODE = 42;
-    public static final String CURRENT_VERSION_NAME = "1.9.9";
+    /** 当前 APK 版本，与 AndroidManifest.xml 对齐（versionCode=43 / versionName=1.9.10，000-39B-2d 横版收口；固件侧仍为 .40，本批 APK 独立编号）。 */
+    public static final int CURRENT_VERSION_CODE = 43;
+    public static final String CURRENT_VERSION_NAME = "1.9.10";
 
     /**
      * 版本源（代码端提案值，22:11 裁决 §四「先提案再落码」）：

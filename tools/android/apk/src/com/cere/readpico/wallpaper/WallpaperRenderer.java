@@ -423,14 +423,15 @@ public final class WallpaperRenderer {
         float titleY = V3LayoutSpec.pureTitleTop() + size;   // 56+22 = 78
         c.drawText(landTruncateText(p, title, contentW), padX, titleY, p);
 
-        // ③ 双栏分配：先填左栏到 cap，左栏未满不启右栏
-        int rowH = Math.max(1, Math.round(size * V3LayoutSpec.TODO_LINE_SPACING)); // 30
-        int avail = V3LayoutSpec.LAND_PURE_ITEMS_PX - V3LayoutSpec.TODO_BOTTOM_PAD_PX
-                - V3LayoutSpec.TODO_SAFETY_PX;                  // 410-4-4 = 402
-        int fit = V3LayoutSpec.todoFit(avail, rowH);            // 13
-        int[] sp = V3LayoutSpec.pureSplit(list.length, V3LayoutSpec.LAND_PURE_CAP, fit);
+        // ③ 双栏分配（39B-2d）：cap 由 fit 推导（不再硬编码 10），ceil(count/2) 均分。
+        int rowH = V3LayoutSpec.pureRowH();                      // 30
+        int fit = V3LayoutSpec.todoFit(V3LayoutSpec.pureAvail(), rowH); // 13
+        int[] sp = V3LayoutSpec.pureSplit(list.length, fit);     // cap 已退化为 fit
         // sp = {leftVisible, leftOverflow, rightVisible, rightOverflow}
-        float firstY = V3LayoutSpec.pureItemsTop() + rowH;      // 92+30 = 122
+        // 可见总行数（含各栏汇总行）≤6 时垂直居中，两栏共用同一 firstY 保持首行对齐。
+        int leftRows = sp[0] + (sp[1] > 0 ? 1 : 0);
+        int rightRows = sp[2] + (sp[3] > 0 || dayMore > 0 ? 1 : 0);
+        float firstY = V3LayoutSpec.pureFirstBaseline(Math.max(leftRows, rightRows), rowH);
         float colW = V3LayoutSpec.LAND_PURE_COL_W;              // 338
 
         p.setColor(gray(V3LayoutSpec.GRAY_SECOND));
