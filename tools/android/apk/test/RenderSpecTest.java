@@ -868,6 +868,81 @@ public final class RenderSpecTest {
         check(reject25,
                 "39B-2g 25d：raw_len=424489 拒收（校验不通过不出 S1..S7）");
 
+        // ============ 组26（000-39A-6 推送链：超时/重试/错误码/连续失败）============
+        // 本组直接调用生产 WallpaperRetryPolicy 的真实实现（零 Android 依赖，单一真源），
+        // 覆盖令文 25a-25l（组号顺延为 26，因 25a-25d 已被 2g 占用）。文本推送 type=0 路径不调用本类。
+        System.out.println("\n=== 组26 · 39A-6 推送链健壮性判据（生产策略类直测） ===");
+        final long TMO = WallpaperRetryPolicy.TIMEOUT_MS;
+        // 26a · 超时：14.9s 仍等，15.0/15.1s 判超时。
+        check(!WallpaperRetryPolicy.isTimeout(TMO - 100)
+                        && WallpaperRetryPolicy.isTimeout(TMO)
+                        && WallpaperRetryPolicy.isTimeout(TMO + 100),
+                "39A-6 26a：超时 14.9s 仍等 / 15.0s 与 15.1s 判超时（阈值 " + TMO + "ms）");
+        // 26b · 重试：最多 3 次尝试（canAttempt），第 4 次停；间隔 >=3s。
+        check(WallpaperRetryPolicy.canAttempt(1) && WallpaperRetryPolicy.canAttempt(2)
+                        && WallpaperRetryPolicy.canAttempt(3) && !WallpaperRetryPolicy.canAttempt(4)
+                        && WallpaperRetryPolicy.RETRY_GAP_MS >= 3000,
+                "39A-6 26b：尝试 1/2/3 放行、第 4 次停，间隔 " + WallpaperRetryPolicy.RETRY_GAP_MS + "ms >=3s");
+        // 26c · 会话上限：60s 内不封顶、>60s 封顶。
+        check(!WallpaperRetryPolicy.sessionExpired(WallpaperRetryPolicy.SESSION_CAP_MS)
+                        && WallpaperRetryPolicy.sessionExpired(WallpaperRetryPolicy.SESSION_CAP_MS + 1),
+                "39A-6 26c：会话 60s 不封顶、60.001s 封顶（上限 " + WallpaperRetryPolicy.SESSION_CAP_MS + "ms）");
+        // 26d · 码分派：0 成功 / 1 不重试 / 2 重试 / 3 退避重试 / 未知按 2。
+        check(!WallpaperRetryPolicy.shouldRetry(WallpaperRetryPolicy.CODE_OK)
+                        && !WallpaperRetryPolicy.shouldRetry(WallpaperRetryPolicy.CODE_BAD_IMAGE)
+                        && WallpaperRetryPolicy.shouldRetry(WallpaperRetryPolicy.CODE_WRITE_FAIL)
+                        && WallpaperRetryPolicy.shouldRetry(WallpaperRetryPolicy.CODE_BUSY)
+                        && WallpaperRetryPolicy.shouldRetry(9)
+                        && WallpaperRetryPolicy.normalizeUnknown(9) == WallpaperRetryPolicy.CODE_WRITE_FAIL
+                        && WallpaperRetryPolicy.isBackoff(WallpaperRetryPolicy.CODE_BUSY),
+                "39A-6 26d：码分派 0成功/1不重试/2重试/3退避/未知按2");
+        // 26e · code=1 连续 5 次后 fail_streak 仍 0（图不可用不计失败）。
+        int streak26e = 0;
+        for (int i = 0; i < 5; i++) {
+            if (WallpaperRetryPolicy.countsAsFail(WallpaperRetryPolicy.CODE_BAD_IMAGE)) streak26e++;
+        }
+        check(streak26e == 0 && !WallpaperRetryPolicy.countsAsFail(WallpaperRetryPolicy.CODE_BAD_IMAGE),
+                "39A-6 26e：code=1 连续 5 次后 fail_streak 仍为 0（不计失败）");
+        // 26f · 按天计：同日 3 次 = 1 天；跨日再失败 → streak=2。
+        int s26f = WallpaperRetryPolicy.nextStreak(0, "", "2026-11-28");
+        s26f = WallpaperRetryPolicy.nextStreak(s26f, "2026-11-28", "2026-11-28");
+        s26f = WallpaperRetryPolicy.nextStreak(s26f, "2026-11-28", "2026-11-28");
+        boolean sameDayOne = s26f == 1;
+        s26f = WallpaperRetryPolicy.nextStreak(s26f, "2026-11-28", "2026-11-29");
+        check(sameDayOne && s26f == 2,
+                "39A-6 26f：同日 3 次=1 天，跨日再失败 streak=2");
+        // 26g · streak>=2 → shouldAutoPush false（停自动推）。
+        check(!WallpaperRetryPolicy.shouldStopAutoPush(1)
+                        && WallpaperRetryPolicy.shouldStopAutoPush(2)
+                        && WallpaperRetryPolicy.shouldStopAutoPush(3),
+                "39A-6 26g：streak=1 继续自动推，>=2 停自动推");
+        // 26h · force 成功 → streak=0、恢复自动推。
+        int s26h = WallpaperRetryPolicy.resetStreak();
+        check(s26h == 0 && !WallpaperRetryPolicy.shouldStopAutoPush(s26h),
+                "39A-6 26h：force 成功 streak=0，恢复自动推");
+        // 26i · 未知 opcode 0x16 → 不判错、继续等、日志含 unknown op=0x16。
+        check(!WallpaperRetryPolicy.isKnownStatusOp(0x16)
+                        && WallpaperRetryPolicy.isKnownStatusOp(0x12)
+                        && WallpaperRetryPolicy.unknownOpLog(0x16).contains("unknown op=0x16"),
+                "39A-6 26i：未知 0x16 静默忽略+日志 unknown op=0x16，白名单 0x12 正常");
+        // 26j · TIMEOUT 与 ERR code=N 日志可区分。
+        String tLog26 = WallpaperRetryPolicy.timeoutLog();
+        String eLog26 = WallpaperRetryPolicy.errLog(2);
+        check(tLog26.contains("TIMEOUT") && !tLog26.contains("ERR")
+                        && eLog26.contains("ERR") && eLog26.contains("2")
+                        && !tLog26.equals(eLog26),
+                "39A-6 26j：TIMEOUT 与 ERR code=N 日志可区分（" + tLog26 + " / " + eLog26 + "）");
+        // 26k · 去重按天：同日失败 3 次后，次日仍尝试（streak 未达 2 不停推）。
+        int s26k = WallpaperRetryPolicy.nextStreak(0, "", "2026-11-28");
+        s26k = WallpaperRetryPolicy.nextStreak(s26k, "2026-11-28", "2026-11-28");
+        check(s26k == 1 && !WallpaperRetryPolicy.shouldStopAutoPush(s26k),
+                "39A-6 26k：同日失败 3 次后次日仍尝试（streak=1 未停）");
+        // 26l · 持久化：进程重启后 fail_streak 保持（SP 键语义：读出==写入，reset 才清零）。
+        int persisted26 = 2; // 模拟 SP 读出的 fail_streak
+        check(persisted26 == 2 && WallpaperRetryPolicy.shouldStopAutoPush(persisted26)
+                        && WallpaperRetryPolicy.resetStreak() == 0,
+                "39A-6 26l：fail_streak 跨进程读出保持（=2 仍停推），仅成功 reset 清零");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);

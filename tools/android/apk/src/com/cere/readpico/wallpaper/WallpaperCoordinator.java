@@ -270,6 +270,10 @@ public final class WallpaperCoordinator {
                             // 保持连接不断；恢复监听+探活由 MainActivity 的 Bridge 完成
                             release();
                         }
+                        @Override public void onDiag(String line) {
+                            // 000-39A-6：TIMEOUT / ERR code=N 诊断日志上屏，便于定位链路断与固件拒
+                            postLog(line);
+                        }
                     });
                 } catch (Throwable t) {
                     postLog("壁纸流程异常：" + t.getMessage());

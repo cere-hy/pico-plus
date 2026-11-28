@@ -274,7 +274,7 @@ public class MainActivity extends Activity {
     private Runnable mTtsIdleStop = null;
 
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.13";
+    private static final String CURRENT_APP_VER = "1.9.14";
 
     /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
      * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
@@ -1458,8 +1458,19 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 等一条 opcode 属于 wanted 的 STATUS 通知；其他 opcode（PROGRESS/BATT 等）丢弃继续等。 */
+    /**
+     * 等一条 opcode 属于 wanted 的 STATUS 通知；其他 opcode（PROGRESS/BATT 等）丢弃继续等。
+     * 文本推送 type=0 路径调用本签名（logUnknown=false），行为与历史逐字一致，零变化。
+     */
     private byte[] waitStatus(int[] wanted, long timeoutMs) {
+        return waitStatus(wanted, timeoutMs, false);
+    }
+
+    /**
+     * 000-39A-6：壁纸链专用重载——未知 STATUS opcode 记一行日志后继续等，不判错、不断连。
+     * 仅壁纸 Transport 包装传 logUnknown=true；文本链走两参数签名，行为完全不变。
+     */
+    private byte[] waitStatus(int[] wanted, long timeoutMs, boolean logUnknown) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         synchronized (lock) {
             while (true) {
@@ -1476,7 +1487,11 @@ public class MainActivity extends Activity {
                             return f;
                         }
                     }
-                    continue; // 非目标帧：丢弃，继续等
+                    // 非目标帧：壁纸链对白名单外的 opcode 记日志；文本链（logUnknown=false）静默丢弃。
+                    if (logUnknown && !com.cere.readpico.wallpaper.WallpaperRetryPolicy.isKnownStatusOp(op)) {
+                        uiLog(com.cere.readpico.wallpaper.WallpaperRetryPolicy.unknownOpLog(op));
+                    }
+                    continue; // 丢弃，继续等（不判错、不断连）
                 }
                 long rem = deadline - System.currentTimeMillis();
                 if (rem <= 0) {
@@ -3765,7 +3780,8 @@ public class MainActivity extends Activity {
                 return wpData != null && gatt != null && writeChar(wpData, b);
             }
             @Override public byte[] waitStatus(int[] wanted, long timeoutMs) {
-                return MainActivity.this.waitStatus(wanted, timeoutMs);
+                // 000-39A-6：壁纸链记录未知 STATUS opcode（如 0x16），文本链仍走两参数签名零变化。
+                return MainActivity.this.waitStatus(wanted, timeoutMs, true);
             }
             @Override public boolean isConnected() {
                 return gatt != null;

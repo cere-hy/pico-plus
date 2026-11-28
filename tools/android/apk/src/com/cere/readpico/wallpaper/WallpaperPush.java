@@ -59,10 +59,17 @@ public final class WallpaperPush {
     /** BEGIN 帧 title 槽起始字节偏移（83B 帧：magic2+op+ver+type+token2+total4+crc4+sid4=19）。 */
     public static final int TITLE_OFFSET = 19;
 
-    /** 全链超时（毫秒）：从 BEGIN 到最终 ACK/ERR 的一次推送总预算。 */
-    public static final long TIMEOUT_MS = 20000L;
+    /** 全链超时（毫秒）：从 BEGIN 到最终 ACK/ERR 的一次推送总预算。000-39A-6 起 15s，单一真源在策略类。 */
+    public static final long TIMEOUT_MS = WallpaperRetryPolicy.TIMEOUT_MS;
     /** 单帧写失败重试次数（不含首次）：首次 + 最多 2 次重试 = 最多 3 次写。 */
     public static final int MAX_WRITE_RETRY = 2;
+    /** 会话级重试：最多 2 次重试、间隔 >=3s、会话总上限 60s（000-39A-6）。 */
+    public static final int MAX_RETRY = WallpaperRetryPolicy.MAX_RETRY;
+    public static final long RETRY_GAP_MS = WallpaperRetryPolicy.RETRY_GAP_MS;
+    public static final long SESSION_CAP_MS = WallpaperRetryPolicy.SESSION_CAP_MS;
+    /** streak 持久化键（000-39A-6）：进程重启后跨会话保持。 */
+    private static final String KEY_LAST_FAIL_DATE = "last_fail_date";
+    private static final String KEY_FAIL_STREAK = "fail_streak";
 
     /** SharedPreferences 文件名与键前缀。 */
     public static final String SP_NAME = "wallpaper";
@@ -107,6 +114,8 @@ public final class WallpaperPush {
          * 负责恢复 STATUS 监听 + 探活。所有失败都会在 onFailed 之后收到本回调。
          */
         void onAbort();
+        /** 000-39A-6：健壮性诊断日志（TIMEOUT / ERR code=N）。default 保证旧实现零改动。 */
+        default void onDiag(String line) {}
     }
 
     private final SharedPreferences sp;
@@ -233,6 +242,10 @@ public final class WallpaperPush {
         saveRecord(mac, r); // 版本落定（或回退）立即持久化
 
         if (r.state == DeviceCapMemory.State.UNSUPPORTED) return false;
+        // 000-39A-6：连续 2 个自然日首连推送均失败 → 停自动推。手动 force 不经过本方法，仍可恢复。
+        // 读失败 streak 前先按本地日期归一：同一天重复读取不重复计数（归一在 fail() 写入时完成）。
+        int streak = sp.getInt(KEY_FAIL_STREAK, 0);
+        if (WallpaperRetryPolicy.shouldStopAutoPush(streak)) return false;
         // P1：「当天成功过就不推」已升级为三元组判定，见 shouldRegenerate()（渲染后、拿得到 PNG 指纹时调用）。
         // 旧键 last_success_ 只在 shouldRegenerate 里兼容读一次，不在此处挡路，避免残留旧键挡住升级后的重推。
 
@@ -327,7 +340,41 @@ public final class WallpaperPush {
         }
 
         try {
-            doSession(png, sessionId4LE, cb);
+            // 000-39A-6：会话级重试循环——首次 + 最多 2 次重试，间隔 >=3s，会话总上限 60s。
+            // 成功一次即清零 streak；失败按错误码决定是否重试、是否计入连续失败天数。
+            final long sessionStart = System.currentTimeMillis();
+            int attempt = 0;
+            while (true) {
+                attempt++;
+                AttemptResult r = doSessionOnce(png, sessionId4LE);
+                if (r.success) {
+                    succeed(cb); // 含 force 成功：清零 fail_streak + 记 lastDate
+                    return;
+                }
+                // 000-39A-6：TIMEOUT 与 ERR code=N 分日志输出，便于区分链路断与固件拒。
+                if (r.diag != null) safeDiag(cb, r.diag);
+                // 连续失败按天记账（同日幂等；code=1/3 不计，由策略类判）
+                if (WallpaperRetryPolicy.countsAsFail(r.code)) recordStreakFail();
+
+                boolean retry = WallpaperRetryPolicy.shouldRetry(r.code)
+                        && WallpaperRetryPolicy.canAttempt(attempt + 1)
+                        && !WallpaperRetryPolicy.sessionExpired(
+                                System.currentTimeMillis() - sessionStart);
+                if (!retry) {
+                    // 终局失败：有能力记忆分类则走 fail()（记账+回调）；否则仅回调。
+                    if (r.capKind != null) fail(r.capKind, cb);
+                    else { safeFailed(cb, r.uiKind); safeAbort(cb); }
+                    return;
+                }
+                try {
+                    Thread.sleep(WallpaperRetryPolicy.retryDelayMs(r.code));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    if (r.capKind != null) fail(r.capKind, cb);
+                    else { safeFailed(cb, r.uiKind); safeAbort(cb); }
+                    return;
+                }
+            }
         } finally {
             synchronized (lock) {
                 sessionActive = false; // 无论成功失败，会话标记必清
@@ -342,7 +389,53 @@ public final class WallpaperPush {
         push(png, sessionId4LE, cb);
     }
 
-    private void doSession(byte[] png, byte[] sid, Callback cb) {
+    /** 单次尝试的结果（不直接回调/记账，由 push 的重试循环统一收尾）。 */
+    private static final class AttemptResult {
+        final boolean success;
+        final int code;                             // WallpaperRetryPolicy.CODE_*（归一后）
+        final DeviceCapMemory.Failure capKind;      // 非 null=走 fail() 写能力记忆；null=不改能力记忆
+        final DeviceCapMemory.Failure uiKind;       // 回调 onFailed 的展示分类
+        final String diag;                          // 诊断日志（TIMEOUT / ERR code=N），null=不打
+        private AttemptResult(boolean s, int c, DeviceCapMemory.Failure cap,
+                              DeviceCapMemory.Failure ui, String diag) {
+            success = s; code = c; capKind = cap; uiKind = ui; this.diag = diag;
+        }
+        static AttemptResult ok() {
+            return new AttemptResult(true, WallpaperRetryPolicy.CODE_OK, null, null, null);
+        }
+        static AttemptResult fail(int code, DeviceCapMemory.Failure cap,
+                                  DeviceCapMemory.Failure ui) {
+            String d = null;
+            if (code == WallpaperRetryPolicy.CODE_TIMEOUT) d = WallpaperRetryPolicy.timeoutLog();
+            else if (code != WallpaperRetryPolicy.CODE_OK) d = WallpaperRetryPolicy.errLog(code);
+            return new AttemptResult(false, code, cap, ui, d);
+        }
+    }
+
+    /** STATUS DONE/ERR body 的 1 字节结果码按策略归一；无 body 用 fallback。 */
+    private static int statusCode(byte[] st, int fallback) {
+        byte[] body = PushProto.statusBody(st);
+        int c = body.length == 0 ? fallback : (body[0] & 0xFF);
+        return WallpaperRetryPolicy.normalizeUnknown(c);
+    }
+
+    /** 仅用于 onFailed 展示的能力分类（不写能力记忆）。 */
+    private static DeviceCapMemory.Failure uiKind(int code) {
+        return code == WallpaperRetryPolicy.CODE_BAD_IMAGE
+                ? DeviceCapMemory.Failure.REJECTED : DeviceCapMemory.Failure.NO_REPLY;
+    }
+
+    /** 连续失败按天记账：同日幂等，跨日由策略 +1；日期与去重键同源（设备本地 date）。 */
+    private void recordStreakFail() {
+        String date = curDate;
+        if (date == null || date.isEmpty()) return;
+        String last = sp.getString(KEY_LAST_FAIL_DATE, "");
+        int streak = sp.getInt(KEY_FAIL_STREAK, 0);
+        int next = WallpaperRetryPolicy.nextStreak(streak, last, date);
+        sp.edit().putInt(KEY_FAIL_STREAK, next).putString(KEY_LAST_FAIL_DATE, date).apply();
+    }
+
+    private AttemptResult doSessionOnce(byte[] png, byte[] sid) {
         final long deadline = System.currentTimeMillis() + TIMEOUT_MS;
         final long sessionId = readU32LE(sid, 0);
         final long crcU = PushProto.crc32(png) & 0xFFFFFFFFL; // Java int 转无符号 u32
@@ -352,20 +445,24 @@ public final class WallpaperPush {
         byte[] begin = PushProto.encodeBegin(total, crcU, sessionId, curToken,
                 PUSH_TYPE_WALLPAPER, WALLPAPER_TITLE);
         if (!writeWithRetry(begin, true)) {
-            fail(DeviceCapMemory.Failure.TRANSPORT, cb);
-            return;
+            return AttemptResult.fail(WallpaperRetryPolicy.CODE_TIMEOUT,
+                    DeviceCapMemory.Failure.TRANSPORT, DeviceCapMemory.Failure.TRANSPORT);
         }
 
         // 2) 等设备 READY / RESUME（同时挂 ERR / ACK，避免漏收）
-        byte[] st = waitFor(new int[]{ST_READY, ST_RESUME, ST_ERR, ST_WALL_ACK}, deadline, cb);
-        if (st == null) return; // waitFor 内部已完成 fail + 回调
+        byte[] st = waitFor(new int[]{ST_READY, ST_RESUME, ST_ERR, ST_WALL_ACK}, deadline);
+        if (st == null) return timeoutResult(); // waitFor 已完成超时分类，不再回调
 
         int op = PushProto.statusOp(st);
-        if (op == ST_ERR) { fail(DeviceCapMemory.Failure.REJECTED, cb); return; }
+        if (op == ST_ERR) {
+            int code = statusCode(st, WallpaperRetryPolicy.CODE_WRITE_FAIL);
+            return AttemptResult.fail(code, null, uiKind(code));
+        }
         if (op == ST_WALL_ACK) {
-            if (ackMatches(st, sessionId)) succeed(cb);
-            else fail(DeviceCapMemory.Failure.NO_REPLY, cb); // 早到但对账不一致
-            return;
+            // pico 0x1E ACK 的 body 是 session_id，不读结果码：对账不一致按 C（NO_REPLY）
+            if (ackMatches(st, sessionId)) return AttemptResult.ok();
+            return AttemptResult.fail(WallpaperRetryPolicy.CODE_WRITE_FAIL,
+                    DeviceCapMemory.Failure.NO_REPLY, DeviceCapMemory.Failure.NO_REPLY);
         }
 
         // RESUME：从设备 .part 已落盘偏移继续，seq 一并对齐
@@ -382,15 +479,14 @@ public final class WallpaperPush {
         int pos = startOffset;
         while (pos < total) {
             if (System.currentTimeMillis() >= deadline) {
-                failTimeout(cb); // 全链超时：连接还在=C，已断=B
-                return;
+                return timeoutResult(); // 全链超时：连接还在=C，已断=B
             }
             int len = Math.min(PushProto.DATA_PAYLOAD_MAX, total - pos);
             byte[] payload = Arrays.copyOfRange(png, pos, pos + len);
             byte[] data = PushProto.encodeData(seq, payload);
             if (!writeWithRetry(data, false)) {
-                fail(DeviceCapMemory.Failure.TRANSPORT, cb); // 写失败属传输类 B
-                return;
+                return AttemptResult.fail(WallpaperRetryPolicy.CODE_TIMEOUT,
+                        DeviceCapMemory.Failure.TRANSPORT, DeviceCapMemory.Failure.TRANSPORT);
             }
             pos += len;
             seq++;
@@ -399,8 +495,8 @@ public final class WallpaperPush {
         // 4) END（CTRL 4B 裸帧，复用 PushProto）
         byte[] end = PushProto.encodeCtrl(PushProto.OP_END);
         if (!writeWithRetry(end, true)) {
-            fail(DeviceCapMemory.Failure.TRANSPORT, cb);
-            return;
+            return AttemptResult.fail(WallpaperRetryPolicy.CODE_TIMEOUT,
+                    DeviceCapMemory.Failure.TRANSPORT, DeviceCapMemory.Failure.TRANSPORT);
         }
 
         // 5) 等最终 ACK / ERR——000-39A：按设备分派 ACK 等待策略。
@@ -413,23 +509,35 @@ public final class WallpaperPush {
         int[] finalWanted = ackKind == WallpaperProtoPolicy.AckKind.PICO_0x1E
                 ? new int[]{ST_WALL_ACK, ST_ERR, ST_READY, ST_RESUME}
                 : new int[]{ST_DONE, ST_ERR, ST_READY, ST_RESUME}; // STATUS_FRAME：DONE/ERR，不含 0x1E
-        st = waitFor(finalWanted, deadline, cb);
-        if (st == null) return;
+        st = waitFor(finalWanted, deadline);
+        if (st == null) return timeoutResult();
         op = PushProto.statusOp(st);
-        if (op == ST_ERR) { fail(DeviceCapMemory.Failure.REJECTED, cb); return; }
+        if (op == ST_ERR) {
+            int code = statusCode(st, WallpaperRetryPolicy.CODE_WRITE_FAIL);
+            return AttemptResult.fail(code, null, uiKind(code));
+        }
         if (op == ST_DONE) {
-            // STATUS 型 DONE：按 opcode 命中即成功，不读 body、不校验 session_id。
-            // 固件 DONE body 的 1B 结果码当前不被 APK 消费（跨端已确认可补字节）。
-            succeed(cb);
-            return;
+            // 000-39A-6：消费固件 DONE body 的 1B 结果码（code=0 成功；1 图不可用放弃；
+            // 2 写盘失败重试；3 忙退避；未知按 2）。pico 0x1E 分支不读 body、仍靠 session_id 对账。
+            int code = statusCode(st, WallpaperRetryPolicy.CODE_OK);
+            if (code == WallpaperRetryPolicy.CODE_OK) return AttemptResult.ok();
+            return AttemptResult.fail(code, null, uiKind(code));
         }
         if (op == ST_WALL_ACK) {
-            if (ackMatches(st, sessionId)) succeed(cb);
-            else fail(DeviceCapMemory.Failure.NO_REPLY, cb);
-            return;
+            if (ackMatches(st, sessionId)) return AttemptResult.ok();
+            return AttemptResult.fail(WallpaperRetryPolicy.CODE_WRITE_FAIL,
+                    DeviceCapMemory.Failure.NO_REPLY, DeviceCapMemory.Failure.NO_REPLY);
         }
         // 数据发完后又来 READY/RESUME：协议异常，按 C（连接还在但没给结论）
-        fail(DeviceCapMemory.Failure.NO_REPLY, cb);
+        return AttemptResult.fail(WallpaperRetryPolicy.CODE_WRITE_FAIL,
+                DeviceCapMemory.Failure.NO_REPLY, DeviceCapMemory.Failure.NO_REPLY);
+    }
+
+    /** 超时结果：连接还在=C（NO_REPLY，计失败），已断=B（TRANSPORT，计失败）。 */
+    private AttemptResult timeoutResult() {
+        DeviceCapMemory.Failure kind = transport != null && transport.isConnected()
+                ? DeviceCapMemory.Failure.NO_REPLY : DeviceCapMemory.Failure.TRANSPORT;
+        return AttemptResult.fail(WallpaperRetryPolicy.CODE_TIMEOUT, kind, kind);
     }
 
     /** 单帧写：首次 + 最多 MAX_WRITE_RETRY 次重试。 */
@@ -441,28 +549,17 @@ public final class WallpaperPush {
         return false;
     }
 
-    /** 等状态：返回 null 时已按「连接断=B / 仍在=C」完成分类与回调。 */
-    private byte[] waitFor(int[] wanted, long deadline, Callback cb) {
+    /** 等状态：返回 null 表示超时/等待失败，由调用方用 timeoutResult() 分类（本方法不回调、不记账）。 */
+    private byte[] waitFor(int[] wanted, long deadline) {
         long remain = deadline - System.currentTimeMillis();
-        if (remain <= 0) {
-            failTimeout(cb);
-            return null;
-        }
+        if (remain <= 0) return null;
         byte[] st;
         try {
             st = transport.waitStatus(wanted, remain);
         } catch (Throwable ignored) {
             st = null;
         }
-        if (st == null) failTimeout(cb); // 等空：连接还在=C，已断=B
-        return st;
-    }
-
-    /** 超时分类：连接仍在但无结论 → C；连接已断 → B。 */
-    private void failTimeout(Callback cb) {
-        fail(transport != null && transport.isConnected()
-                ? DeviceCapMemory.Failure.NO_REPLY
-                : DeviceCapMemory.Failure.TRANSPORT, cb);
+        return st; // null=等空：连接还在=C，已断=B（调用方 timeoutResult 判）
     }
 
     /** ACK body 前 4B 是 session_id u32 LE，必须与 BEGIN 一致才算落盘成功。 */
@@ -499,6 +596,11 @@ public final class WallpaperPush {
         }
         String mac = curMac;
         String date = curDate;
+        // 000-39A-6：成功一次清零连续失败计数（含 force 手动成功 → 恢复自动推）。
+        sp.edit()
+                .putInt(KEY_FAIL_STREAK, WallpaperRetryPolicy.resetStreak())
+                .remove(KEY_LAST_FAIL_DATE)
+                .apply();
         if (mac != null && !mac.isEmpty()) {
             DeviceCapMemory.Record r = loadRecord(mac);
             DeviceCapMemory.onSuccess(r, date);
@@ -519,6 +621,9 @@ public final class WallpaperPush {
     }
     private static void safeAbort(Callback cb) {
         try { cb.onAbort(); } catch (Throwable ignored) {}
+    }
+    private static void safeDiag(Callback cb, String line) {
+        try { cb.onDiag(line); } catch (Throwable ignored) {}
     }
 
     /* ==================== 五、SP 持久化（cap_ 记录用 org.json 简单序列化） ==================== */
