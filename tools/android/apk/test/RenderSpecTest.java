@@ -828,6 +828,46 @@ public final class RenderSpecTest {
         check(!before.equals(after),
                 "39B-2f 24b：偏移敏感（左移 1 字节后采样 hex 必变 " + before + " → " + after + "）");
 
+        // ============ 组25（000-39B-2g 分段 CRC）：七段行数 + 两条自洽 + 拒收 ============
+        // 本组不依赖 test/host 的 IndexCrc39B2e（本文件不进 dex、编译期也看不到 host 类），
+        // 就地用 java.util.zip.CRC32 钉死工具所依赖的判据逻辑：段行数 80×6+72、S7==总值、
+        // S1==前80独立值、raw_len=424489 拒收不出数据。行宽取 16B 仅作夹具（与判据无关）。
+        System.out.println("\n=== 组25 · 39B-2g 分段 CRC 判据契约（工具件，不进 dex） ===");
+        int[] segPlan25 = {80, 80, 80, 80, 80, 80, 72};
+        int segSum25 = 0;
+        for (int n : segPlan25) segSum25 += n;
+        // 25a · 七段行数：80×6 + 72 = 552，S7 必须 72。
+        check(segSum25 == 552 && segPlan25.length == 7 && segPlan25[6] == 72,
+                "39B-2g 25a：七段行数 80×6+72=552（S7=72，合计 " + segSum25 + "）");
+        int rowB25 = 16, rows25 = 552;
+        byte[] sidx25 = new byte[rows25 * rowB25];
+        for (int i = 0; i < sidx25.length; i++) sidx25[i] = (byte) ((i * 37 + 11) & 0xFF);
+        java.util.zip.CRC32 acc25 = new java.util.zip.CRC32();
+        long[] seg25 = new long[7];
+        int curRow25 = 0;
+        for (int s = 0; s < 7; s++) {
+            int st = curRow25 * rowB25, en = (curRow25 + segPlan25[s]) * rowB25;
+            acc25.update(sidx25, st, en - st);
+            seg25[s] = acc25.getValue() & 0xFFFFFFFFL;
+            curRow25 += segPlan25[s];
+        }
+        // 25b · S7（最后一段累计）== 整缓冲 CRC（累计口径的必然结果）。
+        java.util.zip.CRC32 whole25 = new java.util.zip.CRC32();
+        whole25.update(sidx25);
+        check(seg25[6] == (whole25.getValue() & 0xFFFFFFFFL),
+                "39B-2g 25b：S7 累计 == IDX_CRC 整缓冲值（0x" + Long.toHexString(seg25[6]) + "）");
+        // 25c · S1（首段累计）== 前 80 行独立 CRC（证明累计从 0 起算）。
+        java.util.zip.CRC32 first25 = new java.util.zip.CRC32();
+        first25.update(sidx25, 0, 80 * rowB25);
+        check(seg25[0] == (first25.getValue() & 0xFFFFFFFFL),
+                "39B-2g 25c：S1 累计 == 前 80 行独立 CRC（0x" + Long.toHexString(seg25[0]) + "）");
+        // 25d · 拒收：raw_len=424489（多 1 字节）→ 只报错，不产出 S1..S7。
+        boolean reject25 = false;
+        try { reject25Local(424489, 423936, segPlan25); }
+        catch (IllegalStateException e) { reject25 = e.getMessage().startsWith("REJECT"); }
+        check(reject25,
+                "39B-2g 25d：raw_len=424489 拒收（校验不通过不出 S1..S7）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
@@ -850,6 +890,20 @@ public final class RenderSpecTest {
         for (int i = 0; i < out.length; i++)
             out[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
         return out;
+    }
+
+    /** 39B-2g 拒收判据（与 test/host 工具同一口径）：长度/段行数全部通过才返回，否则抛 REJECT。 */
+    private static void reject25Local(int rawLen, int idxLen, int[] segLines) {
+        if (rawLen != 424488) throw new IllegalStateException("REJECT raw_len=" + rawLen);
+        if (idxLen != 423936) throw new IllegalStateException("REJECT idx_len=" + idxLen);
+        if (segLines == null || segLines.length != 7) throw new IllegalStateException("REJECT seg count");
+        int total = 0;
+        for (int i = 0; i < 7; i++) {
+            int expect = (i == 6) ? 72 : 80;
+            if (segLines[i] != expect) throw new IllegalStateException("REJECT seg" + (i + 1));
+            total += segLines[i];
+        }
+        if (total != 552) throw new IllegalStateException("REJECT total=" + total);
     }
 
     /** 工具输出格式行：两空格前缀 + 字段名左对齐 10 列 + 值（前缀恒 12 字符）。 */
