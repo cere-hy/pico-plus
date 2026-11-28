@@ -30,11 +30,11 @@ public final class UpdateCheckerTest {
     public static void main(String[] args) {
         System.out.println("UpdateCheckerTest（步 5 更新检测，纯逻辑，零 android 依赖）:");
 
-        // ---- 当前版本常量（与 AndroidManifest versionCode=44 / 1.9.11 对齐，000-39B-2e）----
-        check(UpdateChecker.CURRENT_VERSION_CODE == 44,
-                "当前 versionCode=44 在案");
-        check("1.9.11".equals(UpdateChecker.CURRENT_VERSION_NAME),
-                "当前 versionName=1.9.11 在案");
+        // ---- 当前版本常量（与 AndroidManifest versionCode=45 / 1.9.12 对齐，000-39B-2f）----
+        check(UpdateChecker.CURRENT_VERSION_CODE == 45,
+                "当前 versionCode=45 在案");
+        check("1.9.12".equals(UpdateChecker.CURRENT_VERSION_NAME),
+                "当前 versionName=1.9.12 在案");
 
         // ---- 版本源：自家 Pages 域独立 json，正式端点改一行常量 ----
         // 22:11 原断言钉「提案值须落在 pico-plus 单前缀」。17:54 裁决 §四：

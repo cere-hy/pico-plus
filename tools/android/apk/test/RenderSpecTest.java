@@ -806,9 +806,50 @@ public final class RenderSpecTest {
                         && "  IDX_HEAD  ab".equals(padLine("IDX_HEAD", "ab")),
                 "39B-2e 23d：格式串逐字符校验（SHA8/IDX_LEN/IDX_CRC/IDX_HEAD）");
 
+        // ============ 组24（000-39B-2f 采样点修正）：非均匀 + 偏移敏感判据 ============
+        // 本组不依赖 test/host 的 IndexCrc39B2e（本文件不进 dex、编译期也看不到 host 类），
+        // 就地钉死工具所依赖的两条判据逻辑：kinds>=2（非均匀）、shift by 1 后采样 hex 必变。
+        System.out.println("\n=== 组24 · 39B-2f 采样点判据契约（工具件，不进 dex） ===");
+        // 24a · 采样点非均匀：kinds16 对「全 03（边缘白）」=1（判失败），对含 2 种以上=通过。
+        byte[] white16 = new byte[16];
+        java.util.Arrays.fill(white16, (byte) 0x03);
+        byte[] mixed16 = hexToBytes("03030303030303030303020100000000"); // 真实 P1 采样值
+        check(kinds16(white16, 0, 16) == 1 && kinds16(mixed16, 0, 16) >= 2,
+                "39B-2f 24a：采样点非均匀判据 kinds16（全白=1 不通过，P1 实测 kinds="
+                        + kinds16(mixed16, 0, 16) + " 通过）");
+        // 24b · 偏移敏感：有内容缓冲左移 1 字节后，采样窗口 hex 必变（直接证明字段能诊断偏移）。
+        byte[] big = new byte[64];
+        for (int i = 0; i < big.length; i++) big[i] = (byte) (i % 4);
+        String before = hexRef(big, 16, 16);
+        byte[] shiftedBig = new byte[big.length];
+        System.arraycopy(big, 1, shiftedBig, 0, big.length - 1);
+        shiftedBig[big.length - 1] = 0;
+        String after = hexRef(shiftedBig, 16, 16);
+        check(!before.equals(after),
+                "39B-2f 24b：偏移敏感（左移 1 字节后采样 hex 必变 " + before + " → " + after + "）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
+    }
+
+    /** 16 字节窗口内不同索引值（0..3）的种类数（判据：>=2 为非均匀）。 */
+    private static int kinds16(byte[] b, int off, int len) {
+        boolean[] seen = new boolean[4];
+        int k = 0;
+        for (int i = off; i < off + len; i++) {
+            int v = b[i] & 0xFF;
+            if (v >= 0 && v < 4 && !seen[v]) { seen[v] = true; k++; }
+        }
+        return k;
+    }
+
+    /** hex 串转字节（测试夹具用；长度须为偶数）。 */
+    private static byte[] hexToBytes(String s) {
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++)
+            out[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
+        return out;
     }
 
     /** 工具输出格式行：两空格前缀 + 字段名左对齐 10 列 + 值（前缀恒 12 字符）。 */
