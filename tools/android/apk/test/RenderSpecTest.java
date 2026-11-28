@@ -450,10 +450,10 @@ public final class RenderSpecTest {
         }
         check(allFilterZero, "39A-5 3e：palette 解压后 552 行 filter byte 全 0x00（逐行校验）");
 
-        // --- 3f · 行结构：解压长度 == 769 × 552 = 424,488（令文 424,608 系笔误）---
+        // --- 3f · 行结构：解压长度 == 769 × 552 = 424,488（令文旧笔误值）---
         final int expectedRaw = (FW + 1) * FH; // 769 * 552 = 424488
         check(expectedRaw == 424488 && raw != null && raw.length == expectedRaw,
-                "39A-5 3f：解压 raw 长度 == 769×552 == 424488（令文 424608 笔误，按真值钉死）");
+                "39A-5 3f：解压 raw 长度 == 769×552 == 424488（令文旧笔误值，按真值钉死）");
 
         // --- 3g · 兼容：pico(depth 16) 出图与 ver37 逐字节一致（编码链零改动，哈希钉死）---
         // 本批只改判据/返回值/日志/去重键/filter 注释，未碰 GrayQuantizer/GrayPngEncoder/RenderSpec/量化链。
@@ -776,9 +776,63 @@ public final class RenderSpecTest {
                         && V3LayoutSpec.LAND_TEMP_PX == 150,
                 "39B-2d 22k：温度锚点 98/129、块高 150 未随曲线区改动");
 
+        // ============ 组23（000-39B-2e 工具件）：索引 CRC 判据契约 ============
+        // 本组不依赖 test/host 的 IndexCrc39B2e（本文件不进 dex、编译期也看不到 host 类），
+        // 就地用 java.util.zip.CRC32 复核「工具所依赖的判据逻辑」，钉死四性质。
+        System.out.println("\n=== 组23 · 39B-2e 索引 CRC 判据契约（工具件，不进 dex） ===");
+        byte[] probe = new byte[16];
+        for (int i = 0; i < 16; i++) probe[i] = (byte) (i * 7 + 3);
+        java.util.zip.CRC32 c1 = new java.util.zip.CRC32(); c1.update(probe);
+        java.util.zip.CRC32 c2 = new java.util.zip.CRC32(); c2.update(probe);
+        // 23a · CRC 确定性：同一缓冲连算两次同值。
+        check(c1.getValue() == c2.getValue(),
+                "39B-2e 23a：CRC 确定性（同缓冲两次同值 0x"
+                        + Long.toHexString(c1.getValue()) + "）");
+        // 23b · 单字节敏感：改 1 字节 CRC 必变。
+        byte[] mut = probe.clone(); mut[8] ^= 1;
+        java.util.zip.CRC32 c3 = new java.util.zip.CRC32(); c3.update(mut);
+        check(c3.getValue() != c1.getValue(),
+                "39B-2e 23b：单字节改动 CRC 必变（0x" + Long.toHexString(c1.getValue())
+                        + " → 0x" + Long.toHexString(c3.getValue()) + "）");
+        // 23c · 首末 16 字节 hex 各 32 字符且与逐字节 hex 相等。
+        String pHead = hexLower(probe, 0, 16);
+        String pTail = hexLower(probe, 0, 16);
+        check(pHead.length() == 32 && pTail.length() == 32 && pHead.equals(hexRef(probe, 0, 16)),
+                "39B-2e 23c：IDX_HEAD/TAIL 各 32 字符且逐字节一致（" + pHead + "）");
+        // 23d · 输出格式串逐字符校验（两空格 + 字段名左对齐 10 列 + 值）。
+        check("  SHA8      01234567".equals(padLine("SHA8", "01234567"))
+                        && "  IDX_LEN   423936".equals(padLine("IDX_LEN", "423936"))
+                        && "  IDX_CRC   01234567".equals(padLine("IDX_CRC", "01234567"))
+                        && "  IDX_HEAD  ab".equals(padLine("IDX_HEAD", "ab")),
+                "39B-2e 23d：格式串逐字符校验（SHA8/IDX_LEN/IDX_CRC/IDX_HEAD）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
+    }
+
+    /** 工具输出格式行：两空格前缀 + 字段名左对齐 10 列 + 值（前缀恒 12 字符）。 */
+    private static String padLine(String name, String value) {
+        return String.format(java.util.Locale.ROOT, "  %-10s%s", name, value);
+    }
+
+    /** 与 hexRef 独立实现的 hex（StringBuilder + Character.forDigit）。 */
+    private static String hexLower(byte[] b, int off, int len) {
+        StringBuilder sb = new StringBuilder(len * 2);
+        for (int i = off; i < off + len; i++) {
+            int u = b[i] & 0xFF;
+            sb.append(Character.forDigit(u >>> 4, 16)).append(Character.forDigit(u & 0x0F, 16));
+        }
+        return sb.toString();
+    }
+
+    private static String hexRef(byte[] b, int off, int len) {
+        StringBuilder sb = new StringBuilder(len * 2);
+        for (int i = off; i < off + len; i++) {
+            int u = b[i] & 0xFF;
+            sb.append("0123456789abcdef".charAt(u >>> 4)).append("0123456789abcdef".charAt(u & 0x0F));
+        }
+        return sb.toString();
     }
 
     private static String fmt(float v) {
