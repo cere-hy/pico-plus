@@ -212,6 +212,12 @@ public final class WallpaperPush {
     public synchronized int getDevDepth() { return devDepth; }
     public synchronized int getCurToken() { return curToken; }
 
+    /**
+     * 000-39A-7 第5项：只读连续失败天数，供设置页显示"自动推送已暂停"提示。
+     * 纯读取，不改变记账逻辑；停推判据仍由 WallpaperRetryPolicy.shouldStopAutoPush 单点决定。
+     */
+    public synchronized int getFailStreak() { return sp.getInt(KEY_FAIL_STREAK, 0); }
+
     /* ==================== 二、今天是否该推 ==================== */
 
     /**

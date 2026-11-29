@@ -138,4 +138,35 @@ public final class RenderPolicy {
         int[] ext = resolveExtent(deviceName);
         return V3LayoutSpec.forSize(ext[0], ext[1]);
     }
+
+    /* ==================== 000-39A-7：P9 离线预览 + 推送共用尺寸分派 ====================
+     * 三层口径（纯函数，零 Android 依赖，宿主可断言；eego- 判据只此一处，绘制层不判设备名）：
+     *   1) 设备上报 (repW,repH) 均 >0        → portraitExtent 竖屏归一化（pico 有上报，行为零变化）；
+     *   2) 上报缺失(0,0)且设备名 eego- 前缀  → resolveExtent = 768×552 横版；
+     *   3) 其余（无上报 / pico / 未知）      → 684×1216 回退（与 ver47 逐字节相同）。
+     * 背景：EEGO 的 5B CAPS 无宽高字段（devWidth/devHeight=0），旧代码 portraitExtent(0,0)=684×1216，
+     * 故 EEGO 推图一直是竖版；39B 的横版版面从未在推送链生效。本函数让 EEGO 走横版，pico 路径不变。
+     */
+    public static int[] resolveExtentFor(String deviceName, int repW, int repH) {
+        if (repW > 0 && repH > 0) return V3LayoutSpec.portraitExtent(repW, repH);
+        if (DeviceKind.fromName(deviceName) == DeviceKind.Kind.EEGO) return resolveExtent(deviceName);
+        return new int[]{684, 1216};
+    }
+
+    /**
+     * 000-39A-7：横版出图规格。仅当尺寸命中 768×552（isLandscapeSize）走 PALETTE EEGO，
+     * 其余返回 null 表示"走既有 decision() 旧路"——这是 27a/27d 逐字节不变的关键：
+     * 绝不把回退分支改成 render(spec=DEFAULT)（那会是 00/55/AA/FF，破坏 ver47 的 4 档直出）。
+     */
+    public static RenderSpec renderSpecFor(int width, int height) {
+        return V3LayoutSpec.isLandscapeSize(width, height) ? RenderSpec.EEGO : null;
+    }
+
+    /**
+     * 000-39A-7：P9 出图设备名（当前连接优先，无连接用持久化 last_device）。
+     * 纯函数封装 chooseDeviceName，供 MainActivity 与宿主断言同一口径。
+     */
+    public static String activeDeviceName(String connected, String persisted) {
+        return chooseDeviceName(connected, persisted);
+    }
 }

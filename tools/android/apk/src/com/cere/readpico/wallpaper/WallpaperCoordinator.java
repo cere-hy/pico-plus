@@ -99,6 +99,17 @@ public final class WallpaperCoordinator {
      * @return 8-bit 灰度 PNG 字节；失败返回 null。
      */
     public byte[] renderPreview(int width, int height, boolean dither1bit) {
+        // 000-39A-7：原三参签名保留，委托给四参重载并传 forcedSpec=null（走既有旧路）。
+        // 未连接 / pico / 未知 / 16级开关各分支逐字节与 ver47 相同（27a/27d 硬门禁）。
+        return renderPreview(width, height, dither1bit, null);
+    }
+
+    /**
+     * 000-39A-7：P9 按设备分派渲染。
+     * @param forcedSpec 非 null（横版 PALETTE = RenderSpec.EEGO）时直接走 render(spec)；
+     *                   null 走既有 useSpecPath(d) 旧路——回退分支零变化。
+     */
+    public byte[] renderPreview(int width, int height, boolean dither1bit, RenderSpec forcedSpec) {
         if (width <= 0 || height <= 0) return null;
         final long tsEnter = System.currentTimeMillis();
         // §九 回改第2项：出图流程入口解析一次 decision，局部变量贯穿本流程。
@@ -112,10 +123,15 @@ public final class WallpaperCoordinator {
         WallpaperRenderer.Input in = toInput(data);
         // .28 令五：P9 也补 D2 RES depth 行（P9 固定 16 灰阶直出，report=out=目标尺寸）。
         postLog(WallpaperDiag.res(width, height, width, height, 16));
-        // §九 回改第2项：渲染用流程入口已取到的局部变量 d，不在渲染点二次调用 decision()。
-        byte[] png = RenderPolicy.useSpecPath(d)
-                ? WallpaperRenderer.render(in, width, height, d.spec)   // 开关开：16 级
-                : WallpaperRenderer.render(in, width, height, dither1bit); // 开关关/离线：原路径 4 值
+        // 000-39A-7：forcedSpec 优先（横版 PALETTE）；否则沿用 useSpecPath(d) 旧路。
+        byte[] png;
+        if (forcedSpec != null) {
+            png = WallpaperRenderer.render(in, width, height, forcedSpec);
+        } else {
+            png = RenderPolicy.useSpecPath(d)
+                    ? WallpaperRenderer.render(in, width, height, d.spec)   // 开关开：16 级
+                    : WallpaperRenderer.render(in, width, height, dither1bit); // 开关关/离线：原路径 4 值
+        }
         if (png == null || png.length == 0) return null;
         // 000-39A-3 §二.3：出图日志 source 三态 + bytes=最终 PNG 长度。
         postLog(d.logLine(png.length));
@@ -217,19 +233,32 @@ public final class WallpaperCoordinator {
                         return;
                     }
                     // 2) 按设备上报分辨率渲染 PNG（.22：竖屏归一化，修 1216×684 横图白屏）
+                    // 000-39A-7：尺寸改走三层 resolveExtentFor——上报优先(pico 零变化)，
+                    // 无上报且 eego-(5B CAPS) → 768×552 横版，否则 684×1216 回退。
                     int repW = push.getDevWidth(), repH = push.getDevHeight();
-                    int[] extent = V3LayoutSpec.portraitExtent(repW, repH);
+                    String devName = RenderPolicy.activeDeviceName(curDeviceName,
+                            ctx.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
+                                    .getString(KEY_LAST_DEVICE, ""));
+                    int[] extent = RenderPolicy.resolveExtentFor(devName, repW, repH);
                     int w = extent[0], h = extent[1];
                     // D2 RES：转置 + depth 一眼可见（.28：depth 是对拍 sha8 的判据）
                     postLog(WallpaperDiag.res(repW, repH, w, h, push.getDevDepth()));
                     WallpaperRenderer.Input in = toInput(data);
-                    // §九 回改第2项：渲染用流程入口已取到的局部变量 d，不在渲染点二次调用 decision()。
-                    byte[] png = RenderPolicy.useSpecPath(d)
-                            ? WallpaperRenderer.render(in, w, h, d.spec)             // 开关开：16 级
-                            // 39A-5 第1项：<=1 改 ==1（判据下沉 WallpaperDiag.dither1bit，truth table 直测生产判据）。
-                            // 未声明 depth=-1（及 0）不再误入抖动分支；EEGO 不靠名字特判，靠 depth 事实。
-                            : WallpaperRenderer.render(in, w, h,
-                                    WallpaperDiag.dither1bit(push.getDevDepth())); // 开关关：原路径
+                    // 000-39A-7：横版(768×552)强制 PALETTE EEGO；否则沿用既有 useSpecPath/旧路。
+                    // eego 的 resolve() 是 use16=false，故必须按尺寸显式选 spec，不能靠 useSpecPath。
+                    RenderSpec forced = RenderPolicy.renderSpecFor(w, h);
+                    byte[] png;
+                    if (forced != null) {
+                        png = WallpaperRenderer.render(in, w, h, forced); // EEGO 横版 PALETTE
+                    } else {
+                        // §九 回改第2项：渲染用流程入口已取到的局部变量 d，不在渲染点二次调用 decision()。
+                        png = RenderPolicy.useSpecPath(d)
+                                ? WallpaperRenderer.render(in, w, h, d.spec)         // 开关开：16 级
+                                // 39A-5 第1项：<=1 改 ==1（判据下沉 WallpaperDiag.dither1bit）。
+                                // 未声明 depth=-1（及 0）不误入抖动；EEGO 不靠名字特判，靠 depth 事实。
+                                : WallpaperRenderer.render(in, w, h,
+                                        WallpaperDiag.dither1bit(push.getDevDepth())); // 开关关：原路径
+                    }
                     if (png == null || png.length == 0) {
                         postLog("壁纸渲染失败");
                         release();

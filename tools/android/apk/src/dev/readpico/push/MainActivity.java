@@ -756,8 +756,9 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // P9：离线出图预览（不连蓝牙）——渲染 v3 版式直接存相册，供视觉快速迭代/真机对照。
+        // 000-39A-7：按当前/最近设备分派尺寸，文案改为"跟随设备尺寸"；未连接仍出图（回退竖版）。
         Button btnPreview = new Button(this);
-        btnPreview.setText("预览今日壁纸（存相册，无需连接）");
+        btnPreview.setText("预览今日壁纸（存相册，跟随设备尺寸）");
         btnPreview.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { offlineWallpaperPreview(); }
         });
@@ -3804,21 +3805,35 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    final int w = 684, h = 1216; // 与 Pico 上报分辨率一致的预览尺寸
-                    byte[] png = wallpaper != null ? wallpaper.renderPreview(w, h, false) : null;
+                    // 000-39A-7：三层分派——当前连接 foundName → 持久化 last_device → 684×1216 回退。
+                    // P9 无设备上报，repW/repH 传 0；eego- 名走 768×552 横版，其余回退竖版。
+                    final String dev = com.cere.readpico.wallpaper.RenderPolicy.activeDeviceName(
+                            foundName,
+                            getSharedPreferences(
+                                    com.cere.readpico.wallpaper.WallpaperCoordinator.SP_NAME,
+                                    MODE_PRIVATE).getString(
+                                    com.cere.readpico.wallpaper.WallpaperCoordinator.KEY_LAST_DEVICE, ""));
+                    final int[] ext = com.cere.readpico.wallpaper.RenderPolicy.resolveExtentFor(dev, 0, 0);
+                    final int w = ext[0], h = ext[1];
+                    final boolean landscape = com.cere.readpico.wallpaper.V3LayoutSpec.isLandscapeSize(w, h);
+                    final com.cere.readpico.wallpaper.RenderSpec forced =
+                            com.cere.readpico.wallpaper.RenderPolicy.renderSpecFor(w, h);
+                    byte[] png = wallpaper != null ? wallpaper.renderPreview(w, h, false, forced) : null;
                     if (png == null || png.length == 0) {
                         runOnUiThread(new Runnable() { @Override public void run() {
                             uiLog("P9：预览生成失败（数据聚合或渲染异常）");
                         }});
                         return;
                     }
+                    // 方案 A：默认档目录保持 ReadPico，非默认档（横版 EEGO）加 _768x552 后缀，避免互相覆盖。
+                    final String relDir = android.os.Environment.DIRECTORY_PICTURES
+                            + "/ReadPico" + (landscape ? "_768x552" : "");
                     String name = "wallpaper_preview_" + System.currentTimeMillis() + ".png";
                     android.content.ContentValues cv = new android.content.ContentValues();
                     cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name);
                     cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png");
                     if (android.os.Build.VERSION.SDK_INT >= 29) {
-                        cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
-                                android.os.Environment.DIRECTORY_PICTURES + "/ReadPico");
+                        cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, relDir);
                     }
                     android.net.Uri uri = getContentResolver().insert(
                             android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
@@ -3830,9 +3845,14 @@ public class MainActivity extends Activity {
                     // 000-39A-4 第1项：P9 日志补 pngSha8——用与 ENCODED 行同一函数、同一最终落盘数组。
                     // 规格贯穿判据：开关开时 P9 的 pngSha8 须与推送 ENCODED 的 pngSha8 严格相等。
                     final String pngSha8 = com.cere.readpico.wallpaper.PushDedup.sha8(png);
+                    // 000-39A-7：日志补 spec= 与 dev=（未分派 dev=-、spec=DEFAULT）；
+                    // pngSha8= 的位置与格式保持不变（39A-4 的 P9==推送哈希判据依赖它）。
+                    final String specTag = forced != null ? "EEGO" : "DEFAULT";
+                    final String devTag = (dev == null || dev.isEmpty()) ? "-" : dev;
+                    final String dirTag = landscape ? "ReadPico_768x552" : "ReadPico";
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        uiLog("P9：预览已存入相册 Pictures/ReadPico（" + bytes + " 字节 / " + w + "×" + h
-                                + "|pngSha8=" + pngSha8 + "）");
+                        uiLog("P9：预览已存入相册 Pictures/" + dirTag + "（" + bytes + " 字节 / " + w + "×" + h
+                                + "|pngSha8=" + pngSha8 + "|spec=" + specTag + "|dev=" + devTag + "）");
                     }});
                 } catch (final Throwable t) {
                     runOnUiThread(new Runnable() { @Override public void run() {
@@ -3979,6 +3999,17 @@ public class MainActivity extends Activity {
         cbAutoPush.setText("连接后自动推送壁纸（默认开；关闭后仅手动发送）");
         cbAutoPush.setChecked(wsp.getBoolean(PREF_WP_AUTO_PUSH, true));
         box.addView(cbAutoPush);
+
+        // 000-39A-7 第5项：fail_streak>=2 停自动推后给用户可见提示（纯 UI 文案，不改逻辑）。
+        // 判据复用 WallpaperRetryPolicy.shouldStopAutoPush 单点，避免两处各写 >=2。
+        final int wpStreak = wallpaper != null && wallpaper.getPush() != null
+                ? wallpaper.getPush().getFailStreak() : 0;
+        if (com.cere.readpico.wallpaper.WallpaperRetryPolicy.shouldStopAutoPush(wpStreak)) {
+            TextView pauseHint = new TextView(this);
+            pauseHint.setTextSize(12);
+            pauseHint.setText("自动推送已暂停（连续 2 天失败），点「立即推送」恢复");
+            box.addView(pauseHint);
+        }
 
         // 000-39A-4 第3项：16 级灰度实验开关（默认关）——已真机验证观感无差异，判定不启用。
         // 关：走 ver35 原路径 4 值；开：pico 走 16 级。EEGO/未知设备不消费本开关。

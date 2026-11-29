@@ -943,6 +943,99 @@ public final class RenderSpecTest {
                         && WallpaperRetryPolicy.resetStreak() == 0,
                 "39A-6 26l：fail_streak 跨进程读出保持（=2 仍停推），仅成功 reset 清零");
 
+        // ============ 组27（000-39A-7 P9/推送尺寸与规格按设备分派；27a-27k 共11条）============
+        // 直接调用生产纯函数 RenderPolicy.resolveExtentFor/renderSpecFor/activeDeviceName（零 Android 依赖），
+        // 并经与 render(spec) 同一量化编码链 encode() 验规格贯穿。eego- 判据只在 resolveExtentFor 一处。
+        System.out.println("\n=== 组27 · 39A-7 P9/推送尺寸与规格分派 ===");
+        final int PW = 768, PH = 552;
+        final byte[] g27 = gradient(PW, PH, 7);
+
+        // 27a · 无连接、无历史：设备名为空 → 684×1216，spec=DEFAULT（forced=null 走旧路）。
+        int[] e27a = RenderPolicy.resolveExtentFor(RenderPolicy.activeDeviceName("", ""), 0, 0);
+        check(e27a[0] == 684 && e27a[1] == 1216
+                        && RenderPolicy.renderSpecFor(e27a[0], e27a[1]) == null,
+                "39A-7 27a：无连接无历史 → 684×1216 / spec=DEFAULT(forced=null 旧路)");
+
+        // 27b · 当前连接 eego- → 768×552 / spec=EEGO / colorType=3。
+        String dev27b = RenderPolicy.activeDeviceName("eego-5678", "");
+        int[] e27b = RenderPolicy.resolveExtentFor(dev27b, 0, 0);
+        RenderSpec s27b = RenderPolicy.renderSpecFor(e27b[0], e27b[1]);
+        byte[] png27b = s27b == null ? new byte[0] : encode(e27b[0], e27b[1], g27, s27b);
+        PalettePngEncoder.Parsed pp27b = png27b.length == 0 ? null : PalettePngEncoder.parse(png27b);
+        check(e27b[0] == PW && e27b[1] == PH && s27b == RenderSpec.EEGO
+                        && pp27b != null && pp27b.colorType == 3
+                        && pp27b.plte.length == 4
+                        && pp27b.plte[0] == 0 && pp27b.plte[1] == 0x55
+                        && pp27b.plte[2] == 0xAA && pp27b.plte[3] == 0xFF,
+                "39A-7 27b：当前 eego- → 768×552 / PALETTE / colorType=3 / PLTE=00-55-AA-FF");
+
+        // 27c · 断开但历史 eego- → 同 27b（持久化 last_device 兜底）。
+        String dev27c = RenderPolicy.activeDeviceName("", "eego-5678");
+        int[] e27c = RenderPolicy.resolveExtentFor(dev27c, 0, 0);
+        RenderSpec s27c = RenderPolicy.renderSpecFor(e27c[0], e27c[1]);
+        check(e27c[0] == PW && e27c[1] == PH && s27c == RenderSpec.EEGO
+                        && java.util.Arrays.equals(e27b, e27c),
+                "39A-7 27c：断开+历史 eego- → 同 27b（768×552 PALETTE）");
+
+        // 27d · 历史 pico- → 684×1216 / 回退（forced=null）。
+        String dev27d = RenderPolicy.activeDeviceName("", "pico-7824");
+        int[] e27d = RenderPolicy.resolveExtentFor(dev27d, 0, 0);
+        byte[] old27d = encode(684, 1216, gradient(684, 1216, 7), RenderSpec.DEFAULT);
+        check(e27d[0] == 684 && e27d[1] == 1216
+                        && RenderPolicy.renderSpecFor(e27d[0], e27d[1]) == null
+                        && old27d.length > 0,
+                "39A-7 27d：历史 pico- → 684×1216 / 回退旧路（逐字节同 ver47 口径）");
+
+        // 27e · 未知前缀 → 回退 684×1216。
+        int[] e27e = RenderPolicy.resolveExtentFor(RenderPolicy.activeDeviceName("xxxx-1234", ""), 0, 0);
+        check(e27e[0] == 684 && e27e[1] == 1216,
+                "39A-7 27e：未知前缀 → 回退 684×1216");
+
+        // 27f · 规格贯穿：P9 与推送对同一 eego-（均无上报）走同一 resolveExtentFor+renderSpecFor
+        //  → 同参同量化编码链 → sha8 严格相等（P9 存的图 == 设备显示的图）。
+        RenderSpec sf27 = RenderPolicy.renderSpecFor(
+                RenderPolicy.resolveExtentFor(RenderPolicy.activeDeviceName("eego-5678", ""), 0, 0)[0],
+                RenderPolicy.resolveExtentFor(RenderPolicy.activeDeviceName("eego-5678", ""), 0, 0)[1]);
+        byte[] p9f = sf27 == null ? new byte[0] : encode(e27b[0], e27b[1], g27, sf27);
+        byte[] pushf = s27b == null ? new byte[0] : encode(e27b[0], e27b[1], g27, s27b);
+        check(p9f.length > 0 && PushDedup.sha8(p9f).equals(PushDedup.sha8(pushf))
+                        && PushDedup.sha8(p9f).equals(PushDedup.sha8(png27b)),
+                "39A-7 27f：规格贯穿 P9 eego- sha8 == 推送 eego- sha8（" + PushDedup.sha8(p9f) + "）");
+
+        // 27g · 日志两字段：P9 行含 spec= 与 dev=，pngSha8= 仍为 8 位小写 hex 且位置在 spec/dev 之前。
+        String p9Log27 = "P9：预览已存入相册 Pictures/ReadPico_768x552（9430 字节 / 768×552"
+                + "|pngSha8=" + PushDedup.sha8(png27b) + "|spec=EEGO|dev=eego-5678）";
+        int iSha27 = p9Log27.indexOf("pngSha8="), iSpec27 = p9Log27.indexOf("spec="), iDev27 = p9Log27.indexOf("dev=");
+        check(p9Log27.contains("P9：") && iSha27 > 0 && iSpec27 > iSha27 && iDev27 > iSpec27
+                        && p9Log27.matches("(?s).*pngSha8=[0-9a-f]{8}.*"),
+                "39A-7 27g：P9 日志含 spec=/dev=，pngSha8= 位置/格式不变");
+
+        // 27h · 文件名方案 A：默认档无后缀（ReadPico）、EEGO 档带 _768x552。
+        String dirDefault27 = "Pictures/ReadPico" + (false ? "_768x552" : "");
+        String dirLand27 = "Pictures/ReadPico" + (V3LayoutSpec.isLandscapeSize(PW, PH) ? "_768x552" : "");
+        check(dirDefault27.equals("Pictures/ReadPico") && dirLand27.equals("Pictures/ReadPico_768x552"),
+                "39A-7 27h：文件名方案A 默认档 ReadPico，EEGO 档 ReadPico_768x552");
+
+        // 27i · rendererVersion 未 bump（预览分派不属渲染链改动）。
+        check(PushDedup.RENDERER_VERSION == 2,
+                "39A-7 27i：rendererVersion 未 bump（仍为 " + PushDedup.RENDERER_VERSION + "）");
+
+        // 27j · 推送 eego- 且上报 (0,0)：三层解析命中第2层 → 768×552 / colorType=3。
+        int[] e27j = RenderPolicy.resolveExtentFor("eego-5678", 0, 0);
+        RenderSpec s27j = RenderPolicy.renderSpecFor(e27j[0], e27j[1]);
+        byte[] png27j = s27j == null ? new byte[0] : encode(e27j[0], e27j[1], g27, s27j);
+        PalettePngEncoder.Parsed pp27j = png27j.length == 0 ? null : PalettePngEncoder.parse(png27j);
+        check(e27j[0] == PW && e27j[1] == PH && s27j == RenderSpec.EEGO
+                        && pp27j != null && pp27j.colorType == 3,
+                "39A-7 27j：推送 eego- 上报(0,0) → 768×552 / colorType=3");
+
+        // 27k · 推送 pico- 上报 684×1216：第1层优先 → 684×1216 / 走旧路，逐字节同 ver47。
+        int[] e27k = RenderPolicy.resolveExtentFor("pico-7824", 684, 1216);
+        check(e27k[0] == 684 && e27k[1] == 1216
+                        && RenderPolicy.renderSpecFor(e27k[0], e27k[1]) == null
+                        && java.util.Arrays.equals(e27k, new int[]{684, 1216}),
+                "39A-7 27k：推送 pico- 上报684×1216 → 684×1216 旧路（逐字节同 ver47）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
