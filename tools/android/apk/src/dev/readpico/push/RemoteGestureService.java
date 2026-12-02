@@ -19,6 +19,7 @@ package dev.readpico.push;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.Intent;
 import android.graphics.Path;
 import android.view.accessibility.AccessibilityEvent;
 
@@ -42,9 +43,20 @@ public final class RemoteGestureService extends AccessibilityService {
     @Override
     public void onInterrupt() { }
 
+    /**
+     * 系统解绑（用户在设置里关闭、或系统回收）时清零 holder。
+     * 000-44 前置 1：只写 onDestroy 不够——解绑不一定走到 onDestroy，会留「僵尸非空」，
+     * 让面板/分派误以为服务仍在。clear() 同时把 RemoteCapability 真源归零。
+     */
+    @Override
+    public boolean onUnbind(Intent intent) {
+        RemoteControlPanel.RemoteGestureServiceHolder.clear();
+        return super.onUnbind(intent);
+    }
+
     @Override
     public void onDestroy() {
-        RemoteControlPanel.RemoteGestureServiceHolder.set(null);
+        RemoteControlPanel.RemoteGestureServiceHolder.clear();
         super.onDestroy();
     }
 

@@ -64,10 +64,9 @@ public final class RemoteDispatcher {
     public static final int LOG_CAP = 8;
     private final List<String> logs = new ArrayList<String>(LOG_CAP);
 
-    /* 能力三态 + 总开关，默认全 false。 */
+    /* 能力三态 + 总开关，默认全 false。无障碍不再持快照，改查 RemoteCapability 运行态真源。 */
     private boolean enabled;
     private boolean mediaCapable;
-    private boolean a11yCapable;
     private boolean connected;
 
     /* 计数（面板能力位 + 宿主断言）。 */
@@ -80,12 +79,10 @@ public final class RemoteDispatcher {
 
     public void setEnabled(boolean v) { enabled = v; }
     public void setMediaCapable(boolean v) { mediaCapable = v; }
-    public void setA11yCapable(boolean v) { a11yCapable = v; }
     public void setConnected(boolean v) { connected = v; }
 
     public boolean isEnabled() { return enabled; }
     public boolean isMediaCapable() { return mediaCapable; }
-    public boolean isA11yCapable() { return a11yCapable; }
     public boolean isConnected() { return connected; }
 
     public int getCountTotal() { return countTotal; }
@@ -162,13 +159,16 @@ public final class RemoteDispatcher {
                     "t=" + nowMs + " UNKNOWN_IGNORED seq=" + e.seq + " event=" + e.event + "（忽略，不抛错）");
         }
 
-        // 两通道独立能力探测：手势只受 a11y 门控，媒体只受 media 门控，互不阻断。
-        boolean capable = (channel == Channel.MEDIA) ? mediaCapable : a11yCapable;
-        if (!capable) {
+        // 000-44：两通道独立能力探测——手势只看运行态真源（holder 是否绑定），
+        // 媒体只看 AudioManager 能力。不再持有 a11yCapable 构造快照：声明态变化
+        // 在此处完全不可见（28j）。
+        final boolean gesture = (channel == Channel.GESTURE);
+        final RemoteCapability.Reason reason =
+                RemoteCapability.reason(enabled, mediaCapable, gesture);
+        if (reason != RemoteCapability.Reason.READY) {
             countLogOnly++;
-            String gate = (channel == Channel.MEDIA) ? "媒体能力未就绪" : "无障碍服务未开启";
             return record(action, channel, false, nowMs, e.seq,
-                    "t=" + nowMs + " LOGONLY seq=" + e.seq + " " + action + "（" + gate + "，只记日志，不弹窗阻断）");
+                    "t=" + nowMs + " LOGONLY seq=" + e.seq + " " + action + " reason=" + reason);
         }
 
         countDelivered++;

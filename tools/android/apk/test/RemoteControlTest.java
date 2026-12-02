@@ -14,6 +14,7 @@
  */
 package dev.readpico.push;
 
+import com.cere.readpico.wallpaper.RemoteCapability;
 import com.cere.readpico.wallpaper.RemoteDispatcher;
 import com.cere.readpico.wallpaper.RemoteEventProto;
 
@@ -26,12 +27,12 @@ public final class RemoteControlTest {
         else { fail++; System.out.println("  [FAIL] " + msg); }
     }
 
-    /** 造一个全能力开通的 dispatcher（开关开/媒体就绪/无障碍开/连接）。 */
+    /** 造一个全能力开通的 dispatcher（开关开/媒体就绪/无障碍运行态真源置真/连接）。 */
     private static RemoteDispatcher openDispatcher() {
         RemoteDispatcher d = new RemoteDispatcher();
         d.setEnabled(true);
         d.setMediaCapable(true);
-        d.setA11yCapable(true);
+        RemoteCapability.setA11yReady(true);
         d.setConnected(true);
         return d;
     }
@@ -130,7 +131,7 @@ public final class RemoteControlTest {
 
         // 降级关键项：无障碍关 → 手势只记日志、媒体仍工作（两通道独立）
         RemoteDispatcher dg = openDispatcher();
-        dg.setA11yCapable(false);
+        RemoteCapability.setA11yReady(false);
         RemoteDispatcher.Result gesture = dg.dispatch(RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 1, 0, 1)), 300L);
         RemoteDispatcher.Result media = dg.dispatch(RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 1, 0, 2)), 301L);
         check(!gesture.delivered && gesture.action == RemoteDispatcher.Action.PAGE && gesture.log.contains("LOGONLY"),
@@ -151,8 +152,9 @@ public final class RemoteControlTest {
                 "媒体能力未就绪：手势通道不受影响，照常投递");
 
         // 默认关闭 + 零日志噪音
+        RemoteCapability.resetA11y();
         RemoteDispatcher dOff = new RemoteDispatcher();
-        check(!dOff.isEnabled() && !dOff.isMediaCapable() && !dOff.isA11yCapable() && !dOff.isConnected(),
+        check(!dOff.isEnabled() && !dOff.isMediaCapable() && !RemoteCapability.isA11yReady() && !dOff.isConnected(),
                 "首启四态全 false（默认关闭，不弹授权框）");
         RemoteDispatcher.Result off = dOff.dispatch(RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 1, 0, 1)), 500L);
         check(off.action == RemoteDispatcher.Action.DISABLED && !off.delivered && off.log.isEmpty(),

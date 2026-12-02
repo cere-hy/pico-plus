@@ -38,6 +38,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.cere.readpico.wallpaper.RemoteCapability;
 import com.cere.readpico.wallpaper.RemoteDispatcher;
 import com.cere.readpico.wallpaper.RemoteEventProto;
 
@@ -51,6 +52,7 @@ public final class RemoteControlPanel {
     private final RemoteMediaBridge media;
     private AlertDialog dialog;
     private TextView capsView;
+    private TextView guideView;
     private TextView logView;
 
     public RemoteControlPanel(Context ctx) {
@@ -60,13 +62,16 @@ public final class RemoteControlPanel {
         // 开关默认关闭：读缺省 false，绝不因首次启动而打开/弹框。
         SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
         setEnabled(sp.getBoolean(KEY_ENABLED, false));
-        // 能力探测：两通道独立。媒体看 AudioManager；无障碍看系统设置里是否已启用本服务；
+        // 能力探测：两通道独立。媒体看 AudioManager；无障碍**运行态**由 holder/service
+        // 生命周期同步进 RemoteCapability（声明态 Settings.Secure 只用于引导文案）。
         // 连接态由外部 setConnected() 按真实链路更新（面板注入时用「本地注入」态）。
         dispatcher.setMediaCapable(media.isCapable());
-        dispatcher.setA11yCapable(isA11yEnabled());
     }
 
-    /** 无障碍服务是否已由用户在系统设置手动开启（只探测、不申请）。 */
+    /**
+     * 无障碍服务是否已由用户在系统设置手动开启（声明态，只探测、不申请）。
+     * 000-44：此值**只用于引导文案**，不再参与能力显示或分派判定。
+     */
     public boolean isA11yEnabled() {
         try {
             String raw = Settings.Secure.getString(ctx.getContentResolver(),
@@ -78,6 +83,24 @@ public final class RemoteControlPanel {
         }
     }
 
+    /**
+     * 无障碍排查：跳系统无障碍设置。返回后由 3 秒绑定超时 + holder 监听共同刷新提示。
+     * 只做引导，不硬检测受限设置（Android 13+ 无可靠状态查询 API）。
+     */
+    private void openAccessibilitySettings() {
+        try {
+            ctx.startActivity(new android.content.Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Throwable t) {
+            Toast.makeText(ctx, "无法打开系统设置：" + t, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 绑定超时 3 秒：系统绑定稍慢时不误报；3 秒后仍空则按声明态给「受限设置」或「请开启」。
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() { refresh(); }
+        }, 3000);
+    }
+
     public void setConnected(boolean v) { dispatcher.setConnected(v); }
     public boolean isEnabled() { return dispatcher.isEnabled(); }
 
@@ -87,10 +110,10 @@ public final class RemoteControlPanel {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, v).apply();
     }
 
-    /** 能力位三态字符串（面板 ③）。 */
+    /** 能力位三态字符串（面板 ③）。无障碍只认运行态（holder），见 capabilityLabel。 */
     public String capabilityLine() {
         return "媒体=" + (dispatcher.isMediaCapable() ? "就绪" : "未就绪")
-                + " | 无障碍=" + (isA11yEnabled() ? "已开启" : "未开启")
+                + " | 无障碍=" + RemoteCapability.capabilityLabel(isA11yEnabled(), RemoteCapability.isA11yReady())
                 + " | 连接=" + (dispatcher.isConnected() ? "已连" : "未连");
     }
 
@@ -174,12 +197,26 @@ public final class RemoteControlPanel {
         capsView.setPadding(0, 0, 0, dp(8));
         root.addView(capsView);
 
+        // 000-44：引导行——由「声明态 + 运行态」组合决定文案（唯一使用声明态处）。
+        guideView = new TextView(ctx);
+        guideView.setTextSize(12);
+        guideView.setPadding(0, 0, 0, dp(8));
+        root.addView(guideView);
+
         TextView hint = new TextView(ctx);
         hint.setTextSize(12);
         hint.setText("遥控功能默认关闭。开启仅在本地验通路；"
                 + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。");
         hint.setPadding(0, 0, 0, dp(8));
         root.addView(hint);
+
+        // 000-44 第 2 项：无障碍排查入口（跳系统设置；不硬检测受限设置）。
+        final Button diag = new Button(ctx);
+        diag.setText("无障碍排查（打开系统设置）");
+        diag.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openAccessibilitySettings(); }
+        });
+        root.addView(diag);
 
         final Button toggle = new Button(ctx);
         root.addView(toggle);
@@ -223,6 +260,13 @@ public final class RemoteControlPanel {
         root.addView(sv, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(220)));
 
+        // 000-44 第 4 项：计数口径说明（解决「投递=9 与 seq=21 落差」误判）。
+        TextView countNote = new TextView(ctx);
+        countNote.setTextSize(11);
+        countNote.setText("投递=N 只计实际下发；LOGONLY 不计入，逐条显示在下方日志。");
+        countNote.setPadding(0, dp(4), 0, dp(4));
+        root.addView(countNote);
+
         final Button clear = new Button(ctx);
         clear.setText("清空日志");
         clear.setOnClickListener(new View.OnClickListener() {
@@ -234,11 +278,18 @@ public final class RemoteControlPanel {
             @Override public void onClick(View v) {
                 boolean next = !isEnabled();
                 setEnabled(next);
-                if (next && !isA11yEnabled()) {
-                    Toast.makeText(ctx, "已开启遥控（本地验通路）。无障碍未开启：手势只记日志，媒体照常。",
+                if (next && !RemoteCapability.isA11yReady()) {
+                    Toast.makeText(ctx, "已开启遥控（本地验通路）。无障碍服务未绑定：手势只记日志，媒体照常。",
                             Toast.LENGTH_LONG).show();
                 }
                 refresh();
+            }
+        });
+
+        // holder 空→非空（服务被系统绑定）的瞬间刷新面板，避免「勾了但面板不更新」。
+        RemoteGestureServiceHolder.setListener(new Runnable() {
+            @Override public void run() {
+                uiHandler.post(new Runnable() { @Override public void run() { refresh(); } });
             }
         });
         refresh();
@@ -250,6 +301,9 @@ public final class RemoteControlPanel {
                     @Override public void onClick(DialogInterface d, int w) { d.dismiss(); }
                 })
                 .create();
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface d) { RemoteGestureServiceHolder.setListener(null); }
+        });
         dialog.show();
         refresh();
     }
@@ -262,6 +316,10 @@ public final class RemoteControlPanel {
                     + " 日志态=" + dispatcher.getCountLogOnly()
                     + " 未知=" + dispatcher.getCountUnknown());
         }
+        if (guideView != null) {
+            guideView.setText("无障碍：" + RemoteCapability.guide(
+                    isA11yEnabled(), RemoteCapability.isA11yReady()));
+        }
         if (logView != null) logView.setText(recentLogs());
     }
 
@@ -269,10 +327,36 @@ public final class RemoteControlPanel {
         return Math.round(v * ctx.getResources().getDisplayMetrics().density);
     }
 
-    /** 系统绑定的无障碍服务实例持有者（RemoteGestureService.onServiceConnected 里登记）。 */
+    /**
+     * 系统绑定的无障碍服务实例持有者（RemoteGestureService 生命周期里登记/清零）。
+     * 000-44：set()/clear() 同步把运行态写入 RemoteCapability 单一真源，并通知面板刷新；
+     * 解绑(onUnbind)/销毁(onDestroy)必须 clear()，否则会出现「僵尸非空」。
+     */
     public static final class RemoteGestureServiceHolder {
         private static volatile RemoteGestureService instance;
-        public static void set(RemoteGestureService s) { instance = s; }
+        private static volatile Runnable onChanged;
+
+        public static void set(RemoteGestureService s) {
+            instance = s;
+            RemoteCapability.setA11yReady(s != null);
+            notifyChanged();
+        }
+
         public static RemoteGestureService get() { return instance; }
+
+        public static boolean isReady() { return instance != null; }
+
+        /** 解绑/销毁统一入口：实例清空 + 真源归零 + 通知刷新。 */
+        public static void clear() { set(null); }
+
+        /** 面板打开时登记刷新回调；对话框消失时置 null，避免持有已销毁视图。 */
+        public static void setListener(Runnable r) { onChanged = r; }
+
+        private static void notifyChanged() {
+            Runnable r = onChanged;
+            if (r != null) {
+                try { r.run(); } catch (Throwable ignored) { }
+            }
+        }
     }
 }

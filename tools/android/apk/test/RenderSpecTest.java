@@ -1036,6 +1036,101 @@ public final class RenderSpecTest {
                         && java.util.Arrays.equals(e27k, new int[]{684, 1216}),
                 "39A-7 27k：推送 pico- 上报684×1216 → 684×1216 旧路（逐字节同 ver47）");
 
+        // ============ 组28：000-44 无障碍三态归一（纯逻辑，零 android 依赖） ============
+        System.out.println("  -- 组28：无障碍三态归一（单一真源=holder 运行态） --");
+
+        // 28a · 解绑/销毁后运行态真源归零（holder 无僵尸非空）。
+        RemoteCapability.setA11yReady(true);
+        RemoteCapability.resetA11y();
+        check(!RemoteCapability.isA11yReady(),
+                "28a：解绑/销毁后运行态真源归零（holder 无僵尸非空）");
+
+        // 28b · 能力显示只由 holder 决定，声明态任意值不影响。
+        boolean b28 = RemoteCapability.capabilityLabel(false, false).equals("未就绪")
+                && RemoteCapability.capabilityLabel(true, false).equals("未就绪")
+                && RemoteCapability.capabilityLabel(false, true).equals("就绪")
+                && RemoteCapability.capabilityLabel(true, true).equals("就绪");
+        check(b28, "28b：能力显示只由 holder 决定（空→未就绪/非空→就绪），声明态任意值不影响");
+
+        // 28c · 声明态已勾选 + holder 空 → 「受限设置」分支，不是「请开启服务」。
+        check(RemoteCapability.guide(true, false).contains("受限设置")
+                        && !RemoteCapability.guide(true, false).contains("请开启"),
+                "28c：已勾选+holder空 → 「受限设置」引导，不是「请开启服务」");
+
+        // 28d · 声明态未勾选 + holder 空 → 「请开启服务」分支（非受限）。
+        String gd28 = RemoteCapability.guide(false, false);
+        check(gd28.contains("系统设置") && gd28.contains("无障碍") && !gd28.contains("受限"),
+                "28d：未勾选+holder空 → 「请开启服务」引导（非受限分支）");
+
+        // 28e · holder 空时手势事件 → LOGONLY reason=NO_ACC_SERVICE，不投递。
+        RemoteCapability.resetA11y();
+        RemoteDispatcher disp28 = new RemoteDispatcher();
+        disp28.setEnabled(true);
+        disp28.setMediaCapable(true);
+        disp28.setConnected(true);
+        RemoteDispatcher.Result g28 = disp28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_BACK, 1, 0, 5)), 700L);
+        check(!g28.delivered && g28.action == RemoteDispatcher.Action.BACK
+                        && g28.log.contains("LOGONLY") && g28.log.contains("reason=NO_ACC_SERVICE"),
+                "28e：holder空 → 手势 LOGONLY reason=NO_ACC_SERVICE，不投递（不 performGlobalAction）");
+
+        // 28f · 总开关关闭 → DISABLED，日志缓冲保持空（与 ver48 现状一致）。
+        RemoteDispatcher dOff28 = new RemoteDispatcher();
+        RemoteDispatcher.Result off28 = dOff28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 1, 0, 6)), 701L);
+        check(off28.action == RemoteDispatcher.Action.DISABLED && !off28.delivered
+                        && off28.log.isEmpty() && dOff28.getLogs().isEmpty(),
+                "28f：总开关关闭 → DISABLED，日志缓冲保持空（与 ver48 现状一致）");
+
+        // 28g · 媒体能力缺失 → CAP_MISSING（枚举），自然语言零残留。
+        RemoteCapability.setA11yReady(true);
+        RemoteDispatcher dMedia28 = new RemoteDispatcher();
+        dMedia28.setEnabled(true);
+        dMedia28.setMediaCapable(false);
+        dMedia28.setConnected(true);
+        RemoteDispatcher.Result m28 = dMedia28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_VOL_UP, 1, 0, 7)), 702L);
+        check(!m28.delivered && m28.log.contains("reason=CAP_MISSING")
+                        && !m28.log.contains("媒体能力未就绪"),
+                "28g：媒体能力缺失 → reason=CAP_MISSING（枚举），自然语言零残留");
+
+        // 28h · 三个 LOGONLY reason 值穷举，无第四种字符串。
+        int nonReady28 = 0;
+        boolean enumOk28 = true;
+        for (RemoteCapability.Reason rc28 : RemoteCapability.Reason.values()) {
+            if (rc28 == RemoteCapability.Reason.READY) continue;
+            nonReady28++;
+            if (!(rc28 == RemoteCapability.Reason.NO_ACC_SERVICE
+                    || rc28 == RemoteCapability.Reason.DISABLED
+                    || rc28 == RemoteCapability.Reason.CAP_MISSING)) enumOk28 = false;
+        }
+        check(nonReady28 == 3 && enumOk28,
+                "28h：LOGONLY 原因穷举三值（NO_ACC_SERVICE/DISABLED/CAP_MISSING），无第四种");
+
+        // 28i · canControlDevice：holder 空 false、非空 true（可注入运行态验证）。
+        RemoteCapability.resetA11y();
+        boolean empty28 = !RemoteCapability.canControlDevice();
+        RemoteCapability.setA11yReady(true);
+        boolean full28 = RemoteCapability.canControlDevice();
+        check(empty28 && full28, "28i：canControlDevice() holder空→false、非空→true");
+
+        // 28j · 声明态变「已勾选」但 holder 仍空 → 能力显示与分派结果都不变（核心）。
+        boolean labelInvariant28 = RemoteCapability.capabilityLabel(true, false)
+                .equals(RemoteCapability.capabilityLabel(false, false));
+        RemoteCapability.resetA11y();
+        RemoteDispatcher dU28 = new RemoteDispatcher();
+        dU28.setEnabled(true);
+        dU28.setMediaCapable(true);
+        dU28.setConnected(true);
+        RemoteDispatcher.Result rA28 = dU28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_HOME, 1, 0, 8)), 703L);
+        RemoteDispatcher.Result rB28 = dU28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_HOME, 1, 0, 9)), 704L);
+        check(labelInvariant28 && rA28.log.contains("reason=NO_ACC_SERVICE")
+                        && rB28.log.contains("reason=NO_ACC_SERVICE")
+                        && !rA28.delivered && !rB28.delivered,
+                "28j：声明态变已勾选但holder仍空 → 能力显示与分派结果都不变（仍 NO_ACC_SERVICE）");
+
         System.out.println("结果 / result: " + pass + " passed, " + fail + " failed — "
                 + (fail == 0 ? "ALL PASS" : "HAS FAILURE"));
         if (fail > 0) System.exit(1);
