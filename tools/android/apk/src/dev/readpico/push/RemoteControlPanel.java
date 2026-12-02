@@ -260,10 +260,11 @@ public final class RemoteControlPanel {
         root.addView(sv, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(220)));
 
-        // 000-44 第 4 项：计数口径说明（解决「投递=9 与 seq=21 落差」误判）。
+        // 000-44 第 3/4 项：底部固定说明行——计数口径 + LOGONLY 语义（不再逐条塞进日志）。
         TextView countNote = new TextView(ctx);
         countNote.setTextSize(11);
-        countNote.setText("投递=N 只计实际下发；LOGONLY 不计入，逐条显示在下方日志。");
+        countNote.setText("投递=N 只计实际下发；LOGONLY 不计入，逐条显示在下方日志。\n"
+                + "LOGONLY 语义：只记日志，不弹窗阻断，不影响媒体通道。");
         countNote.setPadding(0, dp(4), 0, dp(4));
         root.addView(countNote);
 
