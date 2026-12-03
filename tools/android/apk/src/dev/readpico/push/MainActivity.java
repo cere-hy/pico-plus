@@ -281,6 +281,10 @@ public class MainActivity extends Activity {
      * 默认关闭、显式开启；无障碍手势需用户系统设置手动开，App 不主动弹授权框。 */
     private RemoteControlPanel remotePanel = null;
 
+    /* 34 批：入口锚日志用的 ts 基线（开机毫秒，无符号低 32 位差值口径）。
+     * 与面板内的 seq 基线互不相干：这里只算「两次按键间隔」，断了就置 -1。 */
+    private long remoteLastTs = -1L;
+
     private static final String PREF = "ai";
     private static final String PREF_KEY = "api_key";
     private static final String PREF_BASE = "base_url";
@@ -357,8 +361,9 @@ public class MainActivity extends Activity {
                         refreshTtsStatus();
                         // 32批：断连清壁纸能力门，按钮退出 UI 树；下次重连重探。
                         if (wallpaper != null) wallpaper.onDisconnected();
-                        // 000-46：面板若开着，同步断连态并清 seq 基线（设备重启后 seq 归零也能接住）。
+                        // 34 批：面板若开着，同步断连态并清 seq/ts 基线（设备重启后归零也能接住）。
                         if (remotePanel != null) remotePanel.setConnected(false);
+                        remoteLastTs = -1L;
                     }
                 });
             }
@@ -2270,15 +2275,26 @@ public class MainActivity extends Activity {
 
     /** 分发设备来的状态帧：0x18 记能力位，0x17 触发查词，0x19 听书页文本。 */
     private void dispatchAiStatus(byte[] frame) {
-        // 000-46 第 2 项：入口锚日志。刻意放在「面板是否存在」这道门**之前**——
+        // 34 批第 2 项：入口锚日志。刻意放在「面板是否存在」这道门**之前**——
         // 面板默认不打开，若把日志放进 onRemoteFrame，联调时看不到任何到达痕迹。
-        // 这里只对 'PR' 帧记一行（含 magic/len/op/判据），非遥控帧零开销零日志。
+        // 含 magic/len/op/seq/event/dt（dt=同会话按键间隔，ts 无符号低 32 位差值）。
+        // 非遥控帧零开销零日志。
         if (com.cere.readpico.wallpaper.RemoteEventProto.looksLike(frame)) {
             int entry = com.cere.readpico.wallpaper.RemoteEventProto.checkEntry(frame);
             String opHex = frame.length > com.cere.readpico.wallpaper.RemoteEventProto.OFF_OP
                     ? "0x" + Integer.toHexString(frame[com.cere.readpico.wallpaper.RemoteEventProto.OFF_OP] & 0xFF)
                     : "-";
-            uiLog("remote: magic=PR len=" + frame.length + " op=" + opHex
+            String detail = "";
+            if (entry == com.cere.readpico.wallpaper.RemoteEventProto.ENTRY_OK) {
+                com.cere.readpico.wallpaper.RemoteEventProto.Event ev =
+                        com.cere.readpico.wallpaper.RemoteEventProto.decode(frame);
+                if (ev != null) {
+                    long dt = com.cere.readpico.wallpaper.RemoteEventProto.tsDelta(remoteLastTs, ev.tsMs);
+                    remoteLastTs = ev.tsMs;
+                    detail = " seq=" + ev.seq + " event=" + ev.event + " dt=" + dt;
+                }
+            }
+            uiLog("remote: magic=PR len=" + frame.length + " op=" + opHex + detail
                     + " entry=" + com.cere.readpico.wallpaper.RemoteEventProto.entryReason(entry));
         }
         // 000-43 .32 遥控件：遥控帧 magic 'PR' 首字节 0x50，与壁纸 BEGIN 'PC'(0x50 0x43)

@@ -333,7 +333,7 @@ public final class RemoteControlTest {
                         && RemoteEventProto.entryReason(RemoteEventProto.ENTRY_BAD_VER).contains("BAD_VER"),
                 "29c：ver=2 判 BAD_VER、decode=null，日志短语含 BAD_VER（拒收并记日志）");
 
-        // 29d · ts 按相对 tick 消费：设备重启 ts 归零照常解析投递；会话基线未知时 seq=0 也算新帧。
+        // 29d · ts 无符号低 32 位差值：回绕 0xFFFFFFFE→0x00000001 差值=3；设备重启归零不触发异常。
         RemoteCapability.setA11yReady(true);
         RemoteDispatcher dTs = new RemoteDispatcher();
         dTs.setEnabled(true);
@@ -341,15 +341,18 @@ public final class RemoteControlTest {
         dTs.setConnected(true);
         byte[] fTs0 = RemoteEventProto.encode(RemoteEventProto.EV_VOL_DOWN, 0L, 0L, 0L);
         RemoteDispatcher.Result rTs0 = dTs.dispatch(RemoteEventProto.decode(fTs0), 900L);
-        check(RemoteEventProto.decode(fTs0).tsMs == 0L && rTs0.delivered
-                        && RemoteEventProto.isNewerSeq(-1L, 0L),
-                "29d：ts=0（设备重启归零）照常投递不触发异常；基线未知时 seq=0 判新帧");
+        check(RemoteEventProto.tsDelta(0xFFFFFFFEL, 0x00000001L) == 3L
+                        && RemoteEventProto.tsDelta(0xFFFFFFFFL, 0L) == 1L
+                        && RemoteEventProto.tsDelta(-1L, 0L) == -1L
+                        && RemoteEventProto.decode(fTs0).tsMs == 0L && rTs0.delivered,
+                "29d：ts 无符号低32位差值（0xFFFFFFFE→1 差3、0xFFFFFFFF→0 差1）；ts 归零照常投递不触发异常");
 
-        // 29e · seq 32 位自然回绕：0xFFFFFFFE → 0x00000001 判新；同值/回退判旧。
-        check(RemoteEventProto.isNewerSeq(0xFFFFFFFEL, 0x00000001L)
-                        && !RemoteEventProto.isNewerSeq(5L, 5L)
-                        && !RemoteEventProto.isNewerSeq(5L, 4L),
-                "29e：seq 回绕 0xFFFFFFFE→0x00000001 判新帧；同值/回退判旧帧");
+        // 29e · seq：首帧无条件接受（含 seq=0）；后续 diff==0 判重；回绕 0xFFFFFFFE→1 判新。
+        check(!RemoteEventProto.isDuplicateSeq(-1L, 0L)
+                        && RemoteEventProto.isDuplicateSeq(7L, 7L)
+                        && !RemoteEventProto.isDuplicateSeq(0xFFFFFFFEL, 0x00000001L)
+                        && !RemoteEventProto.isDuplicateSeq(5L, 4L),
+                "29e：seq 首帧(含0)无条件接受；diff==0 判重；回绕 0xFFFFFFFE→1 判新；回退帧不判重");
 
         // 29f · paramOf 按 u32 LE 取值（大端反例 0x01000000 用以证明不是按大端解）。
         byte[] fLe = new byte[RemoteEventProto.FRAME_LEN];

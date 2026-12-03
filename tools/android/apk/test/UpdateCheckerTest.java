@@ -30,7 +30,7 @@ public final class UpdateCheckerTest {
     public static void main(String[] args) {
         System.out.println("UpdateCheckerTest（步 5 更新检测，纯逻辑，零 android 依赖）:");
 
-        // ---- 当前版本常量（与 AndroidManifest versionCode=50 / 1.9.17 对齐，000-46）----
+        // ---- 当前版本常量（与 AndroidManifest versionCode=50 / 1.9.17 对齐，34 批）----
         check(UpdateChecker.CURRENT_VERSION_CODE == 50,
                 "当前 versionCode=50 在案");
         check("1.9.17".equals(UpdateChecker.CURRENT_VERSION_NAME),

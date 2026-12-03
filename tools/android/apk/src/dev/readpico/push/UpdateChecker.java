@@ -26,7 +26,7 @@ public final class UpdateChecker {
     /** 发现新版本。 */
     public static final int UPDATE_AVAILABLE = 1;
 
-    /** 当前 APK 版本，与 AndroidManifest.xml 对齐（versionCode=50 / versionName=1.9.17，000-46 PR 帧族契约对齐件；固件侧仍为 .40，本批 APK 独立编号）。 */
+    /** 当前 APK 版本，与 AndroidManifest.xml 对齐（versionCode=50 / versionName=1.9.17，34 批 PR 帧族契约对齐件；固件侧同批 34 号（EEGO 执行端），APK 独立编号）。 */
     public static final int CURRENT_VERSION_CODE = 50;
     public static final String CURRENT_VERSION_NAME = "1.9.17";
 

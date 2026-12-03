@@ -148,7 +148,7 @@ public final class RemoteControlPanel {
      * @return 是否消费了该帧（true=遥控帧已处理，调用方应 return 不再走既有分支）
      */
     public boolean onRemoteFrame(byte[] frame) {
-        // 000-46 第 1 项：入口判据单点（与宿主断言 29a/29b/29c 同一条代码路径）。
+        // 34 批第 1 项：入口判据单点（与宿主断言 29a/29b/29c 同一条代码路径）。
         final int entry = RemoteEventProto.checkEntry(frame);
         if (entry == RemoteEventProto.ENTRY_NOT_REMOTE) return false;
         if (entry != RemoteEventProto.ENTRY_OK) {
@@ -160,9 +160,9 @@ public final class RemoteControlPanel {
         if (!isEnabled()) return true; // 开关关闭：静默吞掉遥控帧，零日志噪音
         RemoteEventProto.Event parsed = RemoteEventProto.decode(frame);
         if (parsed == null) return true; // 解析层已降级（长度/版本/magic 任一不符）
-        // seq 去重（000-46 第 1 项）：32 位回绕按 diff>0 判新帧；重复/回退帧丢弃不投递。
-        if (!RemoteEventProto.isNewerSeq(lastSeq, parsed.seq)) {
-            uiLogBridge("remote: DROP seq=" + parsed.seq + " last=" + lastSeq + "（重复/乱序）");
+        // seq 判重（34 批令）：首帧无条件接受；后续仅 diff==0 判重，乱序/回退帧照收。
+        if (RemoteEventProto.isDuplicateSeq(lastSeq, parsed.seq)) {
+            uiLogBridge("remote: DROP seq=" + parsed.seq + "（diff==0 重复帧）");
             return true;
         }
         lastSeq = parsed.seq;
@@ -186,7 +186,7 @@ public final class RemoteControlPanel {
 
     private long seqNext = 1;
 
-    /** 接收侧 seq 基线（000-46）：只由 onRemoteFrame 更新；-1 = 会话基线未知（首帧/断连后）。 */
+    /** 接收侧 seq 基线（34 批）：只由 onRemoteFrame 更新；-1 = 会话基线未知（首帧/断连后）。 */
     private long lastSeq = -1L;
 
     private void performGesture(RemoteDispatcher.Action action) {

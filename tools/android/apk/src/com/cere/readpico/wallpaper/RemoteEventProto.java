@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 中文：000-43 批 `.32` 遥控件 —— 遥控事件帧定义与编解码（纯逻辑，零 Android 依赖）。
- *       000-46 批按 000-45 契约更正版对齐：入口判据、帧长严格 24、ver 拒收、
- *       ts 相对 tick 语义、seq 32 位回绕判新帧、param 读取器。
+ *       34 批（2026-12-03 令）按定稿契约对齐：入口判据、帧长严格 24、ver 拒收、
+ *       ts 开机毫秒无符号低 32 位差值、seq 首帧无条件接受 + diff==0 判重、param 读取器。
  *
  * 帧族归属（000-45 契约更正，以 EEGO 设备侧代码为准）：
  *   STATUS 通道（...f13）上 0x50 首字节此前从未出现；点词 0x1A、壁纸 DONE/ERR
@@ -53,7 +53,7 @@ public final class RemoteEventProto {
     public static final int OFF_SEQ = 18;     // u32 LE, 18..21
     public static final int OFF_RESERVED = 22; // 22..23 恒 0（接收侧忽略不校验，留扩展）
 
-    /* ---- 入口判据码（000-46 第 1/2 项）----
+    /* ---- 入口判据码（34 批第 1/2 项）----
      * 这是 onRemoteFrame 首段的唯一判据，宿主可直接断言（面板是 Android View，不可实例化）。
      *  OK          本帧族且契约合规 → 进解析
      *  NOT_REMOTE  首字节不是 'PR' → 静默放过，交回 STATUS 其余 opcode 分派（零日志）
@@ -151,7 +151,7 @@ public final class RemoteEventProto {
     }
 
     /**
-     * 入口判据（000-46）：只做「是不是本帧族 + 契约是否合规」，不解析载荷、不分配对象。
+     * 入口判据（34 批）：只做「是不是本帧族 + 契约是否合规」，不解析载荷、不分配对象。
      * 顺序与契约一致：magic → 帧长（严格 24）→ ver。长度先于 ver，短帧不读 OFF_VER 之外的字节。
      */
     public static int checkEntry(byte[] frame) {
@@ -184,18 +184,31 @@ public final class RemoteEventProto {
     }
 
     /**
-     * seq 判新帧（000-45 契约）：32 位自然回绕，按 {@code (int)(seq - last) > 0} 判，
-     * 不做严格连续性校验（丢帧不追、乱序不重排）。{@code last < 0} 表示会话基线未知
-     * （首帧 / 断连重置），恒判新帧——设备上电 seq 从 0 起也据此接住。
+     * seq 判重（34 批令口径，取代 000-45 契约文的「diff&gt;0 判新」）：
+     *  - 首帧**无条件接受**（{@code lastSeq < 0}，含设备上电 seq=0 的第一帧）；
+     *  - 后续仅 {@code (int)(seq - last) == 0} 判重 —— 只丢重复帧，不丢乱序/回退帧
+     *    （乱序不重排、丢帧不追，属分派层的既定降级策略）；
+     *  - 32 位自然回绕下 0xFFFFFFFE → 0x00000001 差值非 0，自然判新帧。
      */
-    public static boolean isNewerSeq(long lastSeq, long seq) {
-        if (lastSeq < 0) return true;
-        return (int) (seq - lastSeq) > 0;
+    public static boolean isDuplicateSeq(long lastSeq, long seq) {
+        if (lastSeq < 0) return false;
+        return (int) (seq - lastSeq) == 0;
+    }
+
+    /**
+     * ts 差值（34 批令）：设备开机毫秒，取**无符号低 32 位差值**，只用于同会话内的
+     * 按键间隔判定，不跨会话比较。设备重启归零时差值会很大，但本函数不做阈值判断、
+     * 不抛异常——阈值由调用方按需定，协议层只提供无符号差值。
+     * {@code prevTs < 0}（会话首帧）返回 -1 表示无基线。
+     */
+    public static long tsDelta(long prevTs, long ts) {
+        if (prevTs < 0) return -1L;
+        return (ts - prevTs) & 0xFFFFFFFFL;
     }
 
     /**
      * 解码。未知/非本协议/截断一律降级返回 null，绝不抛异常。
-     * 000-46 起帧长**严格等于** FRAME_LEN：长 1 字节的尾巴不再被静默接受（契约定长 24）。
+     * 34 批起帧长**严格等于** FRAME_LEN：长 1 字节的尾巴不再被静默接受（契约定长 24）。
      * 注意：即使 event 是未知值，只要帧头合法仍返回 Event（由分派器计未知并忽略），
      * 这样「未知帧型忽略」发生在分派层，解析层不替业务做决定。
      */
