@@ -43,6 +43,8 @@ extern "C" {
 #define PUSH_DIR "/sdcard/.readpico"
 #define PUSH_PART_PATH PUSH_DIR "/push.part"
 #define PUSH_TEXT_PATH PUSH_DIR "/push.txt"
+/// 32批：壁纸 PNG 落盘路径（/sdcard/pictures/ 前缀是 transfer_set_wallpaper 的硬要求）。
+#define PUSH_WALLPAPER_PATH "/sdcard/pictures/wallpaper_push.png"
 /// 旧书的暂存名：提交时先 rename 到这里，新书就位成功才删。成品路径永不 remove
 /// （见 26.9.30 不变式），所以"旧书消失"只可能发生在 .bak 上的两种岔路，
 /// 而 .bak 还能被下一次提交或开机捡回。
@@ -67,6 +69,11 @@ void push_sink_init(void);
 /// 便于组件独立工作与宿主测试）。/ Register the dictionary-availability probe
 /// (main passes dict_ready(); unregistered means "available").
 void push_sink_set_dict_probe(bool (*probe)(void));
+
+/// 32批：注入逻辑屏尺寸与灰阶级数，供 0x18 CAPS 扩展区上报（宽u16×高u16×色深u8）。
+/// main 启动时调一次（main 有 display 依赖，push_sink 保持无依赖）。
+/// Inject logical screen extent for the 0x18 CAPS wallpaper extension; call once at boot.
+void push_sink_set_display_extent(uint16_t width, uint16_t height, uint8_t depth);
 
 /* ---- 武装 / Arming ---- */
 
@@ -311,6 +318,12 @@ bool push_sink_take_open(char *title, size_t cap, uint8_t *type);
 /// (PUSH_TYPE_WORD) write no push.txt and never raise this event.
 bool push_sink_take_committed(char *title, size_t cap, uint8_t *type);
 
+/// 32批：壁纸 PNG 已原子落盘到 PUSH_WALLPAPER_PATH 的一次性事件。胶水层取到后
+/// 调 app_settings_set_wallpaper_path() + set_lock_style(1) 令其生效。组件内不
+/// include settings.h（保持 push_sink 无依赖边界）。
+/// One-shot: wallpaper PNG committed; glue applies it via the settings setter.
+bool push_sink_take_wallpaper(void);
+
 /// 单词卡推送成功：取走单词（title 即单词）。/ Word-card push: take the word
 /// (the title is the word).
 bool push_sink_take_word_card(char *word, size_t cap);
@@ -487,6 +500,16 @@ void push_sink_companion_conn(bool on);
 /// separately, so 0x19 carries text only and the summary chain is independent of
 /// playback. Returns whether the frame was delivered.
 bool push_sink_tts_enable_send(bool on);
+
+/// 发一帧纯按键遥控事件（STATUS 特征裸帧：magic 'P''R'、op 0x1F、定长 24 B）。
+/// 三条独立性：① 不走 notify_status（不写 s_last_status，否则只读回退会重放按键）；
+/// ② 不走 push_status_encode（上限 16 B，24 B 必判超长）；③ 不排重投（按键是即时意图）。
+/// event 取 1..9（REMOTE_EV_*，基线冻结）；seq 由编码器内部计数（上电 0 起、32 位自然
+/// 回绕、不写 NVS），ts 取开机毫秒低 32 位。返回是否投递成功（无连接 / 未订阅 /
+/// 编码失败 / mbuf 失败 / rc!=0 均 false，且不排重投）。
+/// Emit one 24 B key event on the STATUS characteristic's bare notify path. Own
+/// entry, own encoder, no retry: a key press is an intent that expires.
+bool push_sink_remote_evt_send(uint8_t event);
 
 #ifdef __cplusplus
 }

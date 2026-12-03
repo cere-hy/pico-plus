@@ -2294,8 +2294,11 @@ public class MainActivity extends Activity {
                     detail = " seq=" + ev.seq + " event=" + ev.event + " dt=" + dt;
                 }
             }
+            // panel=null 是本批新加的第二个判据：帧到了、判据也 OK，但面板没打开时
+            // 帧会被静默丢弃。联调时看到 panel=null 就不要再查解析，先开面板。
             uiLog("remote: magic=PR len=" + frame.length + " op=" + opHex + detail
-                    + " entry=" + com.cere.readpico.wallpaper.RemoteEventProto.entryReason(entry));
+                    + " entry=" + com.cere.readpico.wallpaper.RemoteEventProto.entryReason(entry)
+                    + " panel=" + (remotePanel != null ? "OK" : "null"));
         }
         // 000-43 .32 遥控件：遥控帧 magic 'PR' 首字节 0x50，与壁纸 BEGIN 'PC'(0x50 0x43)
         // 不同字、也不命中任何 ST_* op。开关关闭/magic 不符一律静默忽略，零副作用。

@@ -101,6 +101,7 @@ idf_component_register(
         "apps/scene_req.c"
         "apps/book_toc.c"
         "apps/app_dashboard.c"
+        "apps/app_remote.c"  # 34 批阶段3：纯按键遥控页（首页第 5 钮进入）
         "apps/home_gesture.c"
         "apps/app_files.c"
         "apps/file_tree.c"

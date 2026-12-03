@@ -27,6 +27,7 @@
 
 #include "push_part.h"
 #include "push_sink.h"
+#include "remote_evt.h" // 34 批：24 B 遥控事件编码器（独立于 STATUS 16 B 上限）
 #include "dict_ai_arm.h" // 26.11.31 词典卡 AI 键武装挂起态纯逻辑 / dict-card AI-arm stash logic
 
 #include "pico_bootbb.h" // 31b 第 1 条补账：hold 留痕进黑匣子 / hold leaves a blackbox note
@@ -309,6 +310,7 @@ static struct {
     bool committed; // gen19（Bug5）：一次正文已落盘，待首页消费以刷新“最近推送” / a body committed, pending home consumption to refresh "last push"
     char committed_title[PUSH_TITLE_MAX];
     uint8_t committed_type;
+    bool wallpaper_landed; // 32批：壁纸 PNG 已落盘，待胶水层设壁纸 / wallpaper committed, pending glue to apply
     bool unread; // gen21：正文已落盘且尚未被打开（首页「有新内容」徽章）/ a body landed and not yet opened (home "new content" badge)
     // 26.9.30 commit 2：提交段的投递槽。BLE 回调写、主循环读即清，两者都在
     // s_ui_lock 下；commit_carry 暂存同拍扣下的 OPEN_BOOK / WORD_CARD——
@@ -342,6 +344,9 @@ static struct {
 } s_ui;
 
 static bool (*s_dict_probe)(void); // 词典可用性探针 / the dictionary-availability probe
+// 32批：main 注入的逻辑屏尺寸/灰阶（0x18 CAPS 扩展区用）。0 宽高 = 未注入。
+static uint16_t s_disp_w, s_disp_h;
+static uint8_t s_disp_depth;
 
 /* ---- gen26 AI 查词（蓝牙代理 + 搭车协议）---- */
 /* gen26 AI lookup (BLE proxy + ride-along). */
@@ -691,6 +696,19 @@ static void reply_done(void) {
     body[3] = (uint8_t)(s_sess.begin.total_len >> 24);
     uint8_t frame[PUSH_STATUS_MAX];
     const size_t n = push_status_encode(PUSH_ST_DONE, body, sizeof(body), frame, sizeof(frame));
+    if (n) notify_status(frame, n);
+}
+
+// 32批：壁纸落盘成功 ACK（STATUS 0x1E，body = session_id u32 LE）供 APK 对账置位。
+// APK 收到才认为「今天成功推过一次」。/ Wallpaper commit ACK for phone-side accounting.
+static void reply_wall_ack(void) {
+    uint8_t body[4];
+    body[0] = (uint8_t)(s_sess.begin.session_id);
+    body[1] = (uint8_t)(s_sess.begin.session_id >> 8);
+    body[2] = (uint8_t)(s_sess.begin.session_id >> 16);
+    body[3] = (uint8_t)(s_sess.begin.session_id >> 24);
+    uint8_t frame[PUSH_STATUS_MAX];
+    const size_t n = push_status_encode(PUSH_ST_WALL_ACK, body, sizeof(body), frame, sizeof(frame));
     if (n) notify_status(frame, n);
 }
 
@@ -1252,6 +1270,28 @@ static bool commit_dance(void) {
 static bool do_commit(void) {
     push_part_close();
     bool ok = true;
+    if (s_sess.begin.type == PUSH_TYPE_WALLPAPER) {
+        // 32批：壁纸旁路——.part 原子改名到 /sdcard/pictures/wallpaper_push.png，
+        // 不碰 push.txt、不开书。落盘在主循环 s_lock 下执行（非 BLE 回调持锁路径），
+        // 与 .32 死锁教训一致。子目录不存在时先建。
+        (void)mkdir("/sdcard", 0775);
+        (void)mkdir("/sdcard/pictures", 0775);
+        (void)remove(PUSH_WALLPAPER_PATH); // 覆盖旧壁纸；ENOENT 正常
+        if (rename(PUSH_PART_PATH, PUSH_WALLPAPER_PATH) != 0) {
+            ESP_LOGE(TAG, "wallpaper: install part errno=%d", errno);
+            nvs_clear_session();
+            reply_err(PUSH_ERR_NO_CARD);
+            return false;
+        }
+        nvs_clear_session();
+        conn_params_apply(PUSH_CONN_ITVL_SLOW, PUSH_CONN_LATENCY_SLOW);
+        // 旗交胶水层设壁纸（组件不 include settings）。ACK 带 session_id 供对账。
+        portENTER_CRITICAL(&s_ui_lock);
+        s_ui.wallpaper_landed = true;
+        portEXIT_CRITICAL(&s_ui_lock);
+        reply_wall_ack();
+        return true;
+    }
     if (s_sess.begin.type == PUSH_TYPE_WORD) {
         (void)remove(PUSH_PART_PATH);
         // 词典中途消失：不出空卡，回 ERR(9)（裁定 b：不做降级渲染）。
@@ -1504,7 +1544,8 @@ bool push_sink_run_commit(void) {
     s_ui.commit_carry = 0;
     const bool ok = do_commit();
     if (ok) {
-        if (type != PUSH_TYPE_WORD) {
+        // 32批：壁纸只落盘设壁纸，不进首页「最近推送」、不置未读（与单词卡同级跳过）。
+        if (type != PUSH_TYPE_WORD && type != PUSH_TYPE_WALLPAPER) {
             ui_post_committed(title, type); // gen19：首页「最近推送」同步
             unread_set(true);               // gen21：落盘即置未读（单词卡不置位）
         }
@@ -1647,7 +1688,15 @@ static void ai_send_caps(void) {
         // decide whether to offer the entry.
         caps.bits |= PUSH_CAP_AI_SCENE_VIEW;
     }
-    uint8_t frame[5];
+    // 32批：壁纸能力 + 扩展区。仅在 main 注入了有效尺寸时才上报 WALLPAPER 位，
+    // 避免虚报能力（报了就得收 type=5）。width/height/depth 随 10B 帧带出。
+    if (s_disp_w > 0 && s_disp_h > 0) {
+        caps.bits |= PUSH_CAP_WALLPAPER;
+        caps.width = s_disp_w;
+        caps.height = s_disp_h;
+        caps.depth = s_disp_depth ? s_disp_depth : 16;
+    }
+    uint8_t frame[PUSH_CAPS_WALL_LEN];
     const size_t n = push_caps_encode(&caps, frame, sizeof(frame));
     if (n) notify_status(frame, n);
 }
@@ -2765,6 +2814,13 @@ void push_sink_init(void) {
 
 void push_sink_set_dict_probe(bool (*probe)(void)) { s_dict_probe = probe; }
 
+// 32批：main 注入逻辑屏尺寸/灰阶，供 ai_send_caps 的 0x18 扩展区上报。
+void push_sink_set_display_extent(uint16_t width, uint16_t height, uint8_t depth) {
+    s_disp_w = width;
+    s_disp_h = height;
+    s_disp_depth = depth;
+}
+
 // gen22 防串台：出厂 MAC 的后两字节就是这台设备的固定代号（PicoPush-1A2B）。
 // 读不到 MAC 时退回随机数——绝不让取地址失败变成武装不了。
 // gen22 anti-crosstalk: the factory MAC's last two bytes are this unit's stable tag
@@ -3063,6 +3119,19 @@ bool push_sink_take_committed(char *title, size_t cap, uint8_t *type) {
         s_ui.committed = false;
         if (title && cap) snprintf(title, cap, "%s", s_ui.committed_title);
         if (type) *type = s_ui.committed_type;
+    }
+    portEXIT_CRITICAL(&s_ui_lock);
+    return got;
+}
+
+// 32批：取走壁纸落盘事件（一次性）。胶水层据此设壁纸路径与锁屏样式。
+bool push_sink_take_wallpaper(void) {
+    ensure_init();
+    bool got = false;
+    portENTER_CRITICAL(&s_ui_lock);
+    if (s_ui.wallpaper_landed) {
+        got = true;
+        s_ui.wallpaper_landed = false;
     }
     portEXIT_CRITICAL(&s_ui_lock);
     return got;
@@ -3367,4 +3436,60 @@ bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
                  (unsigned)total, (unsigned)flags);
     }
     return ok;
+}
+
+
+/* ---- 34 批：纯按键遥控事件（独立入口 + 独立编码器）----
+ * 三条独立性，缺一条都会踩坑：
+ *  ① 不复用 notify_status：它第一句就是 status_remember()，按键一旦写进
+ *     s_last_status，只读回退与重投会把「按一下就过期」的按键当状态帧重放。
+ *  ② 不复用 push_status_encode：PUSH_STATUS_MAX = 16 u，24 B 帧必判超长直接 false。
+ *  ③ 不排重投：按键是即时意图，隔一拍补发等于重复触发（与 TTS/场景帧的可靠投递
+ *     契约相反，故连 notify_retry_schedule() 都不调）。
+ * 锁：沿用文件头锁序 s_lock -> ble_hs_lock 单向。本函数与 push_sink_batt、
+ * push_sink_ai_scene_send 同型：持 s_lock 走 notify 是设计方向，不会互等。
+ * Three independences: own encoder (STATUS caps at 16 B), no status_remember
+ * (a key must not be replayed by the read fallback), and no retry (a key press
+ * is an intent that expires). Lock order is the file-wide s_lock -> ble_hs_lock.
+ */
+bool push_sink_remote_evt_send(uint8_t event) {
+    // 基线事件号 1..9 连续冻结（remote_evt.h）。面板定稿后只追加新号；
+    // 若将来出现断号，本范围判据要改成显式白名单。
+    if (event < REMOTE_EV_PLAY || event > REMOTE_EV_HOME) {
+        ESP_LOGW(TAG, "REMOTE_EVT reject event=%u (baseline 1..9)", (unsigned)event);
+        return false;
+    }
+    ensure_init();
+    lock();
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_status_subscribed) {
+        unlock();
+        // 与 notify_status 的 dropped 日志同口径：链路未就绪，吞掉并如实记账。
+        ESP_LOGI(TAG, "REMOTE_EVT drop event=%u not_ready", (unsigned)event);
+        return false;
+    }
+    uint8_t frame[REMOTE_EVT_LEN];
+    // seq 自增放在 s_lock 内：本函数是 remote_evt_next_seq() 的唯一生产调用点，
+    // 持锁即把 seq 串行化，编码器自身因此不必再加锁。
+    const uint32_t seq = remote_evt_next_seq();
+    const size_t n = remote_evt_encode(frame, sizeof(frame), event, 0u, ms_now(), 0u, seq);
+    if (n != REMOTE_EVT_LEN) {
+        unlock();
+        ESP_LOGW(TAG, "REMOTE_EVT seq=%u event=%u encode_fail", (unsigned)seq, (unsigned)event);
+        return false;
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(frame, (uint16_t)n);
+    if (!om) {
+        unlock();
+        ESP_LOGW(TAG, "REMOTE_EVT seq=%u event=%u mbuf_fail", (unsigned)seq, (unsigned)event);
+        return false;
+    }
+    const int rc = ble_gatts_notify_custom(s_conn_handle, s_status_handle, om);
+    unlock();
+    if (rc != 0) {
+        ESP_LOGW(TAG, "REMOTE_EVT seq=%u event=%u notify_rc=%d", (unsigned)seq, (unsigned)event, rc);
+        return false;
+    }
+    // 与 APK 入口锚对账的唯一依据：seq 逐帧递增、event 必须是按下那一刻的键。
+    ESP_LOGI(TAG, "REMOTE_EVT seq=%u event=%u len=%u", (unsigned)seq, (unsigned)event, (unsigned)n);
+    return true;
 }

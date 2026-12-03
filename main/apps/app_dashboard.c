@@ -1229,8 +1229,17 @@ static bool main_page_visible(app_ctx_t *ctx) {(void)ctx;return s_view==HOME_ROO
 static int status_bar_bg(app_ctx_t *ctx) {(void)ctx;return s_view==HOME_ROOT?0xFF:-1;}
 static EpdRect area_hint(app_ctx_t *ctx) {(void)ctx;return s_area;}
 static void home_exit(app_ctx_t *ctx){(void)ctx;book_cover_jobs_cancel(s_cover_generation);s_cover_generation=0;}
+/// 34 批阶段3：快捷层第 5 个钮（UI_QUICK_BOX，原阅读态"框选"位）在首页的语义。
+/// 只写 request_app，返回 NONE——返回 PAGE 会让首页先白刷一帧再切走，等于进一次刷两次。
+/// 遥控页 enter_full=true 自己负责那一次 GC16 全刷。
+extern const app_desc_t app_remote;
+static app_redraw_t dash_on_quick_box(app_ctx_t* ctx) {
+    ctx->request_app = &app_remote;
+    return APP_REDRAW_NONE;
+}
+
 const app_desc_t app_dashboard={
     .title="首页 Home",.detail="继续阅读与月阅读记录",.enter_full=false,.owns_keys=true,.menu_handle_enabled=no_menu_handle,
     .main_page_visible=main_page_visible,.status_bar_bg=status_bar_bg,.self_clock_tick=true,.on_enter=on_enter,.on_exit=home_exit,.on_media_lost=on_media_lost,.on_media_ready=on_media_ready,
-    .render=render,.present=present,.on_tick=on_tick,.on_gesture=on_gesture,.on_dual_gesture=on_dual_gesture,.on_key=on_key,.area_hint=area_hint,
+    .render=render,.present=present,.on_tick=on_tick,.on_gesture=on_gesture,.on_dual_gesture=on_dual_gesture,.on_key=on_key,.area_hint=area_hint,.on_quick_box=dash_on_quick_box,
 };
