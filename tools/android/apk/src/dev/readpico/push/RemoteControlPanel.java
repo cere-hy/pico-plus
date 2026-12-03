@@ -101,7 +101,12 @@ public final class RemoteControlPanel {
         }, 3000);
     }
 
-    public void setConnected(boolean v) { dispatcher.setConnected(v); }
+    public void setConnected(boolean v) {
+        dispatcher.setConnected(v);
+        // 断连即丢 seq 基线：重连后设备若已重启（seq 从 0 起），diff>0 会把它当回退帧，
+        // 基线置 -1 让会话首帧恒为新帧。不缓存、不重放任何旧事件。
+        if (!v) lastSeq = -1L;
+    }
     public boolean isEnabled() { return dispatcher.isEnabled(); }
 
     /** 开关：持久化 + 同步到分派器。开启时仅文本提示能力现状，不弹授权框、不跳设置页。 */
@@ -143,10 +148,24 @@ public final class RemoteControlPanel {
      * @return 是否消费了该帧（true=遥控帧已处理，调用方应 return 不再走既有分支）
      */
     public boolean onRemoteFrame(byte[] frame) {
-        if (frame == null || !RemoteEventProto.looksLike(frame)) return false;
+        // 000-46 第 1 项：入口判据单点（与宿主断言 29a/29b/29c 同一条代码路径）。
+        final int entry = RemoteEventProto.checkEntry(frame);
+        if (entry == RemoteEventProto.ENTRY_NOT_REMOTE) return false;
+        if (entry != RemoteEventProto.ENTRY_OK) {
+            // 本帧族但违约：吞掉 + 一行日志，不抛、不断连、不影响其它 opcode。
+            uiLogBridge("remote: REJECT " + RemoteEventProto.entryReason(entry)
+                    + " len=" + frame.length);
+            return true;
+        }
         if (!isEnabled()) return true; // 开关关闭：静默吞掉遥控帧，零日志噪音
         RemoteEventProto.Event parsed = RemoteEventProto.decode(frame);
-        if (parsed == null) return true; // 截断/版本不符：解析层已降级
+        if (parsed == null) return true; // 解析层已降级（长度/版本/magic 任一不符）
+        // seq 去重（000-46 第 1 项）：32 位回绕按 diff>0 判新帧；重复/回退帧丢弃不投递。
+        if (!RemoteEventProto.isNewerSeq(lastSeq, parsed.seq)) {
+            uiLogBridge("remote: DROP seq=" + parsed.seq + " last=" + lastSeq + "（重复/乱序）");
+            return true;
+        }
+        lastSeq = parsed.seq;
         setConnected(true); // notify 到达即处于连接态
         RemoteDispatcher.Result r = dispatcher.dispatch(parsed, System.currentTimeMillis());
         if (r.delivered) {
@@ -166,6 +185,9 @@ public final class RemoteControlPanel {
     }
 
     private long seqNext = 1;
+
+    /** 接收侧 seq 基线（000-46）：只由 onRemoteFrame 更新；-1 = 会话基线未知（首帧/断连后）。 */
+    private long lastSeq = -1L;
 
     private void performGesture(RemoteDispatcher.Action action) {
         // 无障碍服务由系统绑定；这里经 onBind 持有的实例派发，未开启则由分派器降级。

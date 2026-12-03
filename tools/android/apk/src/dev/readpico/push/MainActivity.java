@@ -357,6 +357,8 @@ public class MainActivity extends Activity {
                         refreshTtsStatus();
                         // 32批：断连清壁纸能力门，按钮退出 UI 树；下次重连重探。
                         if (wallpaper != null) wallpaper.onDisconnected();
+                        // 000-46：面板若开着，同步断连态并清 seq 基线（设备重启后 seq 归零也能接住）。
+                        if (remotePanel != null) remotePanel.setConnected(false);
                     }
                 });
             }
@@ -2268,6 +2270,17 @@ public class MainActivity extends Activity {
 
     /** 分发设备来的状态帧：0x18 记能力位，0x17 触发查词，0x19 听书页文本。 */
     private void dispatchAiStatus(byte[] frame) {
+        // 000-46 第 2 项：入口锚日志。刻意放在「面板是否存在」这道门**之前**——
+        // 面板默认不打开，若把日志放进 onRemoteFrame，联调时看不到任何到达痕迹。
+        // 这里只对 'PR' 帧记一行（含 magic/len/op/判据），非遥控帧零开销零日志。
+        if (com.cere.readpico.wallpaper.RemoteEventProto.looksLike(frame)) {
+            int entry = com.cere.readpico.wallpaper.RemoteEventProto.checkEntry(frame);
+            String opHex = frame.length > com.cere.readpico.wallpaper.RemoteEventProto.OFF_OP
+                    ? "0x" + Integer.toHexString(frame[com.cere.readpico.wallpaper.RemoteEventProto.OFF_OP] & 0xFF)
+                    : "-";
+            uiLog("remote: magic=PR len=" + frame.length + " op=" + opHex
+                    + " entry=" + com.cere.readpico.wallpaper.RemoteEventProto.entryReason(entry));
+        }
         // 000-43 .32 遥控件：遥控帧 magic 'PR' 首字节 0x50，与壁纸 BEGIN 'PC'(0x50 0x43)
         // 不同字、也不命中任何 ST_* op。开关关闭/magic 不符一律静默忽略，零副作用。
         // 前置 B 确认固件无上行通道，此分支是「接收侧结构预留」，不影响既有分派一字节。

@@ -212,6 +212,155 @@ public final class RemoteControlTest {
         check(d10.getLogs().isEmpty() && d10.getCountTotal() == 10,
                 "断连10次后重连：日志清空、无事件重放（总数仍=10）");
 
+        // ============ 组28：000-44 无障碍三态归一（纯逻辑，零 android 依赖） ============
+        System.out.println("  -- 组28：无障碍三态归一（单一真源=holder 运行态） --");
+
+        // 28a · 解绑/销毁后运行态真源归零（holder 无僵尸非空）。
+        RemoteCapability.setA11yReady(true);
+        RemoteCapability.resetA11y();
+        check(!RemoteCapability.isA11yReady(),
+                "28a：解绑/销毁后运行态真源归零（holder 无僵尸非空）");
+
+        // 28b · 能力显示只由 holder 决定，声明态任意值不影响。
+        boolean b28 = RemoteCapability.capabilityLabel(false, false).equals("未就绪")
+                && RemoteCapability.capabilityLabel(true, false).equals("未就绪")
+                && RemoteCapability.capabilityLabel(false, true).equals("就绪")
+                && RemoteCapability.capabilityLabel(true, true).equals("就绪");
+        check(b28, "28b：能力显示只由 holder 决定（空→未就绪/非空→就绪），声明态任意值不影响");
+
+        // 28c · 声明态已勾选 + holder 空 → 「受限设置」分支，不是「请开启服务」。
+        check(RemoteCapability.guide(true, false).contains("受限设置")
+                        && !RemoteCapability.guide(true, false).contains("请开启"),
+                "28c：已勾选+holder空 → 「受限设置」引导，不是「请开启服务」");
+
+        // 28d · 声明态未勾选 + holder 空 → 「请开启服务」分支（非受限）。
+        String gd28 = RemoteCapability.guide(false, false);
+        check(gd28.contains("系统设置") && gd28.contains("无障碍") && !gd28.contains("受限"),
+                "28d：未勾选+holder空 → 「请开启服务」引导（非受限分支）");
+
+        // 28e · holder 空时手势事件 → LOGONLY reason=NO_ACC_SERVICE，不投递。
+        RemoteCapability.resetA11y();
+        RemoteDispatcher disp28 = new RemoteDispatcher();
+        disp28.setEnabled(true);
+        disp28.setMediaCapable(true);
+        disp28.setConnected(true);
+        RemoteDispatcher.Result g28 = disp28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_BACK, 1, 0, 5)), 700L);
+        check(!g28.delivered && g28.action == RemoteDispatcher.Action.BACK
+                        && g28.log.contains("LOGONLY") && g28.log.contains("reason=NO_ACC_SERVICE"),
+                "28e：holder空 → 手势 LOGONLY reason=NO_ACC_SERVICE，不投递（不 performGlobalAction）");
+
+        // 28f · 总开关关闭 → DISABLED，日志缓冲保持空（与 ver48 现状一致）。
+        RemoteDispatcher dOff28 = new RemoteDispatcher();
+        RemoteDispatcher.Result off28 = dOff28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 1, 0, 6)), 701L);
+        check(off28.action == RemoteDispatcher.Action.DISABLED && !off28.delivered
+                        && off28.log.isEmpty() && dOff28.getLogs().isEmpty(),
+                "28f：总开关关闭 → DISABLED，日志缓冲保持空（与 ver48 现状一致）");
+
+        // 28g · 媒体能力缺失 → CAP_MISSING（枚举），自然语言零残留。
+        RemoteCapability.setA11yReady(true);
+        RemoteDispatcher dMedia28 = new RemoteDispatcher();
+        dMedia28.setEnabled(true);
+        dMedia28.setMediaCapable(false);
+        dMedia28.setConnected(true);
+        RemoteDispatcher.Result m28 = dMedia28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_VOL_UP, 1, 0, 7)), 702L);
+        check(!m28.delivered && m28.log.contains("reason=CAP_MISSING")
+                        && !m28.log.contains("媒体能力未就绪"),
+                "28g：媒体能力缺失 → reason=CAP_MISSING（枚举），自然语言零残留");
+
+        // 28h · 三个 LOGONLY reason 值穷举，无第四种字符串。
+        int nonReady28 = 0;
+        boolean enumOk28 = true;
+        for (RemoteCapability.Reason rc28 : RemoteCapability.Reason.values()) {
+            if (rc28 == RemoteCapability.Reason.READY) continue;
+            nonReady28++;
+            if (!(rc28 == RemoteCapability.Reason.NO_ACC_SERVICE
+                    || rc28 == RemoteCapability.Reason.DISABLED
+                    || rc28 == RemoteCapability.Reason.CAP_MISSING)) enumOk28 = false;
+        }
+        check(nonReady28 == 3 && enumOk28,
+                "28h：LOGONLY 原因穷举三值（NO_ACC_SERVICE/DISABLED/CAP_MISSING），无第四种");
+
+        // 28i · canControlDevice：holder 空 false、非空 true（可注入运行态验证）。
+        RemoteCapability.resetA11y();
+        boolean empty28 = !RemoteCapability.canControlDevice();
+        RemoteCapability.setA11yReady(true);
+        boolean full28 = RemoteCapability.canControlDevice();
+        check(empty28 && full28, "28i：canControlDevice() holder空→false、非空→true");
+
+        // 28j · 声明态变「已勾选」但 holder 仍空 → 能力显示与分派结果都不变（核心）。
+        boolean labelInvariant28 = RemoteCapability.capabilityLabel(true, false)
+                .equals(RemoteCapability.capabilityLabel(false, false));
+        RemoteCapability.resetA11y();
+        RemoteDispatcher dU28 = new RemoteDispatcher();
+        dU28.setEnabled(true);
+        dU28.setMediaCapable(true);
+        dU28.setConnected(true);
+        RemoteDispatcher.Result rA28 = dU28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_HOME, 1, 0, 8)), 703L);
+        RemoteDispatcher.Result rB28 = dU28.dispatch(
+                RemoteEventProto.decode(RemoteEventProto.encode(RemoteEventProto.EV_HOME, 1, 0, 9)), 704L);
+        check(labelInvariant28 && rA28.log.contains("reason=NO_ACC_SERVICE")
+                        && rB28.log.contains("reason=NO_ACC_SERVICE")
+                        && !rA28.delivered && !rB28.delivered,
+                "28j：声明态变已勾选但holder仍空 → 能力显示与分派结果都不变（仍 NO_ACC_SERVICE）");
+
+        // ============ 组29：000-46 PR 帧族契约对齐（纯逻辑，零 android 依赖） ============
+        System.out.println("  -- 组29：PR 帧族契约（入口/长度/版本/ts/seq/param） --");
+
+        // 29a · 24B、magic=0x50 0x52、op=0x1F 的帧通过入口判据（onRemoteFrame 首段的回归锚）。
+        byte[] f29 = RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 0L, 0L, 1L);
+        check(RemoteEventProto.checkEntry(f29) == RemoteEventProto.ENTRY_OK
+                        && RemoteEventProto.decode(f29) != null,
+                "29a：24B/magic=0x50 0x52/op=0x1F 通过入口判据（0x50 首字节可达 onRemoteFrame 首段）");
+
+        // 29b · 帧长 23 与 25 均拒收；decode 一律 null（不越界读、不猜、不崩）。
+        byte[] f23 = java.util.Arrays.copyOf(f29, 23);
+        byte[] f25 = java.util.Arrays.copyOf(f29, 25);
+        check(RemoteEventProto.checkEntry(f23) == RemoteEventProto.ENTRY_BAD_LEN
+                        && RemoteEventProto.checkEntry(f25) == RemoteEventProto.ENTRY_BAD_LEN
+                        && RemoteEventProto.decode(f23) == null
+                        && RemoteEventProto.decode(f25) == null,
+                "29b：len=23/25 均判 BAD_LEN 且 decode=null（不越界、不猜、不崩）");
+
+        // 29c · ver != 1 拒收，且日志短语可读（拒收并记日志，不静默）。
+        byte[] fBadVer = f29.clone();
+        fBadVer[RemoteEventProto.OFF_VER] = 2;
+        check(RemoteEventProto.checkEntry(fBadVer) == RemoteEventProto.ENTRY_BAD_VER
+                        && RemoteEventProto.decode(fBadVer) == null
+                        && RemoteEventProto.entryReason(RemoteEventProto.ENTRY_BAD_VER).contains("BAD_VER"),
+                "29c：ver=2 判 BAD_VER、decode=null，日志短语含 BAD_VER（拒收并记日志）");
+
+        // 29d · ts 按相对 tick 消费：设备重启 ts 归零照常解析投递；会话基线未知时 seq=0 也算新帧。
+        RemoteCapability.setA11yReady(true);
+        RemoteDispatcher dTs = new RemoteDispatcher();
+        dTs.setEnabled(true);
+        dTs.setMediaCapable(true);
+        dTs.setConnected(true);
+        byte[] fTs0 = RemoteEventProto.encode(RemoteEventProto.EV_VOL_DOWN, 0L, 0L, 0L);
+        RemoteDispatcher.Result rTs0 = dTs.dispatch(RemoteEventProto.decode(fTs0), 900L);
+        check(RemoteEventProto.decode(fTs0).tsMs == 0L && rTs0.delivered
+                        && RemoteEventProto.isNewerSeq(-1L, 0L),
+                "29d：ts=0（设备重启归零）照常投递不触发异常；基线未知时 seq=0 判新帧");
+
+        // 29e · seq 32 位自然回绕：0xFFFFFFFE → 0x00000001 判新；同值/回退判旧。
+        check(RemoteEventProto.isNewerSeq(0xFFFFFFFEL, 0x00000001L)
+                        && !RemoteEventProto.isNewerSeq(5L, 5L)
+                        && !RemoteEventProto.isNewerSeq(5L, 4L),
+                "29e：seq 回绕 0xFFFFFFFE→0x00000001 判新帧；同值/回退判旧帧");
+
+        // 29f · paramOf 按 u32 LE 取值（大端反例 0x01000000 用以证明不是按大端解）。
+        byte[] fLe = new byte[RemoteEventProto.FRAME_LEN];
+        fLe[RemoteEventProto.OFF_PARAM] = 0x01;
+        byte[] fBe = new byte[RemoteEventProto.FRAME_LEN];
+        fBe[RemoteEventProto.OFF_PARAM + 3] = 0x01;
+        check(RemoteEventProto.paramOf(fLe) == 1L
+                        && RemoteEventProto.paramOf(fBe) == 0x01000000L
+                        && RemoteEventProto.paramOf(RemoteEventProto.encode(7, 0, 0xDEADBEEFL, 0)) == 0xDEADBEEFL,
+                "29f：paramOf 按 u32 LE 取值（大端反例成立即为错），编解码往返一致");
+
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
     }

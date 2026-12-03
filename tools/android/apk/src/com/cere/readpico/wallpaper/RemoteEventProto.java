@@ -3,10 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 中文：000-43 批 `.32` 遥控件 —— 遥控事件帧定义与编解码（纯逻辑，零 Android 依赖）。
+ *       000-46 批按 000-45 契约更正版对齐：入口判据、帧长严格 24、ver 拒收、
+ *       ts 相对 tick 语义、seq 32 位回绕判新帧、param 读取器。
  *
- * 这是「接收侧半件」的协议基础：设备目前没有上行遥控事件的固件通道（前置 B 核查
- * 结论见回执），故本协议帧由注入式自测面板本地伪造，验接收→解析→分派通路；
- * 真实设备联调依赖后续固件件，本类不假定设备真会发。
+ * 帧族归属（000-45 契约更正，以 EEGO 设备侧代码为准）：
+ *   STATUS 通道（...f13）上 0x50 首字节此前从未出现；点词 0x1A、壁纸 DONE/ERR
+ *   0x12/0x13 都是单字节 opcode。`0x50 0x43`(PC) 是 **CTRL 帧**（另一特征 ...f12）
+ *   的 magic 且方向为手机→设备，与本帧族无关——遥控帧 `0x50 0x52`(PR) 是 STATUS
+ *   通道上的**全新帧族**，首字节层即与既有解析分离。
+ *
+ * 这是「接收侧半件」的协议基础：设备侧固件遥控件已由 CPS 立项（000-45 §一 排期），
+ * 本类先按定稿契约把接收端判据立好；真实联调依赖固件件出帧。
  *
  * 设计约束（开工令 §二·1）：
  *  - 帧长固定、与既有 83B BEGIN 帧同风格（magic2 + op1 + ver1 + 载荷 + 校验/保留），
@@ -44,7 +51,19 @@ public final class RemoteEventProto {
     public static final int OFF_TS = 6;       // u64 LE, 6..13
     public static final int OFF_PARAM = 14;   // u32 LE, 14..17
     public static final int OFF_SEQ = 18;     // u32 LE, 18..21
-    public static final int OFF_RESERVED = 22; // 22..23 恒 0
+    public static final int OFF_RESERVED = 22; // 22..23 恒 0（接收侧忽略不校验，留扩展）
+
+    /* ---- 入口判据码（000-46 第 1/2 项）----
+     * 这是 onRemoteFrame 首段的唯一判据，宿主可直接断言（面板是 Android View，不可实例化）。
+     *  OK          本帧族且契约合规 → 进解析
+     *  NOT_REMOTE  首字节不是 'PR' → 静默放过，交回 STATUS 其余 opcode 分派（零日志）
+     *  BAD_LEN     本帧族但帧长 != 24 → 吞掉 + 记一行（违约帧，不抛、不断连）
+     *  BAD_VER     ver != 1 → 吞掉 + 记一行（未来版本，同上）
+     */
+    public static final int ENTRY_OK = 0;
+    public static final int ENTRY_NOT_REMOTE = 1;
+    public static final int ENTRY_BAD_LEN = 2;
+    public static final int ENTRY_BAD_VER = 3;
 
     // magic：与壁纸 BEGIN 的 'P''C'(0x50 0x43) 区分开，遥控帧用 'P''R'(0x50 0x52)，
     // 避免同走 STATUS 特征时被既有解码器误认。
@@ -67,6 +86,11 @@ public final class RemoteEventProto {
     /** 解码结果。字段全部 final，纯值对象。 */
     public static final class Event {
         public final int event;
+        /**
+         * 设备**开机毫秒（相对 tick）**，不是 Unix 时间戳（000-45 契约 §一 已定稿）。
+         * APK 侧只用它做同会话内的按键间隔判定，**不跨会话比较**；去重与丢帧检测
+         * 一律用 {@link #seq}。设备重启后归零不影响任何判据。
+         */
         public final long tsMs;
         public final long param;
         public final long seq;
@@ -127,12 +151,56 @@ public final class RemoteEventProto {
     }
 
     /**
+     * 入口判据（000-46）：只做「是不是本帧族 + 契约是否合规」，不解析载荷、不分配对象。
+     * 顺序与契约一致：magic → 帧长（严格 24）→ ver。长度先于 ver，短帧不读 OFF_VER 之外的字节。
+     */
+    public static int checkEntry(byte[] frame) {
+        if (frame == null || frame.length < 2) return ENTRY_NOT_REMOTE;
+        if ((frame[OFF_MAGIC0] & 0xFF) != MAGIC0) return ENTRY_NOT_REMOTE;
+        if ((frame[OFF_MAGIC1] & 0xFF) != MAGIC1) return ENTRY_NOT_REMOTE;
+        if (frame.length != FRAME_LEN) return ENTRY_BAD_LEN;
+        if ((frame[OFF_VER] & 0xFF) != REMOTE_VER) return ENTRY_BAD_VER;
+        return ENTRY_OK;
+    }
+
+    /** 判据码 → 日志短语（入口锚日志与拒收日志共用一份措辞，避免两处漂移）。 */
+    public static String entryReason(int code) {
+        switch (code) {
+            case ENTRY_OK: return "OK";
+            case ENTRY_BAD_LEN: return "BAD_LEN(expected " + FRAME_LEN + ")";
+            case ENTRY_BAD_VER: return "BAD_VER(expected " + REMOTE_VER + ")";
+            default: return "NOT_REMOTE";
+        }
+    }
+
+    /**
+     * 读 param（u32 LE）：契约规定承载 PAGE 方向 / VOL 档位，编码值待 EEGO 面板定稿。
+     * 本批只登记读取器，**不接 swipe()**——方向编码未定，先接就是猜。
+     * 帧短于该字段返回 -1（u32 值域 0..0xFFFFFFFF 不含 -1，无歧义）。
+     */
+    public static long paramOf(byte[] frame) {
+        if (frame == null || frame.length < OFF_PARAM + 4) return -1L;
+        return getU32(frame, OFF_PARAM);
+    }
+
+    /**
+     * seq 判新帧（000-45 契约）：32 位自然回绕，按 {@code (int)(seq - last) > 0} 判，
+     * 不做严格连续性校验（丢帧不追、乱序不重排）。{@code last < 0} 表示会话基线未知
+     * （首帧 / 断连重置），恒判新帧——设备上电 seq 从 0 起也据此接住。
+     */
+    public static boolean isNewerSeq(long lastSeq, long seq) {
+        if (lastSeq < 0) return true;
+        return (int) (seq - lastSeq) > 0;
+    }
+
+    /**
      * 解码。未知/非本协议/截断一律降级返回 null，绝不抛异常。
+     * 000-46 起帧长**严格等于** FRAME_LEN：长 1 字节的尾巴不再被静默接受（契约定长 24）。
      * 注意：即使 event 是未知值，只要帧头合法仍返回 Event（由分派器计未知并忽略），
      * 这样「未知帧型忽略」发生在分派层，解析层不替业务做决定。
      */
     public static Event decode(byte[] frame) {
-        if (frame == null || frame.length < FRAME_LEN) return null; // 截断：不越界读
+        if (frame == null || frame.length != FRAME_LEN) return null; // 截断/超长：不越界读、不猜
         if ((frame[OFF_MAGIC0] & 0xFF) != MAGIC0) return null;
         if ((frame[OFF_MAGIC1] & 0xFF) != MAGIC1) return null;
         if ((frame[OFF_OP] & 0xFF) != OP_REMOTE_EVT) return null;    // 非遥控帧 → 忽略
