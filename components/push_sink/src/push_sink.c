@@ -3446,8 +3446,9 @@ bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
  *  ② 不复用 push_status_encode：PUSH_STATUS_MAX = 16 u，24 B 帧必判超长直接 false。
  *  ③ 不排重投：按键是即时意图，隔一拍补发等于重复触发（与 TTS/场景帧的可靠投递
  *     契约相反，故连 notify_retry_schedule() 都不调）。
- * 锁：沿用文件头锁序 s_lock -> ble_hs_lock 单向。本函数与 push_sink_batt、
- * push_sink_ai_scene_send 同型：持 s_lock 走 notify 是设计方向，不会互等。
+ * 锁：沿用文件头锁序 s_lock -> ble_hs_lock 单向。本函数与 push_sink_notify_battery
+ * (:3200-3211)、push_sink_ai_scene_send(:3386-3435) 同型：持 s_lock 走 notify 是设计
+ * 方向，不会互等。
  * Three independences: own encoder (STATUS caps at 16 B), no status_remember
  * (a key must not be replayed by the read fallback), and no retry (a key press
  * is an intent that expires). Lock order is the file-wide s_lock -> ble_hs_lock.
