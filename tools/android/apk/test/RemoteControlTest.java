@@ -510,6 +510,61 @@ public final class RemoteControlTest {
         check(!legacyConsumed30f && legacyDelivered30f == 0 && realConsumed30f && deliv30f[0] == 1,
                 "30f：旧 panel==null 短路形态丢帧（0 投递），同条件真 router 投递 1——30a/30d 咬住架构差异");
 
+        // ============ 组 32（35 批：PAGE 方向 / 入口 enabled）============
+
+        // 32d · paramOf 读 u32 LE；Page 键 param=0；大端字节序反例必须读出 16777216；
+        //       并且路由把 param 原样交给投递层（不是只解析不传）。
+        byte[] pg0 = RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 77L, 0L, 3L);
+        byte[] pg1 = RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 78L, 1L, 4L);
+        byte[] be = new byte[RemoteEventProto.FRAME_LEN];
+        System.arraycopy(pg1, 0, be, 0, be.length);
+        be[RemoteEventProto.OFF_PARAM] = 0;
+        be[RemoteEventProto.OFF_PARAM + 1] = 0;
+        be[RemoteEventProto.OFF_PARAM + 2] = 0;
+        be[RemoteEventProto.OFF_PARAM + 3] = 1;
+        final long[] gotParam32d = new long[]{-1L};
+        RemoteEventRouter r32d = new RemoteEventRouter();
+        r32d.setDeliver(new RemoteEventRouter.Deliver() {
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) { }
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c, long p) {
+                gotParam32d[0] = p;
+            }
+        });
+        r32d.setEnabled(true);
+        r32d.setMediaCapable(true);
+        r32d.setConnected(true);
+        r32d.handle(pg1, 79L);
+        check(RemoteEventProto.paramOf(pg0) == 0L && RemoteEventProto.paramOf(pg1) == 1L
+                        && RemoteEventProto.paramOf(be) == 16777216L && gotParam32d[0] == 1L,
+                "32d：Page 键 param=0；paramOf 按 u32 LE 读出 0/1，大端反例读 16777216；router 原样透传 param");
+
+        // 32e · swipe 方向：param=0 上滑（y 由 0.75h 到 0.25h），param=1 下滑（反向），x 居中。
+        float[] up32e = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(0L, 1080, 1920);
+        float[] down32e = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(1L, 1920, 1080);
+        check(up32e[0] == 540f && up32e[1] == 1440f && up32e[3] == 480f
+                        && down32e[0] == 960f && down32e[1] == 270f && down32e[3] == 810f
+                        && up32e[2] == up32e[0] && down32e[2] == down32e[0],
+                "32e：swipe 按 param 选方向（0 上滑 0.75h→0.25h，1 下滑 0.25h→0.75h），x 恒居中");
+
+        // 32f · 入口日志含 enabled=，开关关闭时明确可辨（同一条日志里读得到）。
+        final java.util.List<String> logs32f = new java.util.ArrayList<String>();
+        RemoteEventRouter r32f = new RemoteEventRouter();
+        r32f.setLogger(new RemoteEventRouter.Log() {
+            @Override public void log(String line) { logs32f.add(line); }
+        });
+        r32f.setEnabled(false);
+        r32f.setMediaCapable(true);
+        r32f.setConnected(true);
+        r32f.handle(RemoteEventProto.encode(RemoteEventProto.EV_NEXT, 90L, 0L, 1L), 91L);
+        final String off32f = join30(logs32f);
+        logs32f.clear();
+        r32f.setEnabled(true);
+        r32f.handle(RemoteEventProto.encode(RemoteEventProto.EV_NEXT, 92L, 0L, 2L), 93L);
+        final String on32f = join30(logs32f);
+        check(off32f.contains("enabled=false") && on32f.contains("enabled=true")
+                        && off32f.contains("entry=OK"),
+                "32f：入口日志含 enabled=；开关关闭时一行内可辨（enabled=false），开启后为 true");
+
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
     }

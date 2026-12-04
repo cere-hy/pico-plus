@@ -32,11 +32,20 @@ public final class RemoteAndroidSink implements RemoteEventRouter.Deliver {
 
     @Override
     public void deliver(RemoteDispatcher.Action action, RemoteDispatcher.Channel channel) {
+        deliver(action, channel, 0L);
+    }
+
+    /**
+     * 35 批：把帧内 param 带到手势层（PAGE 方向）。媒体通道无方向概念，param 忽略。
+     */
+    @Override
+    public void deliver(RemoteDispatcher.Action action, RemoteDispatcher.Channel channel,
+                        long param) {
         if (channel == RemoteDispatcher.Channel.MEDIA) {
             media.perform(action);
         } else if (channel == RemoteDispatcher.Channel.GESTURE) {
             RemoteGestureService svc = RemoteGestureHolder.get();
-            if (svc != null) svc.perform(action);
+            if (svc != null) svc.perform(action, param);
         }
     }
 }

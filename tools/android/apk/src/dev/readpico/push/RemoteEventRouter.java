@@ -43,7 +43,18 @@ public final class RemoteEventRouter {
 
     /** 投递接口：由 Android 壳实现（媒体键 / 无障碍手势），宿主测试注入探针。 */
     public interface Deliver {
+        /**
+         * 旧签名（34 批）：保持可用，等价于 param=0。
+         * 35 批新增三参重载承载帧内 param（PAGE 方向）；只实现旧签名的探针
+         * 仍能编译，但拿不到方向——需要方向的实现必须覆盖三参版本。
+         */
         void deliver(RemoteDispatcher.Action action, RemoteDispatcher.Channel channel);
+
+        /** 35 批：带 param 的投递；默认退回旧签名，保证既有实现零改动可编译。 */
+        default void deliver(RemoteDispatcher.Action action, RemoteDispatcher.Channel channel,
+                             long param) {
+            deliver(action, channel);
+        }
     }
 
     /** 日志接口：Android 壳接到 uiLog，宿主测试收集成列表。 */
@@ -151,7 +162,8 @@ public final class RemoteEventRouter {
         }
         emit("remote: magic=PR len=" + frame.length + " op=" + opHex + detail
                 + " entry=" + RemoteEventProto.entryReason(entry)
-                + " panel=" + (hasObservers() ? "OK" : "null"));
+                + " panel=" + (hasObservers() ? "OK" : "null")
+                + " enabled=" + dispatcher.isEnabled());
 
         if (entry != RemoteEventProto.ENTRY_OK) {
             // 本帧族但违约：吞掉 + 一行日志，不抛、不断连、不影响其它 opcode。
@@ -183,7 +195,7 @@ public final class RemoteEventRouter {
         }
 
         if (r.delivered && deliver != null) {
-            deliver.deliver(r.action, r.channel);
+            deliver.deliver(r.action, r.channel, r.param);
         }
         if (!r.log.isEmpty()) emit(r.log);
 
@@ -204,7 +216,7 @@ public final class RemoteEventRouter {
         dispatcher.setConnected(true);
         RemoteDispatcher.Result r = dispatcher.dispatch(parsed, nowMs);
         dispatcher.setConnected(prevConn);
-        if (r.delivered && deliver != null) deliver.deliver(r.action, r.channel);
+        if (r.delivered && deliver != null) deliver.deliver(r.action, r.channel, r.param);
         return r.log.isEmpty() ? "（开关关闭，零处理）" : r.log;
     }
 

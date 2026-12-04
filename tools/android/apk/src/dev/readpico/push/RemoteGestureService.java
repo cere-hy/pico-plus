@@ -65,10 +65,19 @@ public final class RemoteGestureService extends AccessibilityService {
      * 只用系统 API，不做任何业务判定。
      */
     public boolean perform(com.cere.readpico.wallpaper.RemoteDispatcher.Action action) {
+        return perform(action, 0L);
+    }
+
+    /**
+     * 35 批：带方向的派发。param 只对 PAGE 有意义：
+     *   0 → 上滑（短视频下一条 / 阅读下一页），1 → 下滑；其余位本批未定义，
+     *   按 0 处理（与固件「Page 键固定 param=0」一致）。
+     */
+    public boolean perform(com.cere.readpico.wallpaper.RemoteDispatcher.Action action, long param) {
         if (action == null) return false;
         switch (action) {
             case PAGE:
-                return swipe();
+                return swipe(param);
             case BACK:
                 return performGlobalAction(GLOBAL_ACTION_BACK);
             case HOME:
@@ -78,15 +87,19 @@ public final class RemoteGestureService extends AccessibilityService {
         }
     }
 
-    /** 右滑一屏（读翻页）。API 24+ 支持 dispatchGesture，minSdk 26 满足。 */
-    private boolean swipe() {
+    /**
+     * 竖直滑一屏。35 批把旧的横向右滑改为方向化：param=0 上滑（下一条/下一页），
+     * param=1 下滑。API 24+ 支持 dispatchGesture，minSdk 26 满足。
+     */
+    private boolean swipe(long param) {
         int w = getResources().getDisplayMetrics().widthPixels;
         int h = getResources().getDisplayMetrics().heightPixels;
+        final float[] seg = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(param, w, h);
         Path p = new Path();
-        p.moveTo(w * 0.8f, h * 0.5f);
-        p.lineTo(w * 0.2f, h * 0.5f);
+        p.moveTo(seg[0], seg[1]);
+        p.lineTo(seg[2], seg[3]);
         GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(p, 0, 180L);
+                new GestureDescription.StrokeDescription(p, 0, 200L);
         return dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(), null, null);
     }
 }

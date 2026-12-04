@@ -48,14 +48,18 @@ public final class RemoteDispatcher {
         public final boolean delivered;
         public final long nowMs;
         public final long seq;
+        /** 35 批：帧内 param（PAGE 方向）；原样带给投递层，未改写。 */
+        public final long param;
         public final String log;
 
-        Result(Action action, Channel channel, boolean delivered, long nowMs, long seq, String log) {
+        Result(Action action, Channel channel, boolean delivered, long nowMs, long seq,
+               long param, String log) {
             this.action = action;
             this.channel = channel;
             this.delivered = delivered;
             this.nowMs = nowMs;
             this.seq = seq;
+            this.param = param;
             this.log = log;
         }
     }
@@ -133,7 +137,7 @@ public final class RemoteDispatcher {
         if (e == null) {
             // 空帧：解析层已拦，这里兜底不计入业务动作，仅记一条忽略日志。
             countUnknown++;
-            return record(Action.UNKNOWN_IGNORED, Channel.NONE, false, nowMs, -1,
+            return record(Action.UNKNOWN_IGNORED, Channel.NONE, false, nowMs, -1, 0L,
                     "t=" + nowMs + " UNKNOWN_IGNORED null-frame");
         }
         final Action action = actionOf(e.event);
@@ -142,20 +146,20 @@ public final class RemoteDispatcher {
         // 总开关关闭：零处理、零日志噪音（首启不弹授权框）。
         if (!enabled) {
             countDisabled++;
-            return new Result(Action.DISABLED, Channel.NONE, false, nowMs, e.seq, "");
+            return new Result(Action.DISABLED, Channel.NONE, false, nowMs, e.seq, e.param, "");
         }
 
         // 断连：事件不缓存、不积压、不重放——即来即丢，不进任何队列。
         if (!connected) {
             countDisconnected++;
-            return record(Action.DISCONNECTED, Channel.NONE, false, nowMs, e.seq,
+            return record(Action.DISCONNECTED, Channel.NONE, false, nowMs, e.seq, e.param,
                     "t=" + nowMs + " DISCONNECTED seq=" + e.seq + " " + action + "（丢弃，不缓存）");
         }
 
         // 未知帧型：计数上报 + 降级忽略，不抛错、不断连。
         if (action == Action.UNKNOWN_IGNORED) {
             countUnknown++;
-            return record(action, Channel.NONE, false, nowMs, e.seq,
+            return record(action, Channel.NONE, false, nowMs, e.seq, e.param,
                     "t=" + nowMs + " UNKNOWN_IGNORED seq=" + e.seq + " event=" + e.event + "（忽略，不抛错）");
         }
 
@@ -167,19 +171,19 @@ public final class RemoteDispatcher {
                 RemoteCapability.reason(enabled, mediaCapable, gesture);
         if (reason != RemoteCapability.Reason.READY) {
             countLogOnly++;
-            return record(action, channel, false, nowMs, e.seq,
+            return record(action, channel, false, nowMs, e.seq, e.param,
                     "t=" + nowMs + " LOGONLY seq=" + e.seq + " " + action + " reason=" + reason);
         }
 
         countDelivered++;
-        return record(action, channel, true, nowMs, e.seq,
+        return record(action, channel, true, nowMs, e.seq, e.param,
                 "t=" + nowMs + " DELIVER seq=" + e.seq + " " + channel + "/" + action);
     }
 
     private Result record(Action action, Channel channel, boolean delivered,
-                          long nowMs, long seq, String log) {
+                          long nowMs, long seq, long param, String log) {
         logs.add(log);
         if (logs.size() > LOG_CAP) logs.remove(0);
-        return new Result(action, channel, delivered, nowMs, seq, log);
+        return new Result(action, channel, delivered, nowMs, seq, param, log);
     }
 }
