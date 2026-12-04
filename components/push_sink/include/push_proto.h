@@ -287,6 +287,7 @@ enum {
     PUSH_ST_MODE_SET = 0x1B,  ///< gen30 伴读：设备→手机，模式广播（5B）/ device to phone: mode broadcast (5 B)
     PUSH_ST_PAGE_BEGIN = 0x1C, ///< gen30 伴读：设备→手机，页号对账前置帧（5B）/ device to phone: page-begin marker (5 B)
     PUSH_ST_TTS_ENABLE = 0x1D, ///< gen30 伴读修复轮：设备→手机，朗读使能（2B：op+使能位）/ device to phone: read-aloud enable (2 B)
+    PUSH_ST_WALL_ACK = 0x1E,   ///< 32批：设备→手机，壁纸落盘成功 ACK（body: session_id u32 LE）/ wallpaper committed ACK (body: session_id u32 LE)
 };
 
 /// 正文类型。/ Body types.
@@ -296,6 +297,7 @@ enum {
     PUSH_TYPE_HTML = 2,   ///< HTML / HTML
     PUSH_TYPE_URL = 3,    ///< 单个 URL，M1.5 抓取 / one URL, fetch in M1.5
     PUSH_TYPE_WORD = 4,   ///< 单词卡：title 即单词 / word card: title is the word
+    PUSH_TYPE_WALLPAPER = 5, ///< 32批：壁纸 PNG（APK 按设备分辨率渲染，设备解码落盘设壁纸）/ wallpaper PNG rendered by APK at device resolution
 };
 
 /// 错误码（STATUS ERR 的 body）。/ Error codes carried in STATUS ERR bodies.
@@ -590,6 +592,11 @@ bool push_scene_frame_at(const char *word, const char *ctx, size_t ctx_len, uint
 
 typedef struct {
     uint32_t bits; ///< 能力位掩码 / capability bitmask
+    // 32批：0x18 扩展区，仅 push_caps_encode/decode 的 10B 变体读写；
+    // 0x09 冻结帧的编解码只读 .bits，不受本结构增长影响。
+    uint16_t width;  ///< 逻辑屏宽（竖屏 684）/ logical screen width
+    uint16_t height; ///< 逻辑屏高（竖屏 1216）/ logical screen height
+    uint8_t depth;   ///< 灰阶级数 / gray levels (e.g. 16)
 } push_caps_t;
 
 #define PUSH_CAP_AI_QUERY  (1u << 0) ///< 设备支持 AI 查词（0x06/0x07 + 0x17）/ device supports AI lookup
@@ -597,6 +604,10 @@ typedef struct {
 #define PUSH_CAP_AI_MULTI   (1u << 2) ///< gen26.5：0x08 释义分帧 / gen26.5: segmented definitions (0x08)
 #define PUSH_CAP_AI_SCENE_VIEW (1u << 4) ///< M3-B：APK 能出四节情景分析（回答 0x1A）；未置位设备不发 0x1A，入口也不显示 / M3-B: APK answers 0x1A with four sections; the device stays silent without it
 #define PUSH_CAP_AI_SCENE   (1u << 3) ///< M3：APK 支持情景释义（0x1A 上下文 + 情景提示词）；未置位设备不发 0x1A / M3: APK understands scene lookup (0x1A); device stays silent without it
+#define PUSH_CAP_WALLPAPER  (1u << 5) ///< 32批：设备支持壁纸渲染落盘（0x18 帧长==10，尾部宽u16×高u16×色深u8）/ device supports wallpaper commit (0x18 len==10, tail w u16 × h u16 × depth u8)
+
+/// 32批：0x18 CAPS 帧长度（op1 + bits4 + 宽2 + 高2 + 色深1）。/ CAPS frame length with wallpaper extent.
+#define PUSH_CAPS_WALL_LEN 10u
 
 /// 编能力位图 STATUS 帧（op 0x18 + 4 字节小端位掩码）。/ Encode a capability bitmap STATUS frame.
 size_t push_caps_encode(const push_caps_t *caps, uint8_t *out, size_t cap);

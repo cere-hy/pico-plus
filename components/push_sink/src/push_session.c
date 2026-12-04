@@ -101,7 +101,8 @@ static bool window_expired(const push_session_t *s, uint32_t now_ms) {
 // Session-level BEGIN checks: token, type and total_len. Zero means pass.
 static int begin_check(const push_session_t *s, const push_begin_t *b) {
     if (b->token != s->token) return PUSH_ERR_BAD_FRAME;
-    if (b->type > PUSH_TYPE_WORD) return PUSH_ERR_BAD_FRAME;
+    // 32批：放行壁纸类型（=5）。/ Admit wallpaper body type (=5).
+    if (b->type > PUSH_TYPE_WALLPAPER) return PUSH_ERR_BAD_FRAME;
     // URL 与单词卡不带正文，total_len 必须为 0；其余必须在上限内。
     // URL and word cards carry no body; the rest must fit the cap.
     if (b->type == PUSH_TYPE_URL || b->type == PUSH_TYPE_WORD) {
@@ -259,6 +260,9 @@ uint32_t push_session_event(push_session_t *s, push_evt_t evt, const push_event_
             s->state = PUSH_STATE_COOLDOWN;
             uint32_t act = PUSH_ACT_COMMIT | PUSH_ACT_OPEN_BOOK;
             if (s->begin.type == PUSH_TYPE_WORD) act = PUSH_ACT_COMMIT | PUSH_ACT_WORD_CARD;
+            // 32批：壁纸只落盘设壁纸，绝不 ui_post_open——验收格⑤「阅读界面零变化」的来源。
+            // Wallpaper commits to disk only; never posts an open-book event (acceptance #5).
+            else if (s->begin.type == PUSH_TYPE_WALLPAPER) act = PUSH_ACT_COMMIT;
             return act;
         }
         break;

@@ -544,6 +544,15 @@ size_t push_caps_encode(const push_caps_t *caps, uint8_t *out, size_t cap) {
     if (!caps || !out || cap < 5u) return 0; // op(1) + u32(4)
     out[0] = PUSH_ST_CAPS;
     put_u32(out + 1, caps->bits);
+    // 32批：壁纸能力位置位且缓冲够 10B 时带扩展区（宽u16×高u16×色深u8）；
+    // 未置位或缓冲只有 5B 时退回旧 5B 帧——旧 APK capsBits() 只读前 4B，容忍尾部，
+    // 旧 eego 连接路径零感知。生产侧 ai_send_caps 传 frame[10] 且置 WALLPAPER 位。
+    if (cap >= PUSH_CAPS_WALL_LEN && (caps->bits & PUSH_CAP_WALLPAPER)) {
+        put_u16(out + 5, caps->width);
+        put_u16(out + 7, caps->height);
+        out[9] = caps->depth;
+        return PUSH_CAPS_WALL_LEN;
+    }
     return 5u;
 }
 
@@ -551,5 +560,14 @@ bool push_caps_decode(const uint8_t *in, size_t len, push_caps_t *caps) {
     if (!in || !caps || len < 5u) return false;
     if (in[0] != PUSH_ST_CAPS) return false;
     caps->bits = get_u32(in + 1);
+    // 32批：10B 且置 WALLPAPER 位才读扩展区；5B 旧帧只解位图，dims 清零。
+    if (len >= PUSH_CAPS_WALL_LEN && (caps->bits & PUSH_CAP_WALLPAPER)) {
+        caps->width = get_u16(in + 5);
+        caps->height = get_u16(in + 7);
+        caps->depth = in[9];
+    } else {
+        caps->width = caps->height = 0u;
+        caps->depth = 0u;
+    }
     return true;
 }

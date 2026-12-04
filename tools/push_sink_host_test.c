@@ -1024,6 +1024,24 @@ static void test_ai_frames(void) {
     CHECK(push_caps_decode(cf, sizeof(cf), &caps2));
     CHECK(caps2.bits == PUSH_CAP_AI_QUERY);
 
+    // 32批：置 WALLPAPER 位 + 缓冲 10B → 10B 帧带扩展区，往返一致；
+    // 未置位仍 5B（旧 APK/旧 eego 零感知）。/ WALLPAPER bit -> 10B with extent, round-trip.
+    push_caps_t wc = {0};
+    wc.bits = PUSH_CAP_AI_QUERY | PUSH_CAP_WALLPAPER;
+    wc.width = 684; wc.height = 1216; wc.depth = 16;
+    uint8_t wf[PUSH_CAPS_WALL_LEN];
+    CHECK(push_caps_encode(&wc, wf, sizeof(wf)) == PUSH_CAPS_WALL_LEN);
+    CHECK(wf[0] == PUSH_ST_CAPS);
+    push_caps_t wc2 = {0};
+    CHECK(push_caps_decode(wf, sizeof(wf), &wc2));
+    CHECK(wc2.bits == wc.bits);
+    CHECK(wc2.width == 684 && wc2.height == 1216 && wc2.depth == 16);
+    // 5B 缓冲退化：仅位图，不读扩展区。/ 5B buffer: bits only.
+    uint8_t small[5];
+    CHECK(push_caps_encode(&wc, small, sizeof(small)) == 5);
+    CHECK(push_caps_decode(small, sizeof(small), &wc2));
+    CHECK(wc2.bits == wc.bits && wc2.width == 0 && wc2.depth == 0);
+
     // 有牙：坏魔数/坏 op/坏版本/短帧全拒。/ Bite: bad magic, op, version and short frame all refuse.
     uint8_t bad[PUSH_AI_QUERY_MAX];
     memcpy(bad, qf, sizeof(bad)); bad[0] = 0x51;
