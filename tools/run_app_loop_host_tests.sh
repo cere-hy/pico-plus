@@ -20,6 +20,17 @@ cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined
   tools/sd_probe_host_test.c -o "$out/sd_probe"
 "$out/sd_probe"
 
+# 35 批：遥控页宿主（组 32a/32b/32c）。与主循环共用 tools/app_loop_stubs 的桩，
+# 但独立成二进制——app_remote.c 的静态量（九宫格事件表/链路态/提示行）只有
+# #include 进用例才看得见。桩只记录调用，不替被测代码判断。
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+  -Itools/app_loop_stubs -Icomponents/pico_heapdiag/include -Imain -Icomponents/ble_page_turner/include -Icomponents/push_sink/include -Imain/app -Imain/apps -Imain/ui -Itools/ui_gesture_stubs \
+  tools/app_remote_host_test.c -o "$out/remote"
+"$out/remote"
+
+# 35 批：组 32g —— 壁纸不在遥控页上屏（消费块零刷屏/零跳页，像素只走锁屏）。
+python3 tools/remote_wallpaper_yield_test.py | tail -1
+
 python3 tools/lock_feedback_host_test.py
 
 python3 tools/power_dialog_host_test.py

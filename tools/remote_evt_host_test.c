@@ -58,6 +58,12 @@ int main(void) {
     CHECK(push_status_encode(PUSH_ST_ERR, NULL, 0u, st, sizeof st) >= 1u && st[0] == PUSH_ST_ERR);
     CHECK(PUSH_ST_AI_SCENE == 0x1Au && PUSH_ST_DONE == 0x12u && PUSH_ST_ERR == 0x13u);
 
+    // 35 批 32d（固件半）：Page 键固定 param=0 —— 方向编码留给后续事件号，
+    // 不改 1..9 语义。帧内 [14..17] 必须是四个零。
+    const size_t np = remote_evt_encode(f, sizeof f, REMOTE_EV_PAGE, 0u, 0x11223344u, 0u, 1u);
+    CHECK(np == REMOTE_EVT_LEN && f[4] == REMOTE_EV_PAGE);
+    CHECK(f[14] == 0u && f[15] == 0u && f[16] == 0u && f[17] == 0u);
+
     // 硬理由：24 B 放不进 16 B STATUS 上限 → 必须独立入口
     CHECK(REMOTE_EVT_LEN > PUSH_STATUS_MAX);
     CHECK(push_status_encode(PUSH_ST_DONE, NULL, 0u, st, sizeof st) <= PUSH_STATUS_MAX);

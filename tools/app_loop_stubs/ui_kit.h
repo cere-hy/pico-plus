@@ -46,3 +46,23 @@ void ui_hairline(uint8_t* framebuffer, int y, int x, int w, uint8_t color);
 void ui_fill_rect_fast(EpdRect rect, uint8_t gray, uint8_t* framebuffer);
 void ui_clear_page(uint8_t* framebuffer);
 void ui_nav_status(uint8_t* fb);
+
+// 35 批：app_remote 宿主用例用到的版式常量与绘制原语。签名与 main/ui/ui_kit.h
+// 逐字对齐；实现由 app_remote 用例自备（其它 harness 不引用，故只有声明）。
+// 35th batch: layout constants and primitives used by the app_remote host test.
+// Signatures match main/ui/ui_kit.h verbatim; the test supplies the bodies.
+#define UI_MARGIN 40
+#define UI_CONTENT_TOP 176
+#define UI_PX_CAPTION 28
+#define UI_PX_LABEL_SM 28
+#define UI_PX_BTN 34
+#define UI_BTN_RADIUS 14
+// 逻辑屏固定竖版 684×1216（与 app_loop 用例的竖屏默认一致）。
+static inline int ui_w(void) { return 684; }
+static inline int ui_h(void) { return 1216; }
+int ui_draw_header(uint8_t* framebuffer, const char* title, const char* subtitle);
+void ui_draw_button(uint8_t* framebuffer, EpdRect rect, const char* label, bool on);
+void ui_draw_choice_round_rect(uint8_t* framebuffer, EpdRect rect, int radius, bool on);
+void ui_text_box(uint8_t* fb, EpdRect box, int px, const char* text,
+                 enum EpdFontFlags align, bool inverted);
+bool ui_rect_hit(EpdRect rect, uint16_t x, uint16_t y);
