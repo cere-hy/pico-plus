@@ -15,6 +15,7 @@ unit = r'''
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include "app_companion_state.h"
 typedef struct {int x,y,width,height;} EpdRect;
 typedef struct {int64_t now_ms;int leaf;} app_ctx_t;
 typedef enum {APP_REDRAW_NONE,APP_REDRAW_AREA,APP_REDRAW_PAGE} app_redraw_t;
@@ -45,6 +46,15 @@ static bool s_save_failed;
    抽取式 harness 的符号面也是"抽层必核"的一处，漏了就是整颗牙编不出来。 */
 static bool s_media_offline;
 static char s_message[128];
+/* gen30 伴读（A2 翻页即清）：turn_page 的抽取体现在直接调伴读判据与清除核。
+   清除核 companion_turn_clear 走 #include "app_companion_state.h"——与产线同一份
+   static inline，不是复制桩；这里只补它要写的两个静态量与「伴读关闭」这一合法初态。
+   Companion state stubs: the clear core is the production header (same inline), only
+   the two storage statics and the legal "companion off" initial state live here. */
+#define READER_COMPANION_SUMMARY_CAP 250
+static char s_companion_summary[READER_COMPANION_SUMMARY_CAP * 4 + 1];
+static bool s_companion_summary_has;
+static bool s_reader_companion;
 static unsigned layout_span=100,reflows,paints,saves,failed_reflows;
 static const char *app_settings_book_background_path(void){return "";}
 static void copy_text(char *to,size_t cap,const char *from){snprintf(to,cap,"%s",from);}
@@ -121,7 +131,8 @@ unit += function('apply_reader_indent', BOOK) + '\n'
 unit += '#define PUSH_DIR "/sdcard/.readpico"\n'
 unit += '#define PUSH_TEXT_PATH PUSH_DIR "/push.txt"\n'
 unit += 'static bool s_open_full_once, s_push_first_open_once;\n'
-for name in ('app_book_request_open', 'app_book_request_open_from_home', 'app_book_request_resume',
+for name in ('reader_companion_active',
+             'app_book_request_open', 'app_book_request_open_from_home', 'app_book_request_resume',
              'toggle_reader_fullscreen', 'reader_turn_chrome', 'turn_page'):
     unit += function(name, BOOK) + '\n'
 unit += r'''
@@ -201,5 +212,6 @@ with tempfile.TemporaryDirectory(dir=ROOT / 'build') as folder:
     c, exe = Path(folder) / 'test.c', Path(folder) / 'test'
     c.write_text(unit)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-I' + str(ROOT / 'main' / 'apps'),
                     str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

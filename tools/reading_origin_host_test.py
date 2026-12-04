@@ -75,7 +75,20 @@ void app_transfer_request_method_picker(void){++picker_calls;}
 # truth, so the test cannot rot against app_dashboard.c again; the extraction
 # list gains push_card_pressed (on_gesture's MOVE branch calls it).
 unit+='\n'.join(re.findall(r'^#define\s+PUSH_CARD_(?:RECT|HIT)\b.*$',home.read_text(),re.M))
-unit+='\n'+'\n'.join(function(n,home) for n in ['continue_card_rect','continue_card_hit_rect','continue_card_pressed','push_card_pressed','control_feedback_area','hit','control','on_gesture'])
+# 26.11.17 手势判定抽层：nav 边界与首页热区/长按路由已搬到 home_gesture.h。
+# 这里按「单一真源」从产线头原样提取，绝不复制数字——否则又会出现
+# 「判定用一套表、页面用另一套」的旧病（本夹具 gen24.3 已吃过一次腐坏）。
+# 26.11.17 gesture extraction: nav bounds and the home hot-zone/long-press
+# routing moved to home_gesture.h. Extract verbatim from the production header
+# (single source), never duplicate the numbers.
+_nav = (root/'main/ui/ui_nav_layout.h').read_text()
+unit += '\n' + '\n'.join(re.findall(r'^#define\s+UI_(?:NAV|STATUS)_\w+.*$', _nav, re.M)) + '\n'
+_hg = (root/'main/apps/home_gesture.h').read_text()
+_a = _hg.index('typedef enum {'); _b = _hg.index('} home_long_action_t;') + len('} home_long_action_t;')
+unit += _hg[_a:_b] + '\n'
+_gest = root/'main/apps/home_gesture.c'
+unit += '\n' + '\n'.join(function(n,_gest) for n in ['rect_hit','home_blank_hit','home_long_decide'])
+unit+='\n'+'\n'.join(function(n,home) for n in ['continue_card_rect','continue_card_hit_rect','continue_card_pressed','push_card_pressed','control_feedback_area','hit','open_transfer_page','control','on_gesture'])
 settings=(root/'main/settings.h').read_text();a=settings.index('typedef enum {\n    APP_READER_KEY_PREV');b=settings.index('} app_reader_key_action_t;',a)+len('} app_reader_key_action_t;');unit+=settings[a:b]
 unit+=r'''
 enum {READER_PANEL_NONE,READER_PANEL_TOOLS};

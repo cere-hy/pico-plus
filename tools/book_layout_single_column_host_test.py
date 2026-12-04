@@ -31,6 +31,22 @@ FNV-1a 摘要逐字段喂入；不匹配时打印全量流并 exit 1。
     Re-signed for word-boundary wrapping. All 84 changed lines are page starts and hit
     ranges on pages holding English paragraphs; the Chinese paragraphs are untouched,
     proven independently by book_wrap_golden.py.
+
+    2026-12-04  门禁资产修复批（34 批续）。旧值作废 → 新值 8fa797bcb5d5c352。
+    旧值 a8fe3409a3368fdb 自 57a21c4（2026-11-02）生效，作废时点 = 本次提交。
+    归因（逐 commit 实测，非推断）：57a21c4 上本夹具 PASS（a8fe3409a3368fdb）；
+    6b74384（2026-11-04 [123] Liang 断词 + 两端对齐真生效）起变为 8fa797bcb5d5c352，
+    且 1541014 / c725895 / HEAD 逐版同值。**债属 26.11.04 [123] 批**，与 26.11.18
+    排版开关批、26.11.31 仿生批无关。6b74384 同 commit 改过本夹具却漏重冻 golden，
+    测试自此恒红，且长期不在任何门禁 runner 内（另挂账「门禁判据有几套」）。
+    差异 35 行（35 对），全部落在英文段所在页：`page start`（1761→1794）、
+    `draws`（8→7）、probe 命中区间（±1~5 字节）。scenario 结构 / body 尺寸 /
+    页数 / 字体模型 / 字号零变化——只有「行尾词被拆开补连字符」带来的行容量与
+    分页边界位移。断词表本身另由 tools/hyphen_host_test.c 覆盖。
+    Re-signed 2026-12-04 on measured evidence: 57a21c4 PASSes on the old digest,
+    6b74384 first diverges and equals HEAD byte-for-byte; the 35-line delta is
+    page starts / draw counts / probe byte ranges on English pages only - no
+    font, body size, page count or glyph-size change.
 """
 import subprocess
 import sys
@@ -143,6 +159,20 @@ uint8_t test_guide_gray;
 /* esp_heap_caps 桩的分配失败开关：负值 = 从不失败（0 表示第 0 次分配后即失败）。
    Heap-fail switch from the stub: negative never fails (0 fails after zero allocations). */
 int test_heap_fail_after = -1;
+
+/* 26.11.04 [123]/[124] 排版增强 + 26.11.31 仿生：book_layout.c 在排版期读这两个
+   设置谓词、在行尾调 hyph_points（真码 hyphen.c 已链接，断词表由此进流）。
+   本黄金钉的是「默认排版」下的单栏分页流：增强态为产线默认（故 true），仿生只
+   影响落墨粗细、不移动任何 advance，开/关的流逐字节相同——取 false 只为少一次调用。
+   The golden pins the DEFAULT typography flow (hence true); bionic only changes
+   ink weight, never an advance, so off yields the identical stream. */
+bool app_settings_bionic(void) { return false; }
+bool app_typography_enhanced(void) { return true; }
+/* 本测试的字体模型无 GPOS kern 表：0 即产线在缺表时的静默降级路径。 */
+int ttf_kern_px(int pixel_height, uint32_t left_cp, uint32_t right_cp) {
+    (void)pixel_height; (void)left_cp; (void)right_cp;
+    return 0;
+}
 
 /* ---- fixture A：纯文本（无块表，走 book_layout_build）。/ Plain prose, no blocks. ---- */
 static const char* const A_PARAS[] = {
@@ -422,6 +452,7 @@ def run_c(unit):
                         '-fsanitize=address,undefined',
                         '-I' + str(ROOT / 'tools' / 'book_layout_stubs'),
                         '-I' + str(ROOT / 'tools' / 'book_source_host_stubs'),
+                        '-I' + str(ROOT / 'main'),
                         '-I' + str(ROOT / 'main' / 'book'),
                         str(work / 'test.c'), str(ROOT / 'main' / 'book' / 'book_layout.c'),
                         str(ROOT / 'main' / 'book' / 'hyphen.c'),

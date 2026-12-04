@@ -17,6 +17,7 @@ b=s.index('    for (int i = 0; !long_press && i < 3;',a)
 unit=r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 typedef struct {int x,y,width,height;} EpdRect;
@@ -33,6 +34,10 @@ static bool ui_avatar_quiesce(unsigned ms){assert(ms==2000);return avatar_ok;}
 static read_pico_sd_info_t s_sd;
 static bool s_sd_format_confirm,s_scan_pending;
 static char s_sd_notice[64];
+/* 26.11.x 存储空间缓存：app_files.c 的触摸/重扫段现在会置「空间数已脏」并读缓存
+   容量。格式化用例不验容量显示，只需三量在场；类型与产线逐字一致（bool / uint64）。 */
+static bool s_space_dirty;
+static uint64_t s_space_free, s_space_total;
 static int formats,format_error;
 static bool ui_rect_hit(EpdRect r,int x,int y){return x>=r.x&&x<r.x+r.width&&y>=r.y&&y<r.y+r.height;}
 static esp_err_t read_pico_sd_format(void){++formats;if(!format_error)s_sd=(read_pico_sd_info_t){true,true,false};return format_error;}

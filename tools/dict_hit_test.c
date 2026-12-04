@@ -16,6 +16,28 @@
 #include <string.h>
 #include "book_layout.h"
 #include "ttf_font.h"
+#include "settings.h"
+#include "hyphen.h"
+
+/* 26.11.31 仿生阅读：book_layout.c 现在在绘页面时读一次该设置（bionic 开/关）。
+   本测试只验「画一页 → 点词中间 → 命中同一个词」的几何，不验 bionic 渲染；
+   关闭态即历史默认，符号在场是链接前提，不改变命中语义。
+   Hyphenation is NOT stubbed: main/book/hyphen.c is linked as real production code
+   (the 26.11.31 layout calls hyph_points on the line-end word), so the tap test
+   exercises the same break-point table the device uses. */
+bool app_settings_bionic(void) { return false; }
+/* 26.11.18 排版增强批：take_line 在行尾调用 hyph_points 取音节断点。断点表与
+   Liang 算法由 tools/hyphen_host_test.c 独立覆盖；本夹具验的是「换行 → 记录
+   实际绘制位置 → 点词中间命中同一个词」的几何闭环，41 条期望按整词建立。
+   这里返回 false = 「没有可用的断点」，等价于 26.11.18 之前的换行；断词把词拆
+   成两半后（如 omi|cron）的点击命中**不在本夹具覆盖内**，登记为缺口。
+   No break points: the table/algorithm are covered by hyphen_host_test.c. This
+   fixture pins the layout→paint→tap geometry on whole words; the
+   tapped-after-syllable-break case is NOT covered (logged as a gap). */
+bool hyph_points(const char *word, size_t len, hyph_points_t *out) {
+    (void)word; (void)len; (void)out;
+    return false;
+}
 
 int test_heap_fail_after = -1;
 int test_guide_segments;

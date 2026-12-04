@@ -10,7 +10,7 @@
 set -euo pipefail
 mkdir -p build/book-tests
 flags=(-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-omit-frame-pointer)
-gcc "${flags[@]}" -Imain/book -Itools/book_layout_stubs -Itools/dict_hit_stubs \
+gcc "${flags[@]}" -Imain -Imain/book -Itools/book_layout_stubs -Itools/dict_hit_stubs \
     tools/dict_hit_test.c main/book/book_layout.c -o build/book-tests/dict_hit
 build/book-tests/dict_hit
 

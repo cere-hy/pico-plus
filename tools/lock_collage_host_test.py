@@ -74,8 +74,11 @@ esp_err_t nvs_get_str(nvs_handle_t,const char *,char *,size_t *);
 void nvs_close(nvs_handle_t);
 ''')
     font = (ROOT/'main/assets/builtin.ttf').read_bytes()
-    assets = '#include <stdint.h>\nconst uint8_t data[] asm("_binary_builtin_ttf_start")={' + ','.join(map(str,font)) + '};\n'
-    assets += f'asm(".globl _binary_builtin_ttf_end\\n.set _binary_builtin_ttf_end, _binary_builtin_ttf_start + {len(font)}");\n'
+    assets = '#include <stdint.h>\n#include <stdbool.h>\nconst uint8_t data[] asm("_binary_builtin_ttf_start")={' + ','.join(map(str,font)) + '};\n'
+    assets += f'asm(".globl _binary_builtin_ttf_end\\n.set _binary_builtin_ttf_end, _binary_builtin_ttf_start + {len(font)}");\n'    # 26.11.04 [124] kerning：ttf_kern_px 读该谓词决定是否查字距表；真码 kern_pairs.c /
+    # ui_bionic.c 一并链接（非桩），开启态即产线默认。本夹具验锁屏拼贴几何，字距表另测。
+    assets += 'bool app_typography_enhanced(void){return true;}\n'
+
     (work/'assets.c').write_text(assets)
     unit = r'''
 // 本测试自带按旋转换算的尺寸替身，必须在任何头被拉进来之前关掉 stub 的 static inline 版，
@@ -251,7 +254,9 @@ int main(int argc,char **argv){
     subprocess.run(flags+['-c',str(ROOT/'main/font/ttf_font.c'),'-o',str(work/'ttf.o')],check=True)
     gc='-Wl,-dead_strip' if os.uname().sysname=='Darwin' else '-Wl,--gc-sections'
     subprocess.run(flags+[f'-DBOOK_LOCK_CACHE_PARENT="{work}/cache"',str(work/'test.c'),str(work/'assets.c'),
-                          str(work/'ttf.o'),str(ROOT/'main/ui/ui_image_dither.c'),str(ROOT/'main/ui/ui_gray_lut.c'),'-lm',gc,'-o',str(work/'test')],check=True)
+                          str(work/'ttf.o'),str(ROOT/'main/ui/ui_image_dither.c'),str(ROOT/'main/ui/ui_gray_lut.c'),
+                          str(ROOT/'main/font/kern_pairs.c'),str(ROOT/'main/ui/ui_bionic.c'),
+                          '-lm',gc,'-o',str(work/'test')],check=True)
     subprocess.run([str(work/'test'),str(work),str(args.font.resolve()),str(work/'frame.raw')],check=True)
     if args.output:
         from PIL import Image

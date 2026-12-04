@@ -29,8 +29,10 @@ size_t heap_caps_get_largest_free_block(int);
  epd=(ROOT/'tools/ui_gesture_stubs/epdiy.h').read_text()+'\nvoid epd_fill_circle(int,int,int,uint8_t,uint8_t*);\n'
  (p/'epdiy.h').write_text(epd)
  builtin=(ROOT/'main/assets/builtin.ttf').read_bytes()
- assets='#include <stdint.h>\nconst uint8_t data[] asm("_binary_builtin_ttf_start")={'+','.join(map(str,builtin))+'};\n'
+ assets='#include <stdint.h>\n#include <stdbool.h>\nconst uint8_t data[] asm("_binary_builtin_ttf_start")={'+','.join(map(str,builtin))+'};\n'
  assets+=f'asm(".globl _binary_builtin_ttf_end\\n.set _binary_builtin_ttf_end, _binary_builtin_ttf_start + {len(builtin)}");\n';(p/'assets.c').write_text(assets)
+ # 26.11.04 [124] kerning：ttf_kern_px 读该谓词；真码 kern_pairs.c / ui_bionic.c 在链接行
+ (p/'typography.c').write_text('#include <stdbool.h>\nbool app_typography_enhanced(void){return true;}\n')
  unit=r'''
 // 本测试自带按旋转换算的尺寸替身，必须在任何头被拉进来之前关掉 stub 的 static inline 版，
 // 否则后到的 include 会先定义它、与下面的实现重定义。
@@ -144,7 +146,7 @@ int main(int argc,char **argv){
  # check, the same way the book_ui and lock_collage tests already do.
  flags=['cc','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-function','-Wno-missing-field-initializers','-Wno-error=format-truncation','-fsanitize=address,undefined','-ffunction-sections','-fdata-sections','-I'+str(p),'-I'+str(ROOT/'main/ui'),'-I'+str(ROOT/'main/font'),'-I'+str(ROOT/'main')]
  subprocess.run(flags+['-c',str(ROOT/'main/font/ttf_font.c'),'-o',str(p/'ttf.o')],check=True)
- subprocess.run(flags+[str(p/'test.c'),str(p/'assets.c'),str(p/'ttf.o'),str(ROOT/'main/ui/ui_gesture.c'),str(ROOT/'main/ui/ui_image_dither.c'),str(ROOT/'main/ui/ui_gray_lut.c'),('-Wl,-dead_strip' if platform.system()=='Darwin' else '-Wl,--gc-sections'),'-lm','-o',str(p/'test')],check=True)
+ subprocess.run(flags+[str(p/'test.c'),str(p/'assets.c'),str(p/'typography.c'),str(p/'ttf.o'),str(ROOT/'main/ui/ui_gesture.c'),str(ROOT/'main/ui/ui_image_dither.c'),str(ROOT/'main/ui/ui_gray_lut.c'),str(ROOT/'main/font/kern_pairs.c'),str(ROOT/'main/ui/ui_bionic.c'),('-Wl,-dead_strip' if platform.system()=='Darwin' else '-Wl,--gc-sections'),'-lm','-o',str(p/'test')],check=True)
  if args.background:
   from PIL import Image
   b=Image.open(args.background).convert('L');assert b.size==(684,1216);(p/'bg.raw').write_bytes(b.tobytes())

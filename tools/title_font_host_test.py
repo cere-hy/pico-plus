@@ -51,9 +51,16 @@ void *heap_caps_calloc(size_t n,size_t s,int caps);
 void heap_caps_free(void *p);
 static inline size_t heap_caps_get_largest_free_block(int caps){(void)caps;return 0;}
 ''')
-    assets = '#include <stdint.h>\nconst uint8_t data[] asm("_binary_builtin_ttf_start")={'
+    assets = '#include <stdint.h>\n#include <stdbool.h>\nconst uint8_t data[] asm("_binary_builtin_ttf_start")={'
     assets += ','.join(map(str, font)) + '};\n'
-    assets += f'asm(".globl _binary_builtin_ttf_end\\n.set _binary_builtin_ttf_end, _binary_builtin_ttf_start + {len(font)}");\n'
+    assets += f'asm(".globl _binary_builtin_ttf_end\\n.set _binary_builtin_ttf_end, _binary_builtin_ttf_start + {len(font)}");\n'    # 26.11.18 排版增强批：ttf_kern_px 读这个设置谓词决定要不要查字距表。
+    # 本测试验的是标题度量/AA/描边与字模缓存，字距表本身由 kern 侧用例覆盖；
+    # 真码 kern_pairs.c / ui_bionic.c 一并链接（不是桩），开启态即产线默认。
+    # The 26.11.18 typography batch makes ttf_kern_px read this predicate; the
+    # kern table itself is covered elsewhere. Real kern_pairs.c / ui_bionic.c are
+    # linked below, not stubbed; "enabled" is the production default.
+    assets += 'bool app_typography_enhanced(void){return true;}\n'
+
     (work / 'assets.c').write_text(assets)
     unit = r'''
 #include "ttf_font.h"
@@ -205,5 +212,7 @@ int main(int argc,char **argv){
                             str(ROOT / 'main/font/ttf_font.c'), '-o', str(work / 'ttf.o')], check=True)
     gc = '-Wl,-dead_strip' if os.uname().sysname == 'Darwin' else '-Wl,--gc-sections'
     subprocess.run(flags + [str(work / 'test.c'), str(work / 'assets.c'), str(work / 'ttf.o'),
-                            str(ROOT / 'main/ui/ui_kit.c'), str(ROOT / 'main/ui/ui_gray_lut.c'), '-lm', gc, '-o', str(work / 'test')], check=True)
+                            str(ROOT / 'main/ui/ui_kit.c'), str(ROOT / 'main/ui/ui_gray_lut.c'),
+                            str(ROOT / 'main/font/kern_pairs.c'), str(ROOT / 'main/ui/ui_bionic.c'),
+                            '-lm', gc, '-o', str(work / 'test')], check=True)
     subprocess.run([str(work / 'test'), str(work / 'system.ttf'), str(work / 'reader.ttf')], check=True)

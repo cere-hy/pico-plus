@@ -79,7 +79,7 @@
  78 text_box         x=57   y=1063 w=256  h=23   px=23  align=0 inv=0 icon=0   gray=0   text=-
  79 text_box         x=57   y=1063 w=0    h=0    px=23  align=0 inv=0 icon=0   gray=0   text=仿生阅读
  80 text_box         x=57   y=1088 w=190  h=28   px=19  align=0 inv=0 icon=0   gray=0   text=-
- 81 text_box         x=57   y=1088 w=0    h=0    px=19  align=0 inv=0 icon=0   gray=0   text=英文词首加粗 20%
+ 81 text_box         x=57   y=1088 w=0    h=0    px=19  align=0 inv=0 icon=0   gray=0   text=英文词首加粗 50%
  82 switch           x=246  y=1070 w=69   h=39   px=0   align=0 inv=0 icon=0   gray=0   text=-
  83 fill_round_rect  x=36   y=1141 w=612  h=58   px=20  align=0 inv=0 icon=0   gray=0   text=-
  84 panel_text_vc    x=342  y=1170 w=0    h=0    px=26  align=1 inv=1 icon=0   gray=0   text=完成

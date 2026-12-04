@@ -78,7 +78,7 @@ static int app_light_sleep_wait_timed(void *acc,unsigned ms){(void)acc;assert(ms
 static void app_enter_host_sleep(int mode){assert(mode==APP_SLEEP_DEEP);longjmp(deep,1);}
 static int64_t esp_timer_get_time(void){return now*1000;}
 static int read_pico_pmu_poll(void){return 0;}
-static int read_pico_pmu_take_key_action(void){int action=power_pending;power_pending=0;return action;}
+static int read_pico_pmu_take_key_action(uint16_t *held_out){(void)held_out;int action=power_pending;power_pending=0;return action;}
 static void read_pico_pmu_drain_events(void){}
 static int ble_pt_stop(int ms){assert(ms==2000);++stops;return 0;}
 static bool ble_pt_pop_key(ble_pt_event_t *e){(void)e;return false;}
