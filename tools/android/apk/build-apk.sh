@@ -123,4 +123,8 @@ echo "== 7/7 校验产物"
 "$BT/aapt" dump badging "$APK" | grep -E 'package|application-label|sdkVersion|targetSdk'
 ls -la "$APK"
 sha256sum "$APK"
+
+echo "== 7b/7 组 33a 配置牙（出件必须带 APK 复跑：编译后 XML 含 canPerformGestures）"
+bash "$HERE/../../check_36a11y_gesture.sh" "$APK"
+
 echo "BUILD_OK: $APK"
