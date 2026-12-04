@@ -8,7 +8,8 @@
  * request_app 后返回 APP_REDRAW_NONE，由主循环切页；本页 enter_full=true，进入时
  * 一次 GC16 全刷，之后按键只重画提示行（APP_REDRAW_PAGE）。
  *
- * 本页只做三件事：画 9 个基线键、命中即发 24 B 遥控帧、链路断开 30 s 自动回首页。
+ * 本页只做三件事：画 9 个基线键、命中即经 remote_input_emit() 发 24 B 遥控帧、
+ * 链路断开 30 s 自动回首页。发射收口在一个函数里，体感批只改那一层的输入源。
  * 不做长按连发、不做方向/档位编码（param 恒 0，面板定稿后追加）。
  *
  * 为什么 30 s 用 push_sink_link_up()：它答的是「有连接且对端已订阅 STATUS」。
@@ -68,6 +69,20 @@ static EpdRect key_rect(int idx) {
     return (EpdRect){.x = x, .y = y, .width = cw, .height = RM_KEY_H};
 }
 
+/**
+ * 输入抽象层（34 批续）：按键回调与发射之间的唯一接缝。
+ *
+ * 本批只有按键一个输入源，函数体就是一次转发；体感批把陀螺仪判定接到这里，
+ * 9 个键的调用点一个都不用改。**唯一**允许直调 push_sink_remote_evt_send 的地方
+ * 是本函数——其它位置出现直调即视为绕过抽象层（验收判据）。
+ *
+ * English: single seam between input sources and the emitter. The motion batch will
+ * hook the gyro decision here without touching any key call site.
+ */
+static bool remote_input_emit(uint8_t event) {
+    return push_sink_remote_evt_send(event);
+}
+
 static void render(app_ctx_t* ctx, uint8_t* fb) {
     (void)ctx;
     ui_clear_page(fb);
@@ -83,7 +98,7 @@ static app_redraw_t on_touch(app_ctx_t* ctx, const cst836u_touch_t* touch) {
     (void)ctx;
     for (int i = 0; i < RM_ROWS * RM_COLS; ++i) {
         if (!ui_rect_hit(key_rect(i), touch->x, touch->y)) continue;
-        const bool sent = push_sink_remote_evt_send(k_keys[i].ev);
+        const bool sent = remote_input_emit(k_keys[i].ev);
         snprintf(s_hint_buf, sizeof(s_hint_buf), "%s → %s (event=%u)",
                  k_keys[i].label, sent ? "sent" : "not sent", (unsigned)k_keys[i].ev);
         // 与固件 REMOTE_EVT 日志、APK 入口锚三方对账用的同一组值。

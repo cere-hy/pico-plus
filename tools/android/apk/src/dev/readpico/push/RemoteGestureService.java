@@ -32,7 +32,7 @@ public final class RemoteGestureService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        RemoteControlPanel.RemoteGestureServiceHolder.set(this);
+        RemoteGestureHolder.set(this);
     }
 
     @Override
@@ -50,13 +50,13 @@ public final class RemoteGestureService extends AccessibilityService {
      */
     @Override
     public boolean onUnbind(Intent intent) {
-        RemoteControlPanel.RemoteGestureServiceHolder.clear();
+        RemoteGestureHolder.clear();
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
-        RemoteControlPanel.RemoteGestureServiceHolder.clear();
+        RemoteGestureHolder.clear();
         super.onDestroy();
     }
 

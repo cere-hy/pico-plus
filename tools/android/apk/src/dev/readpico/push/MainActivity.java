@@ -94,7 +94,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements RemoteEventRouter.Log {
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
     // gen22 一键推流快捷方式：长按桌面图标 →「一键推流」→ 读剪贴板并直接推送，
@@ -276,14 +276,12 @@ public class MainActivity extends Activity {
     /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
     private static final String CURRENT_APP_VER = "1.9.14";
 
-    /* ---- 000-43 .32 遥控件（接收侧半件）：注入式自测面板 ----
-     * 固件无上行遥控事件通道，面板本地伪造事件帧验「接收→解析→分派」通路。
-     * 默认关闭、显式开启；无障碍手势需用户系统设置手动开，App 不主动弹授权框。 */
+    /* ---- 34 批续：常驻遥控路由层 ----
+     * 解析/分派/投递不再挂在面板上：面板未创建时遥控帧照常处理，面板只是订阅显示。
+     * 开关仍默认关闭、显式开启；无障碍手势需用户系统设置手动开，App 不主动弹授权框。 */
+    private final RemoteEventRouter remoteRouter = new RemoteEventRouter();
+    private RemoteAndroidSink remoteSink = null;
     private RemoteControlPanel remotePanel = null;
-
-    /* 34 批：入口锚日志用的 ts 基线（开机毫秒，无符号低 32 位差值口径）。
-     * 与面板内的 seq 基线互不相干：这里只算「两次按键间隔」，断了就置 -1。 */
-    private long remoteLastTs = -1L;
 
     private static final String PREF = "ai";
     private static final String PREF_KEY = "api_key";
@@ -361,9 +359,9 @@ public class MainActivity extends Activity {
                         refreshTtsStatus();
                         // 32批：断连清壁纸能力门，按钮退出 UI 树；下次重连重探。
                         if (wallpaper != null) wallpaper.onDisconnected();
-                        // 34 批：面板若开着，同步断连态并清 seq/ts 基线（设备重启后归零也能接住）。
-                        if (remotePanel != null) remotePanel.setConnected(false);
-                        remoteLastTs = -1L;
+                        // 34 批续：断连无条件清路由基线（seq/ts），不再依赖面板是否存在。
+                        // 设备重启后 seq 归零，会话首帧仍能被无条件接受。
+                        remoteRouter.setConnected(false);
                     }
                 });
             }
@@ -547,6 +545,16 @@ public class MainActivity extends Activity {
             runShortcutPush();
             return;
         }
+
+        // 34 批续：装配常驻路由层。此处**不依赖面板**——面板按钮只在下面创建 UI 时才出现，
+        // 而路由从 Activity 创建起就在收帧，这正是「不开面板手机也动」的修复点。
+        remoteRouter.setLogger(this);
+        remoteSink = new RemoteAndroidSink(this);
+        remoteRouter.setDeliver(remoteSink);
+        remoteRouter.setMediaCapable(remoteSink.isMediaCapable());
+        // 开关持久化在 "remote" 偏好里；面板未打开也要生效，故在装配时读一次。
+        remoteRouter.setEnabled(getSharedPreferences("remote", Context.MODE_PRIVATE)
+                .getBoolean("enabled", false));
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -777,7 +785,7 @@ public class MainActivity extends Activity {
         btnRemote.setText("遥控自测面板（.32 半件）");
         btnRemote.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (remotePanel == null) remotePanel = new RemoteControlPanel(MainActivity.this);
+                if (remotePanel == null) remotePanel = new RemoteControlPanel(MainActivity.this, remoteRouter);
                 remotePanel.setConnected(listenMode || gatt != null);
                 remotePanel.show();
             }
@@ -2275,35 +2283,11 @@ public class MainActivity extends Activity {
 
     /** 分发设备来的状态帧：0x18 记能力位，0x17 触发查词，0x19 听书页文本。 */
     private void dispatchAiStatus(byte[] frame) {
-        // 34 批第 2 项：入口锚日志。刻意放在「面板是否存在」这道门**之前**——
-        // 面板默认不打开，若把日志放进 onRemoteFrame，联调时看不到任何到达痕迹。
-        // 含 magic/len/op/seq/event/dt（dt=同会话按键间隔，ts 无符号低 32 位差值）。
-        // 非遥控帧零开销零日志。
-        if (com.cere.readpico.wallpaper.RemoteEventProto.looksLike(frame)) {
-            int entry = com.cere.readpico.wallpaper.RemoteEventProto.checkEntry(frame);
-            String opHex = frame.length > com.cere.readpico.wallpaper.RemoteEventProto.OFF_OP
-                    ? "0x" + Integer.toHexString(frame[com.cere.readpico.wallpaper.RemoteEventProto.OFF_OP] & 0xFF)
-                    : "-";
-            String detail = "";
-            if (entry == com.cere.readpico.wallpaper.RemoteEventProto.ENTRY_OK) {
-                com.cere.readpico.wallpaper.RemoteEventProto.Event ev =
-                        com.cere.readpico.wallpaper.RemoteEventProto.decode(frame);
-                if (ev != null) {
-                    long dt = com.cere.readpico.wallpaper.RemoteEventProto.tsDelta(remoteLastTs, ev.tsMs);
-                    remoteLastTs = ev.tsMs;
-                    detail = " seq=" + ev.seq + " event=" + ev.event + " dt=" + dt;
-                }
-            }
-            // panel=null 是本批新加的第二个判据：帧到了、判据也 OK，但面板没打开时
-            // 帧会被静默丢弃。联调时看到 panel=null 就不要再查解析，先开面板。
-            uiLog("remote: magic=PR len=" + frame.length + " op=" + opHex + detail
-                    + " entry=" + com.cere.readpico.wallpaper.RemoteEventProto.entryReason(entry)
-                    + " panel=" + (remotePanel != null ? "OK" : "null"));
-        }
-        // 000-43 .32 遥控件：遥控帧 magic 'PR' 首字节 0x50，与壁纸 BEGIN 'PC'(0x50 0x43)
-        // 不同字、也不命中任何 ST_* op。开关关闭/magic 不符一律静默忽略，零副作用。
-        // 前置 B 确认固件无上行通道，此分支是「接收侧结构预留」，不影响既有分派一字节。
-        if (remotePanel != null && remotePanel.onRemoteFrame(frame)) {
+        // 34 批续：遥控帧族先走常驻路由层。**不再以 remotePanel != null 为前置**——
+        // 面板只是订阅者；没开面板时 router 照常解析/分派/投递。
+        // 入口锚日志（magic/len/op/seq/event/dt/entry/panel=）由 router 统一输出；
+        // panel= 的语义是「是否有观察者在显示」，不是「事件是否被处理」。
+        if (remoteRouter.handle(frame)) {
             return;
         }
         int op = frame.length > 0 ? (frame[0] & 0xFF) : 0;
@@ -4126,6 +4110,9 @@ public class MainActivity extends Activity {
             requestPermissions(need.toArray(new String[0]), REQ_WALLPAPER_PERMS);
         }
     }
+
+    /** 34 批续：路由层日志出口。直接复用 uiLog，不新增匿名类（保持 dex 匿名类编号稳定）。 */
+    @Override public void log(String line) { uiLog(line); }
 
     private void uiLog(final String s) {
         // gen22 快捷方式（shortcut）模式下不建界面，logView/logScroll 为 null：

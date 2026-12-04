@@ -2,26 +2,24 @@
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
  *
- * 中文：000-43 批 `.32` 遥控件 —— 注入式自测面板 + 能力探测 + 开关（Android 适配）。
+ * 中文：000-43 批 `.32` 遥控件 —— 注入式自测面板（34 批续：降为订阅显示层）。
  *
- * 这是「半件」的唯一验证手段：固件无上行遥控事件通道，故面板本地伪造事件帧
- * （RemoteEventProto.encode）喂进真实分派器，验接收→解析→分派全通路。
- *
- * 面板四功能（开工令 §二·3）：
- *  ① 注入假事件（九种事件按钮）
- *  ② 查看最近 N 条分派日志（RemoteDispatcher.LOG_CAP）
+ * 34 批续的病根是「分派挂在面板内」：`remotePanel == null` 时遥控帧被静默丢弃，
+ * 只有打开本面板才动。现在解析/分派/投递全部搬到常驻的 RemoteEventRouter，
+ * 本类只剩四件 UI 事：
+ *  ① 注入假事件（九种事件按钮，走 router.inject，与真实链路同一条分派代码）
+ *  ② 查看最近 N 条分派日志（router.getLogs）
  *  ③ 显示能力位三态（媒体 / 无障碍 / 连接）
  *  ④ 清空日志
  *
+ * 订阅关系：show() 注册 RemoteEventRouter.Listener 刷新显示；onDismiss 注销。
+ * 注册与否只影响「看不看得到」，不影响帧是否被分派——面板销毁后手机照常响应。
+ *
  * 开关与默认值（开工令 §二·4）：遥控默认关闭（SharedPreferences 缺省 false）。
  * 开启前显式能力探测 + 文本提示，绝不默认弹授权框——无障碍是系统级敏感权限。
- * 开启时不主动跳系统设置页申请，仅在面板内提示「需在系统设置开启无障碍服务」。
  *
- * 本类只做 Android UI 与系统 APIs 编排，业务判定全在纯逻辑层（RemoteDispatcher /
- * RemoteEventProto），已被 RemoteControlTest 覆盖。
- *
- * English: injected self-test panel for the .32 remote half-piece. The device has no
- * uplink event channel, so the panel forges frames locally to exercise the full path.
+ * English: injected self-test panel, now a subscriber only. Parsing/dispatch/delivery
+ * live in RemoteEventRouter; show() subscribes for display, onDismiss unsubscribes.
  */
 package dev.readpico.push;
 
@@ -39,7 +37,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.cere.readpico.wallpaper.RemoteCapability;
-import com.cere.readpico.wallpaper.RemoteDispatcher;
 import com.cere.readpico.wallpaper.RemoteEventProto;
 
 public final class RemoteControlPanel {
@@ -48,24 +45,22 @@ public final class RemoteControlPanel {
     private static final String KEY_ENABLED = "enabled";
 
     private final Context ctx;
-    private final RemoteDispatcher dispatcher;
-    private final RemoteMediaBridge media;
+    private final RemoteEventRouter router;
     private AlertDialog dialog;
     private TextView capsView;
     private TextView guideView;
     private TextView logView;
 
-    public RemoteControlPanel(Context ctx) {
+    /** 订阅句柄：show() 注册、onDismiss 注销，必须成对。 */
+    private RemoteEventRouter.Listener subscription;
+
+    public RemoteControlPanel(Context ctx, RemoteEventRouter router) {
         this.ctx = ctx;
-        this.dispatcher = new RemoteDispatcher();
-        this.media = new RemoteMediaBridge(ctx);
+        this.router = router;
         // 开关默认关闭：读缺省 false，绝不因首次启动而打开/弹框。
+        // 能力位由 MainActivity 装配时写入 router（媒体壳 / 无障碍运行态各自独立）。
         SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
-        setEnabled(sp.getBoolean(KEY_ENABLED, false));
-        // 能力探测：两通道独立。媒体看 AudioManager；无障碍**运行态**由 holder/service
-        // 生命周期同步进 RemoteCapability（声明态 Settings.Secure 只用于引导文案）。
-        // 连接态由外部 setConnected() 按真实链路更新（面板注入时用「本地注入」态）。
-        dispatcher.setMediaCapable(media.isCapable());
+        router.setEnabled(sp.getBoolean(KEY_ENABLED, false));
     }
 
     /**
@@ -102,102 +97,38 @@ public final class RemoteControlPanel {
     }
 
     public void setConnected(boolean v) {
-        dispatcher.setConnected(v);
-        // 断连即丢 seq 基线：重连后设备若已重启（seq 从 0 起），diff>0 会把它当回退帧，
-        // 基线置 -1 让会话首帧恒为新帧。不缓存、不重放任何旧事件。
-        if (!v) lastSeq = -1L;
+        // 面板只是显示层；断连基线清理由 MainActivity 对 router 统一执行。
+        router.setConnected(v);
     }
-    public boolean isEnabled() { return dispatcher.isEnabled(); }
 
-    /** 开关：持久化 + 同步到分派器。开启时仅文本提示能力现状，不弹授权框、不跳设置页。 */
+    public boolean isEnabled() { return router.isEnabled(); }
+
+    /** 开关：持久化 + 同步到路由层。开启时仅文本提示能力现状，不弹授权框、不跳设置页。 */
     public void setEnabled(boolean v) {
-        dispatcher.setEnabled(v);
+        router.setEnabled(v);
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, v).apply();
     }
 
     /** 能力位三态字符串（面板 ③）。无障碍只认运行态（holder），见 capabilityLabel。 */
     public String capabilityLine() {
-        return "媒体=" + (dispatcher.isMediaCapable() ? "就绪" : "未就绪")
+        return "媒体=" + (router.isMediaCapable() ? "就绪" : "未就绪")
                 + " | 无障碍=" + RemoteCapability.capabilityLabel(isA11yEnabled(), RemoteCapability.isA11yReady())
-                + " | 连接=" + (dispatcher.isConnected() ? "已连" : "未连");
+                + " | 连接=" + (router.isConnected() ? "已连" : "未连");
     }
 
     /**
-     * 注入一个事件（面板 ①）。本地伪造帧 → 解码 → 分派 → 若投递则调 Android 桥。
-     * 注入时临时把连接态视为「本地注入」：无真机也能验通路；不改真实链路状态。
+     * 注入一个事件（面板 ①）。本地伪造帧 → 路由层分派 → 若投递则调 Android 桥。
+     * 与真实链路共用 router 的同一条分派/投递代码，不改真实连接基线。
      */
     public String inject(int event) {
-        byte[] frame = RemoteEventProto.encode(event, System.currentTimeMillis(), 0L, seqNext++);
-        RemoteEventProto.Event parsed = RemoteEventProto.decode(frame);
-        boolean prevConn = dispatcher.isConnected();
-        dispatcher.setConnected(true); // 本地注入：验通路用，不代表真实 BLE 连接
-        RemoteDispatcher.Result r = dispatcher.dispatch(parsed, System.currentTimeMillis());
-        dispatcher.setConnected(prevConn);
-        if (r.delivered) {
-            if (r.channel == RemoteDispatcher.Channel.MEDIA) media.perform(r.action);
-            else if (r.channel == RemoteDispatcher.Channel.GESTURE) performGesture(r.action);
-        }
+        String out = router.inject(event, System.currentTimeMillis());
         refresh();
-        return r.log.isEmpty() ? "（开关关闭，零处理）" : r.log;
-    }
-
-    /**
-     * 真实 STATUS notify 收到遥控帧时的入口（接收侧结构预留）。
-     * 前置 B 已确认固件无上行事件通道，故正常不会走到这里；一旦将来固件件补上通道，
-     * 本方法是唯一接盘点：开关关闭或 magic 不符一律静默忽略，绝不抛错、不打断既有分派。
-     * @return 是否消费了该帧（true=遥控帧已处理，调用方应 return 不再走既有分支）
-     */
-    public boolean onRemoteFrame(byte[] frame) {
-        // 34 批第 1 项：入口判据单点（与宿主断言 29a/29b/29c 同一条代码路径）。
-        final int entry = RemoteEventProto.checkEntry(frame);
-        if (entry == RemoteEventProto.ENTRY_NOT_REMOTE) return false;
-        if (entry != RemoteEventProto.ENTRY_OK) {
-            // 本帧族但违约：吞掉 + 一行日志，不抛、不断连、不影响其它 opcode。
-            uiLogBridge("remote: REJECT " + RemoteEventProto.entryReason(entry)
-                    + " len=" + frame.length);
-            return true;
-        }
-        if (!isEnabled()) return true; // 开关关闭：静默吞掉遥控帧，零日志噪音
-        RemoteEventProto.Event parsed = RemoteEventProto.decode(frame);
-        if (parsed == null) return true; // 解析层已降级（长度/版本/magic 任一不符）
-        // seq 判重（34 批令）：首帧无条件接受；后续仅 diff==0 判重，乱序/回退帧照收。
-        if (RemoteEventProto.isDuplicateSeq(lastSeq, parsed.seq)) {
-            uiLogBridge("remote: DROP seq=" + parsed.seq + "（diff==0 重复帧）");
-            return true;
-        }
-        lastSeq = parsed.seq;
-        setConnected(true); // notify 到达即处于连接态
-        RemoteDispatcher.Result r = dispatcher.dispatch(parsed, System.currentTimeMillis());
-        if (r.delivered) {
-            if (r.channel == RemoteDispatcher.Channel.MEDIA) media.perform(r.action);
-            else if (r.channel == RemoteDispatcher.Channel.GESTURE) performGesture(r.action);
-        }
-        if (!r.log.isEmpty()) uiLogBridge(r.log);
-        return true;
-    }
-
-    /** 把分派日志送到 MainActivity 的 uiLog（由构造时传入回调，避免持有 Activity 强引用面）。 */
-    private android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private void uiLogBridge(final String s) {
-        uiHandler.post(new Runnable() {
-            @Override public void run() { android.widget.Toast.makeText(ctx, s, android.widget.Toast.LENGTH_SHORT).show(); }
-        });
-    }
-
-    private long seqNext = 1;
-
-    /** 接收侧 seq 基线（34 批）：只由 onRemoteFrame 更新；-1 = 会话基线未知（首帧/断连后）。 */
-    private long lastSeq = -1L;
-
-    private void performGesture(RemoteDispatcher.Action action) {
-        // 无障碍服务由系统绑定；这里经 onBind 持有的实例派发，未开启则由分派器降级。
-        RemoteGestureService svc = RemoteGestureServiceHolder.get();
-        if (svc != null) svc.perform(action);
+        return out;
     }
 
     /** 最近 N 条日志（面板 ②）。 */
     public String recentLogs() {
-        java.util.List<String> logs = dispatcher.getLogs();
+        java.util.List<String> logs = router.getLogs();
         if (logs.isEmpty()) return "（暂无日志）";
         StringBuilder sb = new StringBuilder();
         for (String s : logs) sb.append(s).append('\n');
@@ -205,9 +136,9 @@ public final class RemoteControlPanel {
     }
 
     /** 清空日志（面板 ④）。 */
-    public void clearLogs() { dispatcher.clearLogs(); refresh(); }
+    public void clearLogs() { router.clearLogs(); refresh(); }
 
-    /** 打开设置页内的调试面板。 */
+    /** 打开设置页内的调试面板；打开即订阅，关闭即注销。 */
     public void show() {
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -309,8 +240,17 @@ public final class RemoteControlPanel {
             }
         });
 
+        // 订阅显示：只刷新视图，不参与分派。面板关闭后路由照常工作。
+        subscription = new RemoteEventRouter.Listener() {
+            @Override public void onRemoteEvent(RemoteEventProto.Event e,
+                                                com.cere.readpico.wallpaper.RemoteDispatcher.Result r) {
+                uiHandler.post(new Runnable() { @Override public void run() { refresh(); } });
+            }
+        };
+        router.addListener(subscription);
+
         // holder 空→非空（服务被系统绑定）的瞬间刷新面板，避免「勾了但面板不更新」。
-        RemoteGestureServiceHolder.setListener(new Runnable() {
+        RemoteGestureHolder.setListener(new Runnable() {
             @Override public void run() {
                 uiHandler.post(new Runnable() { @Override public void run() { refresh(); } });
             }
@@ -325,7 +265,12 @@ public final class RemoteControlPanel {
                 })
                 .create();
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override public void onDismiss(DialogInterface d) { RemoteGestureServiceHolder.setListener(null); }
+            @Override public void onDismiss(DialogInterface d) {
+                // 成对注销：面板销毁后不得再持有视图，也不影响路由分派（30d）。
+                if (subscription != null) router.removeListener(subscription);
+                subscription = null;
+                RemoteGestureHolder.setListener(null);
+            }
         });
         dialog.show();
         refresh();
@@ -335,9 +280,9 @@ public final class RemoteControlPanel {
         if (capsView != null) {
             capsView.setText("能力位：" + capabilityLine()
                     + "\n开关：" + (isEnabled() ? "开" : "关（默认）")
-                    + " | 投递=" + dispatcher.getCountDelivered()
-                    + " 日志态=" + dispatcher.getCountLogOnly()
-                    + " 未知=" + dispatcher.getCountUnknown());
+                    + " | 投递=" + router.getCountDelivered()
+                    + " 日志态=" + router.getCountLogOnly()
+                    + " 未知=" + router.getCountUnknown());
         }
         if (guideView != null) {
             guideView.setText("无障碍：" + RemoteCapability.guide(
@@ -350,36 +295,20 @@ public final class RemoteControlPanel {
         return Math.round(v * ctx.getResources().getDisplayMetrics().density);
     }
 
+    private android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+
     /**
-     * 系统绑定的无障碍服务实例持有者（RemoteGestureService 生命周期里登记/清零）。
-     * 000-44：set()/clear() 同步把运行态写入 RemoteCapability 单一真源，并通知面板刷新；
-     * 解绑(onUnbind)/销毁(onDestroy)必须 clear()，否则会出现「僵尸非空」。
+     * 兼容壳（34 批续）：运行态真源已搬到独立的 RemoteGestureHolder，面板不再持有服务实例。
+     * 保留本嵌套类的**唯一原因**是 dex 类定义「消失 0 类」这条判据——外部若还有旧引用
+     * （旧版面板/调试代码）也不会断。新代码一律用 RemoteGestureHolder。
      */
+    @Deprecated
     public static final class RemoteGestureServiceHolder {
-        private static volatile RemoteGestureService instance;
-        private static volatile Runnable onChanged;
-
-        public static void set(RemoteGestureService s) {
-            instance = s;
-            RemoteCapability.setA11yReady(s != null);
-            notifyChanged();
-        }
-
-        public static RemoteGestureService get() { return instance; }
-
-        public static boolean isReady() { return instance != null; }
-
-        /** 解绑/销毁统一入口：实例清空 + 真源归零 + 通知刷新。 */
-        public static void clear() { set(null); }
-
-        /** 面板打开时登记刷新回调；对话框消失时置 null，避免持有已销毁视图。 */
-        public static void setListener(Runnable r) { onChanged = r; }
-
-        private static void notifyChanged() {
-            Runnable r = onChanged;
-            if (r != null) {
-                try { r.run(); } catch (Throwable ignored) { }
-            }
-        }
+        private RemoteGestureServiceHolder() { }
+        public static void set(RemoteGestureService s) { RemoteGestureHolder.set(s); }
+        public static RemoteGestureService get() { return RemoteGestureHolder.get(); }
+        public static boolean isReady() { return RemoteGestureHolder.isReady(); }
+        public static void clear() { RemoteGestureHolder.clear(); }
+        public static void setListener(Runnable r) { RemoteGestureHolder.setListener(r); }
     }
 }

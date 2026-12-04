@@ -37,6 +37,9 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/TtsSpeaker.java" \
     "$HERE/src/dev/readpico/push/RemoteMediaBridge.java" \
     "$HERE/src/dev/readpico/push/RemoteGestureService.java" \
+    "$HERE/src/dev/readpico/push/RemoteGestureHolder.java" \
+    "$HERE/src/dev/readpico/push/RemoteEventRouter.java" \
+    "$HERE/src/dev/readpico/push/RemoteAndroidSink.java" \
     "$HERE/src/dev/readpico/push/RemoteControlPanel.java" \
     "$HERE/src/dev/readpico/push/MainActivity.java" \
     $(find "$HERE/src/com/cere/readpico/wallpaper" -name '*.java')

@@ -364,7 +364,160 @@ public final class RemoteControlTest {
                         && RemoteEventProto.paramOf(RemoteEventProto.encode(7, 0, 0xDEADBEEFL, 0)) == 0xDEADBEEFL,
                 "29f：paramOf 按 u32 LE 取值（大端反例成立即为错），编解码往返一致");
 
+        // ============ 组30：34 批续 常驻路由层（分派脱离面板） ============
+        System.out.println("  -- 组30：常驻路由（无观察者照常分派 / 订阅 / 能力诊断） --");
+
+        // 30a · 本批核心：没有任何观察者（面板未创建）时，媒体与手势帧仍各自投递一次。
+        // 旧架构在 MainActivity 里 `if (remotePanel != null && onRemoteFrame(...))`，
+        // 面板为空即短路——本断言就是那条短路的反面。
+        RemoteCapability.setA11yReady(true);
+        final int[] deliv30a = new int[2]; // [0]=MEDIA, [1]=GESTURE
+        RemoteEventRouter r30a = new RemoteEventRouter();
+        r30a.setDeliver(new RemoteEventRouter.Deliver() {
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) {
+                if (c == RemoteDispatcher.Channel.MEDIA) deliv30a[0]++;
+                else if (c == RemoteDispatcher.Channel.GESTURE) deliv30a[1]++;
+            }
+        });
+        r30a.setEnabled(true);
+        r30a.setMediaCapable(true);
+        r30a.setConnected(true);
+        boolean consumedM30 = r30a.handle(RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 1000L, 0L, 1L), 1001L);
+        boolean consumedG30 = r30a.handle(RemoteEventProto.encode(RemoteEventProto.EV_HOME, 2000L, 0L, 2L), 2001L);
+        check(consumedM30 && consumedG30 && deliv30a[0] == 1 && deliv30a[1] == 1
+                        && !r30a.hasObservers(),
+                "30a：零观察者（面板未创建）时媒体/手势帧仍各投递 1 次（拒绝 panel==null 短路）");
+
+        // 30b · 面板未创建：收帧不抛异常，日志含 panel=null（语义=无观察者在显示），
+        // 且不进入任何面板路径（没有 Listener 被调用——这里用 hasObservers 恒假证明）。
+        final java.util.List<String> logs30b = new java.util.ArrayList<String>();
+        RemoteEventRouter r30b = new RemoteEventRouter();
+        r30b.setLogger(new RemoteEventRouter.Log() {
+            @Override public void log(String line) { logs30b.add(line); }
+        });
+        r30b.setEnabled(true);
+        r30b.setMediaCapable(true);
+        r30b.setConnected(true);
+        boolean threw30b = false;
+        boolean consumed30b = false;
+        try {
+            consumed30b = r30b.handle(RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 5L, 0L, 0L), 6L);
+        } catch (Throwable t) {
+            threw30b = true;
+        }
+        String joined30b = join30(logs30b);
+        check(!threw30b && consumed30b && !r30b.hasObservers()
+                        && joined30b.contains("panel=null") && joined30b.contains("entry=OK"),
+                "30b：面板未创建时 STATUS 回调不抛异常，日志含 panel=null 且 entry=OK（未进入面板路径）");
+
+        // 30c · 面板打开（注册 Listener）：router 分派与面板观察同时成立，日志 panel=OK。
+        final int[] seen30c = new int[1];
+        final int[] deliv30c = new int[1];
+        final java.util.List<String> logs30c = new java.util.ArrayList<String>();
+        RemoteEventRouter r30c = new RemoteEventRouter();
+        r30c.setDeliver(new RemoteEventRouter.Deliver() {
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) {
+                if (c == RemoteDispatcher.Channel.MEDIA) deliv30c[0]++;
+            }
+        });
+        r30c.setLogger(new RemoteEventRouter.Log() {
+            @Override public void log(String line) { logs30c.add(line); }
+        });
+        r30c.setEnabled(true);
+        r30c.setMediaCapable(true);
+        r30c.setConnected(true);
+        r30c.addListener(new RemoteEventRouter.Listener() {
+            @Override public void onRemoteEvent(RemoteEventProto.Event e, RemoteDispatcher.Result r) {
+                seen30c[0]++;
+            }
+        });
+        r30c.handle(RemoteEventProto.encode(RemoteEventProto.EV_NEXT, 10L, 0L, 5L), 11L);
+        check(seen30c[0] == 1 && deliv30c[0] == 1 && r30c.hasObservers()
+                        && join30(logs30c).contains("panel=OK"),
+                "30c：面板打开时 router 与面板都收到事件（订阅成立），日志 panel=OK");
+
+        // 30d · 面板 onDismiss（注销 Listener）后路由继续工作：面板生命周期不影响分派。
+        RemoteCapability.setA11yReady(true);
+        final int[] seen30d = new int[1];
+        final int[] deliv30d = new int[1];
+        RemoteEventRouter r30d = new RemoteEventRouter();
+        r30d.setDeliver(new RemoteEventRouter.Deliver() {
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) {
+                if (c == RemoteDispatcher.Channel.GESTURE) deliv30d[0]++;
+            }
+        });
+        r30d.setEnabled(true);
+        r30d.setMediaCapable(true);
+        r30d.setConnected(true);
+        RemoteEventRouter.Listener l30d = new RemoteEventRouter.Listener() {
+            @Override public void onRemoteEvent(RemoteEventProto.Event e, RemoteDispatcher.Result r) {
+                seen30d[0]++;
+            }
+        };
+        r30d.addListener(l30d);
+        r30d.removeListener(l30d); // 等价 onDismiss 的成对注销
+        r30d.handle(RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 20L, 0L, 7L), 21L);
+        check(seen30d[0] == 0 && deliv30d[0] == 1 && !r30d.hasObservers(),
+                "30d：面板 onDismiss 注销后 router 继续分派（手势仍投递 1 次），面板生命周期不影响路由");
+
+        // 30e · 能力诊断：手势帧且无障碍不可用 → 记 canControlDevice=false，功能层 LOGONLY；
+        // 媒体帧不受影响，仍 DELIVER，且不产生第二条诊断。
+        RemoteCapability.setA11yReady(false);
+        final java.util.List<String> logs30e = new java.util.ArrayList<String>();
+        final int[] deliv30e = new int[2];
+        RemoteEventRouter r30e = new RemoteEventRouter();
+        r30e.setDeliver(new RemoteEventRouter.Deliver() {
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) {
+                if (c == RemoteDispatcher.Channel.MEDIA) deliv30e[0]++;
+                else if (c == RemoteDispatcher.Channel.GESTURE) deliv30e[1]++;
+            }
+        });
+        r30e.setLogger(new RemoteEventRouter.Log() {
+            @Override public void log(String line) { logs30e.add(line); }
+        });
+        r30e.setEnabled(true);
+        r30e.setMediaCapable(true);
+        r30e.setConnected(true);
+        r30e.handle(RemoteEventProto.encode(RemoteEventProto.EV_BACK, 30L, 0L, 1L), 31L);
+        r30e.handle(RemoteEventProto.encode(RemoteEventProto.EV_VOL_UP, 40L, 0L, 2L), 41L);
+        String joined30e = join30(logs30e);
+        int diagCount30e = 0;
+        for (String s : logs30e) if (s.contains("canControlDevice=")) diagCount30e++;
+        check(!RemoteCapability.canControlDevice() && deliv30e[1] == 0 && deliv30e[0] == 1
+                        && joined30e.contains("canControlDevice=false")
+                        && joined30e.contains("reason=NO_ACC_SERVICE") && diagCount30e == 1,
+                "30e：router 诊断路径调用 canControlDevice()（手势 LOGONLY、媒体仍 DELIVER，诊断仅 1 条）");
+
+        // 30f · 先红的逻辑模型：旧「panel==null 短路」形态在同条件下必丢帧（0 投递），
+        // 真 router 同条件投递 1。两值必须相反——若有人把短路搬回 router，本条与 30a/30d 同红。
+        RemoteCapability.setA11yReady(true);
+        final int[] deliv30f = new int[2];
+        RemoteEventRouter r30f = new RemoteEventRouter();
+        r30f.setDeliver(new RemoteEventRouter.Deliver() {
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) {
+                deliv30f[0]++;
+            }
+        });
+        r30f.setEnabled(true);
+        r30f.setMediaCapable(true);
+        r30f.setConnected(true);
+        byte[] f30f = RemoteEventProto.encode(RemoteEventProto.EV_PLAY, 50L, 0L, 9L);
+        // 旧形态最小复现：没有观察者就根本不调用 handle。
+        boolean legacyConsumed30f = r30f.hasObservers() && r30f.handle(f30f, 51L);
+        int legacyDelivered30f = deliv30f[0];
+        // 真形态：同一实例、零观察者，照常调用。
+        boolean realConsumed30f = r30f.handle(f30f, 52L);
+        check(!legacyConsumed30f && legacyDelivered30f == 0 && realConsumed30f && deliv30f[0] == 1,
+                "30f：旧 panel==null 短路形态丢帧（0 投递），同条件真 router 投递 1——30a/30d 咬住架构差异");
+
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
+    }
+
+    /** 组30 用：把日志行拼成一串，便于 contains 断言（不改变单行文本）。 */
+    private static String join30(java.util.List<String> lines) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : lines) sb.append(s).append('\n');
+        return sb.toString();
     }
 }

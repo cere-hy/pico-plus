@@ -28,6 +28,7 @@ tools/home_preferences_host_test.py	out-gap	单文件宿主用例，未被任何
 tools/ota_release_host_test.c	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/packed_fill_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/quick_layer_raster_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
+tools/remote_evt_host_test.c	out-ok	34 批遥控 24B 编码器独立宿主用例（21 条，手工 cc 运行）；刻意独立成二进制，不改既有宿主用例与门禁脚本
 tools/reader_background_flow_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/reader_idle_prefetch_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
 tools/reader_prefetch_map_host_test.py	out-gap	单文件宿主用例，未被任何 runner 编译或调用
