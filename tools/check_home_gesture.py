@@ -66,8 +66,14 @@ MOD_H = ROOT / "main/apps/home_gesture.h"
 # 的基线到期（脚注定义），按纪律重签；不变式本体未变。
 # Re-baselined for 4ba71cc (nav arbitration D/C): 218+/13- lines changed in app_loop.c
 # but none touch the gesture/dual/dispatch block (grep clean, dispatch guard still green).
+#
+# 32批（天气/待办壁纸）再重签：app_loop.c 仅新增「每帧取壁纸落盘旗并设壁纸样式」4 行
+# （transfer_pump_commit 之后）与 onServicesDiscovered 无关——手势/双指派发块逐字未动，
+# 六刀变异 6/6 全擒、结构牙其余 12 项全 PASS。属正当落码后的基线到期，按脚注重签。
+# Re-baselined for 32批 wallpaper: only a 4-line per-frame wallpaper flag consumer added
+# after transfer_pump_commit; gesture/dual dispatch block byte-untouched (6/6 mutants caught).
 HOST_BASELINE = {
-    "main/app/app_loop.c": "e4499bc09825001bdef7cf74e87441362fcfcf0b0a3d4c729043d57263fafea4",
+    "main/app/app_loop.c": "e0a1b046bfcfc1935c4ba5be72dec88c1ab1842c3bd5ddf160d82e29ad02772f",
     "main/ui/ui_dualgesture.c": "5f1bd101cf69e913fa5fc440f669debf588145501f58ae2045014bc4e355c04c",
     "main/ui/ui_gesture.c": "86dbf6d7442405f8f45f7f82d84381fdf8a8c8289e7f04586d24b3c021baab26",
 }

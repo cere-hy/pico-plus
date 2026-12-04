@@ -153,7 +153,8 @@ void ui_wallpaper_draw_avatar(uint8_t *fb, const uint8_t *pixels, EpdRect area, 
 #define UI_WALLPAPER_CACHE_PARENT "/sdcard/.readpico"
 #endif
 #define WALL_LOCK_CACHE UI_WALLPAPER_CACHE_PARENT "/locks/wallpaper.bin"
-#define WALL_LOCK_BYTES (684u*1216u/2u)
+// 32批 Q3：与 lock_screen.c 同款参数化。横竖屏 ui_w()×ui_h() 乘积恒等，pico 观感零变。
+#define WALL_LOCK_BYTES ((size_t)ui_w() * (size_t)ui_h() / 2u)
 #define WALL_LOCK_MAGIC UINT32_C(0x574c4b31)
 #define WALL_LOCK_VERSION 1u
 // 只缓存最终16级抖动画布到卡；借用锁屏画布，不常驻第二份整帧。

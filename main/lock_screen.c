@@ -23,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#define FRAME_BYTES (684u*1216u/2u)
+// 32批 Q3：锁屏画布参数化（为多分辨率 eego 预留）。ui_w()×ui_h() 随 rotation 变，
+// 但横竖屏乘积恒等（684×1216 == 1216×684），故字节数恒为 415872，pico 观感零变。
+#define FRAME_BYTES ((size_t)ui_w() * (size_t)ui_h() / 2u)
 #ifndef LOCK_SCREEN_CACHE_PARENT
 #define LOCK_SCREEN_CACHE_PARENT "/sdcard/.readpico"
 #endif

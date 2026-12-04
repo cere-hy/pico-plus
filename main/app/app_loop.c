@@ -2264,6 +2264,13 @@ void app_loop_run(const app_loop_config_t* config) {
         // release's second beat live inside it (the only owner of that cross-frame
         // state), so there is no condition left to test out here.
         transfer_pump_commit();
+        // 32批：壁纸 PNG 落盘后无条件每帧取走（不受首页视图/触摸状态约束），
+        // 设壁纸路径 + 切壁纸锁屏样式，睡眠/锁屏面下次绘制即生效，绝不推屏打断阅读。
+        // Apply wallpaper flag unconditionally every frame; no repaint, no reading interruption.
+        if (push_sink_take_wallpaper()) {
+            app_settings_set_wallpaper_path(PUSH_WALLPAPER_PATH);
+            app_settings_set_lock_style(1);
+        }
         if (s_quick.open || quick_input_owned) {
             // 覆盖层期间丢弃页内蓝牙输入，关闭后不重放翻页或学习事件。
             // Discard page BLE input while covered, without replaying turns or learning edges after closing.

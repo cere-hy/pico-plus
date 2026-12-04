@@ -277,6 +277,8 @@ void app_main(void) {
     // written exactly for the "card may not be ready yet" case).
     push_sink_init();
     push_sink_set_dict_probe(dict_warm);
+    // 32批：注入物理屏尺寸/灰阶，供 0x18 CAPS 扩展区上报，APK 据此按原生分辨率渲染壁纸。
+    push_sink_set_display_extent((uint16_t)epd_width(), (uint16_t)epd_height(), 16);
     // gen26 AI 查词：挂 PSRAM 搭车缓冲 + 开户。缓冲按 cap 最坏情形（每词最长）算
     // 尺寸，cap=64 词对一次阅读会话足够；开关 NVS 缺省关，main 显式开一次即持久化
     // （设置位 UI 落地后由 UI 接管该值的写入口，届时改「仅无值时开」语义）。

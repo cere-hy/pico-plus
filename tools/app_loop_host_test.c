@@ -1563,6 +1563,9 @@ bool push_sink_resume_after_media(void) { ++resume_calls; return resume_ok; }
 bool push_sink_frozen(void) { return false; }
 unsigned push_sink_live_files(void) { return 0; }
 bool push_sink_take_freeze_timeout(unsigned *frozen_ms) { (void)frozen_ms; return false; }
+
+/* 32批：壁纸落盘旗在 app_loop 每帧消费；调度宿主测试无壁纸场景，恒 false。 */
+bool push_sink_take_wallpaper(void) { return false; }
 void push_sink_poll(void) {}
 // 26.9.30 commit 2 / 26.11.1：提交泵的两个链接点。
 // commit 2 时这里只是空桩（「行为断言留给用例 20」，而用例 20 一直没落）；26.11.1
