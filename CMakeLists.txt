@@ -14,7 +14,7 @@ idf_build_set_property(MINIMAL_BUILD ON)
 if(DEFINED ENV{PICO_PROJECT_VER} AND NOT "$ENV{PICO_PROJECT_VER}" STREQUAL "")
     set(PROJECT_VER "$ENV{PICO_PROJECT_VER}")
 else()
-    set(PROJECT_VER "0.3.9-pico26.12.4-34remote")
+    set(PROJECT_VER "0.3.9-pico26.12.4-35remotefix")
 endif()
 
 # ── 可复现构建：SOURCE_DATE_EPOCH → 固定构建时刻 ─────────────────────────────
