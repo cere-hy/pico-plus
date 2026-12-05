@@ -42,7 +42,8 @@ public final class RemoteGridNavigator {
     private final List<RemoteNodeScan.Box> boxes = new ArrayList<RemoteNodeScan.Box>();
     private int focus = -1;
     private RemoteNodeScan.Degrade degrade = RemoteNodeScan.Degrade.NULL_ROOT;
-    private long scannedAt = -1L;
+    /** 扫描时刻。确认重试的 worker 会调 invalidate()，故 volatile（只此一处跨线程写）。 */
+    private volatile long scannedAt = -1L;
     private int viewW;
     private int viewH;
 
