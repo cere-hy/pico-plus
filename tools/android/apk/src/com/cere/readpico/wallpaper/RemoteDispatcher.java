@@ -31,15 +31,23 @@ import java.util.List;
 
 public final class RemoteDispatcher {
 
-    /** 分派动作：与协议事件一一对应，外加三种非投递处置。 */
+    /** 分派动作：与协议事件一一对应，外加三种非投递处置。
+     *  39 批追加 GRID_* 三项：网格语义不是新事件号，是**同一事件在 param=2 下的另一种
+     *  去向**（ev7 翻页 → 确认；ev10/11 倾斜 → 焦点 next/prev）。 */
     public enum Action {
         PLAY, PAUSE, PREV, NEXT, VOL_UP, VOL_DOWN,
         PAGE, BACK, HOME,
+        GRID_CONFIRM, GRID_NEXT, GRID_PREV,
         UNKNOWN_IGNORED, DISABLED, DISCONNECTED
     }
 
-    /** 通道：媒体 / 无障碍手势 / 无。 */
-    public enum Channel { MEDIA, GESTURE, NONE }
+    /** 通道：媒体 / 无障碍手势 / 网格导航 / 无。 */
+    public enum Channel { MEDIA, GESTURE, GRID, NONE }
+
+    /** 模式位（param 低 2 位）：0 视频 / 1 阅读 / 2 网格。其余值按视频，不改语义。 */
+    public static final int MODE_VIDEO = 0;
+    public static final int MODE_READING = 1;
+    public static final int MODE_GRID = 2;
 
     /** 一次分派的结果（纯值对象，可断言）。 */
     public static final class Result {
@@ -124,9 +132,10 @@ public final class RemoteDispatcher {
 
     /**
      * 37 批：路由结果。倾斜事件的动作/通道/出参都由 param（模式）决定，所以
-     * 「事件→动作」不再是单参函数能表达的事——单列一张表，四个分支一眼可数：
+     * 「事件→动作」不再是单参函数能表达的事——单列一张表，五个分支一眼可数：
      *   ev10/param0 → MEDIA/NEXT    ev11/param0 → MEDIA/PREV
      *   ev10/param1 → GESTURE/PAGE(0 上滑)  ev11/param1 → GESTURE/PAGE(1 下滑)
+     *   ev7 /param2 → GRID/CONFIRM  ev10/param2 → GRID/NEXT  ev11/param2 → GRID/PREV
      */
     public static final class Route {
         public final Action action;
@@ -145,13 +154,27 @@ public final class RemoteDispatcher {
     }
 
     /**
-     * 事件 + param → 路由。非倾斜事件的行为与 35 批完全一致（param 原样透传）。
-     * param 只取 bit0 作模式：其余位未定义，按视频处理，不因脏位改变语义。
+     * 事件 + param → 路由。非倾斜、非翻页事件的行为与 35 批完全一致（param 原样透传）。
+     *
+     * 39 批把「模式」从「0/1 一位」扩成「0/1/2 三种」：翻页键也随帧带模式，网格态下
+     * 它是**确认**。param=0/1 时翻页与倾斜的每一个字段都与 35/37 批逐字节相同——判据
+     * 37h 咬的就是这条「旧路径零变化」，而不是「旧路径还在」。
      */
     public static Route routeOf(int event, long param) {
+        final int mode = modeOf(param);
+        if (event == RemoteEventProto.EV_PAGE) {
+            if (mode == MODE_GRID) {
+                return new Route(Action.GRID_CONFIRM, Channel.GRID, 0L, "grid");
+            }
+            // 视频 / 阅读：翻页键仍是 35 批的手势翻页，param 原样交给滑动几何。
+            return new Route(Action.PAGE, Channel.GESTURE, param, null);
+        }
         if (RemoteEventProto.isTiltEvent(event)) {
-            final boolean reading = (param & 1L) != 0L;
-            if (reading) {
+            if (mode == MODE_GRID) {
+                return new Route(event == RemoteEventProto.EV_TILT_L
+                        ? Action.GRID_NEXT : Action.GRID_PREV, Channel.GRID, 0L, "grid");
+            }
+            if (mode == MODE_READING) {
                 return new Route(Action.PAGE, Channel.GESTURE,
                         event == RemoteEventProto.EV_TILT_L ? 0L : 1L, "reading");
             }
@@ -159,6 +182,12 @@ public final class RemoteDispatcher {
                     Channel.MEDIA, 0L, "video");
         }
         return new Route(actionOf(event), channelOf(event), param, null);
+    }
+
+    /** param 低 2 位的模式；未定义值（3）按视频处理，不因脏位改变语义。 */
+    public static int modeOf(long param) {
+        final int m = (int) (param & 0x3L);
+        return m <= MODE_GRID ? m : MODE_VIDEO;
     }
 
     public static Channel channelOf(int event) {
@@ -207,8 +236,9 @@ public final class RemoteDispatcher {
 
         // 000-44：两通道独立能力探测——手势只看运行态真源（holder 是否绑定），
         // 媒体只看 AudioManager 能力。不再持有 a11yCapable 构造快照：声明态变化
-        // 在此处完全不可见（28j）。
-        final boolean gesture = (channel == Channel.GESTURE);
+        // 在此处完全不可见（28j）。39 批：网格通道与手势同源（都要无障碍运行态），
+        // 它只是「用不用节点树」的区别，能力判据不该分家。
+        final boolean gesture = (channel == Channel.GESTURE || channel == Channel.GRID);
         final RemoteCapability.Reason reason =
                 RemoteCapability.reason(enabled, mediaCapable, gesture);
         if (reason != RemoteCapability.Reason.READY) {
@@ -219,8 +249,14 @@ public final class RemoteDispatcher {
 
         countDelivered++;
         // 倾斜帧的日志多带 mode= 与倾角方向：判读时不用回头查帧内容；非倾斜帧一字不变。
-        final String extra = route.mode == null ? ""
-                : " mode=" + route.mode + " tilt=" + RemoteEventProto.eventName(e.event);
+        // 39 批：网格态的翻页帧（ev7/param2）同样带 mode=grid，事件名用 ev= 而不是
+        // tilt=（它不是倾斜帧，写 tilt 会让现场判读把确认当成了一次倾斜）。
+        String extra = "";
+        if (route.mode != null) {
+            extra = RemoteEventProto.isTiltEvent(e.event)
+                    ? " mode=" + route.mode + " tilt=" + RemoteEventProto.eventName(e.event)
+                    : " mode=" + route.mode + " ev=" + RemoteEventProto.eventName(e.event);
+        }
         return record(action, channel, true, nowMs, e.seq, route.param,
                 "t=" + nowMs + " DELIVER seq=" + e.seq + " " + channel + "/" + action + extra);
     }

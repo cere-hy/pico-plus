@@ -3,26 +3,35 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 中文：38 批 网格遥控预研 —— 节点扫描的纯逻辑核（零 Android 依赖）。
+ *       39 批 施工：判据由 isClickable 换成「isClickable || 动作表含 ACTION_CLICK」，
+ *       容器粒度与视口上限随之上线。
  *
  * 为什么抽出来：真机上「扫描会不会崩」取决于 null 根、WebView 根、零尺寸节点、
  * 超深树这四类输入，而这四类在 JVM 上用一棵假树就能逐条喂；把遍历、截断、去重
  * 写在这里，Android 层只剩「把 AccessibilityNodeInfo 包成 Source」这一件事。
  * 与 35 批 RemoteSwipeGeometry、37 批 rm_tilt_logic.h 同一个理由：判据要能被咬住。
  *
- * 口径（38 批令 §二·2）：
+ * 39 批判据为什么必须换（38 批真机铁证，不是猜测）：
+ *   小红书首页 y=280~2492 整片卡片区 **0 框**，10 个框全落在顶/底导航。卡片是
+ *   delegate-only 控件——`isClickable()` 返回 false，可点性藏在动作表的 ACTION_CLICK 里。
+ *   只认 isClickable 等于「只认自己实现 onClick 的控件」，把整个 App 的主内容区漏掉。
+ *   换判据后同一棵树上卡片全部入候选，粒度问题（B 站一张卡被切成两三个框）由
+ *   容器规范化收口：外层卡片本身成了候选，包含且面积 ≥1.5× 的内层小框并入它。
+ *
+ * 口径（38 批令 §二·2 + 39 批令 §一·2）：
  *   深度 ≤ 12 层、节点上限 200（含不可点击节点，按**访问过的节点**计）；
- *   只收 clickable && enabled 且 bounds 有效的节点；
- *   clickable 落在子节点时向容器规范化 —— 用「包含且面积 ≥1.5× 则丢内层」实现，
- *   外层容器即卡片，内层小按钮不再重复计数；
- *   视口数 = 与 [0,0,viewW,viewH] 有交集的框数（滚出屏幕的卡片也算进总数，
- *   但不算视口，供 39 批判断「要不要先滚一屏」）。
+ *   候选 = (isClickable || 动作表含 ACTION_CLICK) && enabled && bounds 有效；
+ *   容器规范化 —— 包含且面积 ≥1.5× 则丢内层（内层多半是卡片里的文字/图标）；
+ *   **bounds 面积 > 视口 80% 的容器不作候选**（防整屏吞成一个焦点；它的子节点照收）；
+ *   自身包名与系统 UI/输入法窗口不入候选（active window 是他们时整页降级，见 decide）。
  *
  * 日志纪律：本类只暴露数量、bounds、className、packageName。
  * **绝不**读 text / contentDescription —— 不读就不会误落日志。
  *
- * English: pure scan core. 12-level depth cap, 200-node cap, clickable+enabled
- * filter, container normalisation by containment, viewport count. No node text
- * is ever read, so it cannot leak into logs.
+ * English: pure scan core. 12-level depth cap, 200-node cap, candidate =
+ * clickable OR carries ACTION_CLICK (39th batch: delegate-only widgets were the
+ * whole reason Xiaohongshu showed zero boxes), container normalisation by
+ * containment, 80 % viewport cap. No node text is ever read.
  */
 package dev.readpico.push;
 
@@ -39,6 +48,17 @@ public final class RemoteNodeScan {
     public static final int MAX_NODES = 200;
     /** 触发容器规范化的面积比：外层 ≥ 内层 1.5 倍才认为「内层只是卡片里的一小块」。 */
     private static final double CONTAINER_RATIO = 1.5;
+    /** 容器面积上限（占视口比例）：超过它就不是卡片，是列表/整屏。 */
+    public static final double MAX_AREA_RATIO = 0.8;
+
+    /** 自身包名：扫到自己没有意义，遥控面板自己就是候选会干扰判读。 */
+    public static final String SELF_PKG = "dev.readpico.push";
+
+    /**
+     * 降级原因。与 38 批设计稿 §二 一一对应，另加 EXCLUDED（系统 UI / 输入法 / 自身）。
+     * 名字入日志，因此不写中文、不改措辞。
+     */
+    public enum Degrade { NONE, NULL_ROOT, WEBVIEW, SPARSE, EXCLUDED }
 
     private RemoteNodeScan() { }
 
@@ -46,7 +66,13 @@ public final class RemoteNodeScan {
     public interface Source {
         int childCount();
         Source child(int i);
+        /** 自己实现了点击（onClick / setOnClickListener）。 */
         boolean clickable();
+        /**
+         * 动作表里有 ACTION_CLICK —— delegate-only 控件的可点性只在这里。
+         * 39 批新增：38 批的真机读数证明漏掉这一条等于漏掉整个主内容区。
+         */
+        boolean hasClickAction();
         boolean enabled();
         /** {left, top, right, bottom}，屏幕坐标；取不到返回 null。 */
         int[] bounds();
@@ -71,6 +97,18 @@ public final class RemoteNodeScan {
 
         public int width() { return right - left; }
         public int height() { return bottom - top; }
+        public int cx() { return (left + right) / 2; }
+        public int cy() { return (top + bottom) / 2; }
+        public long area() { return (long) Math.max(0, width()) * Math.max(0, height()); }
+
+        /** 与视口有交集（滚出屏幕的卡片不算）。 */
+        public boolean inViewport(int w, int h) {
+            return w > 0 && h > 0 && right > 0 && bottom > 0 && left < w && top < h;
+        }
+
+        public boolean sameBounds(int l, int t, int r, int b) {
+            return left == l && top == t && right == r && bottom == b;
+        }
 
         /** 供日志用的单行；字段白名单之外什么都不带。 */
         public String toLog() {
@@ -86,13 +124,16 @@ public final class RemoteNodeScan {
         public int truncated;      // 0/1：是否因深度或节点数被截断
         public int matched;        // 去重后的框数
         public int inViewport;     // 与视口有交集的框数
+        /** 根节点的身份：降级判定用（WebView / 自身 / 系统窗口）。 */
+        public String rootClass = "?";
+        public String rootPkg = "?";
         public List<Box> boxes = new ArrayList<Box>();
 
         /** 一行摘要（入日志）。 */
         public String summary() {
             return "SCAN done nodes=" + visited + " boxes=" + matched
                     + " viewport=" + inViewport + " truncated=" + truncated
-                    + (nullRoot ? " root=null" : "");
+                    + (nullRoot ? " root=null" : " root=" + rootPkg);
         }
     }
 
@@ -106,12 +147,45 @@ public final class RemoteNodeScan {
             r.nullRoot = true;
             return r;
         }
+        r.rootClass = safeCls(root);
+        r.rootPkg = safePkg(root, "?");
         List<Box> raw = new ArrayList<Box>();
         walk(root, 0, r, raw, null);
-        r.boxes = normalize(raw);
+        r.boxes = normalize(raw, viewW, viewH);
         r.matched = r.boxes.size();
         r.inViewport = countInViewport(r.boxes, viewW, viewH);
         return r;
+    }
+
+    /**
+     * 降级判定（38 批设计稿 §二，39 批落地）。顺序即优先级：先判「根本读不到」，
+     * 再判「读到了但不是卡片网格」。
+     */
+    public static Degrade decide(Result r, int viewW, int viewH) {
+        if (r == null || r.nullRoot) return Degrade.NULL_ROOT;
+        if (r.rootClass != null && r.rootClass.contains("WebView")) return Degrade.WEBVIEW;
+        if (isExcludedPackage(r.rootPkg)) return Degrade.EXCLUDED;
+        if (r.inViewport < 2) return Degrade.SPARSE;
+        return Degrade.NONE;
+    }
+
+    /**
+     * 自身 / 系统 UI / 输入法窗口不入候选。
+     *
+     * 这是一张**启发式黑名单**，不可能完备：active window 真落在这些包上的时候，
+     * 网格本来也不该接管。漏掉的包由两处兜住——视口候选 <2 会降级，窗口变化会重扫。
+     */
+    public static boolean isExcludedPackage(String pkg) {
+        if (pkg == null || pkg.length() == 0) return false;
+        if (SELF_PKG.equals(pkg)) return true;
+        if ("com.android.systemui".equals(pkg)) return true;
+        if (pkg.contains("inputmethod")) return true;      // latin / sogou / gboard 等
+        if (pkg.startsWith("com.android.input")) return true;
+        return false;
+    }
+
+    private static boolean isCandidate(Source n) {
+        return (safeClickable(n) || safeClickAction(n)) && safeEnabled(n);
     }
 
     private static void walk(Source n, int depth, Result r, List<Box> out, String inheritedPkg) {
@@ -121,7 +195,7 @@ public final class RemoteNodeScan {
 
         String pkg = safePkg(n, inheritedPkg);
         int[] b = safeBounds(n);
-        if (safeClickable(n) && safeEnabled(n) && valid(b)) {
+        if (isCandidate(n) && valid(b) && !isExcludedPackage(pkg)) {
             out.add(new Box(b, safeCls(n), pkg));
         }
 
@@ -138,15 +212,19 @@ public final class RemoteNodeScan {
     }
 
     /**
-     * 容器规范化 + 去重：
-     *   ① 完全相同的 bounds 只留一个（同一卡片被内外两层同时标 clickable 很常见）；
-     *   ② 外层包含内层且面积 ≥1.5× → 丢内层（内层多半是卡片里的文字/图标）。
+     * 容器规范化 + 去重 + 视口上限：
+     *   ① 视口面积 > 80% 的框**不作候选**（整屏可点的容器会把所有卡片吞成一格）；
+     *      它照样在遍历里出现，只是被丢在门外，子节点不受牵连。
+     *   ② 完全相同的 bounds 只留一个（同一卡片被内外两层同时标可点很常见）。
+     *   ③ 外层包含内层且面积 ≥1.5× → 丢内层（内层多半是卡片里的文字/图标）。
      * 朴素 O(n²)，n≤200，40k 次比较可忽略。
      */
-    static List<Box> normalize(List<Box> raw) {
+    static List<Box> normalize(List<Box> raw, int viewW, int viewH) {
+        final long viewport = (long) Math.max(0, viewW) * Math.max(0, viewH);
         List<Box> kept = new ArrayList<Box>();
         Set<String> seen = new HashSet<String>();
         for (Box b : raw) {
+            if (viewport > 0 && b.area() > (long) (viewport * MAX_AREA_RATIO)) continue;
             String key = b.left + "," + b.top + "," + b.right + "," + b.bottom;
             if (seen.add(key)) kept.add(b);
         }
@@ -155,7 +233,7 @@ public final class RemoteNodeScan {
             for (int j = 0; j < kept.size(); j++) {
                 if (i == j || drop[j]) continue;
                 if (contains(kept.get(i), kept.get(j))
-                        && area(kept.get(i)) >= area(kept.get(j)) * CONTAINER_RATIO) {
+                        && kept.get(i).area() >= kept.get(j).area() * CONTAINER_RATIO) {
                     drop[j] = true;
                 }
             }
@@ -170,15 +248,11 @@ public final class RemoteNodeScan {
                 && outer.right >= inner.right && outer.bottom >= inner.bottom;
     }
 
-    private static long area(Box b) {
-        return (long) Math.max(0, b.width()) * Math.max(0, b.height());
-    }
-
     private static int countInViewport(List<Box> boxes, int w, int h) {
         if (w <= 0 || h <= 0) return 0;
         int n = 0;
         for (Box b : boxes) {
-            if (b.right > 0 && b.bottom > 0 && b.left < w && b.top < h) n++;
+            if (b.inViewport(w, h)) n++;
         }
         return n;
     }
@@ -197,6 +271,10 @@ public final class RemoteNodeScan {
 
     private static boolean safeClickable(Source n) {
         try { return n.clickable(); } catch (Throwable t) { return false; }
+    }
+
+    private static boolean safeClickAction(Source n) {
+        try { return n.hasClickAction(); } catch (Throwable t) { return false; }
     }
 
     private static boolean safeEnabled(Source n) {

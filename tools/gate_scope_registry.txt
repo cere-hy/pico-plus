@@ -67,3 +67,4 @@ tools/wallpaper_cache_host_test.py	out-gap	单文件宿主用例，未被任何 
 tools/run_tier1_first_red.sh	out-ok	Tier 1 先红验证工具（19 条各打掉一条断言必须见红）。要改产品源码再回滚，只适合接入批/复验时跑，不适合常驻门禁；日常门禁只跑「跑得起来」那一半
 tools/run_p11_first_red.sh	out-ok	P1-1 / B42 先红验证（6 条各打掉一处语义必须见红）。改产品码再还原，回滚锚点是注入前文件内容而非 HEAD，只适合复验时跑
 tools/check_38_gridprobe.py	out-ok	38 批 36b/36d/36e 结构牙（配置随改 / 悬浮框生命周期 / 面板按钮文案）。要真实 Android 视图与产物 APK，出件时由 build-apk.sh 7c 步调用；不进常驻门禁（门禁项数本批冻结 16/17）
+tools/check_39_gridremote.py	out-ok	39 批 37c/37f/37g/37h/37i 结构牙（排除名单 / 降级与固件零感 / 日志零文本 / 判据随改 / 告知文案）。读的是 APK 源码与固件源码，出件时由 build-apk.sh 7d 步调用；不进常驻门禁（门禁项数本批冻结 16/17）

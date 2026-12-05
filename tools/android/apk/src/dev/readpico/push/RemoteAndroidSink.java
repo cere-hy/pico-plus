@@ -37,14 +37,24 @@ public final class RemoteAndroidSink implements RemoteEventRouter.Deliver {
 
     /**
      * 35 批：把帧内 param 带到手势层（PAGE 方向）。媒体通道无方向概念，param 忽略。
+     * 39 批：多一条网格通道——param=2 的帧不进媒体也不进手势，进网格会话。
+     * 反方向也要管：**任何非网格帧到达即退出网格态**（param=0/1 = 用户切回了视频/
+     * 阅读）。这条退出判定放在投递壳而不是路由层，因为「网格是否还开着」是手机的
+     * 运行态，不是帧的属性——路由层保持纯函数。
      */
     @Override
     public void deliver(RemoteDispatcher.Action action, RemoteDispatcher.Channel channel,
                         long param) {
+        RemoteGestureService svc = RemoteGestureHolder.get();
+        if (channel == RemoteDispatcher.Channel.GRID) {
+            if (svc != null) svc.gridAction(action);
+            return;
+        }
+        // 非网格帧：先把网格态收掉（幂等，未开着时是空操作）。
+        if (svc != null) svc.exitGrid("mode-frame " + channel);
         if (channel == RemoteDispatcher.Channel.MEDIA) {
             media.perform(action);
         } else if (channel == RemoteDispatcher.Channel.GESTURE) {
-            RemoteGestureService svc = RemoteGestureHolder.get();
             if (svc != null) svc.perform(action, param);
         }
     }

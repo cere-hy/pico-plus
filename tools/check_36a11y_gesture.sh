@@ -55,7 +55,7 @@ else
     red "② 缺 canRetrieveWindowContent=\"true\" —— getRootInActiveWindow 会恒返回 null"
 fi
 if grep -q 'android:accessibilityEventTypes="typeAllMask"' "$CFG"; then
-    ok "② 事件订阅面未变（typeAllMask，代码侧 onAccessibilityEvent 空实现）"
+    ok "② 事件订阅面未变（typeAllMask；39 批起 onAccessibilityEvent 只把窗口变化转给网格会话）"
 else
     red "② 事件订阅面被改动（accessibilityEventTypes 非 typeAllMask）"
 fi

@@ -31,11 +31,14 @@ public final class RemoteGestureService extends AccessibilityService {
 
     /** 38 批：节点扫描诊断（延迟抓根 / worker 遍历 / 悬浮框），只在服务存活期存在。 */
     private RemoteNodeProbe nodeProbe;
+    /** 39 批：网格导航（缓存起点 / 焦点框 / 确认 / 降级），同样只在服务存活期存在。 */
+    private RemoteGridSession gridSession;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         nodeProbe = new RemoteNodeProbe(this);
+        gridSession = new RemoteGridSession(this);
         RemoteGestureHolder.set(this);
     }
 
@@ -48,9 +51,21 @@ public final class RemoteGestureService extends AccessibilityService {
         nodeProbe.start(l);
     }
 
+    /** 39 批：网格动作入口（由投递层按 Channel.GRID 转来）。 */
+    public void gridAction(com.cere.readpico.wallpaper.RemoteDispatcher.Action action) {
+        if (gridSession == null) gridSession = new RemoteGridSession(this);
+        gridSession.handle(action);
+    }
+
+    /** 39 批：非网格帧到达 = 退出网格态（撤框、清缓存）。 */
+    public void exitGrid(String why) {
+        if (gridSession != null) gridSession.exit(why);
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // 本件不用事件流，只提供 performGlobalAction/dispatchGesture 通道。
+        // 本件不做事件驱动业务，只把「窗口变了」转给网格会话作废缓存（自愈触发器）。
+        if (gridSession != null) gridSession.onAccessibilityEvent(event);
     }
 
     @Override
@@ -80,6 +95,10 @@ public final class RemoteGestureService extends AccessibilityService {
         if (nodeProbe != null) {
             nodeProbe.shutdown();
             nodeProbe = null;
+        }
+        if (gridSession != null) {
+            gridSession.shutdown();
+            gridSession = null;
         }
     }
 

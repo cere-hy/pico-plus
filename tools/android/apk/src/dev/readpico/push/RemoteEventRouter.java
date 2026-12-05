@@ -188,7 +188,9 @@ public final class RemoteEventRouter {
         // 第 2 项：能力诊断（只记日志，不硬拦）。
         // 手势通道的运行态判据与功能层同源（RemoteCapability），这里显式调用一次，
         // 让「无障碍不可用」在链路日志里有独立证据；媒体通道不触发。
-        if (r.channel == RemoteDispatcher.Channel.GESTURE) {
+        // 39 批：网格通道同属无障碍运行态，一并诊断——否则网格按不动时日志里没有一行。
+        if (r.channel == RemoteDispatcher.Channel.GESTURE
+                || r.channel == RemoteDispatcher.Channel.GRID) {
             final boolean can = RemoteCapability.canControlDevice();
             emit("remote: capability canControlDevice=" + can + " action=" + r.action
                     + (can ? "" : "（手势仅记日志，媒体通道不受影响）"));

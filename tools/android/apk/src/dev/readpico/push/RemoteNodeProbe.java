@@ -233,6 +233,21 @@ public final class RemoteNodeProbe {
             try { return n.isClickable(); } catch (Throwable t) { return false; }
         }
 
+        /**
+         * 39 批：诊断扫描与网格共用同一套判据。probe 只画框不导航，但「画出来的框」
+         * 必须与「网格真正会落的格」一致——两套判据会让现场对照失去意义。
+         */
+        @Override public boolean hasClickAction() {
+            try {
+                java.util.List<AccessibilityNodeInfo.AccessibilityAction> acts = n.getActionList();
+                if (acts == null) return false;
+                for (AccessibilityNodeInfo.AccessibilityAction a : acts) {
+                    if (a != null && a.getId() == AccessibilityNodeInfo.ACTION_CLICK) return true;
+                }
+            } catch (Throwable ignored) { }
+            return false;
+        }
+
         @Override public boolean enabled() {
             try { return n.isEnabled(); } catch (Throwable t) { return false; }
         }

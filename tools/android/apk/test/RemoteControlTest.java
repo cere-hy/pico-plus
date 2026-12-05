@@ -613,7 +613,8 @@ public final class RemoteControlTest {
                         && dn35f[1] == 480f && dn35f[3] == 1440f,
                 "35f：ev10/param1 → GESTURE/PAGE(上滑 0)；ev11/param1 → GESTURE/PAGE(下滑 1)，x 居中");
 
-        // 35g（Java 半）· 1..9 语义不变；param 只对倾斜有意义，九键原样透传
+        // 37h · 39 批随改：翻页键随帧带模式（ev7 param=mode）；param=2 时 ev7/10/11
+        // 全部路由网格语义；param=0/1 时逐字段与 35/37 批相同（旧断言「PAGE 仍 param=0」作废）。
         boolean same19 = true;
         int[] evs19 = {1, 2, 3, 4, 5, 6, 7, 8, 9};
         RemoteDispatcher.Action[] want19 = {
@@ -623,11 +624,50 @@ public final class RemoteControlTest {
                 RemoteDispatcher.Action.PAGE, RemoteDispatcher.Action.BACK,
                 RemoteDispatcher.Action.HOME};
         for (int i = 0; i < evs19.length; i++) {
-            RemoteDispatcher.Route r = RemoteDispatcher.routeOf(evs19[i], 0L);
-            if (r.action != want19[i] || r.mode != null) same19 = false;
+            RemoteDispatcher.Route r0 = RemoteDispatcher.routeOf(evs19[i], 0L);
+            RemoteDispatcher.Route r1 = RemoteDispatcher.routeOf(evs19[i], 1L);
+            // ev7 在 param=1 下仍是手势翻页（param 原样透传），其余八键 param 无关。
+            RemoteDispatcher.Action want1 = evs19[i] == 7 ? RemoteDispatcher.Action.PAGE : want19[i];
+            if (r0.action != want19[i] || r0.mode != null) same19 = false;
+            if (r1.action != want1) same19 = false;
         }
-        check(same19 && RemoteDispatcher.routeOf(7, 0L).param == 0L,
-                "35g（Java）：1..9 动作映射与 35 批逐条相同；PAGE param 原样 0");
+        check(same19 && RemoteDispatcher.routeOf(7, 0L).param == 0L
+                        && RemoteDispatcher.routeOf(7, 1L).param == 1L,
+                "37h：1..9 动作映射不变；翻页键 param=0/1 仍原样透传给手势（35g 旧断言作废）");
+
+        // param=2：三个键全部进网格语义，且不再是媒体/手势通道。
+        RemoteDispatcher.Route g7 = RemoteDispatcher.routeOf(7, 2L);
+        RemoteDispatcher.Route g10 = RemoteDispatcher.routeOf(10, 2L);
+        RemoteDispatcher.Route g11 = RemoteDispatcher.routeOf(11, 2L);
+        check(g7.action == RemoteDispatcher.Action.GRID_CONFIRM
+                        && g7.channel == RemoteDispatcher.Channel.GRID
+                        && "grid".equals(g7.mode)
+                        && g10.action == RemoteDispatcher.Action.GRID_NEXT
+                        && g10.channel == RemoteDispatcher.Channel.GRID
+                        && g11.action == RemoteDispatcher.Action.GRID_PREV
+                        && g11.channel == RemoteDispatcher.Channel.GRID,
+                "37h：param=2 时 ev7→GRID/CONFIRM、ev10→GRID/NEXT、ev11→GRID/PREV（mode=grid）");
+
+        // 模式位越界（3）按视频处理，不让脏位改语义；param 高位不影响模式判定。
+        check(RemoteDispatcher.routeOf(10, 3L).channel == RemoteDispatcher.Channel.MEDIA
+                        && RemoteDispatcher.routeOf(10, 0x00000010L).channel == RemoteDispatcher.Channel.MEDIA
+                        && RemoteDispatcher.modeOf(2L) == RemoteDispatcher.MODE_GRID,
+                "37h：模式只取低 2 位，越界值按视频（脏位不改语义）");
+
+        // 网格帧的分派日志必须带 mode=grid（现场判读用），且不写成 tilt=。
+        final java.util.List<String> logs37h = new java.util.ArrayList<String>();
+        RemoteEventRouter r37h = new RemoteEventRouter();
+        r37h.setLogger(new RemoteEventRouter.Log() {
+            @Override public void log(String line) { logs37h.add(line); }
+        });
+        r37h.setEnabled(true);
+        r37h.setMediaCapable(true);
+        r37h.setConnected(true);
+        r37h.handle(RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 140L, 2L, 0L), 140L);
+        final String gridLog = join30(logs37h);
+        check(gridLog.contains("mode=grid") && gridLog.contains("GRID/GRID_CONFIRM")
+                        && !gridLog.contains("tilt=PAGE"),
+                "37h：网格确认帧的投递日志带 mode=grid ev=PAGE（不误写成 tilt=）");
 
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);

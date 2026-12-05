@@ -43,6 +43,9 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/RemoteControlPanel.java" \
     "$HERE/src/dev/readpico/push/RemoteNodeScan.java" \
     "$HERE/src/dev/readpico/push/RemoteNodeProbe.java" \
+    "$HERE/src/dev/readpico/push/RemoteGridNavigator.java" \
+    "$HERE/src/dev/readpico/push/RemoteGridConfirm.java" \
+    "$HERE/src/dev/readpico/push/RemoteGridSession.java" \
     "$HERE/src/dev/readpico/push/MainActivity.java" \
     $(find "$HERE/src/com/cere/readpico/wallpaper" -name '*.java')
 
@@ -98,6 +101,11 @@ javac --release 8 -encoding UTF-8 -nowarn \
     -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RemoteNodeScanTest.java"
 java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RemoteNodeScanTest
 
+echo "== 2k/7 网格导航纯逻辑测试（39 批 37d/37e/37f：确认返回值/失效重试/四向移动/降级判定，零 android 依赖）"
+javac --release 8 -encoding UTF-8 -nowarn \
+    -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RemoteGridTest.java"
+java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RemoteGridTest
+
 echo "== 3/7 d8 -> classes.dex"
 "$BT/d8" --release --min-api 26 --lib "$AJ" \
     --output "$HERE/build/apk" \
@@ -136,5 +144,8 @@ bash "$HERE/../../check_36a11y_gesture.sh" "$APK"
 
 echo "== 7c/7 组 36b/36d/36e 结构牙（配置随改 / 悬浮框生命周期 / 面板按钮文案）"
 python3 "$HERE/../../check_38_gridprobe.py"
+
+echo "== 7d/7 组 37c/37f/37g/37h/37i 结构牙（排除名单 / 降级与固件零感 / 日志零文本 / 判据随改 / 告知文案）"
+python3 "$HERE/../../check_39_gridremote.py"
 
 echo "BUILD_OK: $APK"
