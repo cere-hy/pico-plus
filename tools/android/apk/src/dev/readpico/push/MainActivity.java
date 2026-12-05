@@ -273,8 +273,10 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
     private final Handler mTtsIdleHandler = new Handler(Looper.getMainLooper());
     private Runnable mTtsIdleStop = null;
 
-    /** 32批：壁纸能力记忆用的 APK 版本串，与 UpdateChecker.CURRENT_VERSION_NAME 对齐。 */
-    private static final String CURRENT_APP_VER = "1.9.14";
+    /** 32批：壁纸诊断用的 APK 版本串。40 批起随 PackageManager 真相走，不再硬编码旧值。 */
+    private static String currentAppVer() {
+        return UpdateChecker.currentName();
+    }
 
     /* ---- 34 批续：常驻遥控路由层 ----
      * 解析/分派/投递不再挂在面板上：面板未创建时遥控帧照常处理，面板只是订阅显示。
@@ -513,6 +515,18 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // 40 批版本统一：PackageManager 是运行时唯一真相，早于任何 UI/OTA/壁纸诊断。
+        // 39/40 批的 57 件里 Manifest=57/1.9.24、常量停 55/1.9.22，UI 诊断行与
+        // OTA 判定都读常量——同 sha 两个版本真相。此处绑定后全部读口走 current*。
+        try {
+            android.content.pm.PackageInfo pi =
+                    getPackageManager().getPackageInfo(getPackageName(), 0);
+            final int vc = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                    ? (int) pi.getLongVersionCode() : pi.versionCode;
+            UpdateChecker.bindFromPackageManager(vc, pi.versionName);
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // 自身包不可能缺失；真缺失则保留与 Manifest 对齐的兜底常量。
+        }
         // 26.11.3-C：把未知 flags 位的喊话口挂上 android.util.Log。重组器本身零
         // android 依赖（宿主可测），所以它不直接 Log——这一行是它和日志之间的桥。
         // Bridge the reassembler's unknown-flag shout to android.util.Log (the class
@@ -755,7 +769,7 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                             + "，天气区显示失败文案、日程照常推送");
                 }
                 ensureWallpaperPermissions();
-                if (wallpaper != null) wallpaper.manualPush(CURRENT_APP_VER);
+                if (wallpaper != null) wallpaper.manualPush(currentAppVer());
             }
         });
         rowUpdate.addView(btnWallpaper, new LinearLayout.LayoutParams(
@@ -1334,7 +1348,7 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                     }
                 }
                 final int verdict = UpdateChecker.decide(body, fetchOk,
-                        UpdateChecker.CURRENT_VERSION_CODE);
+                        UpdateChecker.currentCode());
                 final String latestName = (verdict == UpdateChecker.UPDATE_AVAILABLE)
                         ? UpdateChecker.extractStringField(body, "versionName") : null;
                 final String jumpUrl = (verdict == UpdateChecker.UPDATE_AVAILABLE)
@@ -1375,18 +1389,18 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                     .setTitle("检查失败")
                     .setMessage("无法获取版本信息：网络不可用或版本源暂不可达。\n"
                             + "本次未判定是否为最新版本，请稍后重试。\n\n"
-                            + "当前版本 v" + UpdateChecker.CURRENT_VERSION_NAME
-                            + "（versionCode " + UpdateChecker.CURRENT_VERSION_CODE + "）")
+                            + "当前版本 v" + UpdateChecker.currentName()
+                            + "（versionCode " + UpdateChecker.currentCode() + "）")
                     .setPositiveButton("知道了", null)
                     .show();
             return;
         }
         if (verdict == UpdateChecker.UP_TO_DATE) {
-            uiLog("已是最新版本 v" + UpdateChecker.CURRENT_VERSION_NAME);
+            uiLog("已是最新版本 v" + UpdateChecker.currentName());
             new AlertDialog.Builder(MainActivity.this)
                     .setTitle("已是最新版本")
-                    .setMessage("当前版本 v" + UpdateChecker.CURRENT_VERSION_NAME
-                            + "（versionCode " + UpdateChecker.CURRENT_VERSION_CODE
+                    .setMessage("当前版本 v" + UpdateChecker.currentName()
+                            + "（versionCode " + UpdateChecker.currentCode()
                             + "）已是最新。")
                     .setPositiveButton("知道了", null)
                     .show();
@@ -1396,12 +1410,12 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
         final String target = (jumpUrl != null && jumpUrl.startsWith("http"))
                 ? jumpUrl : "https://github.com/cere-hy/pico-plus/releases";
         uiLog("发现新版本 v" + (latestName == null ? "?" : latestName)
-                + "（当前 v" + UpdateChecker.CURRENT_VERSION_NAME + "）");
+                + "（当前 v" + UpdateChecker.currentName() + "）");
         new AlertDialog.Builder(MainActivity.this)
                 .setTitle("发现新版本")
                 .setMessage("新版本：v" + (latestName == null ? "（见下载页）" : latestName)
-                        + "\n当前版本：v" + UpdateChecker.CURRENT_VERSION_NAME
-                        + "（versionCode " + UpdateChecker.CURRENT_VERSION_CODE + "）\n\n"
+                        + "\n当前版本：v" + UpdateChecker.currentName()
+                        + "（versionCode " + UpdateChecker.currentCode() + "）\n\n"
                         + "本应用不下载、不自动安装，点击下方按钮在浏览器打开下载页。")
                 .setPositiveButton("前往下载页", new DialogInterface.OnClickListener() {
                     @Override
@@ -2324,7 +2338,7 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                         uiLog("B1 降级：weather config missing, 纯日程档（" + missing + "）");
                     }
                     // 锚点挂 0x18 就绪之后；失败分类/今日幂等由协调器内部判。
-                    wallpaper.maybeAutoPush(CURRENT_APP_VER);
+                    wallpaper.maybeAutoPush(currentAppVer());
                 }
             }
             return;
@@ -3959,8 +3973,8 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                     // 指纹取不到只影响辨识，不影响任何功能
                 }
                 final String line = com.cere.readpico.wallpaper.PushDedup.formatApkInfo(
-                        dev.readpico.push.UpdateChecker.CURRENT_VERSION_NAME,
-                        dev.readpico.push.UpdateChecker.CURRENT_VERSION_CODE, apkSha8);
+                        dev.readpico.push.UpdateChecker.currentName(),
+                        dev.readpico.push.UpdateChecker.currentCode(), apkSha8);
                 runOnUiThread(new Runnable() {
                     @Override public void run() { uiLog(line); }
                 });

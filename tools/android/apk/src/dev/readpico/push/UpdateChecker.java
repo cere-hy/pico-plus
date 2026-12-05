@@ -26,9 +26,39 @@ public final class UpdateChecker {
     /** 发现新版本。 */
     public static final int UPDATE_AVAILABLE = 1;
 
-    /** 当前 APK 版本，与 AndroidManifest.xml 对齐（versionCode=53 / versionName=1.9.20，35 批 遥控体验修正（PAGE 方向 + 入口 enabled）；固件侧同批 35 号，APK 独立编号）。 */
-    public static final int CURRENT_VERSION_CODE = 55;
-    public static final String CURRENT_VERSION_NAME = "1.9.22";
+    /**
+     * 与 AndroidManifest.xml 对齐的**兜底值**，不是运行时真相。
+     * 40 批版本统一：运行时唯一真相是 PackageManager，由 MainActivity.onCreate
+     * 在最早处调 bindFromPackageManager() 注入；这两个常量只在「绑定前 / 宿主纯
+     * 逻辑测试」生效。出件链 check_version_alignment.py 逐字节比对 Manifest 与
+     * 这两个值，不一致直接 fail——防止 39/40 批「只改 Manifest、忘改常量」重演。
+     */
+    public static final int CURRENT_VERSION_CODE = 58;
+    public static final String CURRENT_VERSION_NAME = "1.9.25";
+
+    private static int sBoundCode = -1;
+    private static String sBoundName = null;
+
+    /** 由 MainActivity.onCreate 用 PackageManager 读回的真值绑定一次。 */
+    public static void bindFromPackageManager(int versionCode, String versionName) {
+        sBoundCode = versionCode;
+        sBoundName = versionName;
+    }
+
+    /** 运行时当前版本：已绑定取 PackageManager 真值，未绑定取 Manifest 对齐兜底。 */
+    public static int currentCode() {
+        return sBoundCode >= 0 ? sBoundCode : CURRENT_VERSION_CODE;
+    }
+
+    public static String currentName() {
+        return sBoundName != null ? sBoundName : CURRENT_VERSION_NAME;
+    }
+
+    /** 仅供宿主测试复位绑定态，生产代码不调用。 */
+    public static void resetBindingForTest() {
+        sBoundCode = -1;
+        sBoundName = null;
+    }
 
     /**
      * 版本源（代码端提案值，22:11 裁决 §四「先提案再落码」）：

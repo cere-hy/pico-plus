@@ -30,11 +30,14 @@ public final class UpdateCheckerTest {
     public static void main(String[] args) {
         System.out.println("UpdateCheckerTest（步 5 更新检测，纯逻辑，零 android 依赖）:");
 
-        // ---- 当前版本常量（与 AndroidManifest versionCode=53 / 1.9.20 对齐，35 批）----
-        check(UpdateChecker.CURRENT_VERSION_CODE == 55,
-                "当前 versionCode=53 在案");
-        check("1.9.22".equals(UpdateChecker.CURRENT_VERSION_NAME),
-                "当前 versionName=1.9.20 在案");
+        // ---- 40 批版本统一：兜底值与 AndroidManifest 对齐，绑定后以 PackageManager 为真相 ----
+        check(UpdateChecker.CURRENT_VERSION_CODE == 58,
+                "兜底 versionCode=58 与 AndroidManifest 对齐（40 批版本统一）");
+        check("1.9.25".equals(UpdateChecker.CURRENT_VERSION_NAME),
+                "兜底 versionName=1.9.25 与 AndroidManifest 对齐");
+        check(UpdateChecker.currentCode() == 58
+                        && "1.9.25".equals(UpdateChecker.currentName()),
+                "未绑定时 currentCode/currentName 取 Manifest 对齐兜底");
 
         // ---- 版本源：自家 Pages 域独立 json，正式端点改一行常量 ----
         // 22:11 原断言钉「提案值须落在 pico-plus 单前缀」。17:54 裁决 §四：
@@ -111,6 +114,14 @@ public final class UpdateCheckerTest {
                         && UpdateChecker.UP_TO_DATE != UpdateChecker.UPDATE_AVAILABLE
                         && UpdateChecker.CHECK_FAILED != UpdateChecker.UPDATE_AVAILABLE,
                 "三态常量互异，UI 可据态分别提示（失败/最新/可更新）");
+
+        // 40 批：运行时真相来自 PackageManager。绑定后读口必须返回真值，
+        // 兜底常量不被改写（39/40 批 UI 停 55/1.9.22 的根因就是读口取了常量）。
+        UpdateChecker.bindFromPackageManager(99, "9.9.9");
+        check(UpdateChecker.currentCode() == 99 && "9.9.9".equals(UpdateChecker.currentName())
+                        && UpdateChecker.CURRENT_VERSION_CODE == 58,
+                "40 批：PackageManager 绑定后 currentCode/currentName 返回真值，兜底常量不被改写");
+        UpdateChecker.resetBindingForTest();
 
         System.out.println("UpdateCheckerTest: " + pass + " pass / " + fail + " fail");
         if (fail > 0) {

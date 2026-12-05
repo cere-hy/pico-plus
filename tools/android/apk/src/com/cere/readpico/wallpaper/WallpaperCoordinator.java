@@ -115,7 +115,7 @@ public final class WallpaperCoordinator {
         // §九 回改第2项：出图流程入口解析一次 decision，局部变量贯穿本流程。
         // 流程中途即使设置页触发 invalidateSpec，本次 d 不变（下一流程入口才重新解析）。
         final RenderDecision d = decision();
-        int verCode = dev.readpico.push.UpdateChecker.CURRENT_VERSION_CODE;
+        int verCode = dev.readpico.push.UpdateChecker.currentCode();
         // .26：P9 离线出图与推送走同一份诊断入口——断网、不连设备点 P9 也打完整 D1 五段。
         WallpaperData.Result data = collectWithDiag();
         final long tsCollected = System.currentTimeMillis();
@@ -216,7 +216,7 @@ public final class WallpaperCoordinator {
             @Override
             public void run() {
                 final long tsEnter = System.currentTimeMillis();
-                int verCode = dev.readpico.push.UpdateChecker.CURRENT_VERSION_CODE;
+                int verCode = dev.readpico.push.UpdateChecker.currentCode();
                 // §九 回改第2项：推送流程入口解析一次 decision，局部变量贯穿本流程。
                 // 与 P9 经 resolver 会话锁取同一决策；流程中途 invalidateSpec 不影响本次。
                 final RenderDecision d = decision();

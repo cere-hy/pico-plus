@@ -652,6 +652,25 @@ public final class RemoteControlTest {
                         && RemoteDispatcher.stepOf(3L) == 80,
                 "38c：步长档经 param 第 2..3 位（80/40/20），模式低 2 位不受影响");
 
+        // 38c · 位域盲区（37 批「夹具在错误坐标系里全绿」同型）：
+        // 不能只验 modeOf(7)，必须端到端验「带非零步长档的 param 仍路由到鼠标态」。
+        // 若哪天把 modeOf 改成 param == 3 全值比对，上面那条仍绿、这里必定红。
+        RemoteDispatcher.Route m7s1 = RemoteDispatcher.routeOf(3, 7L);   // 3 | 1<<2 = 40 px
+        RemoteDispatcher.Route m11s2 = RemoteDispatcher.routeOf(3, 11L); // 3 | 2<<2 = 20 px
+        RemoteDispatcher.Route tap7 = RemoteDispatcher.routeOf(7, 7L);
+        RemoteDispatcher.Route tap11 = RemoteDispatcher.routeOf(7, 11L);
+        check(m7s1.action == RemoteDispatcher.Action.MOUSE_UP
+                        && m7s1.channel == RemoteDispatcher.Channel.MOUSE
+                        && m7s1.param == 40L && "mouse".equals(m7s1.mode)
+                        && m11s2.action == RemoteDispatcher.Action.MOUSE_UP
+                        && m11s2.channel == RemoteDispatcher.Channel.MOUSE
+                        && m11s2.param == 20L && "mouse".equals(m11s2.mode)
+                        && tap7.action == RemoteDispatcher.Action.MOUSE_TAP
+                        && tap7.channel == RemoteDispatcher.Channel.MOUSE
+                        && tap11.action == RemoteDispatcher.Action.MOUSE_TAP
+                        && tap11.channel == RemoteDispatcher.Channel.MOUSE,
+                "38c：param=7/11（带非零步长档）端到端仍路由到 MOUSE 四向/轻点，步长 40/20");
+
         // 38f · BACK/PLAY/PAUSE/HOME 四态语义不变（完备性三问的机器牙）。
         boolean fixedOk = true;
         int[] fixedEv = {RemoteEventProto.EV_PLAY, RemoteEventProto.EV_PAUSE,

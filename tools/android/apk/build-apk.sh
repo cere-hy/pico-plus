@@ -156,4 +156,7 @@ python3 "$HERE/../../check_39_gridremote.py"
 echo "== 7e/7 组 38b/38d/38e/38h/38i/38j/38k 结构牙（键面 / 光标与 rc 日志 / 改道自愈 / 全屏成对 / 预算 / 长按）"
 python3 "$HERE/../../check_40_navcomplete.py"
 
+echo "== 7f/7 版本一致性牙（Manifest ↔ UpdateChecker 兜底 ↔ PackageManager 读口）"
+python3 "$HERE/../../check_version_alignment.py"
+
 echo "BUILD_OK: $APK"

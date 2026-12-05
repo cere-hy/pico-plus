@@ -184,6 +184,17 @@ def main():
         ok("38c param 位域：模式/步长/媒体覆盖三段互不重叠")
     else:
         bad("38c param 位域缺失")
+    # 37 批「夹具在错误坐标系里全绿」同型：只看常量定义不够，必须咬住
+    # modeOf 走掩码、且宿主测试端到端验过 param=7/11 仍到 MOUSE。
+    if "param & PARAM_MODE_MASK" in disp and "final int mode = modeOf(param)" in disp:
+        ok("38c 路由判模式走掩码（param & 0x3），不是 param == 3 全值比对")
+    else:
+        bad("38c 路由判模式未走掩码：带步长档的 param 会失灵")
+    rct = read(ROOT / "tools/android/apk/test/RemoteControlTest.java")
+    if "routeOf(3, 7L)" in rct and "routeOf(3, 11L)" in rct and "routeOf(7, 11L)" in rct:
+        ok("38c 宿主断言覆盖非零步长档 7/11 的端到端路由")
+    else:
+        bad("38c 宿主断言缺 param=7/11 端到端案例")
     if "return new Route(Action.PAGE, Channel.GESTURE, 0L, null)" in disp:
         ok("38g ev7 0/1 态归零（上滑），39 批的透传已收口")
     else:
