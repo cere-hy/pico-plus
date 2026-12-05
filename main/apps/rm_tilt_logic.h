@@ -9,9 +9,18 @@
  * 一串 (x,y,z,now) 就能把全路径走完；真机上唯一不可预测的只有「人手多抖」。
  * 与 35 批把方向几何抽成 RemoteSwipeGeometry 是同一个理由：判据要能被咬住。
  *
- * 角度：roll = atan2(ax, sqrt(ay²+az²))，用映射后的设备坐标（read_pico_accel_read
- * 已把芯片轴转成设备轴）。这个式子对俯仰不敏感——把设备从平放到立起来的过程中，
- * 分母跟着变，roll 仍然只反映「左右歪」。
+ * 角度：roll = atan2(ay, sqrt(ax²+az²))，用映射后的设备坐标（read_pico_accel_read
+ * 已把芯片轴转成设备轴）。参考轴是**长轴 x**：竖屏文字方向竖直时重力整个压在 x 上，
+ * ay≈0 → 0°；左右歪 25° 才得到 ±25°。分母取两轴平方和，所以「+x 朝上还是朝下」
+ * 不影响零点（|ax| 同值），只有左右极性留给 RM_TILT_SIGN。
+ *
+ * 37 批续二修正：上一版写的是 atan2(ax, sqrt(ay²+az²))——参考轴是短轴 y，0° 落在
+ * **横屏**，竖屏文字方向被钉在 ±90° 端点。竖屏下左右歪只把 ax 从 ±g 挪到
+ * ±g·cos25°，sqrt 又吃掉了 ay 的符号，于是两个方向读到同一个符号：一边「无效」、
+ * 另一边在阈值外反复触发。这是轴系错了 90°，不是惯性过冲，故不加重启确认窗。
+ *
+ * English: the reference axis is the long axis x, so portrait-upright reads 0°.
+ * The previous atan2(ax, ...) put 0° in landscape and pinned portrait at ±90°.
  *
  * 四道闸，缺一道就有误触发：
  *   ① EMA 低通（轻晃不触发）
@@ -44,8 +53,10 @@
 /// EMA 系数：25 Hz 下约 3 拍收敛，能压掉手抖又不拖慢 200 ms 的保持判定。
 #define RM_TILT_EMA_ALPHA 0.35f
 
-/// 符号：设备 +x 朝右。正 roll = 右倾 = event 11。真机若方向相反，只翻这一处，
-/// 不动几何、不动阈值——35 批的教训是「方向错了别去改几何」。
+/// 符号：+x 是长轴（竖屏时竖直），+y 是短轴；正 roll = 右倾 = event 11。
+/// 轴系修正只保证「竖屏直立 = 0°、两侧异号」，左右哪边为正在代码里推不出来
+///（+x 朝上/朝下决定 +y 朝左/朝右）。真机若与谕令相反，只翻这一处，不动几何、
+/// 不动阈值——35 批的教训是「方向错了别去改几何」。
 #ifndef RM_TILT_SIGN
 #define RM_TILT_SIGN (+1.0f)
 #endif
@@ -80,10 +91,11 @@ static inline void rm_tilt_init(rm_tilt_t* s, float thresh_deg) {
 }
 
 /// 左右倾角（度，带符号）。传入的是**设备坐标**的 mg 值。
+/// 参考轴 = 长轴 x：竖屏文字方向直立 → 0°；对俯仰（绕 y 转）不敏感。
 static inline float rm_tilt_roll_deg(float ax, float ay, float az) {
-    const float horiz = sqrtf(ay * ay + az * az);
+    const float vert = sqrtf(ax * ax + az * az);
     // 完全失重（自由落体）时 atan2(0,0)=0，判为回中——不会误触发。
-    return atan2f(ax, horiz) * 57.2957795f * RM_TILT_SIGN;
+    return atan2f(ay, vert) * 57.2957795f * RM_TILT_SIGN;
 }
 
 /**

@@ -36,7 +36,7 @@
 static TaskHandle_t s_task;
 static volatile bool s_run;
 static sc7a20h_handle_t s_acc;
-static void (*s_cb)(uint8_t ev);
+static void (*s_cb)(uint8_t ev, float deg);
 static rm_tilt_t s_state;
 static uint32_t s_read_err;
 
@@ -50,7 +50,12 @@ static void rm_tilt_task(void* arg) {
             const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
             const uint8_t ev = rm_tilt_step(&s_state, (float)smp.x_mg, (float)smp.y_mg,
                                             (float)smp.z_mg, now_ms);
-            if (ev != 0u && s_cb != NULL) s_cb(ev);
+            if (ev != 0u && s_cb != NULL) {
+                // 与判定同源：用滤波后的三轴再算一次同一个式子，日志里的角度
+                // 就是发帧依据，不是另取一拍原始值。
+                const float deg = rm_tilt_roll_deg(s_state.ax, s_state.ay, s_state.az);
+                s_cb(ev, deg);
+            }
         } else if ((++s_read_err % 50u) == 1u) {
             // 每 2 s 一条就够：读失败多半是传感器被睡眠流程下了电，页面此时也该走了。
             ESP_LOGW(TAG, "read failed (n=%u)", (unsigned)s_read_err);
@@ -61,7 +66,7 @@ static void rm_tilt_task(void* arg) {
     vTaskDelete(NULL);
 }
 
-bool app_remote_tilt_start(sc7a20h_handle_t acc, void (*on_event)(uint8_t ev)) {
+bool app_remote_tilt_start(sc7a20h_handle_t acc, void (*on_event)(uint8_t ev, float deg)) {
     if (acc == NULL || on_event == NULL) return false;
     if (s_task != NULL) return false; // 已在跑：不叠任务、不重置状态机
 

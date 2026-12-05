@@ -31,9 +31,10 @@ extern "C" {
  * 起采集：上电 → 应用 25 Hz 配置 → 建任务。
  * on_event 在**任务上下文**被调用，只允许做「发帧 + 置一个待回执标记」这类
  * 短动作；画屏、改 NVS 一律回主循环做。
+ * deg = 触发那一刻的滤波后倾角（带符号，竖屏直立为 0），只用于日志判读。
  * 返回 false：无传感器句柄 / 已在跑 / 配置失败。
  */
-bool app_remote_tilt_start(sc7a20h_handle_t acc, void (*on_event)(uint8_t ev));
+bool app_remote_tilt_start(sc7a20h_handle_t acc, void (*on_event)(uint8_t ev, float deg));
 
 /// 停采集：删任务 → 传感器下电。重复调用安全（幂等）。
 void app_remote_tilt_stop(void);

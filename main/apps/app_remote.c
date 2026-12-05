@@ -101,6 +101,7 @@ static uint8_t s_mode;
 /// 主循环读走后清掉——跨任务的界面文案因此只有一处写者。
 static volatile bool s_tilt_pending;
 static volatile uint8_t s_tilt_pending_ev;
+static volatile float s_tilt_pending_deg;
 static volatile bool s_tilt_pending_ok;
 
 /* ---- 版式 ---- */
@@ -273,9 +274,10 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
 /* ---- 体感 ---- */
 
 /// 任务上下文：发帧 + 置待回执。不画屏、不写 NVS、不打 UI 文案。
-static void rm_on_tilt_event(uint8_t ev) {
+static void rm_on_tilt_event(uint8_t ev, float deg) {
     const bool ok = remote_input_emit(ev, (uint32_t)s_mode);
     s_tilt_pending_ev = ev;
+    s_tilt_pending_deg = deg;
     s_tilt_pending_ok = ok;
     s_tilt_pending = true;
 }
@@ -399,12 +401,14 @@ static app_redraw_t rm_on_tick(app_ctx_t* ctx) {
         if (s_tilt_pending_ok) {
             snprintf(s_hint_buf, sizeof(s_hint_buf), "体感 %s → 已发送 (event=%u, %s)",
                      side, (unsigned)ev, s_mode ? "阅读" : "视频");
-            ESP_LOGI(TAG, "tilt event=%u sent=1 mode=%u", (unsigned)ev, (unsigned)s_mode);
+            // ang= 是 37 批续二的现场判据：竖屏直立应≈0，左右各 25° 应异号。
+            ESP_LOGI(TAG, "tilt event=%u sent=1 mode=%u ang=%+.0f", (unsigned)ev,
+                     (unsigned)s_mode, (double)s_tilt_pending_deg);
         } else {
             snprintf(s_hint_buf, sizeof(s_hint_buf), "体感 %s → 未发送：not_ready (event=%u)",
                      side, (unsigned)ev);
-            ESP_LOGI(TAG, "tilt event=%u sent=0 not_ready mode=%u", (unsigned)ev,
-                     (unsigned)s_mode);
+            ESP_LOGI(TAG, "tilt event=%u sent=0 not_ready mode=%u ang=%+.0f", (unsigned)ev,
+                     (unsigned)s_mode, (double)s_tilt_pending_deg);
         }
         rm_paint_status(ctx->fb);
         return APP_REDRAW_AREA;

@@ -7,6 +7,7 @@
  *
  * 35b：越阈值且同侧保持 ≥200 ms → 恰一帧 event=10/11
  * 35c：冷却期内不重复；仍歪着不重复；回中后重新武装
+ * 35i：轴系映射——竖屏直立 0°、左右各 25° 异号（37 批续二修正；旧轴对即红）
  * 另附：轻晃（交替 ±40°）不触发、长时间歪住只发一帧。
  */
 #include <math.h>
@@ -28,10 +29,12 @@ static void check(bool cond, const char* msg) {
     }
 }
 
-/* 用角度造三轴：roll 为正 = 右倾；ay=0，az 跟着 cos 走。 */
+/* 用角度造三轴——**竖屏姿态**：重力在屏幕平面内，从长轴 x 转向短轴 y。
+ * 37 批续二之前这里造的是「重力在 x-z 平面」，那正是横屏姿态（旧 0° 所在）；
+ * 轴系修正后若还用它，等于继续拿横屏的向量喂竖屏的公式，用例会全体失真。 */
 static void feed_deg(rm_tilt_t* s, float deg, uint32_t now_ms, uint8_t* ev_out) {
     const float rad = deg * 3.14159265f / 180.0f;
-    *ev_out = rm_tilt_step(s, sinf(rad) * 1000.0f, 0.0f, cosf(rad) * 1000.0f, now_ms);
+    *ev_out = rm_tilt_step(s, cosf(rad) * 1000.0f, sinf(rad) * 1000.0f, 0.0f, now_ms);
 }
 
 int main(void) {
@@ -153,6 +156,39 @@ int main(void) {
             if (ev) hits++;
         }
         check(hits == 0, "35b：30° 档下 26° 不触发（阈值来自档位常量）");
+    }
+
+    /* ---- 35i：轴系映射（本批成败判据：竖屏文字方向 = 0°） ---- */
+    {
+        const float g = 1000.0f;
+        const float rad25 = 25.0f * 3.14159265f / 180.0f;
+
+        // 竖屏直立：重力整个压在长轴 x 上。+x 朝上还是朝下代码里不可知，
+        // 两种接法都必须是 0°（分母取 |ax|，这正是它稳的地方）。
+        const float up_p = rm_tilt_roll_deg(g, 0.0f, 0.0f);
+        const float up_n = rm_tilt_roll_deg(-g, 0.0f, 0.0f);
+        check(fabsf(up_p) < 0.5f && fabsf(up_n) < 0.5f,
+              "35i：竖屏直立（±x 两种接法）→ 0°，不再钉在 ±90° 端点");
+
+        // 左右各 25°：异号、幅值 25°。
+        const float tilt_l = rm_tilt_roll_deg(cosf(rad25) * g, -sinf(rad25) * g, 0.0f);
+        const float tilt_r = rm_tilt_roll_deg(cosf(rad25) * g, sinf(rad25) * g, 0.0f);
+        check(fabsf(tilt_l + 25.0f) < 0.5f && fabsf(tilt_r - 25.0f) < 0.5f,
+              "35i：竖屏左右各 25° → ∓25°（异号、幅值对齐；旧式两向同号）");
+
+        // 平放桌面（实测 119/5/1005）：不该被当成歪着。
+        const float flat = rm_tilt_roll_deg(119.0f, 5.0f, 1005.0f);
+        check(fabsf(flat) < 2.0f, "35i：平放桌面（119,5,1005）→ 近 0°，不误触发");
+
+        // 竖屏但向后仰 40°（重力进 z）：俯仰不该被读成左右歪。
+        const float rad40 = 40.0f * 3.14159265f / 180.0f;
+        const float pitch = rm_tilt_roll_deg(cosf(rad40) * g, 0.0f, sinf(rad40) * g);
+        check(fabsf(pitch) < 0.5f, "35i：竖屏后仰 40°（俯仰）→ 仍 0°，只认左右歪");
+
+        // 横屏（旧 0° 所在）：现在是端点 ±90°，证明参考轴确实挪了 90°。
+        const float land = rm_tilt_roll_deg(0.0f, g, 0.0f);
+        check(fabsf(fabsf(land) - 90.0f) < 0.5f,
+              "35i：横屏（重力沿短轴）→ ±90°，旧零点已让位给竖屏");
     }
 
     printf("remote_tilt_host_test: %d checks, %d red\n", s_checks, s_red);

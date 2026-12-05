@@ -89,7 +89,7 @@ static int s_tilt_stop_calls;
 static bool s_tilt_on_saved;
 static bool s_tilt_start_ok = true;
 static uint8_t s_mode_saved;
-static void (*s_tilt_cb)(uint8_t ev);
+static void (*s_tilt_cb)(uint8_t ev, float deg);
 
 bool push_sink_link_up(void) { return s_link_up; }
 push_state_t push_sink_state(void) { return s_state; }
@@ -113,7 +113,7 @@ bool push_sink_remote_evt_send2(uint8_t event, uint32_t param) {
 bool push_sink_remote_evt_send(uint8_t event) { return push_sink_remote_evt_send2(event, 0u); }
 
 /* ---- 37 批：体感模块桩（只记账，不替被测代码判断） ---- */
-bool app_remote_tilt_start(void* acc, void (*on_event)(uint8_t ev)) {
+bool app_remote_tilt_start(void* acc, void (*on_event)(uint8_t ev, float deg)) {
     if (acc == NULL || on_event == NULL || !s_tilt_start_ok) return false;
     s_tilt_start_calls++;
     s_tilt_on_saved = true;
@@ -300,12 +300,15 @@ int main(void) {
                            .y = (uint16_t)(rt_b.y + rt_b.height / 2)};
     (void)app_remote.on_touch(&ctx, &ttb); // 开体感
     const bool cb_ready = (s_tilt_cb != NULL);
-    if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_L); // 模拟任务上下文回调
+    if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_L, 27.0f); // 模拟任务上下文回调（带角度）
     ctx.now_ms = 3100;
     (void)app_remote.on_tick(&ctx); // 主循环消费回执
     check(cb_ready && s_last_event == REMOTE_EV_TILT_L && s_last_param == 1u &&
               strstr(s_hint_buf, "体感") && strstr(s_hint_buf, "阅读"),
           "35b：倾斜 event=10 带 param=1（当前模式），回执文案写明模式");
+    // 35j：发帧日志必须带同源角度（现场判读竖屏零点用），且是带符号格式。
+    check(strstr(g_log, "tilt event=10 sent=1 mode=1 ang=+27") != NULL,
+          "35j：触发日志含 ang=+27（带符号、与发帧同一角度）");
 
     printf("app_remote_host_test: %d checks, %d red\n", s_checks, s_red);
     return s_red == 0 ? 0 : 1;
