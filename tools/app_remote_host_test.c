@@ -77,7 +77,9 @@ void ui_hairline(uint8_t* fb, int y, int x, int w, uint8_t color) {
 }
 /* 37 批：状态区抹底。桩不碰像素，但要吞掉 NULL fb（32a 的 render 就是 NULL）。 */
 void ui_fill_round_rect(uint8_t* fb, EpdRect r, int radius, uint8_t color) {
-    (void)fb; (void)r; (void)radius; (void)color;
+    (void)fb; (void)radius; (void)color;
+    /* 39b：键面整块抹底高度约 604 px，状态区 190 px——用高度区分，记进绘制流水。 */
+    paint_add(r.height > 300 ? "[KFILL]" : "[SFILL]");
 }
 bool ui_rect_hit(EpdRect r, uint16_t x, uint16_t y) {
     return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
@@ -212,13 +214,6 @@ static void hold_rect(app_ctx_t* ctx, EpdRect r) {
     (void)app_remote.on_tick(ctx);
 }
 
-/// 38a 的期望值：导航态 ev3..7 带模式（+步长）；其余恒 0。
-static uint32_t expected_param(uint8_t mode, uint8_t ev, uint8_t step) {
-    if (ev >= REMOTE_EV_PREV && ev <= REMOTE_EV_PAGE && mode >= 2u)
-        return (uint32_t)mode | ((uint32_t)step << 2);
-    return 0u;
-}
-
 int main(void) {
     app_ctx_t ctx;
     memset(&ctx, 0, sizeof ctx);
@@ -271,11 +266,11 @@ int main(void) {
     ctx.now_ms = 1000;
     ctx.acc = (void*)0x1;
     ctx.sensor_ready = true;
-    s_mode_saved = 1; // 上次会话停在「阅读」
+    s_mode_saved = 1; // 上次会话停在「鼠标」
     app_remote.on_enter(&ctx);
     paint_page();
     const bool enter_off = (s_tilt_start_calls == 0) && !app_remote_tilt_running() && !s_tilt_on;
-    const bool mode_kept = strstr(g_paint, "模式：阅读") != NULL;
+    const bool mode_kept = strstr(g_paint, "模式：鼠标") != NULL;
 
     const EpdRect rt = rm_tilt_rect();
     tap_rect(&ctx, rt);
@@ -304,188 +299,189 @@ int main(void) {
     app_remote.on_enter(&ctx);
     paint_page();
     const bool reenter_off = !app_remote_tilt_running();
-    const bool mode_still = strstr(g_paint, "模式：阅读") != NULL;
+    const bool mode_still = strstr(g_paint, "模式：鼠标") != NULL;
 
     check(enter_off && mode_kept && on_ok && link_down_off && on_again && exit_off &&
               reenter_off && mode_still,
           "35d：进页默认关/断连强制关/退页收摊/再进页默认关且模式记忆保留");
 
-    /* 38a · 四态×九键 param 矩阵逐格。 */
+    /* 39a · 二态循环 0⇄1；九键 param 逐格；param=2/3 不再产生。 */
     reset_all();
     ctx.now_ms = 5000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 0;
     app_remote.on_enter(&ctx);
-    int bad_cells = 0;
-    int first_bad_m = -1, first_bad_i = -1;
-    uint32_t first_bad_got = 0, first_bad_want = 0;
-    for (uint8_t m = 0; m < 4; m++) {
-        for (int i = 0; i < 9; i++) {
-            s_mode = m;
-            s_step_idx = 0;
-            tap_key(&ctx, i);
-            const uint32_t want = expected_param(m, k_keys[i].ev, 0);
-            if (s_last_event != k_keys[i].ev || s_last_param != want) {
-                if (bad_cells == 0) { first_bad_m = m; first_bad_i = i;
-                                      first_bad_got = s_last_param; first_bad_want = want; }
-                bad_cells++;
-            }
-        }
-    }
-    check(bad_cells == 0 && s_send_calls == 36,
-          "38a：四态×九键 param 矩阵逐格（0/1 态 ev3..7 恒 0，导航态带模式；36 格全发）");
-    if (bad_cells) {
-        printf("  首个错格 mode=%d key=%d got=%u want=%u\n", first_bad_m, first_bad_i,
-               (unsigned)first_bad_got, (unsigned)first_bad_want);
-    }
+    const EpdRect mode_btn = rm_mode_rect();
+    bool cycle_ok = (s_mode == 0u);
+    tap_rect(&ctx, mode_btn);
+    cycle_ok = cycle_ok && s_mode == 1u && s_mode_saved == 1u;
+    paint_page();
+    const bool mouse_text = strstr(g_paint, "模式：鼠标") != NULL;
+    tap_rect(&ctx, mode_btn);
+    cycle_ok = cycle_ok && s_mode == 0u && s_mode_saved == 0u;
+    paint_page();
+    const bool video_text = strstr(g_paint, "模式：视频") != NULL;
+    check(cycle_ok && mouse_text && video_text,
+          "39a：模式键二态循环 0⇄1，settings 写回与「模式：鼠标/视频」在位");
 
-    // 38a 的显式半边：0/1 态 ev3..7 一个都不能带非 0（这是 40 批对 39 批的修正）。
-    bool zero_ok = true;
-    for (uint8_t m = 0; m < 2 && zero_ok; m++) {
-        s_mode = m;
-        for (int i = 0; i < 9; i++) {
-            if (k_keys[i].ev < REMOTE_EV_PREV || k_keys[i].ev > REMOTE_EV_PAGE) continue;
-            tap_key(&ctx, i);
-            if (s_last_param != 0u) zero_ok = false;
-        }
+    /* 39a/39h · 九键 param 矩阵：视频态全 0；鼠标态 ev1/2/3..7=1、ev8/9=0。 */
+    const int nine_ev[9] = {REMOTE_EV_PREV, REMOTE_EV_PLAY, REMOTE_EV_NEXT,
+                            REMOTE_EV_VOL_UP, REMOTE_EV_HOME, REMOTE_EV_VOL_DOWN,
+                            REMOTE_EV_PAGE, REMOTE_EV_BACK, REMOTE_EV_PAUSE};
+    bool map_ok = true;
+    s_mode = 0; s_step_idx = 0;
+    for (int i = 0; i < 9; i++) {
+        tap_key(&ctx, i);
+        if (s_last_event != nine_ev[i] || s_last_param != 0u) map_ok = false;
     }
-    check(zero_ok, "38a：0/1 态 ev3..7 恒 param=0（39 批「翻页键无条件带模式」作废）");
-
-    /* 38g · 阅读态翻页键回到 param=0（上滑），与 35 批逐字节同。 */
-    reset_all();
-    ctx.now_ms = 6000;
-    s_link_up = true;
-    s_state = PUSH_STATE_CONNECTED;
-    s_mode_saved = 1;
-    app_remote.on_enter(&ctx);
-    g_log[0] = 0;
-    tap_key(&ctx, 6); // PAGE
-    check(s_last_event == REMOTE_EV_PAGE && s_last_param == 0u &&
-              strstr(g_log, "tap event=7 param=0") != NULL,
-          "38g：阅读态翻页键 ev7 param=0（上滑），与 35 批逐字节同");
-
-    /* 38f · BACK/PLAY/PAUSE/HOME 四态语义不变、param 恒 0。 */
-    bool complete = true;
-    const int fixed_idx[4] = {1, 8, 7, 4}; // PLAY / PAUSE / BACK / HOME
-    for (uint8_t m = 0; m < 4 && complete; m++) {
-        s_mode = m;
-        for (int k = 0; k < 4; k++) {
-            tap_key(&ctx, fixed_idx[k]);
-            if (s_last_event != k_keys[fixed_idx[k]].ev || s_last_param != 0u) complete = false;
-        }
+    s_mode = 1; s_step_idx = 0;
+    const uint32_t mouse_zero[9] = {1u,1u,1u,1u,0u,1u,1u,0u,1u};
+    for (int i = 0; i < 9; i++) {
+        tap_key(&ctx, i);
+        if (s_last_event != nine_ev[i] || s_last_param != mouse_zero[i]) map_ok = false;
     }
-    check(complete, "38f：BACK/PLAY/PAUSE/HOME 四态事件与 param 不变（完备性三问的机器牙）");
+    check(map_ok,
+          "39a/39h：视频态九键 param 全 0；鼠标态 ev1/2/3..7=1、ev8/9=0（35 批逐字节回归）");
 
-    /* 38b · 键面换字与退态复原。 */
+    bool only01 = true;
+    for (int i = 0; i < 9; i++) {
+        s_mode = 0; tap_key(&ctx, i);
+        if ((s_last_param & 0x3u) > 1u) only01 = false;
+        s_mode = 1; tap_key(&ctx, i);
+        if ((s_last_param & 0x3u) > 1u) only01 = false;
+    }
+    check(only01,
+          "39a：二态下 param 低 2 位只出现 0/1，2/3 不再产生（网格/阅读态已下线）");
+
+    /* 39c · 鼠标态九键逐格：方向键带步长、PAGE=轻点、PAUSE=翻页、PLAY=toggle。 */
+    s_mode = 1; s_step_idx = 1;
+    tap_key(&ctx, 0);
+    const bool s0 = (s_last_event == REMOTE_EV_PREV && s_last_param == 5u);
+    tap_key(&ctx, 2);
+    const bool s2 = (s_last_event == REMOTE_EV_NEXT && s_last_param == 5u);
+    tap_key(&ctx, 3);
+    const bool s3 = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 5u);
+    tap_key(&ctx, 5);
+    const bool s5 = (s_last_event == REMOTE_EV_VOL_DOWN && s_last_param == 5u);
+    tap_key(&ctx, 6);
+    const bool s6 = (s_last_event == REMOTE_EV_PAGE && s_last_param == 5u);
+    tap_key(&ctx, 1);
+    const bool sPlay = (s_last_event == REMOTE_EV_PLAY && s_last_param == 1u);
+    tap_key(&ctx, 8);
+    const bool sPause = (s_last_event == REMOTE_EV_PAUSE && s_last_param == 1u);
+    tap_key(&ctx, 4);
+    const bool sHome = (s_last_event == REMOTE_EV_HOME && s_last_param == 0u);
+    tap_key(&ctx, 7);
+    const bool sBack = (s_last_event == REMOTE_EV_BACK && s_last_param == 0u);
+    check(s0 && s2 && s3 && s5 && s6 && sPlay && sPause && sHome && sBack,
+          "39c：鼠标态九键逐格（PAGE=轻点 ev7/5、PAUSE=翻页 ev2/1、PLAY=toggle ev1/1；步长只进方向键）");
+
+    /* 39b · 跨态换字先整块抹底再画（30436 残影的机器牙）。 */
     reset_all();
     ctx.now_ms = 7000;
+    s_mode_saved = 0;
     app_remote.on_enter(&ctx);
-    s_mode = 2;
+    g_paint[0] = 0;
+    tap_rect(&ctx, mode_btn);
+    const char* kfill = strstr(g_paint, "[KFILL]");
+    const char* up_text = strstr(g_paint, "上移");
+    check(kfill != NULL && up_text != NULL && kfill < up_text,
+          "39b：跨态换字先整块抹底再画（[KFILL] 先于新字），30436 叠字的机器牙");
+
+    /* 39c/39i · 键面字样与复原 + 鼠标提示替换通用行 + 退出两行常留 + 预算。 */
+    reset_all();
+    ctx.now_ms = 7500;
+    s_mode_saved = 0;
+    app_remote.on_enter(&ctx);
+    s_mode = 1;
     paint_page();
-    const bool grid_face = strstr(g_paint, "上移") && strstr(g_paint, "下移") &&
-                           strstr(g_paint, "左移") && strstr(g_paint, "右移") &&
-                           strstr(g_paint, "确认") && !strstr(g_paint, "音量+");
-    s_mode = 3;
-    paint_page();
-    const bool mouse_face = strstr(g_paint, "轻点") && strstr(g_paint, "上移") &&
-                            !strstr(g_paint, "确认") && !strstr(g_paint, "翻页=确认");
+    const bool mouse_face = strstr(g_paint, "上移") && strstr(g_paint, "下移") &&
+                            strstr(g_paint, "左移") && strstr(g_paint, "右移") &&
+                            strstr(g_paint, "轻点") && strstr(g_paint, "播放/暂停") &&
+                            strstr(g_paint, "翻页");
+    rm_set_mode_hint();
+    const bool mouse_hint = strstr(s_hint_buf, "方向键移光标") &&
+                            strstr(s_hint_buf, "轻点=确认") && !strstr(s_hint_buf, "点按发送");
+    const bool exits_kept = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
+    const bool budget = (160 + 28 <= RM_STATUS_H) && (RM_STATUS_H <= 200);
     s_mode = 0;
     paint_page();
     const bool restored = strstr(g_paint, "上一") && strstr(g_paint, "下一") &&
                           strstr(g_paint, "音量+") && strstr(g_paint, "音量-") &&
-                          strstr(g_paint, "翻页") && !strstr(g_paint, "上移");
-    check(grid_face && mouse_face && restored,
-          "38b：网格/鼠标态六键换字（含翻页→确认/轻点），退回 0 态逐字复原");
+                          strstr(g_paint, "翻页") && strstr(g_paint, "播放") &&
+                          !strstr(g_paint, "上移");
+    check(mouse_face && mouse_hint && exits_kept && budget && restored,
+          "39c/39i：鼠标态九键换字、提示替换通用行、退出两行常留、190 px 预算、视频态逐字复原");
 
-    /* 38i · 状态区预算 + 操作提示替换通用行 + 退出提示常留。 */
-    s_mode = 2;
-    rm_set_mode_hint();
-    paint_page();
-    const bool grid_hint = strstr(s_hint_buf, "方向键=移动") && strstr(s_hint_buf, "翻页=确认") &&
-                           !strstr(s_hint_buf, "点按发送");
-    const bool exits_kept = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
-    const bool budget = (160 + 28 <= RM_STATUS_H) && (RM_STATUS_H <= 200);
-    check(grid_hint && exits_kept && budget,
-          "38i：操作提示替换「点按发送」行、退出两行常留、状态区 188/190 ≤ 200 px");
-
-    /* 38j · 模式键长按循环步长 80→40→20→80；param 第 2..3 位带步长。 */
+    /* 39f · 模式键长按步长 80→40→20→80；步长只进方向键 param。 */
     reset_all();
     ctx.now_ms = 8000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
-    s_mode_saved = 3;
+    s_mode_saved = 1;
     app_remote.on_enter(&ctx);
-    const EpdRect mode_btn = rm_mode_rect();
     hold_rect(&ctx, mode_btn);
     const bool step1 = (s_step_idx == 1u) && strstr(s_hint_buf, "步长40") != NULL;
     hold_rect(&ctx, mode_btn);
     const bool step2 = (s_step_idx == 2u) && strstr(s_hint_buf, "步长20") != NULL;
     hold_rect(&ctx, mode_btn);
     const bool step0 = (s_step_idx == 0u) && strstr(s_hint_buf, "步长80") != NULL;
-    // 步长短按仍是切态，不是切步长。
     const uint8_t step_before = s_step_idx;
-    tap_rect(&ctx, mode_btn);
+    tap_rect(&ctx, mode_btn); // 短按仍切态
     const bool short_is_mode = (s_step_idx == step_before) && (s_mode == 0u);
-    // 步长进 param：mode=3、step=1 → 3 | (1<<2) = 7。
-    s_mode = 3;
-    s_step_idx = 1;
-    tap_key(&ctx, 0); // PREV
-    const bool step_in_param = (s_last_event == REMOTE_EV_PREV && s_last_param == 7u);
+    s_mode = 1; s_step_idx = 1;
+    tap_key(&ctx, 0);
+    const bool step_in_param = (s_last_event == REMOTE_EV_PREV && s_last_param == 5u);
     check(step1 && step2 && step0 && short_is_mode && step_in_param &&
               strstr(g_log, "step -> 40 px") != NULL,
-          "38j：模式键长按 80→40→20→80，短按仍切态，跳过 param 第 2..3 位（3|1<<2=7）");
+          "39f：模式键长按 80→40→20→80，短按仍切态，步长进 param（1|1<<2=5）");
 
-    /* 38k · VOL 短按=方向（导航态）、长按=媒体音量（bit4），长按不补短按。 */
+    /* 39e · 体感：鼠标态左/右倾都带 param=1，只翻页不碰光标。 */
     reset_all();
     ctx.now_ms = 9000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
-    s_mode_saved = 2;
+    s_mode_saved = 1;
+    ctx.acc = (void*)0x1;
+    ctx.sensor_ready = true;
+    s_tilt_start_ok = true;
     app_remote.on_enter(&ctx);
-    tap_key(&ctx, 3); // VOL+ 短按
-    const bool vol_short = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 2u);
-    const int sends_before_hold = s_send_calls;
-    hold_rect(&ctx, rm_key_rect(3)); // VOL+ 长按
-    const bool vol_long = (s_last_event == REMOTE_EV_VOL_UP &&
-                           s_last_param == (2u | RM_PARAM_MEDIA_OVERRIDE)) &&
-                          (s_send_calls == sends_before_hold + 1) &&
-                          strstr(g_log, "hold=vol") != NULL;
-    // 0 态没有长按语义：按下即发、param=0。
-    s_mode = 0;
-    const int sends_before_media = s_send_calls;
-    press_rect(&ctx, rm_key_rect(3));
-    const bool media_direct = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 0u &&
-                               s_send_calls == sends_before_media + 1);
-    s_touch.touched = false;
+    tap_rect(&ctx, rm_tilt_rect());
+    const bool cb_ready = (s_tilt_cb != NULL);
+    if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_L, 25.0f);
+    ctx.now_ms += 100;
     (void)app_remote.on_tick(&ctx);
-    check(vol_short && vol_long && media_direct,
-          "38k：VOL 短按=方向(param=2)、长按=媒体(param=2|16、只发一次)、0 态按下即发 param=0");
+    const bool tilt_l = (s_last_event == REMOTE_EV_TILT_L && s_last_param == 1u) &&
+                        strstr(s_hint_buf, "鼠标") != NULL;
+    if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_R, -25.0f);
+    ctx.now_ms += 100;
+    (void)app_remote.on_tick(&ctx);
+    const bool tilt_r = (s_last_event == REMOTE_EV_TILT_R && s_last_param == 1u);
+    check(cb_ready && tilt_l && tilt_r,
+          "39e：鼠标态左倾 ev10 / 右倾 ev11 均带 param=1（APK 走上下翻页，不移动光标）");
 
-    /* 39a → 40a · 模式键四态循环 0→1→2→3→0；网格/鼠标文案与写回。 */
+    /* 39k · VOL 不再有长按媒体覆盖：短按/按住都只发一次、param 不含 bit4。 */
     reset_all();
     ctx.now_ms = 10000;
-    s_mode_saved = 0;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 1;
     app_remote.on_enter(&ctx);
-    bool cycle_ok = (s_mode == 0u);
-    tap_rect(&ctx, mode_btn);
-    cycle_ok = cycle_ok && s_mode == 1u;
-    tap_rect(&ctx, mode_btn);
-    cycle_ok = cycle_ok && s_mode == 2u && s_mode_saved == 2u;
-    paint_page();
-    const bool grid_text = strstr(g_paint, "模式：网格") != NULL &&
-                           strstr(s_hint_buf, "翻页=确认") != NULL;
-    tap_rect(&ctx, mode_btn);
-    cycle_ok = cycle_ok && s_mode == 3u && s_mode_saved == 3u;
-    paint_page();
-    const bool mouse_text = strstr(g_paint, "模式：鼠标") != NULL &&
-                            strstr(s_hint_buf, "翻页轻点") != NULL;
-    tap_rect(&ctx, mode_btn);
-    cycle_ok = cycle_ok && s_mode == 0u && s_mode_saved == 0u;
-    paint_page();
-    check(cycle_ok && grid_text && mouse_text && strstr(g_paint, "模式：视频") != NULL,
-          "40a：模式键四态循环 0→1→2→3→0，网格/鼠标文案与 settings 写回在位");
+    s_step_idx = 0;
+    const int sends0 = s_send_calls;
+    tap_key(&ctx, 3);
+    const bool vol_short = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 1u &&
+                            s_send_calls == sends0 + 1);
+    const int sends1 = s_send_calls;
+    hold_rect(&ctx, rm_key_rect(3));
+    const bool vol_hold = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 1u &&
+                           s_send_calls == sends1 + 1 &&
+                           (s_last_param & RM_PARAM_MEDIA_OVERRIDE) == 0u);
+    check(vol_short && vol_hold && !strstr(g_log, "hold=vol"),
+          "39k：VOL 短按/按住都只发一次 param=1，不含 bit4（媒体覆盖随 41 批废弃）");
 
-    /* 35b · 倾斜帧的 param 必须是「当前模式」（阅读=1），不是常量 0。 */
+    /* 35b · 倾斜帧 param 仍是「当前模式」：鼠标态=1。 */
     reset_all();
     ctx.now_ms = 11000;
     s_link_up = true;
@@ -495,15 +491,14 @@ int main(void) {
     s_tilt_start_ok = true;
     ctx.acc = (void*)0x1;
     ctx.sensor_ready = true;
-    tap_rect(&ctx, rm_tilt_rect()); // 开体感
-    const bool cb_ready = (s_tilt_cb != NULL);
-    if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_L, 27.0f); // 模拟任务上下文回调（带角度）
+    tap_rect(&ctx, rm_tilt_rect());
+    const bool cb_ready2 = (s_tilt_cb != NULL);
+    if (cb_ready2) s_tilt_cb(REMOTE_EV_TILT_L, 27.0f);
     ctx.now_ms += 100;
-    (void)app_remote.on_tick(&ctx); // 主循环消费回执
-    check(cb_ready && s_last_event == REMOTE_EV_TILT_L && s_last_param == 1u &&
-              strstr(s_hint_buf, "体感") && strstr(s_hint_buf, "阅读"),
-          "35b：倾斜 event=10 带 param=1（当前模式），回执文案写明模式");
-    // 35j：发帧日志必须带同源角度（现场判读竖屏零点用），且是带符号格式。
+    (void)app_remote.on_tick(&ctx);
+    check(cb_ready2 && s_last_event == REMOTE_EV_TILT_L && s_last_param == 1u &&
+              strstr(s_hint_buf, "体感") && strstr(s_hint_buf, "鼠标"),
+          "35b：倾斜 event=10 带 param=1（鼠标态），回执文案写明模式");
     check(strstr(g_log, "tilt event=10 sent=1 mode=1 ang=+27") != NULL,
           "35j：触发日志含 ang=+27（带符号、与发帧同一角度）");
 

@@ -8,6 +8,10 @@
  * 网格是「同一帧、不同目标」，因此事件号一个没加，APK 侧凭 param=2 无状态进入。
  * 40 批：扩到四态（+鼠标），物理方向键全权接管四向；param 低 2 位仍是模式，
  * 第 2..3 位带步长、bit4 是「长按 VOL 的媒体覆盖」——帧仍 24 B，事件号一个没加。
+ * 41 批：形态收敛为二态（视频 0 / 鼠标 1），阅读并入鼠标、网格下线。鼠标态九键
+ * 逐格映射：方向键移光标、PAGE 原位改「轻点」、腾出的 PAUSE 位写「翻页」、
+ * PLAY 做播放/暂停 toggle；体感改做上下翻页、不再移光标。bit4 媒体覆盖废弃。
+ * 键面跨态换字先抹底再画（修 30436 叠字），帧仍 24 B、事件号仍一个没加。
  *
  * 为什么开关与模式都放设备侧：传感器电源只能设备管（APK 碰不到）；模式放设备侧
  * 还有一个结构好处——每帧自带 param，APK 无状态路由，「两个状态源不同步」这个
@@ -96,8 +100,6 @@ typedef enum {
 typedef enum {
     RM_HOLD_NONE = -1,
     RM_HOLD_MODE = 0,
-    RM_HOLD_VOL_UP = 1,
-    RM_HOLD_VOL_DOWN = 2,
 } rm_hold_t;
 
 static rm_hold_t s_hold = RM_HOLD_NONE;
@@ -122,8 +124,8 @@ static bool s_armed_by_page;
 /// 本次进页补链路失败（电量不足 / 组件拒绝）。UI 不能继续写「已开始广播」。
 static bool s_arm_failed;
 
-/// 体感总开关（进页默认关，不持久化）与模式（四态持久化：0 视频 / 1 阅读 /
-/// 2 网格 / 3 鼠标）。
+/// 体感总开关（进页默认关，不持久化）与模式（41 批二态持久化：0 视频 / 1 鼠标）。
+/// 阅读并入鼠标，网格下线；NVS 里的旧值 2/3 读出即归 0（见 settings.c）。
 static bool s_tilt_on;
 static uint8_t s_mode;
 /// 鼠标步长档（0=80 / 1=40 / 2=20 px）。40 批：模式键长按循环，状态区显示；
@@ -136,40 +138,31 @@ static volatile uint8_t s_tilt_pending_ev;
 static volatile float s_tilt_pending_deg;
 static volatile bool s_tilt_pending_ok;
 
-/// 模式态数（0 视频 / 1 阅读 / 2 网格 / 3 鼠标）。循环用它取模，别处不写 4。
-#define RM_MODE_COUNT 4u
-#define RM_MODE_GRID 2u
-#define RM_MODE_MOUSE 3u
+/// 模式态数（41 批二态：0 视频 / 1 鼠标）。循环用它取模，别处不写 2。
+#define RM_MODE_COUNT 2u
+#define RM_MODE_MOUSE 1u
 
-/// 长按判定与音量连发。600 ms 与手机侧长按同量级；按住音量每 500 ms 补一档。
+/// 长按判定。600 ms 与手机侧长按同量级；41 批只保留模式键长按（步长循环），
+/// VOL 长按的媒体覆盖随 bit4 一并废弃。
 #define RM_LONG_MS 600
-#define RM_VOL_REPEAT_MS 500
 
-/// param 位域（40 批）：低 2 位模式、第 2..3 位步长档、bit4 媒体覆盖。
-/// 为什么挤在 param 里：push_sink / remote_evt 三件在冻结锚内，帧 flags 字节
+/// param 位域（40 批引入，41 批收敛）：低 2 位模式（仅 0/1）、第 2..3 位步长档。
+/// 为什么仍挤在 param 里：push_sink / remote_evt 三件在冻结锚内，帧 flags 字节
 /// 不能碰；param 是固件唯一能自由写的载荷，且老接收端只取低 2 位，天然兼容。
+/// bit4 媒体覆盖在 41 批废弃，不再置位（保留位定义只为读旧帧时能识别）。
 #define RM_PARAM_MODE_MASK 0x3u
 #define RM_PARAM_STEP_SHIFT 2
 #define RM_PARAM_MEDIA_OVERRIDE 0x10u
 
 /// 模式的中文短名（状态区按钮用）。未知值按视频——与 APK 侧「非法位按视频处理」同口径。
 static const char* rm_mode_cn(uint8_t m) {
-    switch (m) {
-        case 1: return "阅读";
-        case 2: return "网格";
-        case 3: return "鼠标";
-        default: return "视频";
-    }
+    return m == RM_MODE_MOUSE ? "鼠标" : "视频";
 }
 
-/// 模式的日志短名（英文，与 37/39 批既有 "video"/"reading"/"grid" 逐字同，只追加 "mouse"）。
+/// 模式的日志短名（英文）。41 批二态只留 "video" / "mouse"；
+/// 「mode -> mouse (1)」是令文点名的现场判读行。
 static const char* rm_mode_tag(uint8_t m) {
-    switch (m) {
-        case 1: return "reading";
-        case 2: return "grid";
-        case 3: return "mouse";
-        default: return "video";
-    }
+    return m == RM_MODE_MOUSE ? "mouse" : "video";
 }
 
 /// 步长档 → 像素。索引越界按 80（默认档）——与 param 解码端的兜底同口径。
@@ -182,17 +175,20 @@ static uint8_t rm_step_px(void) {
 }
 
 /**
- * 键面字样（40 批）。导航态把四个媒体键改写成方向键、翻页键改写成确认/轻点；
- * 退回 0/1 态逐字复原。**只改显示**，事件号一个不变——接收端靠 param 判语义。
+ * 键面字样（41 批二态）。鼠标态九键逐格换字：PAGE 原位改「轻点」，腾出的
+ * PAUSE 位写「翻页」，PLAY 写「播放/暂停」；HOME/BACK 不变。视频态逐字复原。
+ * **只改显示**，事件号一个不变——接收端靠 param 判语义。
  */
 static const char* rm_key_cn(int idx) {
-    if (s_mode >= RM_MODE_GRID) {
+    if (s_mode == RM_MODE_MOUSE) {
         switch (k_keys[idx].ev) {
             case REMOTE_EV_PREV: return "上移";
+            case REMOTE_EV_PLAY: return "播放/暂停";
             case REMOTE_EV_NEXT: return "下移";
             case REMOTE_EV_VOL_UP: return "左移";
             case REMOTE_EV_VOL_DOWN: return "右移";
-            case REMOTE_EV_PAGE: return s_mode == RM_MODE_MOUSE ? "轻点" : "确认";
+            case REMOTE_EV_PAGE: return "轻点";
+            case REMOTE_EV_PAUSE: return "翻页";
             default: break;
         }
     }
@@ -200,54 +196,58 @@ static const char* rm_key_cn(int idx) {
 }
 
 static const char* rm_key_en(int idx) {
-    if (s_mode >= RM_MODE_GRID) {
+    if (s_mode == RM_MODE_MOUSE) {
         switch (k_keys[idx].ev) {
             case REMOTE_EV_PREV: return "UP";
+            case REMOTE_EV_PLAY: return "PLAY";
             case REMOTE_EV_NEXT: return "DOWN";
             case REMOTE_EV_VOL_UP: return "LEFT";
             case REMOTE_EV_VOL_DOWN: return "RIGHT";
-            case REMOTE_EV_PAGE: return s_mode == RM_MODE_MOUSE ? "TAP" : "OK";
+            case REMOTE_EV_PAGE: return "TAP";
+            case REMOTE_EV_PAUSE: return "PAGE";
             default: break;
         }
     }
     return k_keys[idx].en;
 }
 
-/// 导航态的模式载荷：低 2 位模式 + 步长档。0/1 态只回模式本身（步长无意义）。
+/// 鼠标态的模式载荷：低 2 位模式(1) + 步长档。视频态回 0（步长无意义）。
 static uint32_t rm_mode_param(void) {
     uint32_t p = (uint32_t)(s_mode & RM_PARAM_MODE_MASK);
-    if (s_mode >= RM_MODE_GRID) {
+    if (s_mode == RM_MODE_MOUSE) {
         p |= ((uint32_t)s_step_idx & 0x3u) << RM_PARAM_STEP_SHIFT;
     }
     return p;
 }
 
 /**
- * 九键 param（38a 的口径）：ev3..7 只在导航态带模式（含步长），0/1 态恒 0；
- * ev1/2/8/9 四态恒 0。这是「40 批统一规则」，39 批「翻页键无条件带模式」就此修正。
+ * 九键 param（41 批口径）：
+ *   ev3..7  鼠标态带「模式 1 + 步长」，视频态恒 0；
+ *   ev1/2   鼠标态带 1（toggle / 翻页），视频态恒 0；
+ *   ev8/9   二态恒 0（BACK/HOME 语义不变）；
+ *   ev10/11 恒带模式（发送点在 rm_on_tilt_event，见 rm_mode_param）。
+ * ev1/2 不带步长：toggle 与翻页不用步长，位域保持最小。
  */
 static uint32_t rm_key_param(uint8_t ev) {
-    if (ev < REMOTE_EV_PREV || ev > REMOTE_EV_PAGE) return 0u;
-    return s_mode >= RM_MODE_GRID ? rm_mode_param() : 0u;
+    if (ev == REMOTE_EV_PLAY || ev == REMOTE_EV_PAUSE) {
+        return s_mode == RM_MODE_MOUSE ? (uint32_t)RM_MODE_MOUSE : 0u;
+    }
+    if (ev >= REMOTE_EV_PREV && ev <= REMOTE_EV_PAGE) {
+        return s_mode == RM_MODE_MOUSE ? rm_mode_param() : 0u;
+    }
+    return 0u;
 }
 
 /// 进态/退态时的那行操作说明。**替换**「点按发送」通用行，不新增行——
-/// 状态区预算 190 px 已用到 188 px（见第 40 批设计稿 §二）。
+/// 状态区预算 190 px 已用到 188 px（见第 40 批设计稿 §二）。41 批鼠标态文案
+/// 压到一行 18 字以内（屏宽 684），退出提示两行仍常留。
 static void rm_set_mode_hint(void) {
-    switch (s_mode) {
-        case RM_MODE_GRID:
-            snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "网格：方向键=移动 翻页=确认");
-            break;
-        case RM_MODE_MOUSE:
-            snprintf(s_hint_buf, sizeof(s_hint_buf), "光标：方向键移动 翻页轻点 步长%u",
-                     (unsigned)rm_step_px());
-            break;
-        case 1:
-            snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "阅读：点按发送 倾斜=翻页");
-            break;
-        default:
-            snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "点按发送；无订阅链路 30 秒后退回首页");
-            break;
+    if (s_mode == RM_MODE_MOUSE) {
+        snprintf(s_hint_buf, sizeof(s_hint_buf),
+                 "方向键移光标 体感/翻页=翻页 轻点=确认 步长%u",
+                 (unsigned)rm_step_px());
+    } else {
+        snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "点按发送；无订阅链路 30 秒后退回首页");
     }
 }
 
@@ -362,9 +362,9 @@ static bool rm_arm(void) {
  * 输入抽象层（34 批续，37 批扩参，39/40 批扩模式语义）：按键回调、倾斜回调与发射
  * 之间的唯一接缝。
  *
- * param 口径（40 批统一规则，见 rm_key_param/rm_mode_param）：
- *   ev3..7  导航态带「模式 + 步长」，0/1 态恒 0；ev1/2/8/9 四态恒 0；
- *   ev10/11 恒带模式（导航态再带步长）；长按 VOL 的媒体帧额外打 bit4。
+ * param 口径（41 批二态规则，见 rm_key_param/rm_mode_param）：
+ *   ev3..7  鼠标态带「模式 1 + 步长」，视频态恒 0；ev1/2 鼠标态带 1、视频态 0；
+ *   ev8/9 恒 0；ev10/11 恒带模式。bit4 媒体覆盖随 VOL 长按一并废弃。
  * 「唯一允许直调 push_sink_remote_evt_send 的地方是本函数」继续成立，只是现在走的是
  * 带 param 的 send2；别处出现 send 直调即视为绕过抽象层。
  */
@@ -383,6 +383,16 @@ static void draw_key(uint8_t* fb, int idx) {
                 rm_key_cn(idx), EPD_DRAW_ALIGN_CENTER, false);
     ui_text_box(fb, (EpdRect){r.x + 12, r.y + 112, r.width - 24, 38}, 22,
                 rm_key_en(idx), EPD_DRAW_ALIGN_CENTER, false);
+}
+
+/// 39b（30436 残影）：跨态整块键面换字时，先按背景色擦掉九宫格整块再逐键重画。
+/// 只重画不擦，旧字会从新字的笔画缝里透出来（墨水屏局部刷新的典型叠字）。
+/// 与 37 批状态区「先 fill 再画」同源；整块擦一次连键间 gap 一起清，不做逐键擦。
+static void rm_redraw_keys(uint8_t* fb) {
+    const int top = rm_key_rect(0).y - 4;
+    const int bottom = rm_key_rect(RM_ROWS * RM_COLS - 1).y + RM_KEY_H + 4;
+    ui_fill_round_rect(fb, (EpdRect){0, top, ui_w(), bottom - top}, 0, 0xFF);
+    for (int i = 0; i < RM_ROWS * RM_COLS; ++i) draw_key(fb, i);
 }
 
 /// 只画状态区。render 与「状态区局部刷新」共用这一份：两块画法必须一模一样，
@@ -427,7 +437,7 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
 
 /// 任务上下文：发帧 + 置待回执。不画屏、不写 NVS、不打 UI 文案。
 static void rm_on_tilt_event(uint8_t ev, float deg) {
-    // 倾斜恒带当前模式；导航态再带步长（APK 的鼠标左右移也按同一档步进）。
+    // 倾斜恒带当前模式；鼠标态再带步长（但 41 批的倾斜只用于上下翻页，步长不参与）。
     const bool ok = remote_input_emit(ev, rm_mode_param());
     s_tilt_pending_ev = ev;
     s_tilt_pending_deg = deg;
@@ -484,17 +494,15 @@ static app_redraw_t rm_send_key(app_ctx_t* ctx, int idx) {
     return APP_REDRAW_PAGE;
 }
 
-/// 模式键短按：四态循环。键面只在跨过导航态边界时才换字；状态区每次重画。
+/// 模式键短按：二态循环 视频(0) ⇄ 鼠标(1)。二态每次切都换字，统一走
+/// 「先抹底再画」（rm_redraw_keys），39b 的机器牙咬的就是这一步不能省。
 static app_redraw_t rm_mode_cycle(app_ctx_t* ctx) {
-    const bool was_nav = s_mode >= RM_MODE_GRID;
     s_mode = (uint8_t)((s_mode + 1u) % RM_MODE_COUNT);
     app_remote_tilt_set_mode(s_mode);
     ESP_LOGI(TAG, "mode -> %s (%u)", rm_mode_tag(s_mode), (unsigned)s_mode);
     rm_set_mode_hint();
-    if (was_nav || s_mode >= RM_MODE_GRID) {
-        for (int i = 0; i < RM_ROWS * RM_COLS; ++i) draw_key(ctx->fb, i);
-        s_area_keys = true;
-    }
+    rm_redraw_keys(ctx->fb);
+    s_area_keys = true;
     rm_paint_status(ctx->fb);
     return APP_REDRAW_AREA;
 }
@@ -505,19 +513,6 @@ static app_redraw_t rm_step_cycle(app_ctx_t* ctx) {
     ESP_LOGI(TAG, "step -> %u px (mode=%u)", (unsigned)rm_step_px(), (unsigned)s_mode);
     rm_set_mode_hint();
     rm_paint_status(ctx->fb);
-    return APP_REDRAW_AREA;
-}
-
-/// 长按 VOL 的媒体覆盖：仍发 ev5/6，但 param 打 bit4，APK 据此走媒体通道而不是
-/// 光标移动，并且**不退出**当前网格/鼠标会话——这就是「三问当场闭合」的第三问。
-static app_redraw_t rm_vol_override(app_ctx_t* ctx, uint8_t ev) {
-    const uint32_t param = rm_mode_param() | RM_PARAM_MEDIA_OVERRIDE;
-    const bool sent = remote_input_emit(ev, param);
-    snprintf(s_hint_buf, sizeof(s_hint_buf), "%s → 音量 (长按%s)",
-             ev == REMOTE_EV_VOL_UP ? "音量+" : "音量-", sent ? "" : "，未发送");
-    ESP_LOGI(TAG, "tap event=%u param=%u sent=%d hold=vol", (unsigned)ev, (unsigned)param,
-             sent ? 1 : 0);
-    (void)ctx;
     return APP_REDRAW_AREA;
 }
 
@@ -534,8 +529,8 @@ static void rm_hold_begin(rm_hold_t which, app_ctx_t* ctx) {
 }
 
 /**
- * 长按结算（on_tick 每拍调用）。按下 600 ms 先结长按；若这一拍已经抬手且还没结过，
- * 补短按。音量长按按住不放时每 500 ms 再补一档；模式键长按只触发一次。
+ * 长按结算（on_tick 每拍调用）。41 批只剩模式键一种长按：按下 600 ms 先结长按
+ * （步长循环），若这拍已抬手且还没结过长按，补短按（切态）。
  * 为什么不用定时器：页面没有 release 回调，触摸快照 + 主循环节拍是唯一不新增
  * 时间源的可靠参照（与 35 批「不新开时间源」纪律一致）。
  */
@@ -547,29 +542,11 @@ static app_redraw_t rm_hold_poll(app_ctx_t* ctx) {
     if (!s_hold_fired && held >= RM_LONG_MS) {
         s_hold_fired = true;
         s_hold_last_ms = ctx->now_ms;
-        switch (s_hold) {
-            case RM_HOLD_MODE: return rm_step_cycle(ctx);
-            case RM_HOLD_VOL_UP: return rm_vol_override(ctx, REMOTE_EV_VOL_UP);
-            case RM_HOLD_VOL_DOWN: return rm_vol_override(ctx, REMOTE_EV_VOL_DOWN);
-            default: break;
-        }
-    }
-    if (s_hold_fired && down && s_hold != RM_HOLD_MODE &&
-        ctx->now_ms - s_hold_last_ms >= RM_VOL_REPEAT_MS) {
-        s_hold_last_ms = ctx->now_ms;
-        return rm_vol_override(ctx, s_hold == RM_HOLD_VOL_UP ? REMOTE_EV_VOL_UP
-                                                             : REMOTE_EV_VOL_DOWN);
+        return rm_step_cycle(ctx);
     }
     if (!down) {
         app_redraw_t r = APP_REDRAW_NONE;
-        if (!s_hold_fired) {
-            switch (s_hold) {
-                case RM_HOLD_MODE: r = rm_mode_cycle(ctx); break;
-                case RM_HOLD_VOL_UP: r = rm_send_key(ctx, 3); break;
-                case RM_HOLD_VOL_DOWN: r = rm_send_key(ctx, 5); break;
-                default: break;
-            }
-        }
+        if (!s_hold_fired) r = rm_mode_cycle(ctx);
         rm_hold_cancel();
         return r;
     }
@@ -591,14 +568,8 @@ static app_redraw_t rm_on_touch(app_ctx_t* ctx, const cst836u_touch_t* touch) {
     }
     for (int i = 0; i < RM_ROWS * RM_COLS; ++i) {
         if (!ui_rect_hit(rm_hit_rect(i), touch->x, touch->y)) continue;
-        const uint8_t ev = k_keys[i].ev;
-        // 音量键在导航态被征用成左右移：短按=移动，长按=媒体音量（40 批补充四）。
-        // 0/1 态没有长按语义，按下即发，保持 35 批手感。
-        if (s_mode >= RM_MODE_GRID &&
-            (ev == REMOTE_EV_VOL_UP || ev == REMOTE_EV_VOL_DOWN)) {
-            rm_hold_begin(ev == REMOTE_EV_VOL_UP ? RM_HOLD_VOL_UP : RM_HOLD_VOL_DOWN, ctx);
-            return APP_REDRAW_NONE;
-        }
+        // 41 批：九键都按下即发。鼠标态 VOL± 就是光标左右移（param 带模式），
+        // 视频态就是音量（param=0）；不再有「长按切媒体音量」第二义。
         return rm_send_key(ctx, i);
     }
     return APP_REDRAW_NONE;
@@ -623,7 +594,7 @@ static void rm_on_enter(app_ctx_t* ctx) {
     if (s_link == RM_LINK_BLE_OFF) {
         ESP_LOGI(TAG, "enter without bluetooth: no advertising, taps will log not_ready");
     }
-    // 进页那行提示按当前模式给：网格/鼠标态要说清方向键的新含义。
+    // 进页那行提示按当前模式给：鼠标态要说清方向键/翻页/轻点的分工。
     rm_set_mode_hint();
 }
 
@@ -706,7 +677,7 @@ static app_redraw_t rm_on_tick(app_ctx_t* ctx) {
 }
 
 /// 状态区局部刷新区域（APP_REDRAW_AREA 只推这一块）。
-/// 模式跨过导航态边界时键面换字，必须把九宫格一起推：从第一行键顶到页底
+/// 二态换字时键面必须整块重推（先抹底再画）：从第一行键顶到页底
 /// （状态区在页底，天然覆盖）。其余局部刷新仍只推状态区，省墨水。
 static EpdRect rm_area_hint(app_ctx_t* ctx) {
     (void)ctx;

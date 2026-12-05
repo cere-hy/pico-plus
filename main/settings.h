@@ -89,8 +89,8 @@ void app_settings_set_last_boot(uint8_t reason);
 /// 浅睡拿起唤醒。默认关；有加速度计也不会自动开。/ Light-sleep pickup wake. Defaults off; an accelerometer does not turn it on.
 bool app_settings_pickup_wake(void);
 void app_settings_set_pickup_wake(bool on);
-/// 37 批体感遥控：模式记忆 0=视频 / 1=阅读（默认 0）；39 批扩 2=网格，40 批扩
-/// 3=鼠标。开关（体感总闸）**不**持久化，每次进遥控页默认关；只有模式这一项是
+/// 41 批遥控二态：模式记忆 0=视频 / 1=鼠标（默认 0）。阅读并入鼠标、网格下线，
+/// 旧值 2/3 读出归 0。开关（体感总闸）**不**持久化，每次进遥控页默认关；只有模式这一项是
 /// 偏好。越界值读回时按旧值丢弃（不做钳位猜测），因此将来再加态不必迁键。
 /// 37th batch: remembered remote mode (0 video / 1 reading); the 39th adds 2 = grid,
 /// the 40th adds 3 = mouse.
