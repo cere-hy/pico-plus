@@ -42,7 +42,7 @@ void app_remote_tilt_stop(void);
 /// 是否在跑（供页面与判据读取；不表示传感器一定在采样，读取错误自会停帧）。
 bool app_remote_tilt_running(void);
 
-/// 模式记忆：0 = 视频 / 1 = 阅读。持久化在 NVS（偏好项，非电源项）。
+/// 模式记忆：0 = 视频 / 1 = 阅读 / 2 = 网格 / 3 = 鼠标。持久化在 NVS（偏好项，非电源项）。
 uint8_t app_remote_tilt_mode(void);
 void app_remote_tilt_set_mode(uint8_t mode);
 

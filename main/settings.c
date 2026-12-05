@@ -128,7 +128,7 @@ static char s_wallpaper[288];
 static uint8_t s_last_wake;
 static uint8_t s_last_boot;
 static bool s_pickup_wake;
-static uint8_t s_rm_mode; // 37 批：遥控页视频/阅读模式；39 批扩网格（偏好项，非电源项）
+static uint8_t s_rm_mode; // 37 批：遥控页视频/阅读模式；39 批扩网格，40 批扩鼠标（偏好项，非电源项）
 static uint8_t s_book_px = 48;
 static uint8_t s_book_weight = 2;
 static int8_t s_book_weight_fine;
@@ -287,7 +287,7 @@ void app_settings_init(void) {
     uint8_t pickup = 0;
     if (nvs_get_u8(h, NVS_KEY_PICKUP, &pickup) == ESP_OK) s_pickup_wake = pickup != 0;
     uint8_t rm_mode = 0;
-    if (nvs_get_u8(h, NVS_KEY_RM_MODE, &rm_mode) == ESP_OK && rm_mode <= 2) s_rm_mode = rm_mode;
+    if (nvs_get_u8(h, NVS_KEY_RM_MODE, &rm_mode) == ESP_OK && rm_mode <= 3) s_rm_mode = rm_mode;
     uint8_t weight = 2;
     s_book_weight = nvs_get_u8(h, NVS_KEY_BOOK_WEIGHT, &weight) == ESP_OK && weight <= 4 ? weight : 2;
     s_book_weight_fine = ((int)s_book_weight-2)*APP_BOOK_WEIGHT_SUBSTEPS;
@@ -612,7 +612,7 @@ uint8_t app_settings_remote_mode(void) {
 }
 
 void app_settings_set_remote_mode(uint8_t mode) {
-    if (mode > 2 || s_rm_mode == mode) return;
+    if (mode > 3 || s_rm_mode == mode) return;
     s_rm_mode = mode;
     nvs_put_u8(NVS_KEY_RM_MODE, mode);
 }

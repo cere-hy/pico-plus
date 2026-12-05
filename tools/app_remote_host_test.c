@@ -2,16 +2,22 @@
  * 中文：35 批 —— 遥控页（app_remote）宿主用例，组 32 的固件半（32a/32b/32c）。
  *
  * 直接把产线文件 app_remote.c 编进来（#include），因此能看见它的静态量：九宫格
- * 事件表、提示行、链路态。push_sink / ui_kit / settings 全部是本文件的桩，桩只
- * 记录「被调用了几次、参数是什么」，不替被测代码做判断。
+ * 事件表、提示行、链路态、长按账本。push_sink / ui_kit / settings 全部是本文件的
+ * 桩，桩只记录「被调用了几次、参数是什么」，不替被测代码做判断。
  *
  * 咬三件事：
  *  32a 退出提示文案在位且九宫格 Home/Back 仍发 9/8；本页不接管物理键、不改功能菜单
  *  32b 进页无链路 → push_sink_arm 被调用一次、状态区显示等待、按键走 not_ready 而非静默
  *  32c 链路 false→true → on_tick 自行刷新为「已连接」，无需退页重进
  *
- * 39 批续咬两件：37h 翻页键 param=模式（0/1/2）而其余八键恒 0——35g 的
- * 「PAGE 仍 param=0」旧断言就此作废；39a 模式键三态循环与网格态文案/写回。
+ * 39/40 批续咬（组 38）：
+ *  38a 四态×九键 param 矩阵逐格；0/1 态 ev3..7 恒 0（37h 的「翻页键无条件带模式」作废）
+ *  38b 键面换字：网格/鼠标六键（含翻页）换字、退态复原
+ *  38f BACK/PLAY/PAUSE/HOME 四态语义不变（完备性三问的机器牙）
+ *  38g ev7 阅读态 param=0（上滑），与 35 批逐字节同
+ *  38i 状态区预算 ≤200 px、操作提示替换「点按发送」行、退出提示两行常留
+ *  38j 模式键长按循环步长 80→40→20→80，param 第 2..3 位带步长
+ *  38k VOL 短按=方向、长按=媒体音量（param bit4），长按不误发短按
  *
  * 32g（壁纸不上屏覆盖）是源码结构判据，见 tools/remote_wallpaper_yield_test.py。
  */
@@ -22,7 +28,7 @@
 #include "esp_log.h"
 
 /* ---- 日志捕获：esp_log.h 的桩是空函数，这里换成可读的实现 ---- */
-static char g_log[4096];
+static char g_log[8192];
 
 static void capture_log(const char* tag, const char* fmt, ...) {
     (void)tag;
@@ -165,6 +171,7 @@ static void reset_all(void) {
     s_tilt_on_saved = false;
     s_tilt_start_ok = true;
     s_tilt_cb = NULL;
+    s_mode_saved = 0;
     g_paint[0] = 0;
     g_log[0] = 0;
 }
@@ -174,10 +181,49 @@ static void paint_page(void) {
     app_remote.render(NULL, NULL);
 }
 
+/* ---- 触摸桩：按下沿 + 由 on_tick 结算的长按 ---- */
+static cst836u_touch_t s_touch;
+
+static app_redraw_t press_rect(app_ctx_t* ctx, EpdRect r) {
+    s_touch.touched = true;
+    s_touch.count = 1;
+    s_touch.x = (uint16_t)(r.x + r.width / 2);
+    s_touch.y = (uint16_t)(r.y + r.height / 2);
+    return app_remote.on_touch(ctx, &s_touch);
+}
+
+/// 短按：按下 → 100 ms → 抬手 → on_tick（导航态 VOL/模式键在抬手时结算）。
+static app_redraw_t tap_rect(app_ctx_t* ctx, EpdRect r) {
+    const app_redraw_t r0 = press_rect(ctx, r);
+    ctx->now_ms += 100;
+    s_touch.touched = false;
+    (void)app_remote.on_tick(ctx);
+    return r0;
+}
+
+static app_redraw_t tap_key(app_ctx_t* ctx, int idx) { return tap_rect(ctx, rm_key_rect(idx)); }
+
+/// 长按：按下 → 700 ms → on_tick（先结长按）→ 抬手 → on_tick（不补短按）。
+static void hold_rect(app_ctx_t* ctx, EpdRect r) {
+    press_rect(ctx, r);
+    ctx->now_ms += 700;
+    (void)app_remote.on_tick(ctx);
+    s_touch.touched = false;
+    (void)app_remote.on_tick(ctx);
+}
+
+/// 38a 的期望值：导航态 ev3..7 带模式（+步长）；其余恒 0。
+static uint32_t expected_param(uint8_t mode, uint8_t ev, uint8_t step) {
+    if (ev >= REMOTE_EV_PREV && ev <= REMOTE_EV_PAGE && mode >= 2u)
+        return (uint32_t)mode | ((uint32_t)step << 2);
+    return 0u;
+}
+
 int main(void) {
     app_ctx_t ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.now_ms = 1000;
+    ctx.touch = &s_touch;
 
     /* 32a · 退出提示在位；Home/Back 仍 9/8；本页不接管物理键。 */
     reset_all();
@@ -186,19 +232,15 @@ int main(void) {
                          strstr(g_paint, "首页") && strstr(g_paint, "右下角箭头");
     const bool keys_ok = k_keys[4].ev == REMOTE_EV_HOME && k_keys[4].ev == 9u &&
                          k_keys[7].ev == REMOTE_EV_BACK && k_keys[7].ev == 8u;
-    // 点一次「主页」与一次「返回」，确认发出去的仍是 9/8（不是新号）。
     const EpdRect rh = rm_key_rect(4), rb = rm_key_rect(7);
-    cst836u_touch_t th = {.touched = true, .x = (uint16_t)(rh.x + rh.width / 2),
-                          .y = (uint16_t)(rh.y + rh.height / 2)};
-    cst836u_touch_t tb = {.touched = true, .x = (uint16_t)(rb.x + rb.width / 2),
-                          .y = (uint16_t)(rb.y + rb.height / 2)};
-    (void)app_remote.on_touch(&ctx, &th);
+    tap_key(&ctx, 4);
     const uint8_t ev_home = s_last_event;
-    (void)app_remote.on_touch(&ctx, &tb);
+    tap_key(&ctx, 7);
     const uint8_t ev_back = s_last_event;
     const bool menu_untouched = !app_remote.owns_keys && app_remote.on_power_short == NULL;
     check(hint_ok && keys_ok && ev_home == 9u && ev_back == 8u && menu_untouched,
           "32a：退出提示（物理下键/功能菜单/首页/右下箭头）在位；Home/Back 仍发 9/8；不接管物理键");
+    (void)rh; (void)rb;
 
     /* 32b · 进页无链路 → arm 一次 + 等待提示 + 按键 not_ready。 */
     reset_all();
@@ -206,10 +248,7 @@ int main(void) {
     app_remote.on_enter(&ctx);
     paint_page();
     const bool wait_shown = strstr(g_paint, "等待手机连接") != NULL;
-    const EpdRect r0 = rm_key_rect(0);
-    cst836u_touch_t t0 = {.touched = true, .x = (uint16_t)(r0.x + r0.width / 2),
-                          .y = (uint16_t)(r0.y + r0.height / 2)};
-    const app_redraw_t red0 = app_remote.on_touch(&ctx, &t0);
+    const app_redraw_t red0 = tap_key(&ctx, 0);
     check(s_arm_calls == 1 && wait_shown && red0 == APP_REDRAW_PAGE && s_send_calls == 1 &&
                   strcmp(s_send_mode, "not_ready") == 0 && strstr(s_hint_buf, "not_ready") &&
                   strstr(g_log, "not_ready") && strstr(g_log, "tap event="),
@@ -239,26 +278,24 @@ int main(void) {
     const bool mode_kept = strstr(g_paint, "模式：阅读") != NULL;
 
     const EpdRect rt = rm_tilt_rect();
-    cst836u_touch_t tt = {.touched = true, .x = (uint16_t)(rt.x + rt.width / 2),
-                          .y = (uint16_t)(rt.y + rt.height / 2)};
-    const app_redraw_t r_on = app_remote.on_touch(&ctx, &tt);
+    tap_rect(&ctx, rt);
     paint_page();
-    const bool on_ok = (r_on == APP_REDRAW_AREA) && s_tilt_start_calls == 1 &&
-                       app_remote_tilt_running() && strstr(g_paint, "体感：开") != NULL;
+    const bool on_ok = s_tilt_start_calls == 1 && app_remote_tilt_running() &&
+                       strstr(g_paint, "体感：开") != NULL;
 
     // 链路掉线：强制关
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
-    ctx.now_ms = 1200;
+    ctx.now_ms += 200;
     (void)app_remote.on_tick(&ctx);
     s_link_up = false;
     s_state = PUSH_STATE_WINDOW;
-    ctx.now_ms = 1400;
+    ctx.now_ms += 200;
     (void)app_remote.on_tick(&ctx);
     const bool link_down_off = !app_remote_tilt_running() && s_tilt_stop_calls >= 1;
 
     // 再开一次，然后退页
-    (void)app_remote.on_touch(&ctx, &tt);
+    tap_rect(&ctx, rt);
     const bool on_again = app_remote_tilt_running();
     app_remote.on_exit(&ctx);
     const bool exit_off = !app_remote_tilt_running();
@@ -273,68 +310,184 @@ int main(void) {
               reenter_off && mode_still,
           "35d：进页默认关/断连强制关/退页收摊/再进页默认关且模式记忆保留");
 
-    /* 37h · 翻页键 param=模式（35g 旧断言「PAGE 仍 param=0」作废），其余八键恒 0。
-     *
-     * 为什么旧断言必须作废：九宫格翻页键在 39 批成了「三态共用键」——视频/阅读下它
-     * 仍是翻页（param 0/1，与 35 批逐字节同），网格下它是确认（param=2）。旧断言
-     * 「恒 0」会把新语义判成回归，所以判据随批改，而不是让实现迁就旧判据。
-     */
+    /* 38a · 四态×九键 param 矩阵逐格。 */
     reset_all();
-    ctx.now_ms = 2000;
+    ctx.now_ms = 5000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
-    s_mode_saved = 0;
     app_remote.on_enter(&ctx);
-    const EpdRect rp = rm_key_rect(6);
-    cst836u_touch_t tp = {.touched = true, .x = (uint16_t)(rp.x + rp.width / 2),
-                          .y = (uint16_t)(rp.y + rp.height / 2)};
-    bool page_param_ok = true;
-    for (uint8_t m = 0; m < 3; m++) {
-        s_mode = m;
-        (void)app_remote.on_touch(&ctx, &tp);
-        if (!(s_last_event == REMOTE_EV_PAGE && s_last_param == (uint32_t)m)) page_param_ok = false;
+    int bad_cells = 0;
+    int first_bad_m = -1, first_bad_i = -1;
+    uint32_t first_bad_got = 0, first_bad_want = 0;
+    for (uint8_t m = 0; m < 4; m++) {
+        for (int i = 0; i < 9; i++) {
+            s_mode = m;
+            s_step_idx = 0;
+            tap_key(&ctx, i);
+            const uint32_t want = expected_param(m, k_keys[i].ev, 0);
+            if (s_last_event != k_keys[i].ev || s_last_param != want) {
+                if (bad_cells == 0) { first_bad_m = m; first_bad_i = i;
+                                      first_bad_got = s_last_param; first_bad_want = want; }
+                bad_cells++;
+            }
+        }
     }
-    // 其余八键：任何模式下 param 都必须是 0（模式语义只属于翻页与倾斜）。
-    bool others_zero = true;
-    s_mode = 2;
-    for (int i = 0; i < 9; i++) {
-        if (i == 6) continue;
-        const EpdRect r = rm_key_rect(i);
-        cst836u_touch_t t = {.touched = true, .x = (uint16_t)(r.x + r.width / 2),
-                             .y = (uint16_t)(r.y + r.height / 2)};
-        (void)app_remote.on_touch(&ctx, &t);
-        if (s_last_param != 0u || s_last_event != k_keys[i].ev) others_zero = false;
+    check(bad_cells == 0 && s_send_calls == 36,
+          "38a：四态×九键 param 矩阵逐格（0/1 态 ev3..7 恒 0，导航态带模式；36 格全发）");
+    if (bad_cells) {
+        printf("  首个错格 mode=%d key=%d got=%u want=%u\n", first_bad_m, first_bad_i,
+               (unsigned)first_bad_got, (unsigned)first_bad_want);
     }
-    check(page_param_ok && others_zero,
-          "37h：翻页键 param=模式(0/1/2)，其余八键 param 恒 0（35g 旧断言作废）");
 
-    /* 39a · 模式键三态循环 0→1→2→0；网格态文案与写回都在。 */
+    // 38a 的显式半边：0/1 态 ev3..7 一个都不能带非 0（这是 40 批对 39 批的修正）。
+    bool zero_ok = true;
+    for (uint8_t m = 0; m < 2 && zero_ok; m++) {
+        s_mode = m;
+        for (int i = 0; i < 9; i++) {
+            if (k_keys[i].ev < REMOTE_EV_PREV || k_keys[i].ev > REMOTE_EV_PAGE) continue;
+            tap_key(&ctx, i);
+            if (s_last_param != 0u) zero_ok = false;
+        }
+    }
+    check(zero_ok, "38a：0/1 态 ev3..7 恒 param=0（39 批「翻页键无条件带模式」作废）");
+
+    /* 38g · 阅读态翻页键回到 param=0（上滑），与 35 批逐字节同。 */
     reset_all();
-    ctx.now_ms = 4000;
+    ctx.now_ms = 6000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 1;
+    app_remote.on_enter(&ctx);
+    g_log[0] = 0;
+    tap_key(&ctx, 6); // PAGE
+    check(s_last_event == REMOTE_EV_PAGE && s_last_param == 0u &&
+              strstr(g_log, "tap event=7 param=0") != NULL,
+          "38g：阅读态翻页键 ev7 param=0（上滑），与 35 批逐字节同");
+
+    /* 38f · BACK/PLAY/PAUSE/HOME 四态语义不变、param 恒 0。 */
+    bool complete = true;
+    const int fixed_idx[4] = {1, 8, 7, 4}; // PLAY / PAUSE / BACK / HOME
+    for (uint8_t m = 0; m < 4 && complete; m++) {
+        s_mode = m;
+        for (int k = 0; k < 4; k++) {
+            tap_key(&ctx, fixed_idx[k]);
+            if (s_last_event != k_keys[fixed_idx[k]].ev || s_last_param != 0u) complete = false;
+        }
+    }
+    check(complete, "38f：BACK/PLAY/PAUSE/HOME 四态事件与 param 不变（完备性三问的机器牙）");
+
+    /* 38b · 键面换字与退态复原。 */
+    reset_all();
+    ctx.now_ms = 7000;
+    app_remote.on_enter(&ctx);
+    s_mode = 2;
+    paint_page();
+    const bool grid_face = strstr(g_paint, "上移") && strstr(g_paint, "下移") &&
+                           strstr(g_paint, "左移") && strstr(g_paint, "右移") &&
+                           strstr(g_paint, "确认") && !strstr(g_paint, "音量+");
+    s_mode = 3;
+    paint_page();
+    const bool mouse_face = strstr(g_paint, "轻点") && strstr(g_paint, "上移") &&
+                            !strstr(g_paint, "确认") && !strstr(g_paint, "翻页=确认");
+    s_mode = 0;
+    paint_page();
+    const bool restored = strstr(g_paint, "上一") && strstr(g_paint, "下一") &&
+                          strstr(g_paint, "音量+") && strstr(g_paint, "音量-") &&
+                          strstr(g_paint, "翻页") && !strstr(g_paint, "上移");
+    check(grid_face && mouse_face && restored,
+          "38b：网格/鼠标态六键换字（含翻页→确认/轻点），退回 0 态逐字复原");
+
+    /* 38i · 状态区预算 + 操作提示替换通用行 + 退出提示常留。 */
+    s_mode = 2;
+    rm_set_mode_hint();
+    paint_page();
+    const bool grid_hint = strstr(s_hint_buf, "方向键=移动") && strstr(s_hint_buf, "翻页=确认") &&
+                           !strstr(s_hint_buf, "点按发送");
+    const bool exits_kept = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
+    const bool budget = (160 + 28 <= RM_STATUS_H) && (RM_STATUS_H <= 200);
+    check(grid_hint && exits_kept && budget,
+          "38i：操作提示替换「点按发送」行、退出两行常留、状态区 188/190 ≤ 200 px");
+
+    /* 38j · 模式键长按循环步长 80→40→20→80；param 第 2..3 位带步长。 */
+    reset_all();
+    ctx.now_ms = 8000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 3;
+    app_remote.on_enter(&ctx);
+    const EpdRect mode_btn = rm_mode_rect();
+    hold_rect(&ctx, mode_btn);
+    const bool step1 = (s_step_idx == 1u) && strstr(s_hint_buf, "步长40") != NULL;
+    hold_rect(&ctx, mode_btn);
+    const bool step2 = (s_step_idx == 2u) && strstr(s_hint_buf, "步长20") != NULL;
+    hold_rect(&ctx, mode_btn);
+    const bool step0 = (s_step_idx == 0u) && strstr(s_hint_buf, "步长80") != NULL;
+    // 步长短按仍是切态，不是切步长。
+    const uint8_t step_before = s_step_idx;
+    tap_rect(&ctx, mode_btn);
+    const bool short_is_mode = (s_step_idx == step_before) && (s_mode == 0u);
+    // 步长进 param：mode=3、step=1 → 3 | (1<<2) = 7。
+    s_mode = 3;
+    s_step_idx = 1;
+    tap_key(&ctx, 0); // PREV
+    const bool step_in_param = (s_last_event == REMOTE_EV_PREV && s_last_param == 7u);
+    check(step1 && step2 && step0 && short_is_mode && step_in_param &&
+              strstr(g_log, "step -> 40 px") != NULL,
+          "38j：模式键长按 80→40→20→80，短按仍切态，跳过 param 第 2..3 位（3|1<<2=7）");
+
+    /* 38k · VOL 短按=方向（导航态）、长按=媒体音量（bit4），长按不补短按。 */
+    reset_all();
+    ctx.now_ms = 9000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 2;
+    app_remote.on_enter(&ctx);
+    tap_key(&ctx, 3); // VOL+ 短按
+    const bool vol_short = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 2u);
+    const int sends_before_hold = s_send_calls;
+    hold_rect(&ctx, rm_key_rect(3)); // VOL+ 长按
+    const bool vol_long = (s_last_event == REMOTE_EV_VOL_UP &&
+                           s_last_param == (2u | RM_PARAM_MEDIA_OVERRIDE)) &&
+                          (s_send_calls == sends_before_hold + 1) &&
+                          strstr(g_log, "hold=vol") != NULL;
+    // 0 态没有长按语义：按下即发、param=0。
+    s_mode = 0;
+    const int sends_before_media = s_send_calls;
+    press_rect(&ctx, rm_key_rect(3));
+    const bool media_direct = (s_last_event == REMOTE_EV_VOL_UP && s_last_param == 0u &&
+                               s_send_calls == sends_before_media + 1);
+    s_touch.touched = false;
+    (void)app_remote.on_tick(&ctx);
+    check(vol_short && vol_long && media_direct,
+          "38k：VOL 短按=方向(param=2)、长按=媒体(param=2|16、只发一次)、0 态按下即发 param=0");
+
+    /* 39a → 40a · 模式键四态循环 0→1→2→3→0；网格/鼠标文案与写回。 */
+    reset_all();
+    ctx.now_ms = 10000;
     s_mode_saved = 0;
     app_remote.on_enter(&ctx);
-    const EpdRect rm_btn = rm_mode_rect();
-    cst836u_touch_t tm = {.touched = true, .x = (uint16_t)(rm_btn.x + rm_btn.width / 2),
-                          .y = (uint16_t)(rm_btn.y + rm_btn.height / 2)};
     bool cycle_ok = (s_mode == 0u);
-    (void)app_remote.on_touch(&ctx, &tm);
+    tap_rect(&ctx, mode_btn);
     cycle_ok = cycle_ok && s_mode == 1u;
-    (void)app_remote.on_touch(&ctx, &tm);
+    tap_rect(&ctx, mode_btn);
     cycle_ok = cycle_ok && s_mode == 2u && s_mode_saved == 2u;
     paint_page();
     const bool grid_text = strstr(g_paint, "模式：网格") != NULL &&
                            strstr(s_hint_buf, "翻页=确认") != NULL;
-    (void)app_remote.on_touch(&ctx, &tm);
+    tap_rect(&ctx, mode_btn);
+    cycle_ok = cycle_ok && s_mode == 3u && s_mode_saved == 3u;
+    paint_page();
+    const bool mouse_text = strstr(g_paint, "模式：鼠标") != NULL &&
+                            strstr(s_hint_buf, "翻页轻点") != NULL;
+    tap_rect(&ctx, mode_btn);
     cycle_ok = cycle_ok && s_mode == 0u && s_mode_saved == 0u;
     paint_page();
-    check(cycle_ok && grid_text && strstr(g_paint, "模式：视频") != NULL,
-          "39a：模式键三态循环 0→1→2→0，网格态文案与 settings 写回在位");
-
-    printf("app_remote_host_test: %d checks, %d red\n", s_checks, s_red);
+    check(cycle_ok && grid_text && mouse_text && strstr(g_paint, "模式：视频") != NULL,
+          "40a：模式键四态循环 0→1→2→3→0，网格/鼠标文案与 settings 写回在位");
 
     /* 35b · 倾斜帧的 param 必须是「当前模式」（阅读=1），不是常量 0。 */
     reset_all();
-    ctx.now_ms = 3000;
+    ctx.now_ms = 11000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
     s_mode_saved = 1;
@@ -342,13 +495,10 @@ int main(void) {
     s_tilt_start_ok = true;
     ctx.acc = (void*)0x1;
     ctx.sensor_ready = true;
-    const EpdRect rt_b = rm_tilt_rect();
-    cst836u_touch_t ttb = {.touched = true, .x = (uint16_t)(rt_b.x + rt_b.width / 2),
-                           .y = (uint16_t)(rt_b.y + rt_b.height / 2)};
-    (void)app_remote.on_touch(&ctx, &ttb); // 开体感
+    tap_rect(&ctx, rm_tilt_rect()); // 开体感
     const bool cb_ready = (s_tilt_cb != NULL);
     if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_L, 27.0f); // 模拟任务上下文回调（带角度）
-    ctx.now_ms = 3100;
+    ctx.now_ms += 100;
     (void)app_remote.on_tick(&ctx); // 主循环消费回执
     check(cb_ready && s_last_event == REMOTE_EV_TILT_L && s_last_param == 1u &&
               strstr(s_hint_buf, "体感") && strstr(s_hint_buf, "阅读"),
