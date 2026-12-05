@@ -2,7 +2,14 @@
 # SPDX-FileCopyrightText: 2026 mindreset
 # SPDX-License-Identifier: Apache-2.0
 #
-# 36 批 · 组 33a —— 无障碍「手势注入能力」配置牙。
+# 36 批 · 组 33a（38 批随改）—— 无障碍「能力声明」配置牙。
+#
+# 38 批变更（登记在案，不是悄悄改判据）：
+#   ② 层原文是「canRetrieveWindowContent 仍为 false」——**36 批旧断言作废**。
+#   网格遥控预研要读控件树，本批把该能力改成 true；② 层随之改为验 true，
+#   并新增 36a：产物二进制 XML 同时含 canRetrieveWindowContent=true。
+#   这是唯一一次「扩大权限面」的改动，理由与约束写在 res/xml/remote_a11y_config.xml
+#   头注（不读文本、面板告知、判据随批）。
 #
 # 咬的事实：`dispatchGesture`（PAGE）要求服务声明 android:canPerformGestures="true"，
 # 而 `performGlobalAction`（BACK/HOME）不需要。000-44 建服务时只验了 BACK/HOME，
@@ -10,7 +17,8 @@
 #
 # 三层判据（缺一层就有绕过口）：
 #   ① 源码 XML 有这条属性（改文件当时就红）
-#   ② 源码 XML 没顺手扩权（canRetrieveWindowContent 仍为 false、仍不监听事件类型收窄）
+#   ② 38 批：canRetrieveWindowContent=true 已在源码声明（节点抓取硬前置）；
+#      事件订阅面仍 typeAllMask（本批不动事件配置）
 #   ③ 产物 APK 的**编译后**二进制 XML 里有这条属性（防「源码改了没重打包」/ 被别的 xml 顶掉）
 #
 # ③ 需要 aapt2 与一个已构建的 APK；没有产物时跳过并明说（不算过），由 build-apk.sh
@@ -40,11 +48,11 @@ else
     red "① 源码缺 android:canPerformGestures=\"true\" —— dispatchGesture 会恒返回 false"
 fi
 
-# ── ② 没有顺手扩权 ───────────────────────────────────────────────────────────
-if grep -q 'android:canRetrieveWindowContent="false"' "$CFG"; then
-    ok "② 仍不读窗口内容（canRetrieveWindowContent=false）"
+# ── ② 38 批：节点抓取前置（36 批旧断言「仍为 false」已作废） ──────────────────
+if grep -q 'android:canRetrieveWindowContent="true"' "$CFG"; then
+    ok "② 已声明 canRetrieveWindowContent=\"true\"（38 批节点抓取前置；36 批旧断言作废）"
 else
-    red "② canRetrieveWindowContent 不再是 false —— 本批只允许加一条能力声明"
+    red "② 缺 canRetrieveWindowContent=\"true\" —— getRootInActiveWindow 会恒返回 null"
 fi
 if grep -q 'android:accessibilityEventTypes="typeAllMask"' "$CFG"; then
     ok "② 事件订阅面未变（typeAllMask，代码侧 onAccessibilityEvent 空实现）"
@@ -71,6 +79,17 @@ if [ -f "$APK" ]; then
         ok "③ 产物 $APK 的编译后 XML 含 canPerformGestures=true"
     else
         red "③ 产物 $APK 的编译后 XML 没有 canPerformGestures=true（源码改了没重打包？）"
+    fi
+
+    # 36a（38 批新增）：名字匹配 + 资源 id 任意十六进制，不写死 id ——
+    # 36 批把 canPerformGestures 的 id 写死成 0x0101052c 曾把新件误判为红。
+    if [ -x "$AAPT2" ]; then
+        if "$AAPT2" dump xmltree --file res/xml/remote_a11y_config.xml "$APK" 2>/dev/null \
+                | grep -Eq 'canRetrieveWindowContent\(0x[0-9a-f]+\)=true'; then
+            ok "36a 产物 $APK 的编译后 XML 含 canRetrieveWindowContent=true"
+        else
+            red "36a 产物 $APK 的编译后 XML 没有 canRetrieveWindowContent=true"
+        fi
     fi
 else
     echo "  33a SKIP  ③ 未给 APK（$APK 不存在）—— 出件时必须带 APK 复跑本条"

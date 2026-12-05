@@ -50,6 +50,10 @@ public final class RemoteControlPanel {
     private TextView capsView;
     private TextView guideView;
     private TextView logView;
+    /** 38 批：遥控总开关按钮（此前只 addView 不设文案，是面板里唯一的空白按钮）。 */
+    private Button toggleView;
+    /** 38 批：节点扫描的状态行（3 秒后扫描 / 读数 / 失败原因）。 */
+    private TextView scanView;
 
     /** 订阅句柄：show() 注册、onDismiss 注销，必须成对。 */
     private RemoteEventRouter.Listener subscription;
@@ -159,7 +163,9 @@ public final class RemoteControlPanel {
         TextView hint = new TextView(ctx);
         hint.setTextSize(12);
         hint.setText("遥控功能默认关闭。开启仅在本地验通路；"
-                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。");
+                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。"
+                + "\n节点扫描为诊断功能：需读取当前界面的控件结构（位置与类名），"
+                + "不读取、不记录任何文字内容。");
         hint.setPadding(0, 0, 0, dp(8));
         root.addView(hint);
 
@@ -171,8 +177,46 @@ public final class RemoteControlPanel {
         });
         root.addView(diag);
 
+        // 38 批：这个按钮一直是空的（只 addView、从不 setText）——它就是遥控总开关。
+        // 开关必须自己带状态：静态「遥控」等于没修，用户仍不知道当前开没开。
         final Button toggle = new Button(ctx);
+        toggleView = toggle;
+        toggle.setText(toggleLabel());
         root.addView(toggle);
+
+        // 38 批：节点扫描（与总开关是两个控件，各有独立 id/文案，不合并）。
+        final Button scan = new Button(ctx);
+        scan.setText("节点扫描（3 秒后抓当前界面）");
+        scan.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                RemoteGestureService svc = RemoteGestureHolder.get();
+                if (svc == null) {
+                    if (scanView != null) scanView.setText("无障碍服务未绑定：请先在系统设置中开启");
+                    Toast.makeText(ctx, "无障碍服务未绑定", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (scanView != null) scanView.setText("3 秒后扫描，请切到目标 App");
+                try {
+                    svc.startNodeScan(new RemoteNodeProbe.Listener() {
+                        @Override public void onScan(final String status, RemoteNodeScan.Result r) {
+                            uiHandler.post(new Runnable() {
+                                @Override public void run() {
+                                    if (scanView != null) scanView.setText(status);
+                                }
+                            });
+                        }
+                    });
+                } catch (Throwable t) {
+                    if (scanView != null) scanView.setText("扫描启动失败：" + t.getClass().getSimpleName());
+                }
+            }
+        });
+        root.addView(scan);
+
+        scanView = new TextView(ctx);
+        scanView.setTextSize(12);
+        scanView.setPadding(0, 0, 0, dp(8));
+        root.addView(scanView);
 
         // ① 注入假事件：九种事件按钮，三列排布。
         TextView injTitle = new TextView(ctx);
@@ -276,7 +320,13 @@ public final class RemoteControlPanel {
         refresh();
     }
 
+    /** 开关按钮文案：功能 + 当前状态，一处生成，初始与刷新共用。 */
+    private String toggleLabel() {
+        return "遥控：" + (isEnabled() ? "开" : "关");
+    }
+
     private void refresh() {
+        if (toggleView != null) toggleView.setText(toggleLabel());
         if (capsView != null) {
             capsView.setText("能力位：" + capabilityLine()
                     + "\n开关：" + (isEnabled() ? "开" : "关（默认）")

@@ -29,10 +29,23 @@ public final class RemoteGestureService extends AccessibilityService {
     public static final String COMPONENT =
             "dev.readpico.push/dev.readpico.push.RemoteGestureService";
 
+    /** 38 批：节点扫描诊断（延迟抓根 / worker 遍历 / 悬浮框），只在服务存活期存在。 */
+    private RemoteNodeProbe nodeProbe;
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        nodeProbe = new RemoteNodeProbe(this);
         RemoteGestureHolder.set(this);
+    }
+
+    /**
+     * 38 批：发起一次节点扫描（诊断用，不参与遥控分派）。
+     * 延迟 3 秒再抓根——点击那一瞬的活动窗口是本 App，点击即扫等于扫自己。
+     */
+    public void startNodeScan(RemoteNodeProbe.Listener l) {
+        if (nodeProbe == null) nodeProbe = new RemoteNodeProbe(this);
+        nodeProbe.start(l);
     }
 
     @Override
@@ -50,14 +63,24 @@ public final class RemoteGestureService extends AccessibilityService {
      */
     @Override
     public boolean onUnbind(Intent intent) {
+        releaseProbe();
         RemoteGestureHolder.clear();
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
+        releaseProbe();
         RemoteGestureHolder.clear();
         super.onDestroy();
+    }
+
+    /** 解绑/销毁：撤框 + 取消待执行扫描（不退订事件流，事件配置本批不动）。 */
+    private void releaseProbe() {
+        if (nodeProbe != null) {
+            nodeProbe.shutdown();
+            nodeProbe = null;
+        }
     }
 
     /**

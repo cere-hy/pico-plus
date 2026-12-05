@@ -3,20 +3,25 @@
   SPDX-FileCopyrightText: 2026 mindreset
   SPDX-License-Identifier: Apache-2.0
 
-  000-43 .32 遥控件：无障碍服务配置。只用全局动作与手势派发（翻页/返回/主页），
-  不监听事件流、不取屏幕内容——canRetrieveWindowContent=false 保持最小权限面。
-  用户须在系统设置→无障碍中手动开启；App 不主动申请。
+  000-43 .32 遥控件：无障碍服务配置。全局动作 + 手势派发（翻页/返回/主页）。
+  用户须在系统设置→无障碍中手动开启；App 不主动申请、不弹授权框。
 
   36 批：补 canPerformGestures="true"。000-44 建服务时验收目标只有 BACK/HOME
   （performGlobalAction，只要服务绑定就能用），没有任何功能要手势注入，这条能力
   属性因此从未声明；35 批 PAGE 走 dispatchGesture 时缺它 → 系统直接返回 false、
-  完全静默。这是能力声明，不是权限扩张：仍不读窗口内容、不监听事件。
+  完全静默。这是能力声明，不是权限扩张。
+
+  38 批：canRetrieveWindowContent 由 false 改 true。网格遥控预研要读当前界面的
+  控件树（38 批只做诊断扫描，39 批才做导航）。这是**真实的能力扩张**：服务从此
+  能读窗口内容。约束写死在三处——① 代码只取数量 / bounds / className /
+  packageName，不读 text / contentDescription，不读就不会落日志；② 面板文案
+  如实告知用户；③ 33a 判据随批改（旧「仍为 false」断言作废，改验 true）。
 -->
 <accessibility-service
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeAllMask"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
-    android:canRetrieveWindowContent="false"
+    android:canRetrieveWindowContent="true"
     android:canPerformGestures="true"
     android:description="@string/remote_a11y_desc" />

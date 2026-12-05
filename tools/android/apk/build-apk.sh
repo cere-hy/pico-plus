@@ -41,6 +41,8 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/RemoteEventRouter.java" \
     "$HERE/src/dev/readpico/push/RemoteAndroidSink.java" \
     "$HERE/src/dev/readpico/push/RemoteControlPanel.java" \
+    "$HERE/src/dev/readpico/push/RemoteNodeScan.java" \
+    "$HERE/src/dev/readpico/push/RemoteNodeProbe.java" \
     "$HERE/src/dev/readpico/push/MainActivity.java" \
     $(find "$HERE/src/com/cere/readpico/wallpaper" -name '*.java')
 
@@ -91,6 +93,11 @@ javac --release 8 -encoding UTF-8 -nowarn \
     -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RenderSpecTest.java"
 java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RenderSpecTest
 
+echo "== 2j/7 节点扫描纯逻辑测试（38 批 36c：null 根/WebView/零尺寸/超深树 + 规范化与上限，零 android 依赖）"
+javac --release 8 -encoding UTF-8 -nowarn \
+    -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RemoteNodeScanTest.java"
+java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RemoteNodeScanTest
+
 echo "== 3/7 d8 -> classes.dex"
 "$BT/d8" --release --min-api 26 --lib "$AJ" \
     --output "$HERE/build/apk" \
@@ -124,7 +131,10 @@ echo "== 7/7 校验产物"
 ls -la "$APK"
 sha256sum "$APK"
 
-echo "== 7b/7 组 33a 配置牙（出件必须带 APK 复跑：编译后 XML 含 canPerformGestures）"
+echo "== 7b/7 组 33a + 36a 配置牙（出件必须带 APK 复跑：两条能力位都在编译后 XML 里）"
 bash "$HERE/../../check_36a11y_gesture.sh" "$APK"
+
+echo "== 7c/7 组 36b/36d/36e 结构牙（配置随改 / 悬浮框生命周期 / 面板按钮文案）"
+python3 "$HERE/../../check_38_gridprobe.py"
 
 echo "BUILD_OK: $APK"
