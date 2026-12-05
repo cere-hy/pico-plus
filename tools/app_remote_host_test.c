@@ -10,6 +10,9 @@
  *  32b 进页无链路 → push_sink_arm 被调用一次、状态区显示等待、按键走 not_ready 而非静默
  *  32c 链路 false→true → on_tick 自行刷新为「已连接」，无需退页重进
  *
+ * 39 批续咬两件：37h 翻页键 param=模式（0/1/2）而其余八键恒 0——35g 的
+ * 「PAGE 仍 param=0」旧断言就此作废；39a 模式键三态循环与网格态文案/写回。
+ *
  * 32g（壁纸不上屏覆盖）是源码结构判据，见 tools/remote_wallpaper_yield_test.py。
  */
 #include <stdarg.h>
@@ -270,20 +273,64 @@ int main(void) {
               reenter_off && mode_still,
           "35d：进页默认关/断连强制关/退页收摊/再进页默认关且模式记忆保留");
 
-    /* 35g · 九宫格 PAGE 仍 param=0（不随模式），1..9 语义不变。 */
+    /* 37h · 翻页键 param=模式（35g 旧断言「PAGE 仍 param=0」作废），其余八键恒 0。
+     *
+     * 为什么旧断言必须作废：九宫格翻页键在 39 批成了「三态共用键」——视频/阅读下它
+     * 仍是翻页（param 0/1，与 35 批逐字节同），网格下它是确认（param=2）。旧断言
+     * 「恒 0」会把新语义判成回归，所以判据随批改，而不是让实现迁就旧判据。
+     */
     reset_all();
     ctx.now_ms = 2000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 0;
     app_remote.on_enter(&ctx);
-    s_mode_saved = 1; // 即使模式是阅读
-    s_mode = 1;
     const EpdRect rp = rm_key_rect(6);
     cst836u_touch_t tp = {.touched = true, .x = (uint16_t)(rp.x + rp.width / 2),
                           .y = (uint16_t)(rp.y + rp.height / 2)};
-    (void)app_remote.on_touch(&ctx, &tp);
-    check(s_last_event == REMOTE_EV_PAGE && s_last_param == 0u,
-          "35g：九宫格 PAGE 仍 event=7、param=0（不随模式）");
+    bool page_param_ok = true;
+    for (uint8_t m = 0; m < 3; m++) {
+        s_mode = m;
+        (void)app_remote.on_touch(&ctx, &tp);
+        if (!(s_last_event == REMOTE_EV_PAGE && s_last_param == (uint32_t)m)) page_param_ok = false;
+    }
+    // 其余八键：任何模式下 param 都必须是 0（模式语义只属于翻页与倾斜）。
+    bool others_zero = true;
+    s_mode = 2;
+    for (int i = 0; i < 9; i++) {
+        if (i == 6) continue;
+        const EpdRect r = rm_key_rect(i);
+        cst836u_touch_t t = {.touched = true, .x = (uint16_t)(r.x + r.width / 2),
+                             .y = (uint16_t)(r.y + r.height / 2)};
+        (void)app_remote.on_touch(&ctx, &t);
+        if (s_last_param != 0u || s_last_event != k_keys[i].ev) others_zero = false;
+    }
+    check(page_param_ok && others_zero,
+          "37h：翻页键 param=模式(0/1/2)，其余八键 param 恒 0（35g 旧断言作废）");
+
+    /* 39a · 模式键三态循环 0→1→2→0；网格态文案与写回都在。 */
+    reset_all();
+    ctx.now_ms = 4000;
+    s_mode_saved = 0;
+    app_remote.on_enter(&ctx);
+    const EpdRect rm_btn = rm_mode_rect();
+    cst836u_touch_t tm = {.touched = true, .x = (uint16_t)(rm_btn.x + rm_btn.width / 2),
+                          .y = (uint16_t)(rm_btn.y + rm_btn.height / 2)};
+    bool cycle_ok = (s_mode == 0u);
+    (void)app_remote.on_touch(&ctx, &tm);
+    cycle_ok = cycle_ok && s_mode == 1u;
+    (void)app_remote.on_touch(&ctx, &tm);
+    cycle_ok = cycle_ok && s_mode == 2u && s_mode_saved == 2u;
+    paint_page();
+    const bool grid_text = strstr(g_paint, "模式：网格") != NULL &&
+                           strstr(s_hint_buf, "翻页=确认") != NULL;
+    (void)app_remote.on_touch(&ctx, &tm);
+    cycle_ok = cycle_ok && s_mode == 0u && s_mode_saved == 0u;
+    paint_page();
+    check(cycle_ok && grid_text && strstr(g_paint, "模式：视频") != NULL,
+          "39a：模式键三态循环 0→1→2→0，网格态文案与 settings 写回在位");
+
+    printf("app_remote_host_test: %d checks, %d red\n", s_checks, s_red);
 
     /* 35b · 倾斜帧的 param 必须是「当前模式」（阅读=1），不是常量 0。 */
     reset_all();

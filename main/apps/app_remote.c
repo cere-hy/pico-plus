@@ -4,6 +4,8 @@
  *
  * 中文：37 批 —— 体感遥控页（app_remote）。在 35 批纯按键页上并入体感总开关与
  * 视频/阅读模式，两个切换都留在墨水屏页面里（手机面板零新增设置项）。
+ * 39 批：模式由两态扩三态（视频 / 阅读 / 网格），翻页键随帧带 param=模式——
+ * 网格是「同一帧、不同目标」，因此事件号一个没加，APK 侧凭 param=2 无状态进入。
  *
  * 为什么开关与模式都放设备侧：传感器电源只能设备管（APK 碰不到）；模式放设备侧
  * 还有一个结构好处——每帧自带 param，APK 无状态路由，「两个状态源不同步」这个
@@ -18,9 +20,9 @@
  *     DELIVER 类日志只证明「交了桥」，验收一律以肉眼可见动作为准（36 批挂账）。
  *
  * English: the 37th-batch remote page. Tilt master switch and video/reading mode
- * both live on the e-ink page; the phone panel gains no setting. Switch defaults
- * off on entry and is forced off on exit / link loss; the mode is remembered. The
- * tilt callback only sends and posts a pending receipt; painting stays on the loop.
+ * both live on the e-ink page; the phone panel gains no setting. The 39th batch
+ * adds a third state (grid) and makes the PAGE key carry param=mode - the same
+ * frame, a different target, so no new event number is needed.
  */
 
 #include <stdio.h>
@@ -94,7 +96,7 @@ static bool s_armed_by_page;
 /// 本次进页补链路失败（电量不足 / 组件拒绝）。UI 不能继续写「已开始广播」。
 static bool s_arm_failed;
 
-/// 体感总开关（进页默认关，不持久化）与模式（持久化）。
+/// 体感总开关（进页默认关，不持久化）与模式（三态持久化：0 视频 / 1 阅读 / 2 网格）。
 static bool s_tilt_on;
 static uint8_t s_mode;
 /// 倾斜任务置的待回执：谁在什么时刻发了哪一帧、成没成。任务上下文只写这三个，
@@ -103,6 +105,27 @@ static volatile bool s_tilt_pending;
 static volatile uint8_t s_tilt_pending_ev;
 static volatile float s_tilt_pending_deg;
 static volatile bool s_tilt_pending_ok;
+
+/// 模式态数（0 视频 / 1 阅读 / 2 网格）。三态循环用它取模，别处不写 3。
+#define RM_MODE_COUNT 3u
+
+/// 模式的中文短名（状态区按钮用）。未知值按视频——与 APK 侧「非法位按视频处理」同口径。
+static const char* rm_mode_cn(uint8_t m) {
+    switch (m) {
+        case 1: return "阅读";
+        case 2: return "网格";
+        default: return "视频";
+    }
+}
+
+/// 模式的日志短名（英文，与 37 批既有 "video"/"reading" 逐字同，只追加 "grid"）。
+static const char* rm_mode_tag(uint8_t m) {
+    switch (m) {
+        case 1: return "reading";
+        case 2: return "grid";
+        default: return "video";
+    }
+}
 
 /* ---- 版式 ---- */
 
@@ -212,11 +235,13 @@ static bool rm_arm(void) {
 }
 
 /**
- * 输入抽象层（34 批续，37 批扩参）：按键回调、倾斜回调与发射之间的唯一接缝。
+ * 输入抽象层（34 批续，37 批扩参，39 批扩模式语义）：按键回调、倾斜回调与发射之间
+ * 的唯一接缝。
  *
- * 按键传 param=0（九宫格 PAGE 仍是上滑）；倾斜传 param=当前模式（0 视频 / 1 阅读）。
- * 35 批批注的「唯一允许直调 push_sink_remote_evt_send 的地方是本函数」继续成立，
- * 只是现在走的是带 param 的 send2；别处出现 send 直调即视为绕过抽象层。
+ * 九宫格只有翻页键带 param（=当前模式）；其余八键恒 0——它们没有「模式」这层语义，
+ * 跟着带 mode 只会让接收端多一条要判的脏路径。倾斜恒带当前模式（37 批既定）。
+ * 「唯一允许直调 push_sink_remote_evt_send 的地方是本函数」继续成立，只是现在走的是
+ * 带 param 的 send2；别处出现 send 直调即视为绕过抽象层。
  */
 static bool remote_input_emit(uint8_t event, uint32_t param) {
     return push_sink_remote_evt_send2(event, param);
@@ -250,8 +275,10 @@ static void rm_paint_status(uint8_t* fb) {
     const EpdRect rm = rm_mode_rect();
     // 模式与开关的关系写在框里：开关关时模式框仍是灰框（可见但不暗示已生效）。
     ui_draw_choice_round_rect(fb, rm, UI_BTN_RADIUS, s_mode != 0);
+    char mode_line[24];
+    snprintf(mode_line, sizeof(mode_line), "模式：%s", rm_mode_cn(s_mode));
     ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 12, rm.width - 16, 32}, 30,
-                s_mode != 0 ? "模式：阅读" : "模式：视频", EPD_DRAW_ALIGN_CENTER, false);
+                mode_line, EPD_DRAW_ALIGN_CENTER, false);
 
     ui_text(fb, UI_MARGIN, sy + 72, UI_PX_CAPTION, rm_link_text(),
             EPD_DRAW_ALIGN_LEFT, false);
@@ -318,15 +345,22 @@ static app_redraw_t rm_on_touch(app_ctx_t* ctx, const cst836u_touch_t* touch) {
         return APP_REDRAW_AREA;
     }
     if (ui_rect_hit(rm_toggle_hit(rm_mode_rect()), touch->x, touch->y)) {
-        s_mode = s_mode ? 0u : 1u;
+        s_mode = (uint8_t)((s_mode + 1u) % RM_MODE_COUNT);
         app_remote_tilt_set_mode(s_mode);
-        ESP_LOGI(TAG, "mode -> %s (%u)", s_mode ? "reading" : "video", (unsigned)s_mode);
+        ESP_LOGI(TAG, "mode -> %s (%u)", rm_mode_tag(s_mode), (unsigned)s_mode);
+        // 网格态改写了翻页键的含义（确认），进态时明说一次；退回媒体模式时不刷文案，
+        // 免得盖掉上一条回执。
+        if (s_mode == 2u) {
+            snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "网格：翻页=确认，倾斜=换焦点");
+        }
         rm_paint_status(ctx->fb);
         return APP_REDRAW_AREA;
     }
     for (int i = 0; i < RM_ROWS * RM_COLS; ++i) {
         if (!ui_rect_hit(rm_hit_rect(i), touch->x, touch->y)) continue;
-        const bool sent = remote_input_emit(k_keys[i].ev, 0u);
+        // 39 批：只有翻页键把模式当 param 送出去（网格态 = 确认），其余八键恒 0。
+        const uint32_t param = k_keys[i].ev == REMOTE_EV_PAGE ? (uint32_t)s_mode : 0u;
+        const bool sent = remote_input_emit(k_keys[i].ev, param);
         if (sent) {
             snprintf(s_hint_buf, sizeof(s_hint_buf), "%s → 已发送 (event=%u)",
                      k_keys[i].cn, (unsigned)k_keys[i].ev);
@@ -336,9 +370,11 @@ static app_redraw_t rm_on_touch(app_ctx_t* ctx, const cst836u_touch_t* touch) {
         }
         // 与固件 REMOTE_EVT 日志、APK 入口锚三方对账用的同一组值。
         if (sent) {
-            ESP_LOGI(TAG, "tap event=%u sent=1", (unsigned)k_keys[i].ev);
+            ESP_LOGI(TAG, "tap event=%u param=%u sent=1", (unsigned)k_keys[i].ev,
+                     (unsigned)param);
         } else {
-            ESP_LOGI(TAG, "tap event=%u sent=0 not_ready", (unsigned)k_keys[i].ev);
+            ESP_LOGI(TAG, "tap event=%u param=%u sent=0 not_ready", (unsigned)k_keys[i].ev,
+                     (unsigned)param);
         }
         return APP_REDRAW_PAGE;
     }
@@ -400,7 +436,7 @@ static app_redraw_t rm_on_tick(app_ctx_t* ctx) {
         const char* side = ev == REMOTE_EV_TILT_L ? "左倾" : "右倾";
         if (s_tilt_pending_ok) {
             snprintf(s_hint_buf, sizeof(s_hint_buf), "体感 %s → 已发送 (event=%u, %s)",
-                     side, (unsigned)ev, s_mode ? "阅读" : "视频");
+                     side, (unsigned)ev, rm_mode_cn(s_mode));
             // ang= 是 37 批续二的现场判据：竖屏直立应≈0，左右各 25° 应异号。
             ESP_LOGI(TAG, "tilt event=%u sent=1 mode=%u ang=%+.0f", (unsigned)ev,
                      (unsigned)s_mode, (double)s_tilt_pending_deg);
