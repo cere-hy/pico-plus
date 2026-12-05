@@ -108,12 +108,13 @@ def main():
         bad("36d 服务解绑点未收摊（releaseProbe 少于 2 处）")
 
     # ── 36e：面板按钮文案 ───────────────────────────────────────────────────
-    names = re.findall(r"final Button (\w+) = new Button\(ctx\);", panel)
+    # 覆盖循环里创建的注入按钮（`Button b = new Button(ctx)`）——只认 final 会漏掉 9 个。
+    names = re.findall(r"(?:final )?Button (\w+) = new Button\(ctx\);", panel)
     if not names:
         bad("36e 未解析到任何 Button 声明")
     missing = [n for n in names if not re.search(r"\b" + re.escape(n) + r"\.setText\(", panel)]
     if not missing:
-        ok("36e 面板 %d 个按钮全部有 setText（无空白按钮）" % len(names))
+        ok("36e 面板 %d 处 Button 创建（运行时 13 个）全部有 setText（无空白按钮）" % len(names))
     else:
         bad("36e 以下按钮无任何 setText：%s" % ", ".join(missing))
     if re.search(r'toggle\.setText\(toggleLabel\(\)\)', panel) and \
