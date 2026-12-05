@@ -511,6 +511,15 @@ bool push_sink_tts_enable_send(bool on);
 /// entry, own encoder, no retry: a key press is an intent that expires.
 bool push_sink_remote_evt_send(uint8_t event);
 
+/// 37 批：带 param 的同一条通道。event 取 1..11（10/11 = 倾斜左/右），param 原样
+/// 写进帧 [14..17]：倾斜事件放「当前模式」（0 视频 / 1 阅读），其余事件传 0。
+/// 与单参版本共用同一段实现（单参版本是本函数的 wrapper，param=0），因此帧契约、
+/// seq 串行化、三条独立性（不复用 notify_status / 不复用 STATUS 编码器 / 不重投）
+/// 一字未变。只增一个新入口，旧调用点零改动。
+/// Same channel with a param word. The one-arg entry is a wrapper over this one, so
+/// the frame contract, seq serialisation and the three independences are unchanged.
+bool push_sink_remote_evt_send2(uint8_t event, uint32_t param);
+
 #ifdef __cplusplus
 }
 #endif

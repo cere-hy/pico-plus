@@ -66,6 +66,10 @@ void ui_text(uint8_t* fb, int x, int y_top, int px, const char* text,
 void ui_hairline(uint8_t* fb, int y, int x, int w, uint8_t color) {
     (void)fb; (void)y; (void)x; (void)w; (void)color;
 }
+/* 37 批：状态区抹底。桩不碰像素，但要吞掉 NULL fb（32a 的 render 就是 NULL）。 */
+void ui_fill_round_rect(uint8_t* fb, EpdRect r, int radius, uint8_t color) {
+    (void)fb; (void)r; (void)radius; (void)color;
+}
 bool ui_rect_hit(EpdRect r, uint16_t x, uint16_t y) {
     return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
 }
@@ -78,6 +82,14 @@ static int s_cancel_calls;
 static int s_send_calls;
 static uint8_t s_last_event;
 static char s_send_mode[64];
+/* ---- 37 批：体感桩的账本 ---- */
+static uint32_t s_last_param = 0xFFFFFFFFu;
+static int s_tilt_start_calls;
+static int s_tilt_stop_calls;
+static bool s_tilt_on_saved;
+static bool s_tilt_start_ok = true;
+static uint8_t s_mode_saved;
+static void (*s_tilt_cb)(uint8_t ev);
 
 bool push_sink_link_up(void) { return s_link_up; }
 push_state_t push_sink_state(void) { return s_state; }
@@ -89,12 +101,33 @@ esp_err_t push_sink_arm(uint16_t token, uint32_t window_ms) {
     return ESP_OK;
 }
 void push_sink_cancel_why(const char* why) { (void)why; s_cancel_calls++; }
-bool push_sink_remote_evt_send(uint8_t event) {
+/* 37 批：带 param 的入口是唯一实作；单参入口退化成 wrapper（与产线同形）。
+ * 用例因此能同时断言「九键 param=0」与「倾斜 param=模式」。 */
+bool push_sink_remote_evt_send2(uint8_t event, uint32_t param) {
     s_send_calls++;
     s_last_event = event;
+    s_last_param = param;
     snprintf(s_send_mode, sizeof s_send_mode, "%s", s_link_up ? "sent" : "not_ready");
     return s_link_up;
 }
+bool push_sink_remote_evt_send(uint8_t event) { return push_sink_remote_evt_send2(event, 0u); }
+
+/* ---- 37 批：体感模块桩（只记账，不替被测代码判断） ---- */
+bool app_remote_tilt_start(void* acc, void (*on_event)(uint8_t ev)) {
+    if (acc == NULL || on_event == NULL || !s_tilt_start_ok) return false;
+    s_tilt_start_calls++;
+    s_tilt_on_saved = true;
+    s_tilt_cb = on_event;
+    return true;
+}
+void app_remote_tilt_stop(void) {
+    if (s_tilt_on_saved) s_tilt_stop_calls++;
+    s_tilt_on_saved = false;
+    s_tilt_cb = NULL;
+}
+bool app_remote_tilt_running(void) { return s_tilt_on_saved; }
+uint8_t app_remote_tilt_mode(void) { return s_mode_saved; }
+void app_remote_tilt_set_mode(uint8_t mode) { s_mode_saved = mode; }
 
 bool app_settings_ble_turner(void) { return true; }
 
@@ -123,7 +156,12 @@ static void reset_all(void) {
     s_state = PUSH_STATE_WINDOW;
     s_arm_calls = s_cancel_calls = s_send_calls = 0;
     s_last_event = 0;
+    s_last_param = 0xFFFFFFFFu;
     s_send_mode[0] = 0;
+    s_tilt_start_calls = s_tilt_stop_calls = 0;
+    s_tilt_on_saved = false;
+    s_tilt_start_ok = true;
+    s_tilt_cb = NULL;
     g_paint[0] = 0;
     g_log[0] = 0;
 }
@@ -185,6 +223,89 @@ int main(void) {
     paint_page();
     check(tk == APP_REDRAW_PAGE && strstr(g_paint, "已连接") && s_arm_calls == 1,
           "32c：链路 false→true 后 on_tick 刷成「已连接」（未重进、未重复 arm）");
+
+    /* 35d · 退页/断连强制关 + 再进页默认关、模式记忆保留。 */
+    reset_all();
+    ctx.now_ms = 1000;
+    ctx.acc = (void*)0x1;
+    ctx.sensor_ready = true;
+    s_mode_saved = 1; // 上次会话停在「阅读」
+    app_remote.on_enter(&ctx);
+    paint_page();
+    const bool enter_off = (s_tilt_start_calls == 0) && !app_remote_tilt_running() && !s_tilt_on;
+    const bool mode_kept = strstr(g_paint, "模式：阅读") != NULL;
+
+    const EpdRect rt = rm_tilt_rect();
+    cst836u_touch_t tt = {.touched = true, .x = (uint16_t)(rt.x + rt.width / 2),
+                          .y = (uint16_t)(rt.y + rt.height / 2)};
+    const app_redraw_t r_on = app_remote.on_touch(&ctx, &tt);
+    paint_page();
+    const bool on_ok = (r_on == APP_REDRAW_AREA) && s_tilt_start_calls == 1 &&
+                       app_remote_tilt_running() && strstr(g_paint, "体感：开") != NULL;
+
+    // 链路掉线：强制关
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    ctx.now_ms = 1200;
+    (void)app_remote.on_tick(&ctx);
+    s_link_up = false;
+    s_state = PUSH_STATE_WINDOW;
+    ctx.now_ms = 1400;
+    (void)app_remote.on_tick(&ctx);
+    const bool link_down_off = !app_remote_tilt_running() && s_tilt_stop_calls >= 1;
+
+    // 再开一次，然后退页
+    (void)app_remote.on_touch(&ctx, &tt);
+    const bool on_again = app_remote_tilt_running();
+    app_remote.on_exit(&ctx);
+    const bool exit_off = !app_remote_tilt_running();
+
+    // 再进页：仍默认关，模式仍是阅读
+    app_remote.on_enter(&ctx);
+    paint_page();
+    const bool reenter_off = !app_remote_tilt_running();
+    const bool mode_still = strstr(g_paint, "模式：阅读") != NULL;
+
+    check(enter_off && mode_kept && on_ok && link_down_off && on_again && exit_off &&
+              reenter_off && mode_still,
+          "35d：进页默认关/断连强制关/退页收摊/再进页默认关且模式记忆保留");
+
+    /* 35g · 九宫格 PAGE 仍 param=0（不随模式），1..9 语义不变。 */
+    reset_all();
+    ctx.now_ms = 2000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    app_remote.on_enter(&ctx);
+    s_mode_saved = 1; // 即使模式是阅读
+    s_mode = 1;
+    const EpdRect rp = rm_key_rect(6);
+    cst836u_touch_t tp = {.touched = true, .x = (uint16_t)(rp.x + rp.width / 2),
+                          .y = (uint16_t)(rp.y + rp.height / 2)};
+    (void)app_remote.on_touch(&ctx, &tp);
+    check(s_last_event == REMOTE_EV_PAGE && s_last_param == 0u,
+          "35g：九宫格 PAGE 仍 event=7、param=0（不随模式）");
+
+    /* 35b · 倾斜帧的 param 必须是「当前模式」（阅读=1），不是常量 0。 */
+    reset_all();
+    ctx.now_ms = 3000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 1;
+    app_remote.on_enter(&ctx);
+    s_tilt_start_ok = true;
+    ctx.acc = (void*)0x1;
+    ctx.sensor_ready = true;
+    const EpdRect rt_b = rm_tilt_rect();
+    cst836u_touch_t ttb = {.touched = true, .x = (uint16_t)(rt_b.x + rt_b.width / 2),
+                           .y = (uint16_t)(rt_b.y + rt_b.height / 2)};
+    (void)app_remote.on_touch(&ctx, &ttb); // 开体感
+    const bool cb_ready = (s_tilt_cb != NULL);
+    if (cb_ready) s_tilt_cb(REMOTE_EV_TILT_L); // 模拟任务上下文回调
+    ctx.now_ms = 3100;
+    (void)app_remote.on_tick(&ctx); // 主循环消费回执
+    check(cb_ready && s_last_event == REMOTE_EV_TILT_L && s_last_param == 1u &&
+              strstr(s_hint_buf, "体感") && strstr(s_hint_buf, "阅读"),
+          "35b：倾斜 event=10 带 param=1（当前模式），回执文案写明模式");
 
     printf("app_remote_host_test: %d checks, %d red\n", s_checks, s_red);
     return s_red == 0 ? 0 : 1;

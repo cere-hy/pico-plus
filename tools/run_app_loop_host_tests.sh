@@ -28,6 +28,13 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   tools/app_remote_host_test.c -o "$out/remote"
 "$out/remote"
 
+# 37 批：倾斜判定状态机（组 35b/35c 的算法半）。只编 rm_tilt_logic.h，
+# 时间轴由用例给，所以「保持 200 ms / 冷却 1.5 s / 回中 15°」是逐拍可复现的。
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+  -Imain/apps -Icomponents/push_sink/include \
+  tools/remote_tilt_host_test.c -lm -o "$out/tilt"
+"$out/tilt" | tail -1
+
 # 35 批：组 32g —— 壁纸不在遥控页上屏（消费块零刷屏/零跳页，像素只走锁屏）。
 python3 tools/remote_wallpaper_yield_test.py | tail -1
 

@@ -102,6 +102,8 @@ idf_component_register(
         "apps/book_toc.c"
         "apps/app_dashboard.c"
         "apps/app_remote.c"  # 34 批阶段3：纯按键遥控页（首页第 5 钮进入）
+        # 37 批体感：倾斜采集任务（判定逻辑在 rm_tilt_logic.h，纯逻辑、宿主可测）。
+        "apps/app_remote_tilt.c"
         "apps/home_gesture.c"
         "apps/app_files.c"
         "apps/file_tree.c"

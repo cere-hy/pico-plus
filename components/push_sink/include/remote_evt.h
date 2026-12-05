@@ -16,7 +16,8 @@
  *   [4]     event (1 B, 1..255)
  *   [5]     flags (1 B)                  本批恒 0
  *   [6..13] ts    (u64 LE)               开机毫秒；低 4 字节来自 millis()，高 4 字节 0
- *   [14..17] param(u32 LE)               本批恒 0（PAGE 方向/ VOL 档位待面板定稿）
+ *   [14..17] param(u32 LE)               37 批起：倾斜事件携带「当前模式」0 视频 / 1 阅读；
+ *                                        其余事件恒 0
  *   [18..21] seq  (u32 LE)               上电从 0 起、不写 NVS、32 位自然回绕
  *   [22..23] reserved = 0                接收端忽略不校验
  *
@@ -55,6 +56,13 @@ extern "C" {
 #define REMOTE_EV_PAGE 7u
 #define REMOTE_EV_BACK 8u
 #define REMOTE_EV_HOME 9u
+/// 37 批体感：左倾 / 右倾。param 携带当前模式（0 视频 / 1 阅读），事件号本身
+/// 不区分模式——「同一个倾角，在两种模式下做不同的事」由接收端按 param 路由。
+/// Tilt left/right, 37th batch. The event never encodes the mode; param does.
+#define REMOTE_EV_TILT_L 10u
+#define REMOTE_EV_TILT_R 11u
+/// 事件号上界（含）：发送前的合法性判据与测试共用这一个数，不各写一份。
+#define REMOTE_EV_MAX REMOTE_EV_TILT_R
 
 /**
  * 编码一帧。cap 不足 REMOTE_EVT_LEN 返回 0（不写越界）。

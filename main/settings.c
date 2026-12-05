@@ -51,6 +51,8 @@
 #define NVS_KEY_WAKE "lwake"
 #define NVS_KEY_BOOT "lboot"
 #define NVS_KEY_PICKUP "pickup"
+// 37 批体感遥控：模式记忆（0 视频 / 1 阅读）。开关本身不持久化——每次进页默认关。
+#define NVS_KEY_RM_MODE "rm_mode"
 #define NVS_KEY_BOOK_PX "bk_px"
 #define NVS_KEY_BOOK_WEIGHT "bk_weight"
 #define NVS_KEY_BOOK_WEIGHT_FINE "bk_wfine"
@@ -124,6 +126,7 @@ static char s_wallpaper[288];
 static uint8_t s_last_wake;
 static uint8_t s_last_boot;
 static bool s_pickup_wake;
+static uint8_t s_rm_mode; // 37 批：遥控页视频/阅读模式（偏好项，非电源项）
 static uint8_t s_book_px = 48;
 static uint8_t s_book_weight = 2;
 static int8_t s_book_weight_fine;
@@ -281,6 +284,8 @@ void app_settings_init(void) {
     if (nvs_get_u8(h, NVS_KEY_BOOT, &boot) == ESP_OK) s_last_boot = boot;
     uint8_t pickup = 0;
     if (nvs_get_u8(h, NVS_KEY_PICKUP, &pickup) == ESP_OK) s_pickup_wake = pickup != 0;
+    uint8_t rm_mode = 0;
+    if (nvs_get_u8(h, NVS_KEY_RM_MODE, &rm_mode) == ESP_OK && rm_mode <= 1) s_rm_mode = rm_mode;
     uint8_t weight = 2;
     s_book_weight = nvs_get_u8(h, NVS_KEY_BOOK_WEIGHT, &weight) == ESP_OK && weight <= 4 ? weight : 2;
     s_book_weight_fine = ((int)s_book_weight-2)*APP_BOOK_WEIGHT_SUBSTEPS;
@@ -598,6 +603,16 @@ void app_settings_set_pickup_wake(bool on) {
     if (s_pickup_wake == on) return;
     s_pickup_wake = on;
     nvs_put_u8(NVS_KEY_PICKUP, on ? 1 : 0);
+}
+
+uint8_t app_settings_remote_mode(void) {
+    return s_rm_mode;
+}
+
+void app_settings_set_remote_mode(uint8_t mode) {
+    if (mode > 1 || s_rm_mode == mode) return;
+    s_rm_mode = mode;
+    nvs_put_u8(NVS_KEY_RM_MODE, mode);
 }
 
 void app_settings_set_font_path(const char* path) {

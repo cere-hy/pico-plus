@@ -3454,10 +3454,17 @@ bool push_sink_ai_scene_send(const char *word, const char *ctx, size_t ctx_len,
  * is an intent that expires). Lock order is the file-wide s_lock -> ble_hs_lock.
  */
 bool push_sink_remote_evt_send(uint8_t event) {
-    // 基线事件号 1..9 连续冻结（remote_evt.h）。面板定稿后只追加新号；
-    // 若将来出现断号，本范围判据要改成显式白名单。
-    if (event < REMOTE_EV_PLAY || event > REMOTE_EV_HOME) {
-        ESP_LOGW(TAG, "REMOTE_EVT reject event=%u (baseline 1..9)", (unsigned)event);
+    // 37 批：单参版本保留为 wrapper（param=0）。既有九键调用点因此一行不用改，
+    // 「只增不删」在源码层也是可核的：本函数体只剩这一句转发。
+    return push_sink_remote_evt_send2(event, 0u);
+}
+
+bool push_sink_remote_evt_send2(uint8_t event, uint32_t param) {
+    // 基线事件号 1..9 连续冻结（remote_evt.h），37 批追加 10/11（倾斜左/右）；
+    // 上界用 REMOTE_EV_MAX 一处收口，判据与测试共用同一个数。
+    if (event < REMOTE_EV_PLAY || event > REMOTE_EV_MAX) {
+        ESP_LOGW(TAG, "REMOTE_EVT reject event=%u (baseline 1..%u)", (unsigned)event,
+                 (unsigned)REMOTE_EV_MAX);
         return false;
     }
     ensure_init();
@@ -3472,7 +3479,7 @@ bool push_sink_remote_evt_send(uint8_t event) {
     // seq 自增放在 s_lock 内：本函数是 remote_evt_next_seq() 的唯一生产调用点，
     // 持锁即把 seq 串行化，编码器自身因此不必再加锁。
     const uint32_t seq = remote_evt_next_seq();
-    const size_t n = remote_evt_encode(frame, sizeof(frame), event, 0u, ms_now(), 0u, seq);
+    const size_t n = remote_evt_encode(frame, sizeof(frame), event, 0u, ms_now(), param, seq);
     if (n != REMOTE_EVT_LEN) {
         unlock();
         ESP_LOGW(TAG, "REMOTE_EVT seq=%u event=%u encode_fail", (unsigned)seq, (unsigned)event);
@@ -3491,6 +3498,9 @@ bool push_sink_remote_evt_send(uint8_t event) {
         return false;
     }
     // 与 APK 入口锚对账的唯一依据：seq 逐帧递增、event 必须是按下那一刻的键。
-    ESP_LOGI(TAG, "REMOTE_EVT seq=%u event=%u len=%u", (unsigned)seq, (unsigned)event, (unsigned)n);
+    // param 追加在行尾（不插中间）：31e 的出件判据按 `seq=%u event=%u len=%u` 前缀
+    // 取串，插在中间会让一条早已验过的判据无声失效。
+    ESP_LOGI(TAG, "REMOTE_EVT seq=%u event=%u len=%u param=%u", (unsigned)seq, (unsigned)event,
+             (unsigned)n, (unsigned)param);
     return true;
 }

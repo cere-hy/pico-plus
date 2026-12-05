@@ -89,6 +89,12 @@ void app_settings_set_last_boot(uint8_t reason);
 /// 浅睡拿起唤醒。默认关；有加速度计也不会自动开。/ Light-sleep pickup wake. Defaults off; an accelerometer does not turn it on.
 bool app_settings_pickup_wake(void);
 void app_settings_set_pickup_wake(bool on);
+/// 37 批体感遥控：模式记忆 0=视频 / 1=阅读（默认 0）。开关（体感总闸）**不**持久化，
+/// 每次进遥控页默认关；只有模式这一项是偏好。
+/// 37th batch: remembered remote mode (0 video / 1 reading). The tilt switch itself
+/// is never persisted - it defaults to off on every entry.
+uint8_t app_settings_remote_mode(void);
+void app_settings_set_remote_mode(uint8_t mode);
 /// 阅读默认字号，36..72，默认 48。/ Default reading size, 36..72, initially 48.
 /// Reading stroke weight -2..2: thin, lighter, native, heavier, bold.
 int8_t app_settings_book_weight(void);

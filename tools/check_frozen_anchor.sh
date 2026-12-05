@@ -9,8 +9,12 @@
 # 旧 13 件锚会一起参与校验，而其中 push_sink.c/.h 的哈希在 34 批解冻后已过期——
 # 结果是「明明按新锚全过，却被旧锚判红」。
 #
-# 本脚本只认一个路径：默认 ../firmware-34batch-frozen.sha256（相对仓库根），
+# 本脚本只认一个路径：默认 ../firmware-37batch-frozen.sha256（相对仓库根），
 # 可用第一个参数显式覆盖。绝不 glob、绝不合并多份锚。
+#
+# 37 批切换点（解冻条款要求写明）：push_sink.h / push_sink.c / remote_evt.h 三件
+# 因体感 param 通道解冻，34 批锚对这三件已过期 → 默认锚切到 37 批新锚。旧锚仍
+# 可显式传入做历史对照（12 件应逐字节同、3 件应不同），但不作默认。
 #
 # 用法 / usage:
 #   bash tools/check_frozen_anchor.sh
@@ -19,7 +23,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-ANCHOR="${1:-$ROOT/../firmware-34batch-frozen.sha256}"
+ANCHOR="${1:-$ROOT/../firmware-37batch-frozen.sha256}"
 
 if [ ! -f "$ANCHOR" ]; then
     echo "FAIL: anchor not found: $ANCHOR" >&2
@@ -28,10 +32,13 @@ fi
 
 # 只允许这一份锚参与校验（文件名固定，防误传旧锚）。
 case "$(basename "$ANCHOR")" in
-    firmware-34batch-frozen.sha256) ;;
+    firmware-37batch-frozen.sha256) ;;
+    firmware-34batch-frozen.sha256)
+        echo "note: 34 批锚为历史对照（本批解冻三件后对那三件必然过期）" >&2
+        ;;
     *)
-        echo "FAIL: refusing non-34-batch anchor: $ANCHOR" >&2
-        echo "      34 批只认 firmware-34batch-frozen.sha256（15 件）" >&2
+        echo "FAIL: refusing unknown anchor: $ANCHOR" >&2
+        echo "      只认 firmware-37batch-frozen.sha256（当前）/ firmware-34batch-frozen.sha256（历史）" >&2
         exit 1
         ;;
 esac

@@ -66,3 +66,7 @@ void ui_draw_choice_round_rect(uint8_t* framebuffer, EpdRect rect, int radius, b
 void ui_text_box(uint8_t* fb, EpdRect box, int px, const char* text,
                  enum EpdFontFlags align, bool inverted);
 bool ui_rect_hit(EpdRect rect, uint16_t x, uint16_t y);
+
+// 37 批：状态区局部刷新要先抹底再画字。签名与 main/ui/ui_kit.h 一致。
+// 37th batch: the status band is cleared before repainting; same signature.
+void ui_fill_round_rect(uint8_t* framebuffer, EpdRect rect, int radius, uint8_t color);
