@@ -120,9 +120,13 @@ def main():
     else:
         bad("37f 重扫限频不是 500 ms")
 
-    # 固件零感：固件不认识「网格」这回事，照发原帧；不发新事件号、帧长不变。
-    if "degrade" not in fw.lower() and "GRID" not in fw:
-        ok("37f 固件零感：app_remote.c 无 degrade / GRID 字样（降级只发生在 APK 侧）")
+    # 固件零感：固件不认识「手机降级」这回事，照发原帧；不发新事件号、帧长不变。
+    # 40 批注意：RM_MODE_GRID 是**模式名**（合法），要排除的是 APK 的动作名与
+    # degrade 分支。判据咬「固件有没有实现降级」，不是「有没有写网格两个字」。
+    fw_no_mode = fw.replace("RM_MODE_GRID", "").replace("RM_MODE_MOUSE", "")
+    if "degrade" not in fw.lower() and "GRID_" not in fw_no_mode \
+            and "MOUSE_TAP" not in fw_no_mode and "GRID/" not in fw_no_mode:
+        ok("37f 固件零感：app_remote.c 无 degrade / GRID 动作名（降级只发生在 APK 侧）")
     else:
         bad("37f 固件侧出现了降级/网格分支（固件不该知道手机降级了）")
     if "#define REMOTE_EV_MAX REMOTE_EV_TILT_R" in evt and "#define REMOTE_EVT_LEN 24u" in evt:
@@ -146,21 +150,24 @@ def main():
     else:
         bad("37g 出现读取节点文本的调用：%s" % ", ".join(hits))
 
-    # ── 37h：判据随改 ───────────────────────────────────────────────────────
-    if re.search(r"REMOTE_EV_PAGE \? \(uint32_t\)s_mode : 0u", one_line(fw)):
-        ok("37h 固件：翻页键 param = 当前模式（其余八键恒 0）")
+    # ── 37h：判据随改（40 批：ev3..7 只在导航态带模式，0/1 恒 0）──────────
+    fwl = one_line(fw)
+    if "rm_key_param" in fwl and "ev < REMOTE_EV_PREV || ev > REMOTE_EV_PAGE" in fwl \
+            and "s_mode >= RM_MODE_GRID" in fwl:
+        ok("38a 固件：ev3..7 仅导航态带模式（含步长），0/1 恒 0；ev1/2/8/9 恒 0")
     else:
-        bad("37h 固件：翻页键未按模式带 param")
+        bad("38a 固件：param 规则未按 40 批统一口径落码")
     h = one_line(disp)
     if "MODE_GRID" in h and "Action.GRID_CONFIRM" in h and "Action.GRID_NEXT" in h \
             and "Action.GRID_PREV" in h:
         ok("37h APK：routeOf 的 param=2 三支到位（ev7/10/11 → GRID）")
     else:
         bad("37h APK：routeOf 缺 param=2 分支")
-    if "35g（Java）" not in rtest and "35g 旧断言作废" in rtest:
-        ok("37h 旧断言「PAGE 仍 param=0」已作废并登记（35g → 37h）")
+    if "38g" in rtest and "routeOf(7, 1L).param == 1L" not in rtest \
+            and "39 批 param=1（下滑）的回归收口" in rtest:
+        ok("38g 旧断言（阅读态 param=1 透传）已作废，新断言咬 param=0")
     else:
-        bad("37h 旧断言仍在或未登记作废")
+        bad("38g 旧断言仍在或新断言未落地")
     if "GRID click rc=" in confirm and "retry=1" in confirm:
         ok("37h/37d 确认日志格式 GRID click rc=…（重试带 retry=1）")
     else:
@@ -181,10 +188,10 @@ def main():
         ok("37 网格三件 + 宿主用例都挂在 build-apk.sh 上（出件即验）")
     else:
         bad("37 出件链缺件：%s" % (missing or "RemoteGridTest.java"))
-    if "gridAction(" in service and "exitGrid(" in sink:
-        ok("37 退出网格态由投递壳触发（非网格帧到达即撤，路由层保持纯函数）")
+    if "gridAction(" in service and "exitSessions(" in sink:
+        ok("37/40 退出网格/鼠标态由投递壳触发（模式键帧到达即撤，路由层保持纯函数）")
     else:
-        bad("37 网格进出没接上（service.gridAction / sink.exitGrid）")
+        bad("37 网格进出没接上（service.gridAction / sink.exitSessions）")
 
     print("JUDGEMENT: 39GRIDREMOTE %s（%d PASS / %d FAIL）"
           % ("PASS" if red == 0 else "FAIL", okc, red))
