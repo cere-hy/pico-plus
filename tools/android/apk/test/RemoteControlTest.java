@@ -565,6 +565,70 @@ public final class RemoteControlTest {
                         && off32f.contains("entry=OK"),
                 "32f：入口日志含 enabled=；开关关闭时一行内可辨（enabled=false），开启后为 true");
 
+        // ---- 37 批体感：event=10/11 按 param（模式）四路路由 ----
+        // 35e · 视频模式 → 媒体上/下一条
+        final RemoteDispatcher.Action[] act35 = new RemoteDispatcher.Action[2];
+        final RemoteDispatcher.Channel[] ch35 = new RemoteDispatcher.Channel[2];
+        final long[] par35 = new long[2];
+        RemoteEventRouter r35 = new RemoteEventRouter();
+        r35.setDeliver(new RemoteEventRouter.Deliver() {
+            int i;
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) { }
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c, long p) {
+                if (i < 2) { act35[i] = a; ch35[i] = c; par35[i] = p; i++; }
+            }
+        });
+        r35.setEnabled(true);
+        r35.setMediaCapable(true);
+        r35.setConnected(true);
+        r35.handle(RemoteEventProto.encode(RemoteEventProto.EV_TILT_L, 100L, 0L, 0L), 100L);
+        r35.handle(RemoteEventProto.encode(RemoteEventProto.EV_TILT_R, 110L, 0L, 1L), 110L);
+        check(act35[0] == RemoteDispatcher.Action.NEXT && ch35[0] == RemoteDispatcher.Channel.MEDIA
+                        && act35[1] == RemoteDispatcher.Action.PREV && ch35[1] == RemoteDispatcher.Channel.MEDIA,
+                "35e：ev10/param0 → MEDIA/NEXT；ev11/param0 → MEDIA/PREV");
+
+        // 35f · 阅读模式 → 手势翻页（ev10 上滑 param0 / ev11 下滑 param1）
+        final RemoteDispatcher.Action[] act35f = new RemoteDispatcher.Action[2];
+        final RemoteDispatcher.Channel[] ch35f = new RemoteDispatcher.Channel[2];
+        final long[] par35f = new long[2];
+        RemoteEventRouter r35f = new RemoteEventRouter();
+        r35f.setDeliver(new RemoteEventRouter.Deliver() {
+            int i;
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c) { }
+            @Override public void deliver(RemoteDispatcher.Action a, RemoteDispatcher.Channel c, long p) {
+                if (i < 2) { act35f[i] = a; ch35f[i] = c; par35f[i] = p; i++; }
+            }
+        });
+        r35f.setEnabled(true);
+        r35f.setMediaCapable(true);
+        r35f.setConnected(true);
+        r35f.handle(RemoteEventProto.encode(RemoteEventProto.EV_TILT_L, 120L, 1L, 0L), 120L);
+        r35f.handle(RemoteEventProto.encode(RemoteEventProto.EV_TILT_R, 130L, 1L, 1L), 130L);
+        float[] up35f = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(par35f[0], 1080, 1920);
+        float[] dn35f = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(par35f[1], 1080, 1920);
+        check(act35f[0] == RemoteDispatcher.Action.PAGE && ch35f[0] == RemoteDispatcher.Channel.GESTURE
+                        && par35f[0] == 0L && act35f[1] == RemoteDispatcher.Action.PAGE
+                        && ch35f[1] == RemoteDispatcher.Channel.GESTURE && par35f[1] == 1L
+                        && up35f[0] == 540f && up35f[1] == 1440f && up35f[3] == 480f
+                        && dn35f[1] == 480f && dn35f[3] == 1440f,
+                "35f：ev10/param1 → GESTURE/PAGE(上滑 0)；ev11/param1 → GESTURE/PAGE(下滑 1)，x 居中");
+
+        // 35g（Java 半）· 1..9 语义不变；param 只对倾斜有意义，九键原样透传
+        boolean same19 = true;
+        int[] evs19 = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        RemoteDispatcher.Action[] want19 = {
+                RemoteDispatcher.Action.PLAY, RemoteDispatcher.Action.PAUSE,
+                RemoteDispatcher.Action.PREV, RemoteDispatcher.Action.NEXT,
+                RemoteDispatcher.Action.VOL_UP, RemoteDispatcher.Action.VOL_DOWN,
+                RemoteDispatcher.Action.PAGE, RemoteDispatcher.Action.BACK,
+                RemoteDispatcher.Action.HOME};
+        for (int i = 0; i < evs19.length; i++) {
+            RemoteDispatcher.Route r = RemoteDispatcher.routeOf(evs19[i], 0L);
+            if (r.action != want19[i] || r.mode != null) same19 = false;
+        }
+        check(same19 && RemoteDispatcher.routeOf(7, 0L).param == 0L,
+                "35g（Java）：1..9 动作映射与 35 批逐条相同；PAGE param 原样 0");
+
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
     }

@@ -122,6 +122,45 @@ public final class RemoteDispatcher {
         }
     }
 
+    /**
+     * 37 批：路由结果。倾斜事件的动作/通道/出参都由 param（模式）决定，所以
+     * 「事件→动作」不再是单参函数能表达的事——单列一张表，四个分支一眼可数：
+     *   ev10/param0 → MEDIA/NEXT    ev11/param0 → MEDIA/PREV
+     *   ev10/param1 → GESTURE/PAGE(0 上滑)  ev11/param1 → GESTURE/PAGE(1 下滑)
+     */
+    public static final class Route {
+        public final Action action;
+        public final Channel channel;
+        /** 出参：PAGE 时是滑动方向（0 上滑 / 1 下滑），其余为 0。 */
+        public final long param;
+        /** 倾斜帧的模式标签（"video" / "reading"），非倾斜帧为 null。 */
+        public final String mode;
+
+        Route(Action action, Channel channel, long param, String mode) {
+            this.action = action;
+            this.channel = channel;
+            this.param = param;
+            this.mode = mode;
+        }
+    }
+
+    /**
+     * 事件 + param → 路由。非倾斜事件的行为与 35 批完全一致（param 原样透传）。
+     * param 只取 bit0 作模式：其余位未定义，按视频处理，不因脏位改变语义。
+     */
+    public static Route routeOf(int event, long param) {
+        if (RemoteEventProto.isTiltEvent(event)) {
+            final boolean reading = (param & 1L) != 0L;
+            if (reading) {
+                return new Route(Action.PAGE, Channel.GESTURE,
+                        event == RemoteEventProto.EV_TILT_L ? 0L : 1L, "reading");
+            }
+            return new Route(event == RemoteEventProto.EV_TILT_L ? Action.NEXT : Action.PREV,
+                    Channel.MEDIA, 0L, "video");
+        }
+        return new Route(actionOf(event), channelOf(event), param, null);
+    }
+
     public static Channel channelOf(int event) {
         if (RemoteEventProto.isMediaEvent(event)) return Channel.MEDIA;
         if (RemoteEventProto.isGestureEvent(event)) return Channel.GESTURE;
@@ -140,8 +179,11 @@ public final class RemoteDispatcher {
             return record(Action.UNKNOWN_IGNORED, Channel.NONE, false, nowMs, -1, 0L,
                     "t=" + nowMs + " UNKNOWN_IGNORED null-frame");
         }
-        final Action action = actionOf(e.event);
-        final Channel channel = channelOf(e.event);
+        // 37 批：动作/通道/出参统一从路由表取。倾斜帧在这里就被拆成四路，
+        // 后面的能力探测与降级因此对两种模式完全同构（媒体看媒体能力、手势看无障碍）。
+        final Route route = routeOf(e.event, e.param);
+        final Action action = route.action;
+        final Channel channel = route.channel;
 
         // 总开关关闭：零处理、零日志噪音（首启不弹授权框）。
         if (!enabled) {
@@ -176,8 +218,11 @@ public final class RemoteDispatcher {
         }
 
         countDelivered++;
-        return record(action, channel, true, nowMs, e.seq, e.param,
-                "t=" + nowMs + " DELIVER seq=" + e.seq + " " + channel + "/" + action);
+        // 倾斜帧的日志多带 mode= 与倾角方向：判读时不用回头查帧内容；非倾斜帧一字不变。
+        final String extra = route.mode == null ? ""
+                : " mode=" + route.mode + " tilt=" + RemoteEventProto.eventName(e.event);
+        return record(action, channel, true, nowMs, e.seq, route.param,
+                "t=" + nowMs + " DELIVER seq=" + e.seq + " " + channel + "/" + action + extra);
     }
 
     private Result record(Action action, Channel channel, boolean delivered,

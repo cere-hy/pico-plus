@@ -81,6 +81,10 @@ public final class RemoteEventProto {
     public static final int EV_PAGE = 7;      // 翻页
     public static final int EV_BACK = 8;      // 返回
     public static final int EV_HOME = 9;      // 主页
+    /** 37 批体感：左倾 / 右倾。事件号不编码模式——param 带模式（0 视频 / 1 阅读），
+     *  接收端按 param 路由：视频 → 上/下一条，阅读 → 上/下滑一屏。 */
+    public static final int EV_TILT_L = 10;
+    public static final int EV_TILT_R = 11;
     public static final int EV_UNKNOWN = 0;
 
     /** 解码结果。字段全部 final，纯值对象。 */
@@ -111,12 +115,17 @@ public final class RemoteEventProto {
         return e >= EV_PLAY && e <= EV_VOL_DOWN;
     }
 
+    /** 37 批：倾斜事件。它既走媒体也走手势，通道由 param 决定，故单列一类。 */
+    public static boolean isTiltEvent(int e) {
+        return e == EV_TILT_L || e == EV_TILT_R;
+    }
+
     public static boolean isGestureEvent(int e) {
         return e >= EV_PAGE && e <= EV_HOME;
     }
 
     public static boolean isKnownEvent(int e) {
-        return isMediaEvent(e) || isGestureEvent(e);
+        return isMediaEvent(e) || isGestureEvent(e) || isTiltEvent(e);
     }
 
     public static String eventName(int e) {
@@ -130,6 +139,8 @@ public final class RemoteEventProto {
             case EV_PAGE: return "PAGE";
             case EV_BACK: return "BACK";
             case EV_HOME: return "HOME";
+            case EV_TILT_L: return "TILT_L";
+            case EV_TILT_R: return "TILT_R";
             default: return "UNKNOWN(" + e + ")";
         }
     }
