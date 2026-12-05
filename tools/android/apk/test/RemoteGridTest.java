@@ -202,28 +202,37 @@ public final class RemoteGridTest {
 
         // ════════ 组 38（40 批：光标几何 / 全屏挂起 / 窄带）════════
 
-        // 38d · 光标：中心起步、步长恒定、四角钳制不出屏、贴边返回 false。
+        // 39f/39g · 光标：中心起步、步长恒定、36 px 钳制（64 px 圈不出屏）、可见性常量。
         RemoteCursor cur = new RemoteCursor(1080, 1920);
         check(cur.x() == 540 && cur.y() == 960,
-                "38d 光标起点 = 可用区中心 (540,960)");
+                "39f 光标起点 = 可用区中心 (540,960)");
         cur.move(RemoteGridNavigator.Direction.RIGHT, 80);
         check(cur.x() == 620 && cur.y() == 960,
-                "38d 一步 80 px：RIGHT 540→620，纵向不动（步长恒定）");
+                "39f 一步 80 px：RIGHT 540→620，纵向不动（步长恒定）");
         for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.RIGHT, 80);
-        check(cur.x() == 1064, "38d 右边界钳制 x=1064（1080−16），推 100 次也不出屏");
+        check(cur.x() == 1044, "39f 右边界钳制 x=1044（1080−36），推 100 次也不出屏");
         for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.LEFT, 80);
-        check(cur.x() == 16, "38d 左边界钳制 x=16");
+        check(cur.x() == 36, "39f 左边界钳制 x=36");
         for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.UP, 80);
-        final boolean upEdge = cur.y() == 16;
+        final boolean upEdge = cur.y() == 36;
         for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.DOWN, 80);
-        check(upEdge && cur.y() == 1904, "38d 上/下边界钳制 y=16 / y=1904（1920−16）");
+        check(upEdge && cur.y() == 1884, "39f 上/下边界钳制 y=36 / y=1884（1920−36）");
         cur.center();
         cur.move(RemoteGridNavigator.Direction.LEFT, 40);
-        check(cur.x() == 500, "38d 步长 40 档：中心左移一格 540→500（步长来自帧，不写死）");
+        check(cur.x() == 500, "39f 步长 40 档：中心左移一格 540→500（步长来自帧，不写死）");
+        cur.center();
+        cur.move(RemoteGridNavigator.Direction.LEFT, 20);
+        check(cur.x() == 520, "39f 步长 20 档：中心左移 540→520");
 
-        // 小屏兜底：可用区 < 32 px 时光标落中心而不是负数。
+        // 39g · 光标可见性：外圈 ≥60 px、线宽 ≥4 px、十字臂 ≥20/线宽 ≥3（纯黑由绘制层保证）。
+        check(RemoteCursor.EDGE_MARGIN == 36
+                        && RemoteCursor.RING_DIAMETER >= 60 && RemoteCursor.RING_STROKE >= 4
+                        && RemoteCursor.CROSS_ARM >= 20 && RemoteCursor.CROSS_STROKE >= 3,
+                "39g 光标可见性：64 px 外圈 / 5 px 线宽 / 20 px 十字 / 3 px 线宽 / 36 px 边距");
+
+        // 小屏兜底：可用区 < 72 px（2×36）时光标落中心而不是负数。
         RemoteCursor tiny = new RemoteCursor(0, 0, 20, 20);
-        check(tiny.x() == 10 && tiny.y() == 10, "38d 可用区过窄时落中心（不产生负坐标）");
+        check(tiny.x() == 10 && tiny.y() == 10, "39f 可用区过窄时落中心（不产生负坐标）");
 
         // 38h · overlay 全屏挂起/恢复：HIDE 与 SHOW 成对、无残留。
         RemoteOverlayGovernor gov = new RemoteOverlayGovernor();

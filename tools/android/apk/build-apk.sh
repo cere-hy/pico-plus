@@ -150,11 +150,11 @@ bash "$HERE/../../check_36a11y_gesture.sh" "$APK"
 echo "== 7c/7 组 36b/36d/36e 结构牙（配置随改 / 悬浮框生命周期 / 面板按钮文案）"
 python3 "$HERE/../../check_38_gridprobe.py"
 
-echo "== 7d/7 组 37c/37f/37g/37h/37i 结构牙（排除名单 / 降级与固件零感 / 日志零文本 / 判据随改 / 告知文案）"
-python3 "$HERE/../../check_39_gridremote.py"
+# 7d 空缺：39 批网格结构牙（37c/37f/37g/37h/37i）随 41 批网格下线作废，
+# 判据由 check_41_mousefocus.py 的 39a/39h 接管（旧牙保留文件供历史复跑，不进链）。
 
-echo "== 7e/7 组 38b/38d/38e/38h/38i/38j/38k 结构牙（键面 / 光标与 rc 日志 / 改道自愈 / 全屏成对 / 预算 / 长按）"
-python3 "$HERE/../../check_40_navcomplete.py"
+echo "== 7e/7 组 39a..39h 结构牙（二态 / 抹底 / 九键 / toggle rc / 体感翻页 / 36px / 光标可见性）"
+python3 "$HERE/../../check_41_mousefocus.py"
 
 echo "== 7f/7 版本一致性牙（Manifest ↔ UpdateChecker 兜底 ↔ PackageManager 读口）"
 python3 "$HERE/../../check_version_alignment.py"

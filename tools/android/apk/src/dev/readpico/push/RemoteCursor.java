@@ -11,8 +11,9 @@
  * 三条口径：
  *   ① 初始在可用区中心；
  *   ② 四向移动固定步长（80/40/20，由帧内 param 携带，不在手机侧记状态）；
- *   ③ 钳制 [left+16, right-16] × [top+16, bottom-16]——留 16 px 是因为贴边点击
- *      会被系统手势区吃掉（返回手势/底部条），不是美观问题。
+ *   ③ 钳制 [left+36, right-36] × [top+36, bottom-36]——41 批光标外圈放大到 64 px
+ *      （半径 32），留 36 px 一是保证放大的圈不出屏，二是贴边点击会被系统手势区
+ *      吃掉（返回手势/底部条），不是美观问题。
  *
  * English: pure cursor geometry for the mouse mode. Centered start, fixed step from
  * the frame, clamped 16 px inside the usable screen bounds.
@@ -23,8 +24,18 @@ public final class RemoteCursor {
 
     /** 默认步长；帧没带（老固件）时用它。 */
     public static final int STEP_DEFAULT = 80;
-    /** 距可用区边缘的保底距离：系统手势区会吃掉贴边点击。 */
-    public static final int EDGE_MARGIN = 16;
+    /** 距可用区边缘的保底距离：41 批 64 px 外圈 + 4 px 余量，同时避开系统手势区。 */
+    public static final int EDGE_MARGIN = 36;
+
+    /* 41 批光标可见性（39g 的结构常量，CrossView 与宿主断言共用同一组数）。 */
+    /** 外圈直径：64 px（40 批约 20 px，真机「看不见」）。 */
+    public static final int RING_DIAMETER = 64;
+    /** 外圈线宽：5 px 纯黑。 */
+    public static final int RING_STROKE = 5;
+    /** 中心十字臂长（从圆心向外）：20 px。 */
+    public static final int CROSS_ARM = 20;
+    /** 中心十字线宽：3 px。 */
+    public static final int CROSS_STROKE = 3;
 
     private final int left, top, right, bottom;
     private int x, y;

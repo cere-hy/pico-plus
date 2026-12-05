@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 中文：40 批 —— 鼠标遥控的 Android 壳（坐标光标 + dispatchGesture 轻点 + 准星）。
+ * 41 批：光标重做为「64 px 外圈 + 20 px 十字」大字高对比准星（40 批 48 px 十字
+ * + 12 px 圆，真机报「看不见、找不到」）；移动只刷旧/新两块脏矩形。
  *
  * 为什么需要第四态：38/39 两批把节点路线的天花板摸清了——小红书这类「纯 touch
  * listener」的界面，节点树里没有可点候选。鼠标态与节点树无关：方向键移坐标，
@@ -48,7 +50,9 @@ public final class RemoteMouseSession {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final WindowManager wm;
     private final RemoteOverlayGovernor governor = new RemoteOverlayGovernor();
-    private final Paint cross = new Paint();
+    /** 41 批：外圈 5 px 纯黑；十字 3 px 纯黑。16 灰阶下用最黑档，不用灰。 */
+    private final Paint ring = new Paint();
+    private final Paint arm = new Paint();
 
     private RemoteCursor cursor;
     private View overlay;
@@ -61,10 +65,14 @@ public final class RemoteMouseSession {
     public RemoteMouseSession(RemoteGestureService svc) {
         this.svc = svc;
         this.wm = (WindowManager) svc.getSystemService(Context.WINDOW_SERVICE);
-        cross.setStyle(Paint.Style.STROKE);
-        cross.setStrokeWidth(4f);
-        cross.setColor(Color.rgb(20, 20, 20));
-        cross.setAntiAlias(false);
+        ring.setStyle(Paint.Style.STROKE);
+        ring.setStrokeWidth((float) RemoteCursor.RING_STROKE);
+        ring.setColor(Color.BLACK);
+        ring.setAntiAlias(false);
+        arm.setStyle(Paint.Style.STROKE);
+        arm.setStrokeWidth((float) RemoteCursor.CROSS_STROKE);
+        arm.setColor(Color.BLACK);
+        arm.setAntiAlias(false);
     }
 
     public boolean isActive() { return active; }
@@ -146,8 +154,18 @@ public final class RemoteMouseSession {
 
     private void move(RemoteGridNavigator.Direction d, int step) {
         if (cursor == null) return;
+        final int oldX = cursor.x(), oldY = cursor.y();
         final boolean moved = cursor.move(d, step);
-        if (overlay != null) overlay.invalidate();
+        if (overlay != null) {
+            if (moved) {
+                // 39g：只刷旧位置 + 新位置两块脏矩形，各外扩 36 px 盖住 64 px 外圈。
+                overlay.invalidate(oldX - 36, oldY - 36, oldX + 36, oldY + 36);
+                overlay.invalidate(cursor.x() - 36, cursor.y() - 36,
+                        cursor.x() + 36, cursor.y() + 36);
+            } else {
+                overlay.invalidate(); // 贴边没动：整页一次，把边缘压暗的残影抹掉
+            }
+        }
         Log.i(TAG, "MOUSE move " + d + " step=" + (step > 0 ? step : RemoteCursor.STEP_DEFAULT)
                 + " x=" + cursor.x() + " y=" + cursor.y() + (moved ? "" : " (edge)"));
     }
@@ -281,7 +299,8 @@ public final class RemoteMouseSession {
         overlay = null;
     }
 
-    /** 十字准星：48 px 十字 + 12 px 圆，够醒目又不遮内容。 */
+    /** 41 批大字准星：64 px 外圈（5 px 纯黑）+ 20 px 十字（3 px 纯黑）。
+     *  尺寸取自 RemoteCursor 常量，宿主断言与绘制共用同一组数，不各写一份。 */
     private final class CrossView extends View {
         private final RemoteMouseSession src;
 
@@ -295,9 +314,13 @@ public final class RemoteMouseSession {
             final RemoteCursor cur = src.cursor;
             if (cur == null) return;
             final int x = cur.x(), y = cur.y();
-            canvas.drawLine(x - 24, y, x + 24, y, cross);
-            canvas.drawLine(x, y - 24, x, y + 24, cross);
-            canvas.drawCircle(x, y, 12, cross);
+            final float radius = RemoteCursor.RING_DIAMETER / 2f
+                    - RemoteCursor.RING_STROKE / 2f;
+            canvas.drawCircle(x, y, radius, ring);
+            canvas.drawLine(x - RemoteCursor.CROSS_ARM, y,
+                    x + RemoteCursor.CROSS_ARM, y, arm);
+            canvas.drawLine(x, y - RemoteCursor.CROSS_ARM,
+                    x, y + RemoteCursor.CROSS_ARM, arm);
         }
     }
 }

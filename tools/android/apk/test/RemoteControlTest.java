@@ -589,7 +589,7 @@ public final class RemoteControlTest {
                         && act35[1] == RemoteDispatcher.Action.PREV && ch35[1] == RemoteDispatcher.Channel.MEDIA,
                 "35e：ev10/param0 → MEDIA/NEXT；ev11/param0 → MEDIA/PREV");
 
-        // 35f · 阅读模式 → 手势翻页（ev10 上滑 param0 / ev11 下滑 param1）
+        // 35f → 39e · 41 批阅读并入鼠标：体感改做上下滚（ev10 下滑 param1 / ev11 上滑 param0）
         final RemoteDispatcher.Action[] act35f = new RemoteDispatcher.Action[2];
         final RemoteDispatcher.Channel[] ch35f = new RemoteDispatcher.Channel[2];
         final long[] par35f = new long[2];
@@ -609,129 +609,99 @@ public final class RemoteControlTest {
         float[] up35f = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(par35f[0], 1080, 1920);
         float[] dn35f = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(par35f[1], 1080, 1920);
         check(act35f[0] == RemoteDispatcher.Action.PAGE && ch35f[0] == RemoteDispatcher.Channel.GESTURE
-                        && par35f[0] == 0L && act35f[1] == RemoteDispatcher.Action.PAGE
-                        && ch35f[1] == RemoteDispatcher.Channel.GESTURE && par35f[1] == 1L
-                        && up35f[0] == 540f && up35f[1] == 1440f && up35f[3] == 480f
-                        && dn35f[1] == 480f && dn35f[3] == 1440f,
-                "35f：ev10/param1 → GESTURE/PAGE(上滑 0)；ev11/param1 → GESTURE/PAGE(下滑 1)，x 居中");
+                        && par35f[0] == 1L && act35f[1] == RemoteDispatcher.Action.PAGE
+                        && ch35f[1] == RemoteDispatcher.Channel.GESTURE && par35f[1] == 0L
+                        && up35f[0] == 540f && up35f[1] == 480f && up35f[3] == 1440f
+                        && dn35f[1] == 1440f && dn35f[3] == 480f,
+                "39e：ev10/param1 → PAGE(下滑 1=上滚)；ev11/param1 → PAGE(上滑 0=下滚)，x 居中");
 
-        // ============ 组 38（40 批：四态矩阵 / 鼠标路由 / ev7 修正）============
+        // ============ 组 39（41 批：二态 / 鼠标专精 / toggle）============
 
-        // 38c · param=2 五键路由：物理方向键全权接管四向，翻页=确认。
-        RemoteDispatcher.Route g3 = RemoteDispatcher.routeOf(3, 2L);
-        RemoteDispatcher.Route g4 = RemoteDispatcher.routeOf(4, 2L);
-        RemoteDispatcher.Route g5 = RemoteDispatcher.routeOf(5, 2L);
-        RemoteDispatcher.Route g6 = RemoteDispatcher.routeOf(6, 2L);
-        RemoteDispatcher.Route g7 = RemoteDispatcher.routeOf(7, 2L);
-        check(g3.action == RemoteDispatcher.Action.GRID_UP && g3.channel == RemoteDispatcher.Channel.GRID
-                        && g4.action == RemoteDispatcher.Action.GRID_DOWN
-                        && g5.action == RemoteDispatcher.Action.GRID_LEFT
-                        && g6.action == RemoteDispatcher.Action.GRID_RIGHT
-                        && g7.action == RemoteDispatcher.Action.GRID_CONFIRM
-                        && "grid".equals(g3.mode),
-                "38c：param=2 五键 → GRID 上/下/左/右/确认（39 批只绑 ev7/10/11，本批补齐四向）");
+        // 39a · 二态：param=0 视频、param=1 鼠标；步长档仍在 bit2..3。
+        RemoteDispatcher.Route vPrev = RemoteDispatcher.routeOf(3, 0L);
+        RemoteDispatcher.Route mPrev = RemoteDispatcher.routeOf(3, 1L);
+        RemoteDispatcher.Route mPrev40 = RemoteDispatcher.routeOf(3, 5L); // 1 | 1<<2
+        check(vPrev.action == RemoteDispatcher.Action.PREV
+                        && vPrev.channel == RemoteDispatcher.Channel.MEDIA && vPrev.param == 0L
+                        && mPrev.action == RemoteDispatcher.Action.MOUSE_UP
+                        && mPrev.channel == RemoteDispatcher.Channel.MOUSE && mPrev.param == 80L
+                        && mPrev40.action == RemoteDispatcher.Action.MOUSE_UP
+                        && mPrev40.param == 40L,
+                "39a：二态路由 param=0 视频 / param=1 鼠标；步长档 5→40 px");
 
-        // 38c · param=3 五键路由：鼠标态；param 出参是步长像素。
-        RemoteDispatcher.Route m3 = RemoteDispatcher.routeOf(3, 3L);
-        RemoteDispatcher.Route m4 = RemoteDispatcher.routeOf(4, 3L);
-        RemoteDispatcher.Route m5 = RemoteDispatcher.routeOf(5, 3L);
-        RemoteDispatcher.Route m6 = RemoteDispatcher.routeOf(6, 3L);
-        RemoteDispatcher.Route m7 = RemoteDispatcher.routeOf(7, 3L);
-        check(m3.action == RemoteDispatcher.Action.MOUSE_UP && m3.channel == RemoteDispatcher.Channel.MOUSE
-                        && m4.action == RemoteDispatcher.Action.MOUSE_DOWN
-                        && m5.action == RemoteDispatcher.Action.MOUSE_LEFT
-                        && m6.action == RemoteDispatcher.Action.MOUSE_RIGHT
-                        && m7.action == RemoteDispatcher.Action.MOUSE_TAP
-                        && m3.param == 80L && "mouse".equals(m3.mode),
-                "38c：param=3 五键 → MOUSE 上/下/左/右/轻点，出参步长 80 px");
+        // 39c · 九键逐格：PAGE 原位=轻点、PAUSE 位=翻页、PLAY=toggle。
+        RemoteDispatcher.Route kPlay = RemoteDispatcher.routeOf(1, 1L);
+        RemoteDispatcher.Route kPause = RemoteDispatcher.routeOf(2, 1L);
+        RemoteDispatcher.Route kUp = RemoteDispatcher.routeOf(3, 1L);
+        RemoteDispatcher.Route kDown = RemoteDispatcher.routeOf(4, 1L);
+        RemoteDispatcher.Route kLeft = RemoteDispatcher.routeOf(5, 1L);
+        RemoteDispatcher.Route kRight = RemoteDispatcher.routeOf(6, 1L);
+        RemoteDispatcher.Route kTap = RemoteDispatcher.routeOf(7, 1L);
+        RemoteDispatcher.Route kBack = RemoteDispatcher.routeOf(8, 1L);
+        RemoteDispatcher.Route kHome = RemoteDispatcher.routeOf(9, 1L);
+        check(kPlay.action == RemoteDispatcher.Action.TOGGLE
+                        && kPlay.channel == RemoteDispatcher.Channel.MEDIA
+                        && kPause.action == RemoteDispatcher.Action.PAGE
+                        && kPause.channel == RemoteDispatcher.Channel.GESTURE && kPause.param == 0L
+                        && kUp.action == RemoteDispatcher.Action.MOUSE_UP
+                        && kDown.action == RemoteDispatcher.Action.MOUSE_DOWN
+                        && kLeft.action == RemoteDispatcher.Action.MOUSE_LEFT
+                        && kRight.action == RemoteDispatcher.Action.MOUSE_RIGHT
+                        && kTap.action == RemoteDispatcher.Action.MOUSE_TAP
+                        && kTap.channel == RemoteDispatcher.Channel.MOUSE
+                        && kBack.action == RemoteDispatcher.Action.BACK
+                        && kHome.action == RemoteDispatcher.Action.HOME,
+                "39c：鼠标态九键（PAGE 原位=轻点、PAUSE 位=翻页、PLAY=toggle、BACK/HOME 不变）");
 
-        // param 第 2..3 位是步长档：1→40、2→20；位域不污染模式低 2 位。
-        check(RemoteDispatcher.routeOf(3, 3L | (1L << 2)).param == 40L
-                        && RemoteDispatcher.routeOf(3, 3L | (2L << 2)).param == 20L
-                        && RemoteDispatcher.modeOf(3L | (1L << 2)) == RemoteDispatcher.MODE_MOUSE
-                        && RemoteDispatcher.stepOf(3L) == 80,
-                "38c：步长档经 param 第 2..3 位（80/40/20），模式低 2 位不受影响");
+        // 39d · toggle 动作与「不撤会话」；rc 入日志由结构牙咬（RemoteMediaBridge）。
+        check(RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.TOGGLE),
+                "39d：TOGGLE 在 keepsSessions 白名单（按暂停/继续不撤准星）");
 
-        // 38c · 位域盲区（37 批「夹具在错误坐标系里全绿」同型）：
-        // 不能只验 modeOf(7)，必须端到端验「带非零步长档的 param 仍路由到鼠标态」。
-        // 若哪天把 modeOf 改成 param == 3 全值比对，上面那条仍绿、这里必定红。
-        RemoteDispatcher.Route m7s1 = RemoteDispatcher.routeOf(3, 7L);   // 3 | 1<<2 = 40 px
-        RemoteDispatcher.Route m11s2 = RemoteDispatcher.routeOf(3, 11L); // 3 | 2<<2 = 20 px
-        RemoteDispatcher.Route tap7 = RemoteDispatcher.routeOf(7, 7L);
-        RemoteDispatcher.Route tap11 = RemoteDispatcher.routeOf(7, 11L);
-        check(m7s1.action == RemoteDispatcher.Action.MOUSE_UP
-                        && m7s1.channel == RemoteDispatcher.Channel.MOUSE
-                        && m7s1.param == 40L && "mouse".equals(m7s1.mode)
-                        && m11s2.action == RemoteDispatcher.Action.MOUSE_UP
-                        && m11s2.channel == RemoteDispatcher.Channel.MOUSE
-                        && m11s2.param == 20L && "mouse".equals(m11s2.mode)
-                        && tap7.action == RemoteDispatcher.Action.MOUSE_TAP
-                        && tap7.channel == RemoteDispatcher.Channel.MOUSE
-                        && tap11.action == RemoteDispatcher.Action.MOUSE_TAP
-                        && tap11.channel == RemoteDispatcher.Channel.MOUSE,
-                "38c：param=7/11（带非零步长档）端到端仍路由到 MOUSE 四向/轻点，步长 40/20");
+        // 39e · 体感改做上下翻页：ev10→swipe down(param=1)、ev11→swipe up(param=0)。
+        RemoteDispatcher.Route tL = RemoteDispatcher.routeOf(10, 1L);
+        RemoteDispatcher.Route tR = RemoteDispatcher.routeOf(11, 1L);
+        check(tL.action == RemoteDispatcher.Action.PAGE
+                        && tL.channel == RemoteDispatcher.Channel.GESTURE && tL.param == 1L
+                        && tR.action == RemoteDispatcher.Action.PAGE
+                        && tR.channel == RemoteDispatcher.Channel.GESTURE && tR.param == 0L,
+                "39e：鼠标态左倾 ev10→PAGE(下滑 1)、右倾 ev11→PAGE(上滑 0)，不碰光标");
 
-        // 38f · BACK/PLAY/PAUSE/HOME 四态语义不变（完备性三问的机器牙）。
-        boolean fixedOk = true;
-        int[] fixedEv = {RemoteEventProto.EV_PLAY, RemoteEventProto.EV_PAUSE,
-                RemoteEventProto.EV_BACK, RemoteEventProto.EV_HOME};
-        RemoteDispatcher.Action[] fixedAct = {RemoteDispatcher.Action.PLAY,
-                RemoteDispatcher.Action.PAUSE, RemoteDispatcher.Action.BACK,
-                RemoteDispatcher.Action.HOME};
-        for (int m = 0; m < 4; m++) {
-            for (int i = 0; i < fixedEv.length; i++) {
-                RemoteDispatcher.Route r = RemoteDispatcher.routeOf(fixedEv[i], (long) m);
-                if (r.action != fixedAct[i] || r.param != 0L || r.mode != null) fixedOk = false;
-            }
+        // 39h · 视频态 ev1..9 与 35 批逐字节回归（param 恒 0、动作不变）。
+        boolean videoOk = true;
+        int[] evs = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        RemoteDispatcher.Action[] acts = {RemoteDispatcher.Action.PLAY,
+                RemoteDispatcher.Action.PAUSE, RemoteDispatcher.Action.PREV,
+                RemoteDispatcher.Action.NEXT, RemoteDispatcher.Action.VOL_UP,
+                RemoteDispatcher.Action.VOL_DOWN, RemoteDispatcher.Action.PAGE,
+                RemoteDispatcher.Action.BACK, RemoteDispatcher.Action.HOME};
+        for (int i = 0; i < evs.length; i++) {
+            RemoteDispatcher.Route r = RemoteDispatcher.routeOf(evs[i], 0L);
+            if (r.action != acts[i] || r.param != 0L || r.mode != null) videoOk = false;
         }
-        check(fixedOk,
-                "38f：BACK/PLAY/PAUSE/HOME 四态动作/通道/param 全部不变（按暂停不撤会话）");
+        check(videoOk, "39h：视频态 ev1..9 动作/param/日志标签与 35 批逐字节同");
 
-        // 38g · ev7 阅读态修正：0/1 态都归 param=0（上滑），与 35 批逐字节同。
-        RemoteDispatcher.Route p0 = RemoteDispatcher.routeOf(7, 0L);
-        RemoteDispatcher.Route p1 = RemoteDispatcher.routeOf(7, 1L);
-        check(p0.action == RemoteDispatcher.Action.PAGE && p0.channel == RemoteDispatcher.Channel.GESTURE
-                        && p0.param == 0L
-                        && p1.action == RemoteDispatcher.Action.PAGE && p1.param == 0L,
-                "38g：ev7 阅读态 param=0（上滑），39 批 param=1（下滑）的回归收口");
+        // 白名单边界：鼠标态动作都不撤会话；视频态媒体键收到即撤（模式已切回）。
+        check(RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.MOUSE_UP)
+                        && RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.MOUSE_TAP)
+                        && RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.PAGE)
+                        && !RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.PREV)
+                        && !RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.VOL_UP),
+                "39c：鼠标态动作 + PAGE 全在白名单；PREV/VOL_UP 是视频态键，收到即撤会话");
 
-        // 38k · 长按 VOL 的媒体覆盖：走 MEDIA/VOL_*_HOLD，且 keepsSessions=true。
-        RemoteDispatcher.Route holdUp = RemoteDispatcher.routeOf(5, 2L | RemoteDispatcher.PARAM_MEDIA_OVERRIDE);
-        RemoteDispatcher.Route holdDown = RemoteDispatcher.routeOf(6, 3L | RemoteDispatcher.PARAM_MEDIA_OVERRIDE);
-        check(holdUp.action == RemoteDispatcher.Action.VOL_UP_HOLD
-                        && holdUp.channel == RemoteDispatcher.Channel.MEDIA
-                        && holdDown.action == RemoteDispatcher.Action.VOL_DOWN_HOLD
-                        && RemoteDispatcher.keepsSessions(holdUp.action)
-                        && RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.PLAY)
-                        && RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.BACK)
-                        && !RemoteDispatcher.keepsSessions(RemoteDispatcher.Action.GRID_UP),
-                "38k：长按 VOL → MEDIA/VOL_*_HOLD（bit4），不撤会话；方向键仍撤（模式切换）");
-
-        // 模式位越界（掩码后仍是 0..3；param=0x10 的高位不参与模式）按视频处理。
-        check(RemoteDispatcher.routeOf(10, 0x00000010L).channel == RemoteDispatcher.Channel.MEDIA
-                        && RemoteDispatcher.modeOf(2L) == RemoteDispatcher.MODE_GRID
-                        && RemoteDispatcher.modeOf(3L) == RemoteDispatcher.MODE_MOUSE,
-                "38c：模式只取低 2 位，高位不影响判定（0/1/2/3 四值合法）");
-
-        // 网格/鼠标帧的分派日志必须带 mode=，且不写成 tilt=。
-        final java.util.List<String> logs37h = new java.util.ArrayList<String>();
-        RemoteEventRouter r37h = new RemoteEventRouter();
-        r37h.setLogger(new RemoteEventRouter.Log() {
-            @Override public void log(String line) { logs37h.add(line); }
+        // 鼠标帧日志带 mode=mouse 与 ev=，不误写成 tilt=。
+        final java.util.List<String> logs39 = new java.util.ArrayList<String>();
+        RemoteEventRouter r39 = new RemoteEventRouter();
+        r39.setLogger(new RemoteEventRouter.Log() {
+            @Override public void log(String line) { logs39.add(line); }
         });
-        r37h.setEnabled(true);
-        r37h.setMediaCapable(true);
-        r37h.setConnected(true);
-        r37h.handle(RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 140L, 2L, 0L), 140L);
-        final String gridLog = join30(logs37h);
-        logs37h.clear();
-        r37h.setConnected(true);
-        r37h.handle(RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 150L, 3L, 1L), 150L);
-        final String mouseLog = join30(logs37h);
-        check(gridLog.contains("mode=grid") && gridLog.contains("GRID/GRID_CONFIRM")
-                        && !gridLog.contains("tilt=PAGE")
-                        && mouseLog.contains("mode=mouse") && mouseLog.contains("MOUSE/MOUSE_TAP"),
-                "38c：网格/鼠标帧日志带 mode=grid/mouse 与 ev=（不误写成 tilt=）");
+        r39.setEnabled(true);
+        r39.setMediaCapable(true);
+        r39.setConnected(true);
+        r39.handle(RemoteEventProto.encode(RemoteEventProto.EV_PAGE, 150L, 1L, 1L), 150L);
+        final String mouseLog = join30(logs39);
+        check(mouseLog.contains("mode=mouse") && mouseLog.contains("MOUSE/MOUSE_TAP")
+                        && !mouseLog.contains("tilt=PAGE"),
+                "39c：鼠标帧日志带 mode=mouse 与 ev=（不误写成 tilt=）");
 
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);

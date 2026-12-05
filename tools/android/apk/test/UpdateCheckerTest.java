@@ -31,12 +31,12 @@ public final class UpdateCheckerTest {
         System.out.println("UpdateCheckerTest（步 5 更新检测，纯逻辑，零 android 依赖）:");
 
         // ---- 40 批版本统一：兜底值与 AndroidManifest 对齐，绑定后以 PackageManager 为真相 ----
-        check(UpdateChecker.CURRENT_VERSION_CODE == 58,
-                "兜底 versionCode=58 与 AndroidManifest 对齐（40 批版本统一）");
-        check("1.9.25".equals(UpdateChecker.CURRENT_VERSION_NAME),
-                "兜底 versionName=1.9.25 与 AndroidManifest 对齐");
-        check(UpdateChecker.currentCode() == 58
-                        && "1.9.25".equals(UpdateChecker.currentName()),
+        check(UpdateChecker.CURRENT_VERSION_CODE == 59,
+                "兜底 versionCode=59 与 AndroidManifest 对齐（41 批顺延）");
+        check("1.9.26".equals(UpdateChecker.CURRENT_VERSION_NAME),
+                "兜底 versionName=1.9.26 与 AndroidManifest 对齐");
+        check(UpdateChecker.currentCode() == 59
+                        && "1.9.26".equals(UpdateChecker.currentName()),
                 "未绑定时 currentCode/currentName 取 Manifest 对齐兜底");
 
         // ---- 版本源：自家 Pages 域独立 json，正式端点改一行常量 ----
@@ -119,7 +119,7 @@ public final class UpdateCheckerTest {
         // 兜底常量不被改写（39/40 批 UI 停 55/1.9.22 的根因就是读口取了常量）。
         UpdateChecker.bindFromPackageManager(99, "9.9.9");
         check(UpdateChecker.currentCode() == 99 && "9.9.9".equals(UpdateChecker.currentName())
-                        && UpdateChecker.CURRENT_VERSION_CODE == 58,
+                        && UpdateChecker.CURRENT_VERSION_CODE == 59,
                 "40 批：PackageManager 绑定后 currentCode/currentName 返回真值，兜底常量不被改写");
         UpdateChecker.resetBindingForTest();
 

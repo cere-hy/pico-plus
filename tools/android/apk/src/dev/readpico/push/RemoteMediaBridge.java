@@ -20,14 +20,21 @@ package dev.readpico.push;
 
 import android.content.Context;
 import android.media.AudioManager;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.util.Log;
 import android.view.KeyEvent;
 
 import com.cere.readpico.wallpaper.RemoteDispatcher;
 
 public final class RemoteMediaBridge {
+    private static final String TAG = "RemoteMedia";
+    private final Context ctx;
     private final AudioManager am;
 
     public RemoteMediaBridge(Context c) {
+        ctx = c;
         am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
     }
 
@@ -50,6 +57,10 @@ public final class RemoteMediaBridge {
             // 动作是为了让投递壳知道「这帧不该撤会话」。
             case VOL_UP_HOLD:   return volume(AudioManager.ADJUST_RAISE);
             case VOL_DOWN_HOLD: return volume(AudioManager.ADJUST_LOWER);
+            // 41 批：鼠标态 PLAY 键 = 播放/暂停 toggle。先查活跃 MediaSession 的
+            // PlaybackState 决定发 PLAY 还是 PAUSE；查不到（无通知监听权限）退回
+            // 系统 PLAY_PAUSE 键。两条路都把结果 boolean 写进日志（39d）。
+            case TOGGLE:        return toggle();
             default:        return false;
         }
     }
@@ -59,6 +70,41 @@ public final class RemoteMediaBridge {
         am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
         am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0));
         return true;
+    }
+
+    /**
+     * 播放/暂停 toggle：playing → PAUSE，否则 → PLAY。
+     * `getActiveSessions` 需要通知监听/MEDIA_CONTENT_CONTROL 权限，普通侧载拿不到时
+     * 抛 SecurityException——此时退回 KEYCODE_MEDIA_PLAY_PAUSE，由系统自己反转。
+     */
+    private boolean toggle() {
+        boolean playing = false;
+        boolean known = false;
+        try {
+            MediaSessionManager msm =
+                    (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (msm != null) {
+                java.util.List<MediaController> list = msm.getActiveSessions(null);
+                if (list != null && !list.isEmpty()) {
+                    PlaybackState st = list.get(0).getPlaybackState();
+                    if (st != null) {
+                        playing = st.getState() == PlaybackState.STATE_PLAYING;
+                        known = true;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            // 无通知监听授权：不当作失败，退回系统级 PLAY_PAUSE。
+        }
+        if (known) {
+            final boolean rc = key(playing ? KeyEvent.KEYCODE_MEDIA_PAUSE
+                                           : KeyEvent.KEYCODE_MEDIA_PLAY);
+            Log.i(TAG, "TOGGLE " + (playing ? "playing->pause" : "paused->play") + " rc=" + rc);
+            return rc;
+        }
+        final boolean rc = key(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+        Log.i(TAG, "TOGGLE fallback playpause rc=" + rc);
+        return rc;
     }
 
     private boolean volume(int dir) {

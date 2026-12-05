@@ -32,17 +32,18 @@ import java.util.List;
 public final class RemoteDispatcher {
 
     /** 分派动作：与协议事件一一对应，外加非投递处置。
-     *  39 批追加 GRID_*：网格语义不是新事件号，是**同一事件在 param=2 下的另一种
-     *  去向**（ev7 翻页 → 确认；ev10/11 倾斜 → 焦点 next/prev）。
-     *  40 批补 GRID 四向与 MOUSE 五键：四态矩阵把「物理方向键」从媒体键里解放出来，
-     *  事件号仍是一个没加——param 低 2 位说去哪一态，第 2..3 位说步长。 */
+     *  39/40 批的 GRID_* 保留但 41 批起**不可达**（固件二态不再产生 param=2/3）；
+     *  41 批鼠标态：四向 + 轻点 + 翻页（PAGE）+ toggle（TOGGLE）。
+     *  事件号仍是一个没加——param 低 2 位说 0 视频 / 1 鼠标，第 2..3 位说步长。 */
     public enum Action {
         PLAY, PAUSE, PREV, NEXT, VOL_UP, VOL_DOWN,
         PAGE, BACK, HOME,
+        /** 41 批：PLAY 键在鼠标态做播放/暂停 toggle（查 MediaController 状态反转）。 */
+        TOGGLE,
         GRID_CONFIRM, GRID_NEXT, GRID_PREV,
         GRID_UP, GRID_DOWN, GRID_LEFT, GRID_RIGHT,
         MOUSE_UP, MOUSE_DOWN, MOUSE_LEFT, MOUSE_RIGHT, MOUSE_TAP,
-        /** 长按 VOL 的媒体覆盖：仍是 ev5/6，但语义回到媒体，且**不退出**当前会话。 */
+        /** 旧帧兼容：40 批的 VOL 长按媒体覆盖，41 批固件不再发，保留动作只为读旧帧。 */
         VOL_UP_HOLD, VOL_DOWN_HOLD,
         UNKNOWN_IGNORED, DISABLED, DISCONNECTED
     }
@@ -50,19 +51,19 @@ public final class RemoteDispatcher {
     /** 通道：媒体 / 无障碍手势 / 网格导航 / 鼠标光标 / 无。 */
     public enum Channel { MEDIA, GESTURE, GRID, MOUSE, NONE }
 
-    /** 模式位（param 低 2 位）：0 视频 / 1 阅读 / 2 网格 / 3 鼠标。 */
+    /** 模式位（param 低 2 位）：41 批二态 0 视频 / 1 鼠标。2/3 保留为不可达旧值。 */
     public static final int MODE_VIDEO = 0;
-    public static final int MODE_READING = 1;
-    public static final int MODE_GRID = 2;
-    public static final int MODE_MOUSE = 3;
+    public static final int MODE_MOUSE = 1;
+    /** @deprecated 41 批网格下线，仅用于读旧帧；固件不再产生。 */
+    @Deprecated public static final int MODE_GRID = 2;
 
     /**
-     * param 位域（40 批）。为什么步长也挤在 param：push_sink/remote_evt 三件在
-     * 冻结锚内，帧 flags 字节不能碰；低 2 位的模式语义不变，老接收端只取低 2 位，
+     * param 位域（40 批引入，41 批收敛）。为什么步长也挤在 param：push_sink/remote_evt
+     * 三件在冻结锚内，帧 flags 字节不能碰；低 2 位的模式语义不变，老接收端只取低 2 位，
      * 因此这是向后兼容的扩展。
-     *   bit0..1 模式 0..3
+     *   bit0..1 模式 0 视频 / 1 鼠标（2/3 不可达）
      *   bit2..3 步长档 0=80 / 1=40 / 2=20 px（3 保留，按 80）
-     *   bit4    长按 VOL 的媒体覆盖
+     *   bit4    40 批的 VOL 长按媒体覆盖——41 批废弃，不再产生
      */
     public static final int PARAM_MODE_MASK = 0x3;
     public static final int PARAM_STEP_SHIFT = 2;
@@ -162,7 +163,7 @@ public final class RemoteDispatcher {
         public final Channel channel;
         /** 出参：PAGE 时是滑动方向（0 上滑 / 1 下滑），其余为 0。 */
         public final long param;
-        /** 倾斜帧的模式标签（"video" / "reading"），非倾斜帧为 null。 */
+        /** 倾斜/鼠标帧的模式标签（"video" / "mouse"），普通帧为 null。 */
         public final String mode;
 
         Route(Action action, Channel channel, long param, String mode) {
@@ -184,6 +185,8 @@ public final class RemoteDispatcher {
         final int mode = modeOf(param);
         final int step = stepOf(param);
 
+        // 41 批鼠标态（mode=1）：PAGE 原位=轻点、PAUSE 位=翻页、PLAY=toggle；
+        // 体感改做上下翻页（不移动光标）；方向键/VOL 四向移光标。
         if (mode == MODE_MOUSE) {
             switch (event) {
                 case RemoteEventProto.EV_PREV:
@@ -191,24 +194,29 @@ public final class RemoteDispatcher {
                 case RemoteEventProto.EV_NEXT:
                     return new Route(Action.MOUSE_DOWN, Channel.MOUSE, step, "mouse");
                 case RemoteEventProto.EV_VOL_UP:
-                    return mediaOverride(param)
-                            ? new Route(Action.VOL_UP_HOLD, Channel.MEDIA, 0L, "mouse")
-                            : new Route(Action.MOUSE_LEFT, Channel.MOUSE, step, "mouse");
+                    return new Route(Action.MOUSE_LEFT, Channel.MOUSE, step, "mouse");
                 case RemoteEventProto.EV_VOL_DOWN:
-                    return mediaOverride(param)
-                            ? new Route(Action.VOL_DOWN_HOLD, Channel.MEDIA, 0L, "mouse")
-                            : new Route(Action.MOUSE_RIGHT, Channel.MOUSE, step, "mouse");
+                    return new Route(Action.MOUSE_RIGHT, Channel.MOUSE, step, "mouse");
                 case RemoteEventProto.EV_PAGE:
                     return new Route(Action.MOUSE_TAP, Channel.MOUSE, 0L, "mouse");
+                case RemoteEventProto.EV_PLAY:
+                    return new Route(Action.TOGGLE, Channel.MEDIA, 0L, "mouse");
+                case RemoteEventProto.EV_PAUSE:
+                    // 腾出的 PAUSE 位：手工翻页（下一页，上滑 param=0）。
+                    return new Route(Action.PAGE, Channel.GESTURE, 0L, "mouse");
                 case RemoteEventProto.EV_TILT_L:
-                    return new Route(Action.MOUSE_LEFT, Channel.MOUSE, step, "mouse");
+                    // 左倾=上滚（swipe down，param=1），与翻页共用 RemoteSwipeGeometry。
+                    return new Route(Action.PAGE, Channel.GESTURE, 1L, "mouse");
                 case RemoteEventProto.EV_TILT_R:
-                    return new Route(Action.MOUSE_RIGHT, Channel.MOUSE, step, "mouse");
+                    // 右倾=下滚（swipe up，param=0）。
+                    return new Route(Action.PAGE, Channel.GESTURE, 0L, "mouse");
                 default:
-                    break; // PLAY/PAUSE/BACK/HOME 四态不变，落到下方公共路径
+                    break; // BACK/HOME 二态语义不变，落到下方公共路径
             }
         }
 
+        // 网格态（param=2）41 批已下线：固件不再产生。分支保留只为读旧帧不崩，
+        // 不做物理删除（避免 dex 大面积改动）。运行时不可达。
         if (mode == MODE_GRID) {
             switch (event) {
                 case RemoteEventProto.EV_PREV:
@@ -235,26 +243,22 @@ public final class RemoteDispatcher {
         }
 
         if (event == RemoteEventProto.EV_PAGE) {
-            // 40 批统一规则：0/1 态翻页键的方向位恒 0（上滑）。39 批把 mode 当 param
-            // 发，阅读态会变成 param=1（下滑）——那是语义回归，本批收口。
+            // 视频态翻页：上滑（param=0），与 35 批逐字节同。
             return new Route(Action.PAGE, Channel.GESTURE, 0L, null);
         }
         if (RemoteEventProto.isTiltEvent(event)) {
-            if (mode == MODE_READING) {
-                return new Route(Action.PAGE, Channel.GESTURE,
-                        event == RemoteEventProto.EV_TILT_L ? 0L : 1L, "reading");
-            }
+            // 视频态体感：左倾下一条、右倾上一条（媒体通道，35/37 批语义不变）。
             return new Route(event == RemoteEventProto.EV_TILT_L ? Action.NEXT : Action.PREV,
                     Channel.MEDIA, 0L, "video");
         }
-        // ev1/2/8/9（以及 0/1 态下的 ev3..6）：param 恒 0，不让脏位改变语义。
+        // ev1/2/8/9（以及视频态下的 ev3..6）：param 恒 0，不让脏位改变语义。
         return new Route(actionOf(event), channelOf(event), 0L, null);
     }
 
-    /** param 低 2 位的模式（0..3）。掩码之后恒在值域内，保留分支是为了可读。 */
+    /** param 低 2 位的模式（0 视频 / 1 鼠标；2/3 为不可达旧值）。 */
     public static int modeOf(long param) {
-        final int m = (int) (param & PARAM_MODE_MASK);
-        return m <= MODE_MOUSE ? m : MODE_VIDEO;
+        // 掩码后恒在 0..3；41 批只用 0/1，2/3 作为不可达旧值原样返回（读旧帧不崩）。
+        return (int) (param & PARAM_MODE_MASK);
     }
 
     /** 步长档 → 像素。未知档按 80，与固件 rm_step_px() 同口径。 */
@@ -275,10 +279,16 @@ public final class RemoteDispatcher {
      */
     public static boolean keepsSessions(Action a) {
         switch (a) {
-            case PLAY: case PAUSE: case BACK: case HOME:
+            // 41 批：鼠标态的所有操作都必须保持会话——方向键/轻点/翻页/toggle
+            // 都发生在「仍在鼠标态」时，按一下就撤框等于把鼠标模式做废。
+            case PLAY: case PAUSE: case TOGGLE: case PAGE: case BACK: case HOME:
+            case MOUSE_UP: case MOUSE_DOWN: case MOUSE_LEFT: case MOUSE_RIGHT:
+            case MOUSE_TAP:
+            // 旧帧兼容：40 批 VOL 长按媒体覆盖，41 批固件不再发。
             case VOL_UP_HOLD: case VOL_DOWN_HOLD:
                 return true;
             default:
+                // PREV/NEXT/VOL_UP/VOL_DOWN = 视频态媒体键：收到即说明模式已切回视频。
                 return false;
         }
     }
