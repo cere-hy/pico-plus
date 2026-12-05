@@ -55,10 +55,14 @@ public final class RemoteNodeScan {
     public static final String SELF_PKG = "dev.readpico.push";
 
     /**
-     * 降级原因。与 38 批设计稿 §二 一一对应，另加 EXCLUDED（系统 UI / 输入法 / 自身）。
+     * 降级原因。与 38 批设计稿 §二 一一对应，另加 EXCLUDED（系统 UI / 输入法 / 自身）
+     * 与 NARROW（40 批：候选全挤在顶部/底部 15% 的窄带，典型是播放器页面的返回条）。
      * 名字入日志，因此不写中文、不改措辞。
      */
-    public enum Degrade { NONE, NULL_ROOT, WEBVIEW, SPARSE, EXCLUDED }
+    public enum Degrade { NONE, NULL_ROOT, WEBVIEW, SPARSE, EXCLUDED, NARROW }
+
+    /** 40 批：窄带判据——候选中心全在 top 15% 之上或 bottom 15% 之下。 */
+    public static final double NARROW_BAND = 0.15;
 
     private RemoteNodeScan() { }
 
@@ -166,7 +170,27 @@ public final class RemoteNodeScan {
         if (r.rootClass != null && r.rootClass.contains("WebView")) return Degrade.WEBVIEW;
         if (isExcludedPackage(r.rootPkg)) return Degrade.EXCLUDED;
         if (r.inViewport < 2) return Degrade.SPARSE;
+        if (allNarrow(r, viewW, viewH)) return Degrade.NARROW;
         return Degrade.NONE;
+    }
+
+    /**
+     * 候选全在上下两条窄带里：这种界面（全屏播放器只留顶部返回条、底部工具栏）
+     * 网格语义没有意义，40 批改道鼠标光标。只看视口内候选；没有候选时不判窄带
+     * （那是 SPARSE 的职责，优先级更高）。
+     */
+    public static boolean allNarrow(Result r, int viewW, int viewH) {
+        if (r == null || r.boxes == null || viewW <= 0 || viewH <= 0) return false;
+        final int topBand = (int) (viewH * NARROW_BAND);
+        final int bottomBand = viewH - topBand;
+        boolean any = false;
+        for (Box b : r.boxes) {
+            if (!b.inViewport(viewW, viewH)) continue;
+            any = true;
+            final int cy = b.cy();
+            if (cy >= topBand && cy <= bottomBand) return false;
+        }
+        return any;
     }
 
     /**

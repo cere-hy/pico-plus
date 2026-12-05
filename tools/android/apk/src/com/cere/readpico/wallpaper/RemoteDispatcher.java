@@ -31,23 +31,43 @@ import java.util.List;
 
 public final class RemoteDispatcher {
 
-    /** 分派动作：与协议事件一一对应，外加三种非投递处置。
-     *  39 批追加 GRID_* 三项：网格语义不是新事件号，是**同一事件在 param=2 下的另一种
-     *  去向**（ev7 翻页 → 确认；ev10/11 倾斜 → 焦点 next/prev）。 */
+    /** 分派动作：与协议事件一一对应，外加非投递处置。
+     *  39 批追加 GRID_*：网格语义不是新事件号，是**同一事件在 param=2 下的另一种
+     *  去向**（ev7 翻页 → 确认；ev10/11 倾斜 → 焦点 next/prev）。
+     *  40 批补 GRID 四向与 MOUSE 五键：四态矩阵把「物理方向键」从媒体键里解放出来，
+     *  事件号仍是一个没加——param 低 2 位说去哪一态，第 2..3 位说步长。 */
     public enum Action {
         PLAY, PAUSE, PREV, NEXT, VOL_UP, VOL_DOWN,
         PAGE, BACK, HOME,
         GRID_CONFIRM, GRID_NEXT, GRID_PREV,
+        GRID_UP, GRID_DOWN, GRID_LEFT, GRID_RIGHT,
+        MOUSE_UP, MOUSE_DOWN, MOUSE_LEFT, MOUSE_RIGHT, MOUSE_TAP,
+        /** 长按 VOL 的媒体覆盖：仍是 ev5/6，但语义回到媒体，且**不退出**当前会话。 */
+        VOL_UP_HOLD, VOL_DOWN_HOLD,
         UNKNOWN_IGNORED, DISABLED, DISCONNECTED
     }
 
-    /** 通道：媒体 / 无障碍手势 / 网格导航 / 无。 */
-    public enum Channel { MEDIA, GESTURE, GRID, NONE }
+    /** 通道：媒体 / 无障碍手势 / 网格导航 / 鼠标光标 / 无。 */
+    public enum Channel { MEDIA, GESTURE, GRID, MOUSE, NONE }
 
-    /** 模式位（param 低 2 位）：0 视频 / 1 阅读 / 2 网格。其余值按视频，不改语义。 */
+    /** 模式位（param 低 2 位）：0 视频 / 1 阅读 / 2 网格 / 3 鼠标。 */
     public static final int MODE_VIDEO = 0;
     public static final int MODE_READING = 1;
     public static final int MODE_GRID = 2;
+    public static final int MODE_MOUSE = 3;
+
+    /**
+     * param 位域（40 批）。为什么步长也挤在 param：push_sink/remote_evt 三件在
+     * 冻结锚内，帧 flags 字节不能碰；低 2 位的模式语义不变，老接收端只取低 2 位，
+     * 因此这是向后兼容的扩展。
+     *   bit0..1 模式 0..3
+     *   bit2..3 步长档 0=80 / 1=40 / 2=20 px（3 保留，按 80）
+     *   bit4    长按 VOL 的媒体覆盖
+     */
+    public static final int PARAM_MODE_MASK = 0x3;
+    public static final int PARAM_STEP_SHIFT = 2;
+    public static final int PARAM_STEP_MASK = 0x3;
+    public static final int PARAM_MEDIA_OVERRIDE = 0x10;
 
     /** 一次分派的结果（纯值对象，可断言）。 */
     public static final class Result {
@@ -162,18 +182,64 @@ public final class RemoteDispatcher {
      */
     public static Route routeOf(int event, long param) {
         final int mode = modeOf(param);
-        if (event == RemoteEventProto.EV_PAGE) {
-            if (mode == MODE_GRID) {
-                return new Route(Action.GRID_CONFIRM, Channel.GRID, 0L, "grid");
+        final int step = stepOf(param);
+
+        if (mode == MODE_MOUSE) {
+            switch (event) {
+                case RemoteEventProto.EV_PREV:
+                    return new Route(Action.MOUSE_UP, Channel.MOUSE, step, "mouse");
+                case RemoteEventProto.EV_NEXT:
+                    return new Route(Action.MOUSE_DOWN, Channel.MOUSE, step, "mouse");
+                case RemoteEventProto.EV_VOL_UP:
+                    return mediaOverride(param)
+                            ? new Route(Action.VOL_UP_HOLD, Channel.MEDIA, 0L, "mouse")
+                            : new Route(Action.MOUSE_LEFT, Channel.MOUSE, step, "mouse");
+                case RemoteEventProto.EV_VOL_DOWN:
+                    return mediaOverride(param)
+                            ? new Route(Action.VOL_DOWN_HOLD, Channel.MEDIA, 0L, "mouse")
+                            : new Route(Action.MOUSE_RIGHT, Channel.MOUSE, step, "mouse");
+                case RemoteEventProto.EV_PAGE:
+                    return new Route(Action.MOUSE_TAP, Channel.MOUSE, 0L, "mouse");
+                case RemoteEventProto.EV_TILT_L:
+                    return new Route(Action.MOUSE_LEFT, Channel.MOUSE, step, "mouse");
+                case RemoteEventProto.EV_TILT_R:
+                    return new Route(Action.MOUSE_RIGHT, Channel.MOUSE, step, "mouse");
+                default:
+                    break; // PLAY/PAUSE/BACK/HOME 四态不变，落到下方公共路径
             }
-            // 视频 / 阅读：翻页键仍是 35 批的手势翻页，param 原样交给滑动几何。
-            return new Route(Action.PAGE, Channel.GESTURE, param, null);
+        }
+
+        if (mode == MODE_GRID) {
+            switch (event) {
+                case RemoteEventProto.EV_PREV:
+                    return new Route(Action.GRID_UP, Channel.GRID, step, "grid");
+                case RemoteEventProto.EV_NEXT:
+                    return new Route(Action.GRID_DOWN, Channel.GRID, step, "grid");
+                case RemoteEventProto.EV_VOL_UP:
+                    return mediaOverride(param)
+                            ? new Route(Action.VOL_UP_HOLD, Channel.MEDIA, 0L, "grid")
+                            : new Route(Action.GRID_LEFT, Channel.GRID, step, "grid");
+                case RemoteEventProto.EV_VOL_DOWN:
+                    return mediaOverride(param)
+                            ? new Route(Action.VOL_DOWN_HOLD, Channel.MEDIA, 0L, "grid")
+                            : new Route(Action.GRID_RIGHT, Channel.GRID, step, "grid");
+                case RemoteEventProto.EV_PAGE:
+                    return new Route(Action.GRID_CONFIRM, Channel.GRID, 0L, "grid");
+                case RemoteEventProto.EV_TILT_L:
+                    return new Route(Action.GRID_NEXT, Channel.GRID, step, "grid");
+                case RemoteEventProto.EV_TILT_R:
+                    return new Route(Action.GRID_PREV, Channel.GRID, step, "grid");
+                default:
+                    break;
+            }
+        }
+
+        if (event == RemoteEventProto.EV_PAGE) {
+            // 40 批统一规则：0/1 态翻页键的方向位恒 0（上滑）。39 批把 mode 当 param
+            // 发，阅读态会变成 param=1（下滑）——那是语义回归，本批收口。
+            return new Route(Action.PAGE, Channel.GESTURE, 0L, null);
         }
         if (RemoteEventProto.isTiltEvent(event)) {
-            if (mode == MODE_GRID) {
-                return new Route(event == RemoteEventProto.EV_TILT_L
-                        ? Action.GRID_NEXT : Action.GRID_PREV, Channel.GRID, 0L, "grid");
-            }
             if (mode == MODE_READING) {
                 return new Route(Action.PAGE, Channel.GESTURE,
                         event == RemoteEventProto.EV_TILT_L ? 0L : 1L, "reading");
@@ -181,13 +247,40 @@ public final class RemoteDispatcher {
             return new Route(event == RemoteEventProto.EV_TILT_L ? Action.NEXT : Action.PREV,
                     Channel.MEDIA, 0L, "video");
         }
-        return new Route(actionOf(event), channelOf(event), param, null);
+        // ev1/2/8/9（以及 0/1 态下的 ev3..6）：param 恒 0，不让脏位改变语义。
+        return new Route(actionOf(event), channelOf(event), 0L, null);
     }
 
-    /** param 低 2 位的模式；未定义值（3）按视频处理，不因脏位改变语义。 */
+    /** param 低 2 位的模式（0..3）。掩码之后恒在值域内，保留分支是为了可读。 */
     public static int modeOf(long param) {
-        final int m = (int) (param & 0x3L);
-        return m <= MODE_GRID ? m : MODE_VIDEO;
+        final int m = (int) (param & PARAM_MODE_MASK);
+        return m <= MODE_MOUSE ? m : MODE_VIDEO;
+    }
+
+    /** 步长档 → 像素。未知档按 80，与固件 rm_step_px() 同口径。 */
+    public static int stepOf(long param) {
+        final int s = (int) ((param >>> PARAM_STEP_SHIFT) & PARAM_STEP_MASK);
+        return s == 1 ? 40 : (s == 2 ? 20 : 80);
+    }
+
+    /** 长按 VOL 的媒体覆盖位（导航态才可能置位）。 */
+    public static boolean mediaOverride(long param) {
+        return (param & PARAM_MEDIA_OVERRIDE) != 0L;
+    }
+
+    /**
+     * 这一动作是否**不**意味着模式切换（不得据此撤掉网格/鼠标会话）。
+     * 完备性三问的机器牙：BACK 退视频、PLAY/PAUSE 控播放、长按 VOL 调音量，
+     * 三件事都发生在「仍处于网格/鼠标态」的时候，撤会话就是把三问重新打破。
+     */
+    public static boolean keepsSessions(Action a) {
+        switch (a) {
+            case PLAY: case PAUSE: case BACK: case HOME:
+            case VOL_UP_HOLD: case VOL_DOWN_HOLD:
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static Channel channelOf(int event) {

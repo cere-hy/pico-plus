@@ -46,6 +46,10 @@ public final class RemoteMediaBridge {
             case NEXT:      return key(KeyEvent.KEYCODE_MEDIA_NEXT);
             case VOL_UP:    return volume(AudioManager.ADJUST_RAISE);
             case VOL_DOWN:  return volume(AudioManager.ADJUST_LOWER);
+            // 40 批：网格/鼠标态长按 VOL 的媒体覆盖——语义与普通音量相同，单列
+            // 动作是为了让投递壳知道「这帧不该撤会话」。
+            case VOL_UP_HOLD:   return volume(AudioManager.ADJUST_RAISE);
+            case VOL_DOWN_HOLD: return volume(AudioManager.ADJUST_LOWER);
             default:        return false;
         }
     }

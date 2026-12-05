@@ -38,20 +38,28 @@ public final class RemoteAndroidSink implements RemoteEventRouter.Deliver {
     /**
      * 35 批：把帧内 param 带到手势层（PAGE 方向）。媒体通道无方向概念，param 忽略。
      * 39 批：多一条网格通道——param=2 的帧不进媒体也不进手势，进网格会话。
-     * 反方向也要管：**任何非网格帧到达即退出网格态**（param=0/1 = 用户切回了视频/
-     * 阅读）。这条退出判定放在投递壳而不是路由层，因为「网格是否还开着」是手机的
-     * 运行态，不是帧的属性——路由层保持纯函数。
+     * 40 批：多一条鼠标通道（param=3），param 在这里是**步长像素**。
+     *
+     * 退出判定（40 批改写）：只有「模式键语义」的帧才撤会话。PLAY/PAUSE/BACK/HOME
+     * 与长按 VOL 的媒体覆盖在四态里语义不变——按一下暂停就把网格框撤掉，等于把
+     * 完备性三问重新打破。这条判定放在投递壳而不是路由层：「会话是否还开着」是
+     * 手机的运行态，不是帧的属性，路由层保持纯函数。
      */
     @Override
     public void deliver(RemoteDispatcher.Action action, RemoteDispatcher.Channel channel,
                         long param) {
         RemoteGestureService svc = RemoteGestureHolder.get();
         if (channel == RemoteDispatcher.Channel.GRID) {
-            if (svc != null) svc.gridAction(action);
+            if (svc != null) svc.gridAction(action, param);
             return;
         }
-        // 非网格帧：先把网格态收掉（幂等，未开着时是空操作）。
-        if (svc != null) svc.exitGrid("mode-frame " + channel);
+        if (channel == RemoteDispatcher.Channel.MOUSE) {
+            if (svc != null) svc.mouseAction(action, param);
+            return;
+        }
+        if (svc != null && !RemoteDispatcher.keepsSessions(action)) {
+            svc.exitSessions("mode-frame " + channel);
+        }
         if (channel == RemoteDispatcher.Channel.MEDIA) {
             media.perform(action);
         } else if (channel == RemoteDispatcher.Channel.GESTURE) {

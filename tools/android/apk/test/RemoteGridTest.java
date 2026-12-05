@@ -200,6 +200,64 @@ public final class RemoteGridTest {
         check(!t.stale(15000L) && t.stale(15001L),
                 "37f 缓存 5 s 过期：10000 ms 扫描 → 15000 尚新、15001 过期");
 
+        // ════════ 组 38（40 批：光标几何 / 全屏挂起 / 窄带）════════
+
+        // 38d · 光标：中心起步、步长恒定、四角钳制不出屏、贴边返回 false。
+        RemoteCursor cur = new RemoteCursor(1080, 1920);
+        check(cur.x() == 540 && cur.y() == 960,
+                "38d 光标起点 = 可用区中心 (540,960)");
+        cur.move(RemoteGridNavigator.Direction.RIGHT, 80);
+        check(cur.x() == 620 && cur.y() == 960,
+                "38d 一步 80 px：RIGHT 540→620，纵向不动（步长恒定）");
+        for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.RIGHT, 80);
+        check(cur.x() == 1064, "38d 右边界钳制 x=1064（1080−16），推 100 次也不出屏");
+        for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.LEFT, 80);
+        check(cur.x() == 16, "38d 左边界钳制 x=16");
+        for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.UP, 80);
+        final boolean upEdge = cur.y() == 16;
+        for (int i = 0; i < 100; i++) cur.move(RemoteGridNavigator.Direction.DOWN, 80);
+        check(upEdge && cur.y() == 1904, "38d 上/下边界钳制 y=16 / y=1904（1920−16）");
+        cur.center();
+        cur.move(RemoteGridNavigator.Direction.LEFT, 40);
+        check(cur.x() == 500, "38d 步长 40 档：中心左移一格 540→500（步长来自帧，不写死）");
+
+        // 小屏兜底：可用区 < 32 px 时光标落中心而不是负数。
+        RemoteCursor tiny = new RemoteCursor(0, 0, 20, 20);
+        check(tiny.x() == 10 && tiny.y() == 10, "38d 可用区过窄时落中心（不产生负坐标）");
+
+        // 38h · overlay 全屏挂起/恢复：HIDE 与 SHOW 成对、无残留。
+        RemoteOverlayGovernor gov = new RemoteOverlayGovernor();
+        RemoteOverlayGovernor.Op in = gov.onWindow(true, true, true);
+        RemoteOverlayGovernor.Op stay = gov.onWindow(true, false, true);
+        RemoteOverlayGovernor.Op out = gov.onWindow(true, false, false);
+        RemoteOverlayGovernor.Op idle = gov.onWindow(true, true, false);
+        int hides = (in == RemoteOverlayGovernor.Op.HIDE ? 1 : 0);
+        int shows = (out == RemoteOverlayGovernor.Op.SHOW ? 1 : 0);
+        check(in == RemoteOverlayGovernor.Op.HIDE && stay == RemoteOverlayGovernor.Op.NONE
+                        && out == RemoteOverlayGovernor.Op.SHOW
+                        && idle == RemoteOverlayGovernor.Op.NONE
+                        && hides == shows && !gov.suspended(),
+                "38h 进全屏撤一次、退全屏恢复一次，HIDE/SHOW 成对且无残留");
+
+        // 38h · 全屏媒体：两个条件缺一不可（纯判定）。
+        int[] full = {0, 0, 1080, 1920};
+        int[] belowBar = {0, 80, 1080, 1840};
+        java.util.List<String> video = java.util.Arrays.asList(
+                "android.widget.FrameLayout", "android.view.SurfaceView");
+        java.util.List<String> feed = java.util.Arrays.asList(
+                "android.widget.FrameLayout", "androidx.recyclerview.widget.RecyclerView");
+        check(RemoteFullscreen.looksFullscreenVideo(full, 1080, 1920, video)
+                        && RemoteFullscreen.looksFullscreenVideo(belowBar, 1080, 1920, video)
+                        && !RemoteFullscreen.looksFullscreenVideo(full, 1080, 1920, feed)
+                        && !RemoteFullscreen.looksFullscreenVideo(new int[]{0, 0, 1080, 900},
+                        1080, 1920, video),
+                "38h 全屏媒体：铺满可视区 + 视频表面类，缺一则不判（列表预览/半屏播放器不误撤）");
+
+        // 会话没开时窗口变化不得发指令（避免无会话的 overlay 幽灵）。
+        RemoteOverlayGovernor idleGov = new RemoteOverlayGovernor();
+        check(idleGov.onWindow(false, true, true) == RemoteOverlayGovernor.Op.NONE,
+                "38h 会话未开：全屏事件不产生 HIDE（没有东西可撤）");
+
         System.out.println("RemoteGridTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
     }

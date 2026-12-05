@@ -57,9 +57,12 @@ public final class RemoteGridSession {
     static final long ROOT_WAIT_MS = 1500L;
 
     private final RemoteGestureService svc;
+    /** 40 批：降级改道的接收方。网格读不到的界面交给坐标光标，不再只做盲滑。 */
+    private final RemoteMouseSession mouse;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final WindowManager wm;
     private final RemoteGridNavigator nav = new RemoteGridNavigator();
+    private final RemoteOverlayGovernor governor = new RemoteOverlayGovernor();
     private final Paint thin = new Paint();
     private final Paint thick = new Paint();
     private final Paint badge = new Paint();
@@ -72,10 +75,13 @@ public final class RemoteGridSession {
     private int scanGeneration;
     private long lastScanMs = -1L;
     private String degradeNotified;
+    /** 当前是否处于「网格读不到 → 自动改道鼠标」的会话。 */
+    private boolean autoMouse;
     private volatile boolean shutdown;
 
-    public RemoteGridSession(RemoteGestureService svc) {
+    public RemoteGridSession(RemoteGestureService svc, RemoteMouseSession mouse) {
         this.svc = svc;
+        this.mouse = mouse;
         this.wm = (WindowManager) svc.getSystemService(Context.WINDOW_SERVICE);
         thin.setStyle(Paint.Style.STROKE);
         thin.setStrokeWidth(2f);
@@ -89,10 +95,10 @@ public final class RemoteGridSession {
 
     /* ---- 入口：路由层投递过来的网格动作（BLE 回调线程，一律转主线程） ---- */
 
-    public void handle(final RemoteDispatcher.Action action) {
+    public void handle(final RemoteDispatcher.Action action, final long param) {
         if (shutdown || action == null) return;
         main.post(new Runnable() {
-            @Override public void run() { handleOnMain(action); }
+            @Override public void run() { handleOnMain(action, param); }
         });
     }
 
@@ -100,16 +106,19 @@ public final class RemoteGridSession {
     public void exit(final String why) {
         // 快速路径：多数帧到达时根本不在网格态，没必要为每一帧排一个主线程任务
         // （体感 25 Hz 下这是每秒 25 个空 Runnable）。真正的清理仍在主线程做。
-        if (!active && !overlayShowing) return;
+        if (!active && !overlayShowing && !autoMouse) return;
         main.post(new Runnable() {
             @Override public void run() {
-                if (!active && !overlayShowing) { nav.clear(); return; }
+                if (!active && !overlayShowing && !autoMouse) { nav.clear(); return; }
                 active = false;
+                autoMouse = false;
+                mouse.exitAuto(why);
                 scanGeneration++;
                 scanning = false;
                 nav.clear();
                 hideOverlay();
                 degradeNotified = null;
+                governor.reset();
                 Log.i(TAG, "GRID exit (" + why + "): cache cleared, overlay removed");
             }
         });
@@ -123,16 +132,24 @@ public final class RemoteGridSession {
                 scanGeneration++;
                 hideOverlay();
                 nav.clear();
+                mouse.shutdown();
             }
         });
     }
 
     /* ---- 主线程：状态机 ---- */
 
-    private void handleOnMain(RemoteDispatcher.Action a) {
+    private void handleOnMain(RemoteDispatcher.Action a, long param) {
         if (shutdown) return;
         active = true;
         final long now = System.currentTimeMillis();
+
+        // 已经改道鼠标：后续网格动作继续按光标语义走，不再反复扫描。
+        if (autoMouse && mouse.isActive()) {
+            mouse.handle(translate(a), param > 0 ? param : RemoteCursor.STEP_DEFAULT);
+            return;
+        }
+        autoMouse = false;
 
         if (!nav.stale(now)) {
             if (nav.degrade() != RemoteNodeScan.Degrade.NONE) {
@@ -160,6 +177,22 @@ public final class RemoteGridSession {
                 break;
             case GRID_CONFIRM:
                 confirm();
+                break;
+            case GRID_UP:
+                if (nav.move(RemoteGridNavigator.Direction.UP)) redrawOverlay();
+                else toast("已到最上");
+                break;
+            case GRID_DOWN:
+                if (nav.move(RemoteGridNavigator.Direction.DOWN)) redrawOverlay();
+                else toast("已到最下");
+                break;
+            case GRID_LEFT:
+                if (nav.move(RemoteGridNavigator.Direction.LEFT)) redrawOverlay();
+                else toast("已到最左");
+                break;
+            case GRID_RIGHT:
+                if (nav.move(RemoteGridNavigator.Direction.RIGHT)) redrawOverlay();
+                else toast("已到最右");
                 break;
             default:
                 break;
@@ -232,6 +265,8 @@ public final class RemoteGridSession {
                             return;
                         }
                         degradeNotified = null;
+                        autoMouse = false;
+                        mouse.exitAuto("grid usable");
                         showOverlay();
                     }
                 });
@@ -244,6 +279,23 @@ public final class RemoteGridSession {
      * 提示只出一次/每种原因一次——每 25 Hz 抖一次就把屏幕刷成弹幕了。
      */
     private void degradeRoute(RemoteDispatcher.Action a, RemoteNodeScan.Degrade d) {
+        // 40 批：读不到节点的三类界面改道光标——与节点树无关，全 App 可用；
+        // 选中/确认在光标上轻点，轻点失败再由鼠标会话落盲滑兜底。
+        if (d == RemoteNodeScan.Degrade.NARROW || d == RemoteNodeScan.Degrade.WEBVIEW
+                || d == RemoteNodeScan.Degrade.NULL_ROOT) {
+            hideOverlay();
+            autoMouse = true;
+            mouse.enterAuto(String.valueOf(d));
+            mouse.handle(translate(a), RemoteCursor.STEP_DEFAULT);
+            Log.i(TAG, "GRID degrade=" + d + " action=" + a + " -> mouse cursor");
+            final String key = String.valueOf(d);
+            if (!key.equals(degradeNotified)) {
+                degradeNotified = key;
+                toast("此界面不支持网格（" + d + "），已改用光标");
+            }
+            return;
+        }
+        // 其余（SPARSE / EXCLUDED）保持 39 批盲滑：系统窗口上点坐标风险更大。
         final long param = RemoteGridNavigator.fallbackSwipe(a);
         Log.i(TAG, "GRID degrade=" + d + " action=" + a + " -> blind swipe param=" + param);
         svc.perform(RemoteDispatcher.Action.PAGE, param);
@@ -252,6 +304,20 @@ public final class RemoteGridSession {
         if (!key.equals(degradeNotified)) {
             degradeNotified = key;
             toast("此界面不支持网格（" + d + "），已临时滑动");
+        }
+    }
+
+    /** 网格动作 → 光标动作（自动改道时用）。倾斜的 next/prev 映射成左右移。 */
+    private static RemoteDispatcher.Action translate(RemoteDispatcher.Action a) {
+        switch (a) {
+            case GRID_UP: return RemoteDispatcher.Action.MOUSE_UP;
+            case GRID_DOWN: return RemoteDispatcher.Action.MOUSE_DOWN;
+            case GRID_LEFT: return RemoteDispatcher.Action.MOUSE_LEFT;
+            case GRID_RIGHT: return RemoteDispatcher.Action.MOUSE_RIGHT;
+            case GRID_CONFIRM: return RemoteDispatcher.Action.MOUSE_TAP;
+            case GRID_NEXT: return RemoteDispatcher.Action.MOUSE_RIGHT;
+            case GRID_PREV: return RemoteDispatcher.Action.MOUSE_LEFT;
+            default: return a;
         }
     }
 
@@ -360,10 +426,41 @@ public final class RemoteGridSession {
         if (e == null || e.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
         main.post(new Runnable() {
             @Override public void run() {
-                nav.invalidate();
-                hideOverlay();
-                degradeNotified = null;
-                Log.i(TAG, "GRID window changed: cache invalid, next key rescans");
+                final boolean fs = svc.isFullscreenVideo();
+
+                // 自动改道鼠标的会话：全屏时跟着撤准星；退出全屏即自愈——放弃自动
+                // 鼠标，下一次按键重新试网格（前台可能已经换了界面）。
+                if (autoMouse) {
+                    if (!fs) {
+                        autoMouse = false;
+                        mouse.exitAuto("window changed");
+                        nav.invalidate();
+                        hideOverlay();
+                        degradeNotified = null;
+                        Log.i(TAG, "GRID self-heal: leave auto mouse, next key rescans");
+                    } else {
+                        mouse.onWindowChange(true);
+                    }
+                    return;
+                }
+
+                // 手动鼠标态与会话无关，窗口事件照样要驱动它的挂起/恢复。
+                mouse.onWindowChange(fs);
+
+                final RemoteOverlayGovernor.Op op = governor.onWindow(active, overlayShowing, fs);
+                if (op == RemoteOverlayGovernor.Op.HIDE) {
+                    hideOverlay();
+                    Log.i(TAG, "GRID overlay hidden: fullscreen");
+                } else if (op == RemoteOverlayGovernor.Op.SHOW) {
+                    nav.invalidate();
+                    showOverlay();
+                    Log.i(TAG, "GRID overlay restored: fullscreen exit");
+                } else if (!fs) {
+                    nav.invalidate();
+                    hideOverlay();
+                    degradeNotified = null;
+                    Log.i(TAG, "GRID window changed: cache invalid, next key rescans");
+                }
             }
         });
     }

@@ -175,6 +175,27 @@ public final class RemoteNodeScanTest {
                         && RemoteNodeScan.decide(r37c2, 1080, 1920) == RemoteNodeScan.Degrade.EXCLUDED,
                 "37c 根是系统窗口 / 自身时 decide=EXCLUDED（整页降级，不是逐框过滤）");
 
+        // ── 38e：窄带降级（候选全在 top 15% / bottom 15%）─────────────────
+        Fake player = new Fake(0, 0, 1080, 1920);
+        player.kid(new Fake(40, 80, 200, 200).click(true));        // 顶部返回条
+        player.kid(new Fake(900, 1760, 1040, 1860).click(true));   // 底部工具条
+        RemoteNodeScan.Result narrow = RemoteNodeScan.scan(player, 1080, 1920);
+        check(RemoteNodeScan.decide(narrow, 1080, 1920) == RemoteNodeScan.Degrade.NARROW,
+                "38e 窄带：两个候选都在上下 15% 带内 → NARROW（改道光标）");
+
+        Fake mixed = new Fake(0, 0, 1080, 1920);
+        mixed.kid(new Fake(40, 80, 200, 200).click(true));
+        mixed.kid(new Fake(300, 800, 780, 1200).click(true));      // 中央一个
+        RemoteNodeScan.Result mixedR = RemoteNodeScan.scan(mixed, 1080, 1920);
+        check(RemoteNodeScan.decide(mixedR, 1080, 1920) == RemoteNodeScan.Degrade.NONE,
+                "38e 对照：只要有一个候选在中间带，就不是 NARROW");
+
+        Fake one = new Fake(0, 0, 1080, 1920);
+        one.kid(new Fake(40, 80, 200, 200).click(true));
+        RemoteNodeScan.Result oneR = RemoteNodeScan.scan(one, 1080, 1920);
+        check(RemoteNodeScan.decide(oneR, 1080, 1920) == RemoteNodeScan.Degrade.SPARSE,
+                "38e 优先级：候选 <2 先判 SPARSE，不抢 NARROW 的名额");
+
         System.out.println("RemoteNodeScanTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
     }

@@ -190,7 +190,8 @@ public final class RemoteEventRouter {
         // 让「无障碍不可用」在链路日志里有独立证据；媒体通道不触发。
         // 39 批：网格通道同属无障碍运行态，一并诊断——否则网格按不动时日志里没有一行。
         if (r.channel == RemoteDispatcher.Channel.GESTURE
-                || r.channel == RemoteDispatcher.Channel.GRID) {
+                || r.channel == RemoteDispatcher.Channel.GRID
+                || r.channel == RemoteDispatcher.Channel.MOUSE) {
             final boolean can = RemoteCapability.canControlDevice();
             emit("remote: capability canControlDevice=" + can + " action=" + r.action
                     + (can ? "" : "（手势仅记日志，媒体通道不受影响）"));

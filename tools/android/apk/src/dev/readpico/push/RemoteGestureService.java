@@ -33,12 +33,15 @@ public final class RemoteGestureService extends AccessibilityService {
     private RemoteNodeProbe nodeProbe;
     /** 39 批：网格导航（缓存起点 / 焦点框 / 确认 / 降级），同样只在服务存活期存在。 */
     private RemoteGridSession gridSession;
+    /** 40 批：鼠标态（坐标光标 / 准星 / dispatchGesture 轻点），与网格二选一。 */
+    private RemoteMouseSession mouseSession;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         nodeProbe = new RemoteNodeProbe(this);
-        gridSession = new RemoteGridSession(this);
+        mouseSession = new RemoteMouseSession(this);
+        gridSession = new RemoteGridSession(this, mouseSession);
         RemoteGestureHolder.set(this);
     }
 
@@ -51,15 +54,84 @@ public final class RemoteGestureService extends AccessibilityService {
         nodeProbe.start(l);
     }
 
-    /** 39 批：网格动作入口（由投递层按 Channel.GRID 转来）。 */
-    public void gridAction(com.cere.readpico.wallpaper.RemoteDispatcher.Action action) {
-        if (gridSession == null) gridSession = new RemoteGridSession(this);
-        gridSession.handle(action);
+    /** 39 批：网格动作入口（由投递层按 Channel.GRID 转来）。param 是步长（40 批）。 */
+    public void gridAction(com.cere.readpico.wallpaper.RemoteDispatcher.Action action, long param) {
+        if (gridSession == null) {
+            if (mouseSession == null) mouseSession = new RemoteMouseSession(this);
+            gridSession = new RemoteGridSession(this, mouseSession);
+        }
+        gridSession.handle(action, param);
     }
 
-    /** 39 批：非网格帧到达 = 退出网格态（撤框、清缓存）。 */
-    public void exitGrid(String why) {
+    /** 40 批：鼠标动作入口。 */
+    public void mouseAction(com.cere.readpico.wallpaper.RemoteDispatcher.Action action, long step) {
+        if (mouseSession == null) mouseSession = new RemoteMouseSession(this);
+        mouseSession.handle(action, step);
+    }
+
+    /** 39/40 批：模式键切走 = 退出网格与鼠标会话（撤框、清缓存）。 */
+    public void exitSessions(String why) {
         if (gridSession != null) gridSession.exit(why);
+        if (mouseSession != null) mouseSession.exit(why);
+    }
+
+    /** 40 批：全屏媒体判定（铺满可视区 + 视频表面类节点）。只有绑定期能取窗口。 */
+    public boolean isFullscreenVideo() {
+        try {
+            final java.util.List<android.view.accessibility.AccessibilityWindowInfo> ws = getWindows();
+            if (ws == null || ws.isEmpty()) return false;
+            final android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            final android.view.WindowManager wm =
+                    (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null || wm.getDefaultDisplay() == null) return false;
+            wm.getDefaultDisplay().getRealMetrics(dm);
+            for (android.view.accessibility.AccessibilityWindowInfo w : ws) {
+                if (w == null || !w.isFocused()) continue;
+                final android.graphics.Rect r = new android.graphics.Rect();
+                w.getBoundsInScreen(r);
+                if (!RemoteFullscreen.maximized(
+                        new int[]{r.left, r.top, r.right, r.bottom},
+                        dm.widthPixels, dm.heightPixels)) {
+                    return false;
+                }
+                // 只收集类名（≤4 层、≤48 节点），不读任何文本——与节点扫描同一条纪律。
+                final java.util.List<String> classes = new java.util.ArrayList<String>();
+                android.view.accessibility.AccessibilityNodeInfo root = null;
+                try {
+                    root = getRootInActiveWindow();
+                    collectClasses(root, 0, classes, new int[]{0});
+                } finally {
+                    if (root != null) {
+                        try { root.recycle(); } catch (Throwable ignored) { }
+                    }
+                }
+                return RemoteFullscreen.looksFullscreenVideo(
+                        new int[]{r.left, r.top, r.right, r.bottom},
+                        dm.widthPixels, dm.heightPixels, classes);
+            }
+        } catch (Throwable ignored) {
+            // 窗口/根拿不到：按非全屏处理，宁可多盖一会儿也不误撤。
+        }
+        return false;
+    }
+
+    private void collectClasses(android.view.accessibility.AccessibilityNodeInfo n, int depth,
+                                java.util.List<String> out, int[] visited) {
+        if (n == null || depth > 4 || visited[0] >= 48) return;
+        visited[0]++;
+        try {
+            CharSequence c = n.getClassName();
+            if (c != null) out.add(c.toString());
+        } catch (Throwable ignored) { }
+        int cc;
+        try { cc = n.getChildCount(); } catch (Throwable t) { return; }
+        for (int i = 0; i < cc && visited[0] < 48; i++) {
+            android.view.accessibility.AccessibilityNodeInfo ch = null;
+            try { ch = n.getChild(i); } catch (Throwable ignored) { }
+            if (ch == null) continue;
+            collectClasses(ch, depth + 1, out, visited);
+            try { ch.recycle(); } catch (Throwable ignored) { }
+        }
     }
 
     @Override
@@ -99,6 +171,10 @@ public final class RemoteGestureService extends AccessibilityService {
         if (gridSession != null) {
             gridSession.shutdown();
             gridSession = null;
+        }
+        if (mouseSession != null) {
+            mouseSession.shutdown();
+            mouseSession = null;
         }
     }
 

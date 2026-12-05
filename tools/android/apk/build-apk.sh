@@ -46,6 +46,11 @@ javac --release 8 -encoding UTF-8 -nowarn \
     "$HERE/src/dev/readpico/push/RemoteGridNavigator.java" \
     "$HERE/src/dev/readpico/push/RemoteGridConfirm.java" \
     "$HERE/src/dev/readpico/push/RemoteGridSession.java" \
+    "$HERE/src/dev/readpico/push/RemoteCursor.java" \
+    "$HERE/src/dev/readpico/push/RemoteScreenMetrics.java" \
+    "$HERE/src/dev/readpico/push/RemoteOverlayGovernor.java" \
+    "$HERE/src/dev/readpico/push/RemoteFullscreen.java" \
+    "$HERE/src/dev/readpico/push/RemoteMouseSession.java" \
     "$HERE/src/dev/readpico/push/MainActivity.java" \
     $(find "$HERE/src/com/cere/readpico/wallpaper" -name '*.java')
 
@@ -147,5 +152,8 @@ python3 "$HERE/../../check_38_gridprobe.py"
 
 echo "== 7d/7 组 37c/37f/37g/37h/37i 结构牙（排除名单 / 降级与固件零感 / 日志零文本 / 判据随改 / 告知文案）"
 python3 "$HERE/../../check_39_gridremote.py"
+
+echo "== 7e/7 组 38b/38d/38e/38h/38i/38j/38k 结构牙（键面 / 光标与 rc 日志 / 改道自愈 / 全屏成对 / 预算 / 长按）"
+python3 "$HERE/../../check_40_navcomplete.py"
 
 echo "BUILD_OK: $APK"
