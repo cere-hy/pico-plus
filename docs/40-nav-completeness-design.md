@@ -1,7 +1,7 @@
 # 40 批 · 遥控交互完备件设计稿（四态 / 长按 / 鼠标 / 全屏挂起）
 
 > 基线：APK `6b16a371`（1.9.23 / 56）＋固件 `556bd352`（`0.3.9-pico26.12.5-39grid`）
-> 产物：APK **1.9.24 / 57**、固件 `0.3.9-pico26.12.5-40nav`（`fw_tag [125]` 不变）
+> 产物：APK **1.9.25 / 58**（`d79468f6`；原 `8f70ab87`/57 件因版本常量漂移撤回）、固件 `0.3.9-pico26.12.5-40nav`（`fw_tag [125]` 不变）
 > 断言组：38（令文 7 条 + 补充 4 条 = 38a…38k）
 
 ## 一、九键 × 四态矩阵（落码口径）
@@ -123,18 +123,38 @@
 - 修正：固件 ev3..7 只在 mode≥2 带模式；APK 对 0/1 态 ev7 归零（双保险）。
   判据 38g 同时咬固件发帧与 APK 路由。
 
-## 九、1.9.23「双 sha」核查（不成立）
+## 九、版本真相：两个证据都成立，且互相矛盾（发布前已清）
 
-令文基线写「APK `6b16a371`（内部 55/1.9.22）」。实测：
+令文基线写「APK `6b16a371`（内部 55/1.9.22）」。两个证据都真：
 
-```
-aapt2 dump badging ReadPicoPush-1.9.23-39grid-6b16a37.apk
-package: ... versionCode='56' versionName='1.9.23'
-```
+| 证据 | 读数 | 真相字段 |
+|---|---|---|
+| `aapt dump badging 6b16a371` | `versionCode='56' versionName='1.9.23'` | Manifest |
+| 真机截图 30422 诊断行 | `APK ver=1.9.22｜versionCode=55｜apkSha8=6b16a371` | `UpdateChecker` 硬编码常量 |
 
-即 39 批产物已经是 56/1.9.23，不存在「同名 1.9.23、内部 55」的双 sha。若 40 批仍
-发 56/1.9.23，会真的制造同名双 sha。故本批顺延 **57 / 1.9.24**，台账同时记录这次
-核查证据，版本单调性不被破坏。
+`MainActivity.reportApkIdentity()` 把 `PushDedup.formatApkInfo()` 的实参写成
+`UpdateChecker.CURRENT_VERSION_*`，不是 PackageManager 值——**同一 sha 内有两个版本
+真相**。git 考古：38 批 `7de6a01` 同步常量到 55/1.9.22，39/40 批只改 Manifest；
+`UpdateCheckerTest` 又把 55 写死成断言，故每批全绿未暴露（37 批同型）。
+
+危害不止记账：`checkUpdate()` 用常量比 feed，55 < 56/57 会误判有新版本；装完常量
+不变会反复提示。`WallpaperCoordinator` 两处诊断、`CURRENT_APP_VER="1.9.14"` 也读旧值。
+
+修法：
+
+1. `MainActivity.onCreate` 最早期 `getPackageManager().getPackageInfo()` 绑定，
+   API 28+ `getLongVersionCode()`；
+2. `UpdateChecker.currentCode()/currentName()` 为唯一读口，`CURRENT_VERSION_*`
+   降级为与 Manifest 对齐的兜底（仅绑定前/宿主测试）；
+3. UI 身份行、OTA 判定、壁纸生成/推送诊断、壁纸版本串全部改走读口；
+4. 出件期 `check_version_alignment.py`（14 条）比对 Manifest ↔ 兜底 ↔ 消费者，
+   `build-apk.sh` 7f 步调用，防漂移重演；
+5. 版本顺延 **58 / 1.9.25**（57 件已生成，同号换 sha 会再造同名双 sha），
+   57 件 `8f70ab87` 撤回未刷。
+
+「1.9.23 双 sha」本身仍不成立：不存在两个不同 APK 都叫 1.9.23；若 40 批沿用
+56/1.9.23 才会制造。顺延判断对，但理由必须写成「aapt 56/1.9.23 vs UI 常量
+55/1.9.22 是同一件的两个字段」，不能只用 aapt 一个字段否定 UI 证据。
 
 ## 十、不进 40 批（41 候选池）
 
