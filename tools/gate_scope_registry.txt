@@ -70,3 +70,4 @@ tools/check_38_gridprobe.py	out-ok	38 批 36b/36d/36e 结构牙（配置随改 /
 tools/check_39_gridremote.py	out-ok	39 批 37c/37f/37g/37h/37i 结构牙（排除名单 / 降级与固件零感 / 日志零文本 / 判据随改 / 告知文案）。读的是 APK 源码与固件源码，出件时由 build-apk.sh 7d 步调用；不进常驻门禁（门禁项数本批冻结 16/17）
 tools/check_40_navcomplete.py	out-ok	40 批组 38b/38d/38e/38h/38i/38j/38k 结构牙（键面 / 光标与 rc 日志 / 改道自愈 / 全屏成对 / 预算 / 长按）。读 APK 与固件源码，出件时由 build-apk.sh 7e 步调用；不进常驻门禁（门禁项数本批冻结 16/17）
 tools/check_version_alignment.py	out-ok	40 批版本统一门禁（Manifest ↔ UpdateChecker 兜底常量 ↔ PackageManager 读口与三处消费者）。读源码，出件时由 build-apk.sh 7f 步调用；不进常驻门禁（门禁项数本批冻结 16/17）
+tools/check_41_mousefocus.py	out-ok	41 批组 39a..39h 结构牙（二态 / 键面抹底 / 九键 / toggle rc / 体感翻页 / 36px 钳制 / 光标可见性 / 视频回归）。读固件与 APK 源码，出件时由 build-apk.sh 7e 步调用；不进常驻门禁（门禁项数冻结 16/17）。替代 40 批 check_40_navcomplete.py 的出件链位置
