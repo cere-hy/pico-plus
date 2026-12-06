@@ -219,6 +219,13 @@ section.band{padding:74px 0;border-bottom:1px solid var(--rule)}
 .boxsel__txt b{color:var(--ink)}
 .boxsel__lead{font-family:var(--mono);font-size:.74rem;color:var(--red);border-left:3px solid var(--red);padding:2px 0 2px 12px;margin-top:6px}
 
+/* 双功能键真机佐证：同一颗第 5 钮的两个语境，整图显示不裁切（红字标注与箭头是信息本身） */
+.shotpair{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:26px;border-top:1px solid var(--ink);padding-top:20px}
+.shotpair figure{margin:0;display:flex;flex-direction:column}
+.shotpair img{width:100%;height:auto;display:block;border:1px solid var(--rule);background:var(--white)}
+.shotpair figcaption{font-size:.78rem;color:var(--ink-soft);line-height:1.65;margin-top:10px;border-top:1px solid var(--rule);padding-top:8px}
+.shotpair figcaption b{display:block;color:var(--red);font-family:var(--mono);font-size:.7rem;letter-spacing:.12em;margin-bottom:3px}
+
 /* function list */
 .funclist{display:grid;grid-template-columns:1fr 1fr;column-gap:46px;row-gap:0}
 .func{display:flex;gap:16px;padding:14px 0;border-bottom:1px solid var(--rule-soft)}
@@ -325,6 +332,8 @@ footer .kicker{margin-bottom:18px}
   .boxsel__fig{padding:0;border-right:0;max-width:300px;margin:0 auto;width:100%}
   .boxsel__txt{padding:24px 0 0}
   .boxsel__txt h3{font-size:1.45rem}
+  .shotpair{grid-template-columns:1fr;gap:24px}
+  .shotpair figure{max-width:340px;margin:0 auto;width:100%}
   .detail__col+.detail__col{margin-top:34px}
   section.band{padding:52px 0}
 }
@@ -424,6 +433,16 @@ footer .kicker{margin-bottom:18px}
           <p class="card__warn">入口在设备上没有单独图标，按上面步骤找。</p>
         </div>
       </article>
+    </div>
+    <div class="shotpair">
+      <figure>
+        <img src="screenshots/shortcut-home-remote.jpg" alt="设备首页：红箭头指向顶部快捷条第 5 颗虚线方框钮，图注为「首页下框选 = 遥控器」" loading="lazy">
+        <figcaption><b>语境 A / 首页</b>同一颗第 5 钮，在设备首页进入遥控模式。红箭头所指即虚线方框钮。</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/shortcut-reading-translate.jpg" alt="阅读页：红箭头指向同一颗虚线方框钮，正文段落被框选高亮，底部有存摘抄 / AI解析 / 取消三个按钮，图注为「阅读态下框选 = AI段落翻译」" loading="lazy">
+        <figcaption><b>语境 B / 阅读页</b>同一颗钮在阅读页变成框选段落；选中后点底部「AI解析」即 AI 段落翻译。</figcaption>
+      </figure>
     </div>
   </div>
 </section>
