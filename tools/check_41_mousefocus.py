@@ -135,10 +135,13 @@ def main():
         ok("39f 光标钳制边距 36 px（64 px 外圈 + 系统手势区）")
     else:
         bad("39f EDGE_MARGIN 不是 36")
-    if "s == 1 ? 40 : (s == 2 ? 20 : 80)" in disp and "case 1: return 40;" in fw:
-        ok("39f 步长三档 80/40/20 固件与 APK 同口径")
+    # 42 批（40d）：固定像素断言作废——固件只发档位编号，APK 按屏宽换算像素。
+    # 这里只咬「档位经 param bit2..3 传递」这条协议不变（两端常量必须同名同位）。
+    if "PARAM_STEP_SHIFT" in disp and "RM_PARAM_STEP_SHIFT" in fw \
+            and "stepPx" in cur and "rm_step_cn" in fw:
+        ok("39f/40a 步长档位经 param bit2..3 传递（42 批起像素按屏宽换算）")
     else:
-        bad("39f 步长三档口径不一致")
+        bad("39f 步长档位协议断裂（PARAM_STEP_SHIFT / stepPx / rm_step_cn）")
 
     # ── 39g：光标可见性 ────────────────────────────────────────────────
     for name, lo in (("RING_DIAMETER", 60), ("RING_STROKE", 4),
