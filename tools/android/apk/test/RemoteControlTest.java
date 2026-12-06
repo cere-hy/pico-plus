@@ -617,17 +617,25 @@ public final class RemoteControlTest {
 
         // ============ 组 39（41 批：二态 / 鼠标专精 / toggle）============
 
-        // 39a · 二态：param=0 视频、param=1 鼠标；步长档仍在 bit2..3。
+        // 39a/40a · 二态：param=0 视频、param=1 鼠标；鼠标通道带档位 0/1/2（42 批起
+        // 路由只传档位，像素由 RemoteCursor.stepPx 按可用宽换算）。
         RemoteDispatcher.Route vPrev = RemoteDispatcher.routeOf(3, 0L);
         RemoteDispatcher.Route mPrev = RemoteDispatcher.routeOf(3, 1L);
-        RemoteDispatcher.Route mPrev40 = RemoteDispatcher.routeOf(3, 5L); // 1 | 1<<2
+        RemoteDispatcher.Route mPrevMid = RemoteDispatcher.routeOf(3, 5L);  // 1 | 1<<2
+        RemoteDispatcher.Route mPrevSmall = RemoteDispatcher.routeOf(3, 9L); // 1 | 2<<2
         check(vPrev.action == RemoteDispatcher.Action.PREV
                         && vPrev.channel == RemoteDispatcher.Channel.MEDIA && vPrev.param == 0L
                         && mPrev.action == RemoteDispatcher.Action.MOUSE_UP
-                        && mPrev.channel == RemoteDispatcher.Channel.MOUSE && mPrev.param == 80L
-                        && mPrev40.action == RemoteDispatcher.Action.MOUSE_UP
-                        && mPrev40.param == 40L,
-                "39a：二态路由 param=0 视频 / param=1 鼠标；步长档 5→40 px");
+                        && mPrev.channel == RemoteDispatcher.Channel.MOUSE && mPrev.param == 0L
+                        && mPrevMid.action == RemoteDispatcher.Action.MOUSE_UP
+                        && mPrevMid.param == 1L
+                        && mPrevSmall.action == RemoteDispatcher.Action.MOUSE_UP
+                        && mPrevSmall.param == 2L
+                        && RemoteDispatcher.stepOf(1L) == 0
+                        && RemoteDispatcher.stepOf(5L) == 1
+                        && RemoteDispatcher.stepOf(9L) == 2
+                        && RemoteDispatcher.stepOf(13L) == 0, // 保留位 3 按 0
+                "39a/40a：二态路由 + 鼠标通道档位 0/1/2（保留位 3 归 0）");
 
         // 39c · 九键逐格：PAGE 原位=轻点、PAUSE 位=翻页、PLAY=toggle。
         RemoteDispatcher.Route kPlay = RemoteDispatcher.routeOf(1, 1L);

@@ -113,14 +113,17 @@ public final class RemoteMouseSession {
                 + " at " + cursor.x() + "," + cursor.y());
     }
 
-    /** 帧驱动的动作。step 由帧内 param 带（80/40/20），手机不记步长状态。 */
-    public void handle(final RemoteDispatcher.Action action, final long step) {
+    /**
+     * 帧驱动的动作。tier 是步长档位 0/1/2（42 批：帧里只带档位，像素按屏宽算），
+     * 手机不记步长状态——换机换屏自动适配，设备与手机不会出现两个真相。
+     */
+    public void handle(final RemoteDispatcher.Action action, final long tier) {
         main.post(new Runnable() {
-            @Override public void run() { handleOnMain(action, (int) step); }
+            @Override public void run() { handleOnMain(action, (int) tier); }
         });
     }
 
-    private void handleOnMain(RemoteDispatcher.Action a, int step) {
+    private void handleOnMain(RemoteDispatcher.Action a, int tier) {
         if (shutdown || a == null) return;
         if (!active) {
             enter(false, "frame");
@@ -133,16 +136,16 @@ public final class RemoteMouseSession {
         }
         switch (a) {
             case MOUSE_UP:
-                move(RemoteGridNavigator.Direction.UP, step);
+                move(RemoteGridNavigator.Direction.UP, tier);
                 break;
             case MOUSE_DOWN:
-                move(RemoteGridNavigator.Direction.DOWN, step);
+                move(RemoteGridNavigator.Direction.DOWN, tier);
                 break;
             case MOUSE_LEFT:
-                move(RemoteGridNavigator.Direction.LEFT, step);
+                move(RemoteGridNavigator.Direction.LEFT, tier);
                 break;
             case MOUSE_RIGHT:
-                move(RemoteGridNavigator.Direction.RIGHT, step);
+                move(RemoteGridNavigator.Direction.RIGHT, tier);
                 break;
             case MOUSE_TAP:
                 tap();
@@ -152,8 +155,9 @@ public final class RemoteMouseSession {
         }
     }
 
-    private void move(RemoteGridNavigator.Direction d, int step) {
+    private void move(RemoteGridNavigator.Direction d, int tier) {
         if (cursor == null) return;
+        final int step = RemoteCursor.stepPx(cursor.width(), tier);
         final int oldX = cursor.x(), oldY = cursor.y();
         final boolean moved = cursor.move(d, step);
         if (overlay != null) {
@@ -166,7 +170,8 @@ public final class RemoteMouseSession {
                 overlay.invalidate(); // 贴边没动：整页一次，把边缘压暗的残影抹掉
             }
         }
-        Log.i(TAG, "MOUSE move " + d + " step=" + (step > 0 ? step : RemoteCursor.STEP_DEFAULT)
+        Log.i(TAG, "MOUSE move " + d + " step=" + step + " tier=" + tier
+                + " w=" + cursor.width()
                 + " x=" + cursor.x() + " y=" + cursor.y() + (moved ? "" : " (edge)"));
     }
 

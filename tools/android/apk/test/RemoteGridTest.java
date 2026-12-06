@@ -234,6 +234,21 @@ public final class RemoteGridTest {
         RemoteCursor tiny = new RemoteCursor(0, 0, 20, 20);
         check(tiny.x() == 10 && tiny.y() == 10, "39f 可用区过窄时落中心（不产生负坐标）");
 
+        // 40a · 步长自适应：档 0/1/2 = W/12、W/24、W/48，夹 [20, 320]。
+        check(RemoteCursor.stepPx(1080, 0) == 90
+                        && RemoteCursor.stepPx(1080, 1) == 45
+                        && RemoteCursor.stepPx(1080, 2) == 22,
+                "40a 手机 1080：90 / 45 / 22（默认档 ≈ 41 批 80 px 手感，不回退）");
+        check(RemoteCursor.stepPx(2960, 0) == 247
+                        && RemoteCursor.stepPx(2960, 1) == 123
+                        && RemoteCursor.stepPx(2960, 2) == 62,
+                "40a S9U 2960：247 / 123 / 62（默认档横穿一屏约 12 次按键）");
+        check(RemoteCursor.stepPx(100, 2) == 20 && RemoteCursor.stepPx(9000, 0) == 320,
+                "40a 极端宽/窄夹在 [20, 320]（小屏不过小、宽屏不过大）");
+        cur.center();
+        cur.move(RemoteGridNavigator.Direction.RIGHT, RemoteCursor.stepPx(cur.width(), 0));
+        check(cur.x() == 630, "40a 端到端：1080 屏档 0 一步 90 px（540→630）");
+
         // 38h · overlay 全屏挂起/恢复：HIDE 与 SHOW 成对、无残留。
         RemoteOverlayGovernor gov = new RemoteOverlayGovernor();
         RemoteOverlayGovernor.Op in = gov.onWindow(true, true, true);

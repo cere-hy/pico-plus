@@ -161,7 +161,8 @@ public final class RemoteDispatcher {
     public static final class Route {
         public final Action action;
         public final Channel channel;
-        /** 出参：PAGE 时是滑动方向（0 上滑 / 1 下滑），其余为 0。 */
+        /** 出参：PAGE 时是滑动方向（0 上滑 / 1 下滑）；MOUSE 时是**步长档位** 0/1/2
+         *  （42 批：像素由 RemoteCursor.stepPx 按屏宽换算，路由不猜屏幕尺寸）。 */
         public final long param;
         /** 倾斜/鼠标帧的模式标签（"video" / "mouse"），普通帧为 null。 */
         public final String mode;
@@ -262,9 +263,14 @@ public final class RemoteDispatcher {
     }
 
     /** 步长档 → 像素。未知档按 80，与固件 rm_step_px() 同口径。 */
+    /**
+     * param 第 2..3 位 → 步长档位（42 批）。返回 0/1/2（3 是保留位，按 0 处理）。
+     * **不再返回像素**：自 42 批起档位含义是屏宽比例（W/12、W/24、W/48），
+     * 像素必须由持有 WindowMetrics 的 RemoteMouseSession 换算。
+     */
     public static int stepOf(long param) {
         final int s = (int) ((param >>> PARAM_STEP_SHIFT) & PARAM_STEP_MASK);
-        return s == 1 ? 40 : (s == 2 ? 20 : 80);
+        return s == 3 ? 0 : s;
     }
 
     /** 长按 VOL 的媒体覆盖位（导航态才可能置位）。 */

@@ -10,7 +10,9 @@
  *
  * 三条口径：
  *   ① 初始在可用区中心；
- *   ② 四向移动固定步长（80/40/20，由帧内 param 携带，不在手机侧记状态）；
+ *   ② 四向移动按屏宽比例取步长（42 批：W/12、W/24、W/48，夹 20..320 px）。
+ *      帧内 param 只带**档位编号** 0/1/2；像素由这里按实际可用宽换算，
+ *      设备只显示档位名（大/中/小）——两端共用「档位」这一个真相；
  *   ③ 钳制 [left+36, right-36] × [top+36, bottom-36]——41 批光标外圈放大到 64 px
  *      （半径 32），留 36 px 一是保证放大的圈不出屏，二是贴边点击会被系统手势区
  *      吃掉（返回手势/底部条），不是美观问题。
@@ -22,8 +24,23 @@ package dev.readpico.push;
 
 public final class RemoteCursor {
 
-    /** 默认步长；帧没带（老固件）时用它。 */
-    public static final int STEP_DEFAULT = 80;
+    /** 42 批：档位 0/1/2 各取屏宽的 1/12、1/24、1/48；夹在 [STEP_MIN, STEP_MAX]。 */
+    public static final int STEP_MIN = 20;
+    public static final int STEP_MAX = 320;
+
+    /**
+     * 档位 → 像素（42 批 · S9U 适配）。1080 → 90/45/22，2960 → 247/123/62。
+     * 用 Math.rint（四舍六入五成双）：1080/48 = 22.5 → 22，与令文读数一致；
+     * 若用 Math.round 会得到 23，手机默认档手感就和 41 批对不上。
+     */
+    public static int stepPx(int width, int tier) {
+        if (width <= 0) return STEP_MIN;
+        final int div = tier == 1 ? 24 : (tier == 2 ? 48 : 12);
+        int px = (int) Math.rint(width / (double) div);
+        if (px < STEP_MIN) px = STEP_MIN;
+        if (px > STEP_MAX) px = STEP_MAX;
+        return px;
+    }
     /** 距可用区边缘的保底距离：41 批 64 px 外圈 + 4 px 余量，同时避开系统手势区。 */
     public static final int EDGE_MARGIN = 36;
 
@@ -70,9 +87,9 @@ public final class RemoteCursor {
         else y = Math.max(minY, Math.min(maxY, y));
     }
 
-    /** 走一步。step ≤ 0 按默认 80；返回是否真的改变了坐标（贴边时为 false）。 */
+    /** 走一步（步长已按屏宽换算成像素）；step ≤ 0 按 STEP_MIN。返回是否真的改变坐标。 */
     public boolean move(RemoteGridNavigator.Direction d, int step) {
-        final int s = step > 0 ? step : STEP_DEFAULT;
+        final int s = step > 0 ? step : STEP_MIN;
         final int ox = x, oy = y;
         switch (d) {
             case LEFT:  x -= s; break;
@@ -91,4 +108,6 @@ public final class RemoteCursor {
     public int top() { return top; }
     public int right() { return right; }
     public int bottom() { return bottom; }
+    /** 可用区宽度：步长按它换算（不是物理屏宽，已排除系统栏）。 */
+    public int width() { return right - left; }
 }

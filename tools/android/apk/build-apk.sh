@@ -153,10 +153,13 @@ python3 "$HERE/../../check_38_gridprobe.py"
 # 7d 空缺：39 批网格结构牙（37c/37f/37g/37h/37i）随 41 批网格下线作废，
 # 判据由 check_41_mousefocus.py 的 39a/39h 接管（旧牙保留文件供历史复跑，不进链）。
 
-echo "== 7e/7 组 39a..39h 结构牙（二态 / 抹底 / 九键 / toggle rc / 体感翻页 / 36px / 光标可见性）"
+echo "== 7e/8 组 40a..40f 结构牙（测量先行 / 两行副字 / 步长自适应 / 作废登记）"
+python3 "$HERE/../../check_42_uilayout.py"
+
+echo "== 7f/8 组 39a..39h 结构牙（二态 / 抹底 / 九键 / toggle rc / 体感翻页 / 光标可见性）"
 python3 "$HERE/../../check_41_mousefocus.py"
 
-echo "== 7f/7 版本一致性牙（Manifest ↔ UpdateChecker 兜底 ↔ PackageManager 读口）"
+echo "== 7g/8 版本一致性牙（Manifest ↔ UpdateChecker 兜底 ↔ PackageManager 读口）"
 python3 "$HERE/../../check_version_alignment.py"
 
 echo "BUILD_OK: $APK"

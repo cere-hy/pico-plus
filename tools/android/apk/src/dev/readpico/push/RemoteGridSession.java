@@ -146,7 +146,7 @@ public final class RemoteGridSession {
 
         // 已经改道鼠标：后续网格动作继续按光标语义走，不再反复扫描。
         if (autoMouse && mouse.isActive()) {
-            mouse.handle(translate(a), param > 0 ? param : RemoteCursor.STEP_DEFAULT);
+            mouse.handle(translate(a), 0); // 41 批起网格不可达；档位 0 只作兜底
             return;
         }
         autoMouse = false;
@@ -286,7 +286,7 @@ public final class RemoteGridSession {
             hideOverlay();
             autoMouse = true;
             mouse.enterAuto(String.valueOf(d));
-            mouse.handle(translate(a), RemoteCursor.STEP_DEFAULT);
+            mouse.handle(translate(a), 0);
             Log.i(TAG, "GRID degrade=" + d + " action=" + a + " -> mouse cursor");
             final String key = String.valueOf(d);
             if (!key.equals(degradeNotified)) {
