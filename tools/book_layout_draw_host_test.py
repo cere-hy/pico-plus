@@ -75,7 +75,7 @@ static int ttf_font_select(int slot){s_ttf_slot=slot;return 0;}
 /* 字体槽切换点：按 offset 决定用哪个槽，宿主无字形，空实现顶掉。 */
 static void slot_select_for(size_t off){(void)off;}
 static bool s_vertical;
-static void draw_vertical_page(uint8_t *fb,size_t page,EpdRect rect){(void)fb;(void)page;(void)rect;assert(0);}
+static void draw_vertical_page(uint8_t *fb,size_t page,EpdRect rect,size_t from_off){(void)fb;(void)page;(void)rect;(void)from_off;assert(0);}
 static int line_height_for(int px){return px;}
 static int gap_for(int height,bool heading){(void)height;(void)heading;return 0;}
 /* 共享排版算术的替身：draw_page 现在调用这组内联函数（与命中测试同一份），这里按同样规则复刻，

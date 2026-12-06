@@ -67,7 +67,8 @@ FORBIDDEN = [
     ('line_px / 3', 'justify hang'),
 ]
 
-FUNCTIONS = ['void book_layout_draw_page(', 'bool book_layout_hit_test(']
+# 46 批把绘制主体搬进 _from（draw_page 成为 SIZE_MAX 薄包装）；结构牙咬主体。
+FUNCTIONS = ['void book_layout_draw_page_from(', 'bool book_layout_hit_test(']
 
 
 def function_body(text: str, signature: str) -> str:
@@ -104,7 +105,7 @@ def main() -> int:
     failures = []
     for signature, body in bodies.items():
         name = signature.split('(')[0].split()[-1]
-        required = COMMON_HELPERS + (DRAW_ONLY if name == 'book_layout_draw_page' else HIT_ONLY)
+        required = COMMON_HELPERS + (DRAW_ONLY if name.startswith('book_layout_draw_page') else HIT_ONLY)
         for helper in required:
             if helper not in body:
                 failures.append(f'{name}: does not call {helper[:-1]}()')

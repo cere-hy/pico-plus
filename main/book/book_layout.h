@@ -98,6 +98,12 @@ void book_layout_free(void);
 size_t book_layout_page_count(void);
 /// 使用建立布局时的宽高与字号绘图；不匹配或越界时不绘制。/ Draw with the built dimensions and size; mismatches or invalid pages do nothing.
 void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px);
+/// 从页内某个字节起绘（切屏重放保持首字）：from_off 落在 [页首, 页尾) 内则从该字节起，
+/// 否则同 book_layout_draw_page（页首起）。46 批：锚点驱动绘制，首字符不再回退页首。
+/// Draw from a byte inside the page (keeps the first glyph across a reflow): when from_off
+/// lies in [page start, page end) drawing starts there; otherwise it matches
+/// book_layout_draw_page (page start).
+void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, size_t from_off);
 /// 查找字节偏移所属页，越界偏移夹到末页。/ Find page containing a byte offset; excessive offsets clamp to the last page.
 size_t book_layout_page_for_offset(size_t off);
 /// 点词定位：把页面内坐标扩成原文字节单词区间；须持调用方绘制锁（与 draw_page 共享行缓冲）。

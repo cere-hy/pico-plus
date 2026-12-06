@@ -539,6 +539,19 @@ static size_t s_selected_toc = SIZE_MAX;
 static bool s_toc_jump_open, s_toc_jump_drag;
 static int s_toc_jump_percent;
 static size_t s_jump_offset = SIZE_MAX, s_jump_page;
+/* 46 批：屏幕首字锚点（章内 UTF-8 字节偏移，= 本帧绘制起点）。SIZE_MAX = 未设。
+ * 进度入库、切屏重排落点与摘要对账都以它为内容坐标；页号只做派生显示。
+ * 46th batch: the screen's first-glyph anchor (chapter byte offset, the draw start of
+ * this frame). SIZE_MAX = unset. Progress, reflow landing and summary reconciliation
+ * all key on this content coordinate; page numbers are derived display only. */
+static size_t s_anchor_off = SIZE_MAX;
+/* 46d：摘要请求（PAGE_BEGIN）那一眼的首字锚点。回包到达时与当前锚点比对，
+ * 页号相同但字被重排挪走也必须丢弃。组件层仍按页号先滤一道（协议零改、APK 零改）。
+ * 46d: the first-glyph anchor at PAGE_BEGIN time. A receipt must match it as well as
+ * the page number; the component keeps its page-number filter (wire and APK unchanged). */
+static size_t s_companion_page_anchor = SIZE_MAX;
+/* save_progress() 在地图区块之前，先声明首字锚点查询（定义在视觉页地图区块内）。 */
+static size_t reader_screen_anchor(size_t page);
 static uint32_t s_file_size;
 static int s_px, s_margin, s_line_spacing, s_turns, s_unsaved;
 static int64_t s_poll_ms, s_last_turn_ms;
@@ -1963,6 +1976,31 @@ static size_t reader_page_offset(size_t page) {
         off = s_jump_offset;
     return off;
 }
+/* 46a：首个"看得见"的字的字节偏移。跳过 UTF-8 BOM、ASCII 空白与全角空格；
+ * 标点不跳——标点在屏幕上是实实在在的一个字，跳过它反而会把首字挪走。
+ * 章尾之后无字可跳，原样返回（调用方自己夹回页首）。
+ * 46a: byte offset of the first glyph a reader can see. Skips a BOM, ASCII
+ * whitespace and the ideographic space; punctuation is NOT skipped (it is a real
+ * visible glyph, and skipping it would move the first character). Returns the input
+ * when nothing remains before the chapter end. */
+static size_t first_visible_offset(size_t off) {
+    if (!s_text || !s_text_len) return off;
+    if (off >= s_text_len) return off;
+    if (off + 3 <= s_text_len && (uint8_t)s_text[off] == 0xEF &&
+        (uint8_t)s_text[off + 1] == 0xBB && (uint8_t)s_text[off + 2] == 0xBF) off += 3;
+    while (off < s_text_len) {
+        const uint8_t c = (uint8_t)s_text[off];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { ++off; continue; }
+        /* U+3000 全角空格 EF BC 80。 / Ideographic space. */
+        if (c == 0xE3 && off + 3 <= s_text_len &&
+            (uint8_t)s_text[off + 1] == 0x80 && (uint8_t)s_text[off + 2] == 0x80) {
+            off += 3;
+            continue;
+        }
+        break;
+    }
+    return off;
+}
 // 视觉页寻址 API 前向声明：percent 的末页判定要走视觉页口径。定义留在地图区块内
 // （互证测试按区块抽取，percent 留在区块外，抽取内容因此逐字节不变）。
 // Forward declarations of the visual-page API: percent's last-page check takes the
@@ -2658,7 +2696,10 @@ static void save_progress(void) {
     if (!pending) { s_save_failed = true; return; }
     book_progress_t p = {
         .file_size = s_file_size, .chapter = (uint16_t)s_chapter,
-        .byte_off = (uint32_t)reader_page_offset(s_page),
+        // 46a：存「屏幕首字」的精确字节，而不是页首字节。续读/切屏都用这个内容坐标
+        // 重放，页号只做派生显示。/ Store the screen's first glyph, not the page start:
+        // resume and reflow replay this content coordinate; page numbers are derived.
+        .byte_off = (uint32_t)reader_screen_anchor(s_page),
         .px = (uint8_t)s_px, .pct = (uint8_t)percent(s_page),
         .last_open_s = 0,
     };
@@ -4144,6 +4185,35 @@ static void draw_reader_stats(uint8_t* fb) {
     ui_text_box(fb,(EpdRect){366,top+331,270,54},24,"最近 30 天",EPD_DRAW_ALIGN_CENTER,false);
 }
 
+/* 46c：锚点字节的落点页——**保留所在栏**，不折回视觉页起始逻辑页（左栏）。
+   折回左栏就等于把右栏那半屏的坐标丢掉：横→竖后锚点只能从左边重新开始，
+   右栏顶那个字永远回不来。翻页/越界仍走 clamp_visual（那里要的是整屏起点）。
+   放在地图区块外：地图区块是 reader_page_map_host_test 的抽取面，锚点函数带
+   app 层状态（s_anchor_off / s_text_len），不把新增依赖混进那套互证夹具。
+   46c: the landing page of an anchor byte, KEEPING its column. Clamping to the visual
+   page's starting logical page (the left column) throws away the right column's
+   coordinate. Kept OUTSIDE the map block: that block is the extraction surface of
+   reader_page_map_host_test, while these helpers depend on app-level state
+   (s_anchor_off / s_text_len) that has no business in the addressing fixtures. */
+static size_t reader_anchor_page(size_t off) {
+    size_t page = book_layout_page_for_offset(off);
+    size_t n = book_layout_page_count();
+    return n && page >= n ? n - 1 : page;
+}
+
+/* 46 批：当前可视页的首字锚点。锚点属于本可视页（左栏或右栏）时用它——它可能是
+ * 页内精确字节；否则退回该页页首。绘制、存档、摘要对账共用这一个口径。
+ * 46th batch: the first-glyph anchor of the current visual page. When the anchor lies
+ * on this visual page (left OR right column) it wins — it may be an exact byte inside
+ * the page; otherwise the page start is returned. Draw, save and summary reconciliation
+ * all share this one rule. */
+static size_t reader_screen_anchor(size_t page) {
+    if (s_anchor_off != SIZE_MAX && s_anchor_off < s_text_len &&
+        reader_visual_index(reader_anchor_page(s_anchor_off)) == reader_visual_index(page))
+        return s_anchor_off;
+    return reader_page_offset(page < book_layout_page_count() ? page : 0);
+}
+
 static void draw_reader_bookmarks(uint8_t* fb) {
     const int top = 560;
     draw_sheet(fb, top, "书签");
@@ -4603,9 +4673,12 @@ static size_t ensure_body_orientation(size_t page) {
     EpdRect want = reader_layout_rect();
     EpdRect built = book_layout_body_rect();
     if (built.width == want.width && built.height == want.height) return page;
-    size_t page_off = reader_page_offset(page < book_layout_page_count() ? page : 0);
-    bool jump_page = s_jump_offset != SIZE_MAX && page == s_jump_page;
-    size_t current_off = reader_page_offset(s_page < book_layout_page_count() ? s_page : 0);
+    // 46b：重排前把「屏幕首字」锚点取出来——页表马上全变，这个旧字节是唯一还能指回
+    // 同一个字的东西。它可能是页内精确字节，也可能落在右栏。
+    // 46b: capture the screen's first-glyph anchor BEFORE the reflow — the old page
+    // table is about to disappear and this byte is the only thing that still points at
+    // the same glyph. It may be an exact byte inside the page, or on the right column.
+    const size_t anchor = first_visible_offset(reader_screen_anchor(page));
     if (!reader_relayout(body_rect())) {
         // 失败就回滚旧版面：尺寸守卫至少放过这一帧，不会画出错版文字。/ Roll back to the
         // previous layout on failure: the size guard still lets this frame through.
@@ -4634,13 +4707,27 @@ static size_t ensure_body_orientation(size_t page) {
     // The map already rebuilt inside the reader_relayout single exit at the same column
     // snapshot (build and map in one batch).
     size_t count = book_layout_page_count();
-    size_t mapped = book_layout_page_for_offset(page_off);
-    if (count && mapped >= count) mapped = count - 1;
-    size_t current = book_layout_page_for_offset(current_off);
-    if (count && current >= count) current = count - 1;
-    s_page = reader_clamp_visual_page(current);
-    size_t landing = reader_clamp_visual_page(mapped);
-    if (jump_page) s_jump_page = landing;
+    // 46c：先由锚点字节求出它落在哪一页（含右栏），再折回该视觉页起始页赋给
+    // s_page——整屏起点的不变量不动，右栏坐标由 s_anchor_off 承载、绘制时使用。
+    // 46c: first resolve the page the anchor byte lands on (right column included),
+    // then fold to that visual page's start for s_page. The screen-start invariant
+    // stays; the right-column coordinate rides in s_anchor_off and is used at draw.
+    size_t anchor_page = reader_anchor_page(anchor);
+    if (count && anchor_page >= count) anchor_page = count - 1;
+    size_t landing = reader_clamp_visual_page(anchor_page);
+    s_page = landing;
+    s_anchor_off = anchor;
+    // 旧 jump 锚随页表重定位到同一个字；锚点恰在页首时清掉，reader_page_offset 的
+    // 旧语义（页首）不受影响。/ Relocate the old jump anchor to the same glyph; clear it
+    // when the anchor is the page start so reader_page_offset keeps its old meaning.
+    if (s_jump_offset != SIZE_MAX) {
+        s_jump_offset = anchor > book_layout_page_start_offset(landing) ? anchor : SIZE_MAX;
+        s_jump_page = landing;
+    }
+    // 46d：正文换了一屏字，右栏旧摘要不再对应任何可见正文，作废（仅伴读态）。
+    // 46d: the body now shows a different run of text; the right column's old summary no
+    // longer belongs to any visible glyph, so drop it (companion mode only).
+    if (reader_companion_active()) s_companion_summary_has = false;
     // 预渲染帧属于旧分页：作废，下一次 kick 按新分页重来。/ A prefetched frame belongs to
     // the old pagination: drop it and let the next kick redo it.
     invalidate_prep();
@@ -4816,12 +4903,18 @@ static void draw_reader(uint8_t *fb,size_t page) {
     }
     EpdRect area = body_rect();
     int cols = reader_column_count();
+    // 46b：本帧首字锚点。绘制从它起——页首化在这一步被抵掉；不在本栏时
+    // book_layout_draw_page_from 自身退回页首，双栏两栏都可安全传入。
+    // 46b: this frame's first-glyph anchor. Drawing starts there, which cancels the
+    // page-start rounding; when it is not in a given column the callee falls back to
+    // that page's start, so it is safe to pass to both columns.
+    const size_t anchor = reader_screen_anchor(page);
     if (mode == READER_VISUAL_MODE_JOINT) {
-        book_layout_draw_page(fb, left, area, s_px);
+        book_layout_draw_page_from(fb, left, area, s_px, anchor);
     } else {
-        book_layout_draw_page(fb, left, reader_column_rect(area, cols, 0), s_px);
+        book_layout_draw_page_from(fb, left, reader_column_rect(area, cols, 0), s_px, anchor);
         if (cols > 1 && right != SIZE_MAX)
-            book_layout_draw_page(fb, right, reader_column_rect(area, cols, 1), s_px);
+            book_layout_draw_page_from(fb, right, reader_column_rect(area, cols, 1), s_px, anchor);
     }
     /* 伴读态：右栏不画第二个逻辑页（reader_logical_pages 返 1），只叠覆盖层区域。
        插图页同样走 else 分支——地图按 1 建时 mode 恒 COLUMNS2、JOINT 分支不可达；
@@ -5711,6 +5804,12 @@ static void free_book(void) {
     s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
     s_selected_toc = SIZE_MAX;
     s_jump_offset = SIZE_MAX;
+    /* 46 批：正文已卸，锚点/摘要基准确属旧书旧章，必须同批清掉，否则下一本书的
+       首帧会拿着上一本的字节去比可视页（虽然视觉页比对会挡下，但不该留这种状态）。 */
+    /* 46th batch: the body is gone, so the anchor and summary base belong to the old
+       book/chapter and clear in the same batch. */
+    s_anchor_off = SIZE_MAX;
+    s_companion_page_anchor = SIZE_MAX;
     // gen25（池化 · 生命周期收口）+ gen26（降栈 12K→6K）：book_prep 的 6K 任务栈随书归还。
     // 数据层硬事实：内部最大块健康常驻 31744，开书后跌到 25600（gen25 在 12K 栈时
     // 跌到 19456）——差正好 6144 = 6×1024，即 kick_prep() 里 `xTaskCreatePinnedToCore
@@ -6051,13 +6150,27 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     s_chapter_lead_row_height = lead_height;
     copy_text(s_chapter_heading_title, sizeof(s_chapter_heading_title), heading);
     copy_text(s_chapter_heading_label, sizeof(s_chapter_heading_label), label);
-    // 末页与续读落点都经地图钳到视觉页起始逻辑页；单栏下与旧值逐位一致。
+    // 末页与续读落点经地图钳到视觉页起始逻辑页；单栏下与旧值逐位一致。
     // Both the last page and resume landings clamp onto a visual page's starting logical
     // page through the map; single column matches the old values exactly.
-    s_page = last_page ? reader_visual_start(reader_visual_count() - 1) :
-             reader_visual_start(reader_visual_for_offset(anchor || source_offset != SIZE_MAX ? anchor_offset : offset));
-    s_jump_offset = anchor || source_offset != SIZE_MAX ? anchor_offset : SIZE_MAX;
+    // 46c：续读/跳转落点由内容字节派生并保留所在栏；46a：锚点存首字精确字节。
+    // 46c: resume/jump landings derive from the content byte and keep their column;
+    // 46a: the anchor is the exact byte of the first visible glyph.
+    const bool has_anchor = anchor || source_offset != SIZE_MAX;
+    const size_t want_off = has_anchor ? anchor_offset : offset;
+    /* s_page 仍是视觉页起始逻辑页（全仓不变量）；「所在栏」由 s_anchor_off 承载，
+       右栏锚点因此不再丢失，而章节题头/翻页/页码都还按整屏起点工作。 */
+    /* s_page stays the visual page's starting logical page (a repo-wide invariant);
+       the column lives in s_anchor_off. A right-column anchor is therefore preserved
+       while the chapter heading, turns and page numbers keep working off the screen
+       start. */
+    s_page = last_page ? reader_visual_start(reader_visual_count() - 1)
+                       : reader_clamp_visual_page(reader_anchor_page(want_off));
+    s_jump_offset = has_anchor ? anchor_offset : SIZE_MAX;
     s_jump_page = s_page;
+    s_anchor_off = last_page ? first_visible_offset(book_layout_page_start_offset(s_page))
+                             : first_visible_offset(want_off);
+    if (s_anchor_off >= s_text_len) s_anchor_off = book_layout_page_start_offset(s_page);
     if (book_chapter_title(chapter, s_title, sizeof(s_title)) != ESP_OK)
         snprintf(s_title, sizeof(s_title), "第 %u 节", (unsigned)chapter + 1);
     copy_text(s_font_path, sizeof(s_font_path), ttf_font_path());
@@ -7349,6 +7462,12 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     bool chrome_changed = reader_turn_chrome(ctx);
     if (!s_text) return APP_REDRAW_PAGE;
     s_jump_offset = SIZE_MAX;
+    // 46a：翻到新页，锚点归新页首字（跳转/续读的精确字节在 load_chapter_at 里已设，
+    // 这里之后执行会把它们覆盖成页首——跨章时目标本来就是页首，语义一致）。
+    // 46a: a turn re-anchors at the new page's first visible glyph. An explicit jump
+    // anchor from load_chapter_at is replaced here, which matches the old semantics:
+    // a page turn lands at a page start.
+    s_anchor_off = first_visible_offset(book_layout_page_start_offset(s_page));
     s_last_turn_ms = s_stats_activity_ms = ctx->now_ms;
     ++s_stats_pending_turns;
     ++s_session_turns;
@@ -10608,6 +10727,12 @@ static void tts_follow_poll(void) {
        component clearing stale receipts. */
     if (reader_companion_active()) {
         const uint8_t mode = (uint8_t)(app_settings_companion_mode() % PUSH_RIDE_MODE_COUNT);
+        /* 46d：把这一眼的「首字锚点」与页号一起记为对账基准。组件层只认页号
+           （协议/APK 零改），产品侧在回包处再核字符坐标。 */
+        /* 46d: record this frame's first-glyph anchor alongside the page number. The
+           component still keys on the page number alone (wire and APK unchanged); the
+           product re-checks the content coordinate when a receipt arrives. */
+        s_companion_page_anchor = first_visible_offset(reader_screen_anchor(s_page));
         (void)push_sink_companion_page_begin((uint16_t)s_page, mode);
     }
     if (push_sink_tts_send_page(text, n)) {
@@ -10694,6 +10819,16 @@ static void companion_exit(void) {
     s_companion_du_count = 0;
 }
 
+/* 46d：伴读回包对账键 = 页号 + 首字锚点（显式入参，宿主可直接测）。
+   旧实现只比页号：页号相同而首字被重排挪走时，旧摘要会被贴到另一段正文上。
+   The receipt key is (page number, first-glyph anchor), with explicit arguments so a
+   host test can drive it. The old page-number-only check accepts a summary whose text
+   no longer starts at the same glyph after a reflow. */
+static bool companion_receipt_match(uint16_t page_no, size_t req_anchor,
+                                    uint16_t cur_page, size_t cur_anchor) {
+    return page_no == cur_page && req_anchor == cur_anchor;
+}
+
 /* 接线 6：TTS_DONE 按 NVS 设置消费（R0 拍板格 5 设备端自治，组件层不查询使能态）。
    页号对账：组件层已按 PAGE_BEGIN 基准过滤，产品侧再核当前页——页面已翻走即丢弃。
    仅 FINISHED 且 rd_companion_turn 开时自动翻页；ABORT/FAILED 与关态一律忽略。
@@ -10706,7 +10841,9 @@ static app_redraw_t companion_tts_done_poll(app_ctx_t* ctx) {
     uint16_t page_no = 0;
     uint8_t status = 0;
     if (!push_sink_take_companion_tts_done(&page_no, &status)) return APP_REDRAW_NONE;
-    if (page_no != (uint16_t)s_page) return APP_REDRAW_NONE;
+    if (!companion_receipt_match(page_no, s_companion_page_anchor, (uint16_t)s_page,
+                                 first_visible_offset(reader_screen_anchor(s_page))))
+        return APP_REDRAW_NONE;
     if (!app_settings_companion_turn() || status != PUSH_TTS_DONE_FINISHED) return APP_REDRAW_NONE;
     if (s_view != READING || !s_text || s_reader_panel != READER_PANEL_NONE) return APP_REDRAW_NONE;
     return turn_page(ctx, 1);
@@ -10730,7 +10867,9 @@ static app_redraw_t companion_summary_poll(app_ctx_t* ctx) {
     if (!push_sink_take_companion_summary(&mode, &page_no, &idx, &total,
                                           raw, sizeof(raw))) return APP_REDRAW_NONE;
     (void)mode;
-    if (page_no != (uint16_t)s_page) return APP_REDRAW_NONE;
+    if (!companion_receipt_match(page_no, s_companion_page_anchor, (uint16_t)s_page,
+                                 first_visible_offset(reader_screen_anchor(s_page))))
+        return APP_REDRAW_NONE;
     reader_companion_clip_cap(raw, s_companion_summary, sizeof(s_companion_summary));
     s_companion_summary_idx = idx;
     s_companion_summary_total = total;

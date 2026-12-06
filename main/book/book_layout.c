@@ -1119,7 +1119,7 @@ static void draw_vertical_column(uint8_t* fb, EpdRect rect, int left, int pitch,
 
 // 竖排绘制：与 build_vertical 走同样的折列与页界，只是这里落笔。
 // Vertical drawing: the same column walk and page boundaries as build_vertical, inking as it goes.
-static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
+static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect, size_t from_off) {
     size_t off = s_pages[page];
     size_t end = page + 1 < s_count ? s_pages[page + 1] : s_len;
     int64_t used = page == 0 && s_chapter_lead_width < (unsigned)rect.width
@@ -1128,6 +1128,11 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
     const uint32_t img_end = s_page_img_start ? s_page_img_start[page + 1] : 0;
     if (s_idle_draw && s_idle_draw->started) {
         off=s_idle_draw->offset;used=s_idle_draw->used;img_at=s_idle_draw->image_at;
+    } else if (from_off != SIZE_MAX && from_off > s_pages[page] && from_off < end) {
+        // 46 批：竖排同样从锚点字节起排；锚点占据最右一列的开头。
+        // 46th batch: vertical text also starts at the anchor; it opens the rightmost column.
+        off = from_off;
+        if (page != 0) used = 0;
     }
     while (off < end) {
         size_t visible = skip_image_spacing(off);
@@ -1404,6 +1409,17 @@ static void inv_dirty_add(EpdRect r) {
 }
 
 void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
+    book_layout_draw_page_from(fb, page, rect, px, SIZE_MAX);
+}
+
+// 46 批：锚点起绘。from_off 落在本页 [页首, 页尾) 内时，绘制游走从该字节开始，
+// 屏幕首字即锚点字节所指的字符——切屏重排后首字符不回退到页首。
+// 其余情况（SIZE_MAX、越界、落在页外）与 book_layout_draw_page 完全一致（页首起）。
+// 46th batch: draw from an anchor. When from_off is inside [page start, page end) the
+// draw walk starts at that byte, so the first glyph on screen is the anchor's character;
+// after a reflow the first character no longer falls back to the page start. All other
+// cases (SIZE_MAX, out of range, outside the page) match book_layout_draw_page exactly.
+void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, size_t from_off) {
     if (!fb || page >= s_count || px != s_px || rect.width != s_rect.width ||
         rect.height != s_rect.height || rect.x < 0 || rect.y < 0 ||
         rect.x > INT_MAX - rect.width || rect.y > INT_MAX - rect.height) return;
@@ -1413,7 +1429,7 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
     // the caller draws that image, so return. With records the image flowed into the page and the
     // text lays out alongside it.
     if (book_layout_page_image(page) >= 0 && book_layout_page_image_count(page) == 0) return;
-    if (s_vertical) { draw_vertical_page(fb, page, rect); return; }
+    if (s_vertical) { draw_vertical_page(fb, page, rect, from_off); return; }
     // 每页重新计数：seg 只统计本页落墨的英文词段（取证暗号 bionic=on cov=50% seg=N）。
     // Restart the counter per page; seg counts only this page's bold English segments.
     if (!s_idle_draw || !s_idle_draw->started) ttf_bionic_reset();
@@ -1427,6 +1443,16 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
     const uint32_t img_end = s_page_img_start ? s_page_img_start[page + 1] : 0;
     if (s_idle_draw && s_idle_draw->started) {
         off=s_idle_draw->offset;used=s_idle_draw->used;img_at=s_idle_draw->image_at;
+    } else if (from_off != SIZE_MAX && from_off > s_pages[page] && from_off < end) {
+        // 46 批：锚点落在本页内（严格晚于页首）则从锚点字节起绘，屏幕首字即锚点字。
+        // 恰等于页首时保持旧路径（page 0 的题头预留高度不能丢）；锚点在页内时 used 归零，
+        // 锚点占首行，不继承页首到锚点之间被跳过的行高。
+        // 46th batch: when the anchor is strictly inside the page, start the walk at that
+        // byte so its glyph is the first on screen. Equal to the page start keeps the old
+        // path (page 0 must keep the chapter-lead height); inside, `used` resets so the
+        // anchor sits on the first row instead of inheriting the skipped height.
+        off = from_off;
+        if (page != 0) used = 0;
     }
     while (off < end) {
         size_t visible = skip_image_spacing(off);
