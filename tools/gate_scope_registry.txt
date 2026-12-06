@@ -73,4 +73,4 @@ tools/check_version_alignment.py	out-ok	40 批版本统一门禁（Manifest ↔ 
 tools/check_41_mousefocus.py	out-ok	41 批组 39a..39h 结构牙（二态 / 键面抹底 / 九键 / toggle rc / 体感翻页 / 36px 钳制 / 光标可见性 / 视频回归）。读固件与 APK 源码，出件时由 build-apk.sh 7e 步调用；不进常驻门禁（门禁项数冻结 16/17）。替代 40 批 check_40_navcomplete.py 的出件链位置
 tools/check_42_uilayout.py	out-ok	42 批组 40a..40f 结构牙（U1 测量先行 / U2 全调用点 / 40c 两行副字 / 40a 步长自适应 / 40d 作废登记 / 40f 退出常留）。读固件与 APK 源码与 docs/ui-layout-spec.md，出件时由 build-apk.sh 7e 步调用；不进常驻门禁（项数冻结 16/17）
 tools/check_43_release.py	out-ok	43 批发布收口挂账牙（40i / show 重入守卫 / fw_tag[127] / exit $rc / 版本 61）。读源码，出件时由 build-apk.sh 7d 步调用；不进常驻门禁（项数冻结）
-tools/check_release_page.py	out-ok	43 批发布页版本一致性硬门（版本渲染各 1 次 / E 区块对产物 / D 区块对 aapt+CMake / 无旧串）。--inject 构建期注入真值，默认校验。出件时由 build-apk.sh 7h 调用；不进常驻门禁
+tools/check_release_page.py	out-ok	43 批发布页硬门 + 44 批内容完整性（13 条：版本渲染各 1 次 / E 区三件齐全且对产物 / D 区对 aapt+CMake / 无旧串 / 更多功能 ≥5 / 历史更新含条目）。--inject 构建期注入真值，默认校验。出件时由 build-apk.sh 7h 调用；不进常驻门禁

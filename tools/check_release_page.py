@@ -2,21 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """43 批发布页版本一致性门禁（发布硬门）。
 
-发布页上的三个值必须与产物逐字节一致，任一不符发布失败：
+发布页上的值必须与真相源逐字节一致，任一不符发布失败：
   D 区块 APK_VERSION_NAME / CODE  ← aapt dump badging 读 APK 产物（构建期）
   D 区块 FW_VERSION                ← CMakeLists.txt PROJECT_VER（构建期）
   E 区块 APK_*/FW_*（文件名/sha/size）← 发布版 APK / factory 包实际出件
+  E 区块 DICT_*（文件名/sha/size）   ← 词典静态资源（GitHub Release v1.0-gen10）
 
 「显示值≠真实值」第六次出现的位置在发布页：本地源 v1.6.5 比线上 v1.6.6 旧、
 页面写 1.9.27 实际发 1.9.28。本脚本把页面版本渲染点钉死为各 1 次，并逐值比对产物。
 
+内容完整性判据（44 批补）：版本一致性只能证明「写进去的值对」，证不了「该有的行没丢」。
+E 区三件（App / 固件 / 词典）必须各 1 行、更多功能 ≥5 项、历史更新含版本条目——
+缺一行下载就是一次线上回归，这类回归由存在性判据拦，不靠人眼。
+
 用法：
   python3 tools/check_release_page.py --inject   # 构建期：从产物注入真值到占位符
-  python3 tools/check_release_page.py            # 校验：页面值 vs 产物真相源
+  python3 tools/check_release_page.py            # 校验：页面值 vs 真相源
 默认路径（可用环境变量覆盖）：
   PAGE=/workspace/read-pico-github/index.html
   APK=/workspace/ReadPicoPush-1.9.28-61-6248d4d6.apk
   FW=/workspace/crosspoint_readpico-release-0.3.9-pico26.12.7-release-6889de4e_factory.bin
+  DICT=（可选）本机词典文件；不给则用 v1.0-gen10 release 的登记值
 """
 import hashlib
 import os
@@ -31,6 +37,18 @@ APK = Path(os.environ.get("APK", "/workspace/ReadPicoPush-1.9.28-61-6248d4d6.apk
 FW = Path(os.environ.get("FW", "/workspace/crosspoint_readpico-release-0.3.9-pico26.12.7-release-6889de4e_factory.bin"))
 AAPT = Path(os.environ.get("AAPT", "/opt/android-sdk/build-tools/34.0.0/aapt"))
 CMAKE = ROOT / "CMakeLists.txt"
+DICT = Path(os.environ["DICT"]) if os.environ.get("DICT") else None
+
+# 词典是静态资源，不随批出件：真相源 = GitHub Release v1.0-gen10 的 asset。
+# 登记值取自该 release 的 asset digest（sha256 2bb228e4935d…479ee7）与 size，
+# 与线上旧页标注的「约 8.9 MB · 12.4 万词 · 2bb228e4…9ee7」互为印证。
+# 后续若把词典纳入出件链，只需给 DICT=<文件路径>，本脚本自动改读现算值。
+DICT_URL = "https://github.com/cere-hy/pico-plus/releases/download/v1.0-gen10/dict.bin"
+DICT_REGISTERED = {
+    "DICT_FILENAME": "dict.bin",
+    "DICT_SHA256_8": "2bb228e4",
+    "DICT_SIZE": "9,279,846 B",
+}
 
 PH = {
     "APK_VERSION_NAME": "{{APK_VERSION_NAME}}",
@@ -42,7 +60,18 @@ PH = {
     "FW_FILENAME": "{{FW_FILENAME}}",
     "FW_SHA256_8": "{{FW_SHA256_8}}",
     "FW_SIZE": "{{FW_SIZE}}",
+    "DICT_FILENAME": "{{DICT_FILENAME}}",
+    "DICT_SHA256_8": "{{DICT_SHA256_8}}",
+    "DICT_SIZE": "{{DICT_SIZE}}",
 }
+
+# 历史更新区块内版本号是合法出现（历史列举，不是版本渲染）。计数与旧串检查
+# 一律先剥离该区间，避免「历史列表里有 1.9.27」被误判成「页面写了旧版本」。
+HISTORY_RE = re.compile(r"<!--\s*HISTORY_BLOCK[^>]*-->.*?<!--\s*/HISTORY_BLOCK\s*-->", re.S)
+
+
+def strip_history(s):
+    return HISTORY_RE.sub("", s)
 
 
 def sha8(p):
@@ -80,7 +109,7 @@ def collect_truth():
     f8, _ = sha8(FW)
     fw_sz = FW.stat().st_size
     fw_ver = cmake_version()
-    return {
+    truth = {
         "APK_VERSION_CODE": code,
         "APK_VERSION_NAME": name,
         "APK_FILENAME": APK.name,
@@ -91,6 +120,13 @@ def collect_truth():
         "FW_SHA256_8": f8,
         "FW_SIZE": size_fmt(fw_sz),
     }
+    if DICT is not None:
+        d8, _ = sha8(DICT)
+        truth.update({"DICT_FILENAME": DICT.name, "DICT_SHA256_8": d8,
+                      "DICT_SIZE": size_fmt(DICT.stat().st_size)})
+    else:
+        truth.update(DICT_REGISTERED)
+    return truth
 
 
 def inject(truth):
@@ -104,6 +140,8 @@ def inject(truth):
 
 def check(truth):
     s = PAGE.read_text(encoding="utf-8")
+    # 版本渲染计数与旧串检查都在「剥离历史更新区块」后的文本上做。
+    render_src = strip_history(s)
     okc = red = 0
 
     def ok(m):
@@ -127,8 +165,8 @@ def check(truth):
     fw_ver = truth["FW_VERSION"]
     # 文件名里的版本是「出件绑定」不是「版本渲染」：先把两个文件名 token 从文本里
     # 挖掉，再数版本串——判据「各只出现 1 次」针对渲染文本，不针对文件名的一部分。
-    render_text = s
-    for token in (truth["APK_FILENAME"], truth["FW_FILENAME"]):
+    render_text = render_src
+    for token in (truth["APK_FILENAME"], truth["FW_FILENAME"], truth["DICT_FILENAME"]):
         if token:
             render_text = render_text.replace(token, "")
     n_apk = render_text.count(apk_ver) if apk_ver else -1
@@ -141,17 +179,17 @@ def check(truth):
         ok("固件版本 %s 渲染文本恰好 1 次（文件名内的版本不计）" % fw_ver)
     else:
         bad("固件版本 %s 渲染文本出现 %d 次（应恰好 1 次）" % (fw_ver, n_fw))
-    # 旧版本串不得残留（防「写 1.9.27 实际发 1.9.28」）
+    # 旧版本串不得残留（防「写 1.9.27 实际发 1.9.28」）。历史更新区块已剥离。
     stale = [v for v in ("1.9.27", "1.9.26", "1.9.25", "1.6.6", "26.11.31", "42ui2")
-             if v in s]
+             if v in render_src]
     if not stale:
-        ok("无旧版本串残留")
+        ok("无旧版本串残留（历史更新区块外）")
     else:
         bad("页面残留旧版本串：" + ",".join(stale))
-    if s.count("versionCode") == 1:
+    if render_src.count("versionCode") == 1:
         ok("versionCode 字样全页 1 次（D 区块唯一渲染）")
     else:
-        bad("versionCode 字样全页 %d 次" % s.count("versionCode"))
+        bad("versionCode 字样全页 %d 次" % render_src.count("versionCode"))
 
     # 判据 4：D 区块版本值与构建期 aapt / CMake 读数一致。
     if ("配套 App：%s（versionCode %s）" % (apk_ver, truth["APK_VERSION_CODE"])) in s:
@@ -186,6 +224,33 @@ def check(truth):
     else:
         bad("下载链接未指向实际出件文件名")
 
+    # 判据 11（44 批补 · 内容完整性）：E 区必须三件齐全，词典行与真相源一致。
+    # 版本一致性只能证「写进去的值对」，证不了「该有的行没丢」——缺一行下载是线上回归。
+    e_rows = len(re.findall(r'class="mono">(?:安卓 App|固件工厂包|词典文件)｜', s))
+    dict_line = "词典文件｜%s · %s · %s" % (
+        truth["DICT_FILENAME"], truth["DICT_SHA256_8"], truth["DICT_SIZE"])
+    if e_rows == 3 and dict_line in s and DICT_URL in s:
+        ok("E 区三件齐全（App / 固件 / 词典各 1 行），词典行与 Release asset 一致（%s / %s / %s）"
+           % (truth["DICT_FILENAME"], truth["DICT_SHA256_8"], truth["DICT_SIZE"]))
+    else:
+        bad("E 区下载行 %d 行（应 3 行）或词典行/链接不符，期望：%s（链接 %s）"
+            % (e_rows, dict_line, DICT_URL))
+
+    # 判据 12（内容完整性）：更多功能清单存在且 ≥5 项。
+    more_items = len(re.findall(r'<details class="more">', s))
+    if more_items >= 5:
+        ok("「更多功能」区块存在且 %d 项（≥5）" % more_items)
+    else:
+        bad("「更多功能」区块仅 %d 项（应 ≥5）" % more_items)
+
+    # 判据 13（内容完整性）：历史更新折叠清单存在且含版本条目。
+    hist = HISTORY_RE.search(s)
+    hist_vers = len(re.findall(r'<span class="v">', hist.group(0))) if hist else 0
+    if hist and "历史更新（点开查看）" in hist.group(0) and hist_vers >= 9:
+        ok("「历史更新」折叠清单存在，%d 条版本" % hist_vers)
+    else:
+        bad("「历史更新」区块缺失或版本条目不足（%d 条，应 ≥9）" % hist_vers)
+
     print("JUDGEMENT: RELEASE_PAGE %s（%d PASS / %d FAIL）"
           % ("PASS" if red == 0 else "FAIL", okc, red))
     return 0 if red == 0 else 1
@@ -197,6 +262,9 @@ def main():
         if mode != "--inject" and not p.exists():
             print("MISSING: %s" % p)
             return 1
+    if DICT is not None and not DICT.exists():
+        print("MISSING: %s" % DICT)
+        return 1
     truth = collect_truth()
     if mode == "--inject":
         return inject(truth)
