@@ -31,12 +31,12 @@ public final class UpdateCheckerTest {
         System.out.println("UpdateCheckerTest（步 5 更新检测，纯逻辑，零 android 依赖）:");
 
         // ---- 40 批版本统一：兜底值与 AndroidManifest 对齐，绑定后以 PackageManager 为真相 ----
-        check(UpdateChecker.CURRENT_VERSION_CODE == 60,
-                "兜底 versionCode=60 与 AndroidManifest 对齐（42 批顺延）");
-        check("1.9.27".equals(UpdateChecker.CURRENT_VERSION_NAME),
-                "兜底 versionName=1.9.27 与 AndroidManifest 对齐");
-        check(UpdateChecker.currentCode() == 60
-                        && "1.9.27".equals(UpdateChecker.currentName()),
+        check(UpdateChecker.CURRENT_VERSION_CODE == 61,
+                "兜底 versionCode=61 与 AndroidManifest 对齐（43 批发布版）");
+        check("1.9.28".equals(UpdateChecker.CURRENT_VERSION_NAME),
+                "兜底 versionName=1.9.28 与 AndroidManifest 对齐");
+        check(UpdateChecker.currentCode() == 61
+                        && "1.9.28".equals(UpdateChecker.currentName()),
                 "未绑定时 currentCode/currentName 取 Manifest 对齐兜底");
 
         // ---- 版本源：自家 Pages 域独立 json，正式端点改一行常量 ----
@@ -66,6 +66,19 @@ public final class UpdateCheckerTest {
         check(UpdateChecker.decide("{\"versionCode\": 19 }", true, 17)
                         == UpdateChecker.UPDATE_AVAILABLE,
                 "字段带空格容错，latest 19 → 发现新版本");
+
+        // ---- ①b 43 批 OTA 升级路径：1.9.16(49) 与 1.9.20(53) → 1.9.28(61) ----
+        // decide 是纯函数：currentCode 取设备自报的旧版 code，feed 是发布版 61。
+        String feed61 = "{\"versionCode\":61,\"versionName\":\"1.9.28\","
+                + "\"url\":\"https://cere-hy.github.io/pico-plus/apk/ReadPicoPush-1.9.28-6248d4d6.apk\"}";
+        check(UpdateChecker.decide(feed61, true, 49) == UpdateChecker.UPDATE_AVAILABLE,
+                "OTA 路径①：1.9.16(49) → 1.9.28(61) 识别为有更新");
+        check(UpdateChecker.decide(feed61, true, 53) == UpdateChecker.UPDATE_AVAILABLE,
+                "OTA 路径②：1.9.20(53) → 1.9.28(61) 识别为有更新");
+        check(UpdateChecker.decide(feed61, true, 61) == UpdateChecker.UP_TO_DATE,
+                "OTA 路径③：已是 1.9.28(61) 显示已是最新，不回退、不循环");
+        check(UpdateChecker.decide(feed61, true, 62) == UpdateChecker.UP_TO_DATE,
+                "OTA 保护：设备 code 高于 feed 也不回退判更新");
 
         // ---- ② 失败口径（裁决 §四 核心）：绝不误报「已是最新」----
         check(UpdateChecker.decide(null, false, 17) == UpdateChecker.CHECK_FAILED,
@@ -119,7 +132,7 @@ public final class UpdateCheckerTest {
         // 兜底常量不被改写（39/40 批 UI 停 55/1.9.22 的根因就是读口取了常量）。
         UpdateChecker.bindFromPackageManager(99, "9.9.9");
         check(UpdateChecker.currentCode() == 99 && "9.9.9".equals(UpdateChecker.currentName())
-                        && UpdateChecker.CURRENT_VERSION_CODE == 60,
+                        && UpdateChecker.CURRENT_VERSION_CODE == 61,
                 "40 批：PackageManager 绑定后 currentCode/currentName 返回真值，兜底常量不被改写");
         UpdateChecker.resetBindingForTest();
 

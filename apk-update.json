@@ -1,0 +1,6 @@
+{
+  "versionCode": 61,
+  "versionName": "1.9.28",
+  "url": "https://cere-hy.github.io/pico-plus/apk/ReadPicoPush-1.9.28-61-6248d4d6.apk",
+  "notes": "43 批发布版：遥控面板 show() 重入守卫；固件 0.3.9-pico26.12.7-release 配套。本应用不自动下载安装。"
+}

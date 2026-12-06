@@ -33,8 +33,8 @@ public final class UpdateChecker {
      * 逻辑测试」生效。出件链 check_version_alignment.py 逐字节比对 Manifest 与
      * 这两个值，不一致直接 fail——防止 39/40 批「只改 Manifest、忘改常量」重演。
      */
-    public static final int CURRENT_VERSION_CODE = 60;
-    public static final String CURRENT_VERSION_NAME = "1.9.27";
+    public static final int CURRENT_VERSION_CODE = 61;
+    public static final String CURRENT_VERSION_NAME = "1.9.28";
 
     private static int sBoundCode = -1;
     private static String sBoundName = null;

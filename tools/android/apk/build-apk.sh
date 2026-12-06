@@ -150,8 +150,11 @@ bash "$HERE/../../check_36a11y_gesture.sh" "$APK"
 echo "== 7c/7 组 36b/36d/36e 结构牙（配置随改 / 悬浮框生命周期 / 面板按钮文案）"
 python3 "$HERE/../../check_38_gridprobe.py"
 
-# 7d 空缺：39 批网格结构牙（37c/37f/37g/37h/37i）随 41 批网格下线作废，
-# 判据由 check_41_mousefocus.py 的 39a/39h 接管（旧牙保留文件供历史复跑，不进链）。
+# 7d/8 43 批发布收口挂账牙（40i / show 重入守卫 / fw_tag[127] / exit $rc / 版本 61）：
+# 填补 39 批网格结构牙（37c/37f/37g/37h/37i）随 41 批网格下线后的空号。
+# 网格旧判据由 check_41_mousefocus.py 的 39a/39h 接管（旧牙文件保留供历史复跑，不进链）。
+echo "== 7d/8 组 43 挂账结构牙（40i / show 守卫 / fw_tag / exit rc / 版本）"
+python3 "$HERE/../../check_43_release.py"
 
 echo "== 7e/8 组 40a..40f 结构牙（测量先行 / 两行副字 / 步长自适应 / 作废登记）"
 python3 "$HERE/../../check_42_uilayout.py"
@@ -161,5 +164,8 @@ python3 "$HERE/../../check_41_mousefocus.py"
 
 echo "== 7g/8 版本一致性牙（Manifest ↔ UpdateChecker 兜底 ↔ PackageManager 读口）"
 python3 "$HERE/../../check_version_alignment.py"
+
+echo "== 7h/8 发布页版本一致性牙（页面渲染 vs APK/FW 产物真相源，发布硬门）"
+python3 "$HERE/../../check_release_page.py"
 
 echo "BUILD_OK: $APK"

@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#F2EFE7">
+<meta name="description" content="Pico-Plus · 墨水屏阅读器的手机遥控。两种模式，一屏切换。配套 App 与固件版本由出件真相源自动注入。">
+<title>Pico-Plus · 遥控器</title>
+<style>
+/* ============================================================
+   Pico-Plus — Editorial tool page
+   Palette: paper #F2EFE7 / ink #1A1A1A / red #C7322E
+            olive #5E6347 / rule #C8C2B0
+   Type: serif display (Chinese Songti) + sans body + mono meta
+   Geometry: 0 radius, no shadow, hairline rules, 4/8/16/24/32/48/96
+   ============================================================ */
+:root{
+  color-scheme: light;
+  --paper:#F2EFE7;
+  --paper-2:#FBF9F3;
+  --white:#FFFFFF;
+  --ink:#1A1A1A;
+  --ink-2:#2A2823;
+  --ink-soft:#55534B;
+  --muted:#7C786C;
+  --red:#C7322E;
+  --red-lite:color-mix(in srgb, var(--red) 72%, white);
+  --olive:#5E6347;
+  --rule:#C8C2B0;
+  --rule-soft:#DDD7C6;
+  --serif:"Songti SC","STSong","Noto Serif CJK SC","Source Han Serif SC","SimSun",Georgia,"Times New Roman",serif;
+  --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --maxw:1180px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;background:var(--paper);color:var(--ink);
+  font-family:var(--sans);font-size:16px;line-height:1.75;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--red);text-decoration:none;border-bottom:1px solid var(--rule)}
+a:hover{color:var(--ink);border-bottom-color:var(--red)}
+img{display:block;max-width:100%}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 32px}
+.kicker{
+  font-family:var(--sans);font-size:.7rem;font-weight:700;
+  letter-spacing:.2em;text-transform:uppercase;color:var(--red);
+}
+.kicker--onink{color:var(--red-lite)}
+h1,h2,h3,h4{font-family:var(--serif);font-weight:700;text-wrap:pretty;margin:0}
+.dek{font-family:var(--serif);font-style:italic;font-weight:400;color:var(--ink-soft);text-wrap:pretty}
+.mono{font-family:var(--mono);font-size:.82em}
+.rule{height:1px;background:var(--rule);border:0;margin:0}
+
+/* ---------- persistent top bar : downloads always one glance away ---------- */
+.topbar{
+  position:sticky;top:0;z-index:50;
+  background:color-mix(in srgb,var(--paper) 92%,transparent);
+  backdrop-filter:saturate(140%) blur(10px);
+  border-bottom:1px solid var(--rule);
+}
+.topbar__in{
+  max-width:var(--maxw);margin:0 auto;padding:10px 32px;
+  display:flex;align-items:center;gap:20px;flex-wrap:wrap;
+}
+.brand{display:flex;align-items:baseline;gap:12px;margin-right:auto;white-space:nowrap}
+.brand__name{font-family:var(--serif);font-size:1.12rem;font-weight:700;letter-spacing:.02em}
+.brand__ver{font-family:var(--mono);font-size:.72rem;color:var(--muted)}
+.topbar__label{font-size:.76rem;color:var(--muted);white-space:nowrap}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:9px;
+  font-family:var(--sans);font-weight:700;text-decoration:none;border:1px solid transparent;
+  cursor:pointer;transition:background .18s ease,color .18s ease,border-color .18s ease,transform .12s ease;
+}
+.btn:hover{transform:translateY(-1px)}
+.btn:active{transform:translateY(0)}
+.btn--sm{font-size:.82rem;padding:8px 15px}
+.btn--lg{font-size:1rem;padding:15px 22px}
+.btn--red{background:var(--red);color:#fff;border-color:var(--red)}
+.btn--red:hover{background:var(--ink);border-color:var(--ink);color:#fff}
+.btn--ghost{background:transparent;color:var(--ink);border-color:var(--ink)}
+.btn--ghost:hover{background:var(--ink);color:var(--paper)}
+.btn--paper{background:var(--paper-2);color:var(--ink);border-color:var(--paper-2)}
+.btn--paper:hover{background:#fff;border-color:#fff;color:var(--red)}
+.btn__arrow{font-size:1.05em;line-height:1}
+.t-short{display:none}
+
+/* ---------- masthead ---------- */
+.masthead{padding:16px 0 10px}
+.masthead__row{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;flex-wrap:wrap}
+.masthead__meta{font-size:.8rem;color:var(--ink-soft);text-align:right;line-height:1.9}
+.masthead__meta b{color:var(--ink)}
+
+/* ---------- hero ---------- */
+.hero{padding:6px 0 16px}
+.hero__grid{display:grid;grid-template-columns:1.08fr .92fr;gap:36px;align-items:start}
+.hero h1{font-size:clamp(1.85rem,3vw,2.6rem);line-height:1.14;letter-spacing:-.01em;margin:9px 0 10px}
+.hero .dek{font-size:.93rem;line-height:1.7;margin:0 0 14px;max-width:36em}
+.hero__install{
+  background:var(--paper-2);border:1px solid var(--rule);
+  padding:13px 18px;display:inline-block;min-width:300px;
+}
+.hero__install .kicker{margin-bottom:7px}
+.hero__install p{font-size:.82rem;color:var(--ink-soft);margin:0 0 11px}
+/* esp-web-tools@10：按钮是 shadow DOM 里 slot 的 fallback，不暴露 part。
+   用 slot="activate" 提供自定义按钮，完全交给文档层样式控制；
+   同时设置官方 CSS 变量作兜底。 */
+esp-web-install-button{
+  --esp-tools-button-color:var(--red);
+  --esp-tools-button-text-color:#fff;
+  --esp-tools-button-border-radius:0;
+  display:inline-block;
+}
+.install-btn{
+  font-family:var(--sans);font-size:1.02rem;font-weight:700;
+  padding:13px 30px;border:1px solid var(--red);border-radius:0;
+  background:var(--red);color:#fff;cursor:pointer;
+  transition:background .18s ease,border-color .18s ease;
+}
+.install-btn:hover{background:var(--ink);border-color:var(--ink)}
+.hero__note{font-size:.78rem;color:var(--muted);margin:11px 0 0;max-width:34em}
+.flash-wait{
+  margin:15px 0 0;padding:12px 16px;background:var(--paper-2);
+  border-left:3px solid var(--red);font-size:.82rem;color:var(--ink-soft);line-height:1.7;
+}
+.flash-wait b{color:var(--ink)}
+.hero__photo{position:relative}
+.hero__photo img{width:100%;height:196px;object-fit:cover;object-position:center 42%;border:1px solid var(--rule);background:var(--white)}
+.hero__cap{
+  display:flex;justify-content:space-between;gap:12px;
+  font-size:.74rem;color:var(--muted);margin-top:10px;
+  border-bottom:1px solid var(--rule);padding-bottom:8px;
+}
+.hero__cap span:first-child{color:var(--red);font-weight:700;letter-spacing:.1em}
+
+/* fact strip */
+.facts{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--ink);border-bottom:1px solid var(--rule);margin-top:0}
+.fact{padding:16px 18px 15px;border-right:1px solid var(--rule)}
+.fact:last-child{border-right:0}
+.fact__k{font-size:.68rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:700}
+.fact__v{font-family:var(--mono);font-size:.88rem;color:var(--ink);margin-top:5px;word-break:break-all}
+.fact__v b{color:var(--red)}
+
+/* ---------- AFTER FLASHING : dark, high-contrast, first-screen ---------- */
+.after{background:var(--ink);color:var(--paper);padding:12px 0 44px;margin-top:0}
+.after__head{display:flex;align-items:flex-end;justify-content:space-between;gap:30px;flex-wrap:wrap;margin-bottom:8px}
+.after h2{font-size:clamp(1.5rem,2.5vw,2.05rem);line-height:1.2;margin:7px 0 0;color:var(--paper)}
+.after__lead{font-family:var(--serif);font-style:italic;font-size:1.02rem;color:var(--rule);max-width:30em;margin:0}
+.after__alert{
+  border-left:3px solid var(--red);padding:8px 14px;margin:0 0 14px;
+  background:color-mix(in srgb,var(--red) 12%,var(--ink));
+  font-size:.87rem;color:var(--paper);
+}
+.after__alert b{color:var(--red-lite)}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+.card{background:var(--paper-2);color:var(--ink);border:1px solid var(--paper-2);display:flex;flex-direction:column}
+.card__top{background:var(--red);color:#fff;padding:9px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px}
+.card__step{font-family:var(--mono);font-size:.76rem;font-weight:700;letter-spacing:.16em}
+.card__tag{font-size:.72rem;letter-spacing:.08em;opacity:.92}
+.card__body{padding:20px 22px 24px;display:flex;flex-direction:column;flex:1}
+.card h3{font-size:1.4rem;line-height:1.25;margin:0 0 3px}
+.card__sub{font-family:var(--mono);font-size:.78rem;color:var(--muted);margin:0 0 12px}
+.card__desc{font-size:.92rem;color:var(--ink-soft);margin:0 0 20px;line-height:1.75}
+.card__dl{display:flex;flex-direction:column;gap:9px;margin-bottom:12px}
+.card__alt{font-size:.8rem;color:var(--ink-soft);margin:0 0 22px}
+.card__alt a{font-family:var(--mono);font-size:.78rem}
+.card__how{border-top:1px solid var(--rule);padding-top:12px;margin-top:12px}
+.card__how .kicker{margin-bottom:12px}
+.steps{list-style:none;margin:0;padding:0;counter-reset:s}
+.steps li{
+  position:relative;padding:0 0 11px 30px;font-size:.88rem;line-height:1.7;color:var(--ink-2);
+  counter-increment:s;
+}
+.steps li::before{
+  content:counter(s,decimal-leading-zero);position:absolute;left:0;top:1px;
+  font-family:var(--mono);font-size:.7rem;font-weight:700;color:var(--red);
+}
+.steps li b{color:var(--ink)}
+.card__warn{
+  margin-top:16px;padding:10px 13px;border:1px solid var(--rule);
+  background:var(--paper);font-size:.8rem;line-height:1.65;color:var(--ink-soft);
+}
+.card__warn b{color:var(--red)}
+
+/* ---------- generic section ---------- */
+section.band{padding:74px 0;border-bottom:1px solid var(--rule)}
+.sec__head{display:flex;align-items:baseline;gap:18px;margin-bottom:12px;flex-wrap:wrap}
+.sec__no{font-family:var(--mono);font-size:.78rem;color:var(--red);font-weight:700;letter-spacing:.1em}
+.sec__head h2{font-size:clamp(1.75rem,3vw,2.4rem);line-height:1.25}
+.sec__dek{font-family:var(--serif);font-style:italic;color:var(--ink-soft);font-size:1rem;margin:0 0 34px;max-width:44em}
+
+/* features (gestures) */
+.features{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border-top:1px solid var(--ink)}
+.feature{padding:28px 26px 30px;border-right:1px solid var(--rule)}
+.feature:first-child{padding-left:0}
+.feature:last-child{border-right:0;padding-right:0}
+.feature__no{font-family:var(--mono);font-size:.72rem;font-weight:700;color:var(--red);letter-spacing:.14em}
+.feature h3{font-size:1.3rem;margin:12px 0 10px;line-height:1.35}
+.feature p{font-size:.9rem;color:var(--ink-soft);margin:0 0 12px;line-height:1.75}
+.feature__act{
+  font-family:var(--mono);font-size:.76rem;color:var(--ink);
+  background:var(--paper-2);border:1px solid var(--rule);padding:7px 10px;display:inline-block;
+}
+.feature__act b{color:var(--red)}
+.feature__fig{margin-top:18px;border-top:1px solid var(--rule);padding-top:14px;font-size:.78rem;color:var(--muted)}
+
+/* boxsel spotlight：竖屏真机照完整显示，不裁切 */
+.boxsel{display:grid;grid-template-columns:340px 1fr;gap:0;margin-top:36px;border-top:1px solid var(--ink);border-bottom:1px solid var(--rule)}
+.boxsel__fig{margin:0;padding:28px 30px 28px 0;border-right:1px solid var(--rule)}
+.boxsel__fig img{width:100%;height:auto;display:block;border:1px solid var(--rule);background:var(--white)}
+.boxsel__fig figcaption{font-family:var(--mono);font-size:.71rem;color:var(--muted);margin-top:10px;line-height:1.7}
+.boxsel__txt{padding:28px 0 28px 34px;display:flex;flex-direction:column;justify-content:center}
+.boxsel__no{font-family:var(--mono);font-size:.72rem;font-weight:700;color:var(--red);letter-spacing:.14em}
+.boxsel__txt h3{font-family:var(--serif);font-size:1.7rem;line-height:1.3;margin:14px 0 16px}
+.boxsel__txt p{font-size:.92rem;line-height:1.85;color:var(--ink-soft);margin:0 0 12px;max-width:36em}
+.boxsel__txt b{color:var(--ink)}
+.boxsel__lead{font-family:var(--mono);font-size:.74rem;color:var(--red);border-left:3px solid var(--red);padding:2px 0 2px 12px;margin-top:6px}
+
+/* function list */
+.funclist{display:grid;grid-template-columns:1fr 1fr;column-gap:46px;row-gap:0}
+.func{display:flex;gap:16px;padding:14px 0;border-bottom:1px solid var(--rule-soft)}
+.func__n{font-family:var(--mono);font-size:.72rem;font-weight:700;color:var(--red);padding-top:5px;min-width:26px}
+.func__b b{font-family:var(--serif);font-size:1.05rem}
+.func__b span{display:block;font-size:.87rem;color:var(--ink-soft);line-height:1.7;margin-top:2px}
+
+/* flash steps */
+.flashsteps{display:grid;grid-template-columns:1fr 1fr;gap:0 46px;counter-reset:f}
+.fstep{position:relative;padding:16px 0 18px 62px;border-bottom:1px solid var(--rule-soft);font-size:.93rem;color:var(--ink-2);line-height:1.75;counter-increment:f}
+.fstep::before{
+  content:counter(f,decimal-leading-zero);position:absolute;left:0;top:14px;
+  font-family:var(--serif);font-size:2rem;font-weight:700;color:var(--red);line-height:1;
+}
+.fstep b{color:var(--ink)}
+.note{
+  margin-top:26px;background:var(--paper-2);border:1px solid var(--rule);
+  padding:15px 20px;font-size:.88rem;color:var(--ink-soft);
+}
+.note b{color:var(--ink)}
+
+/* gallery */
+.gallery{display:grid;grid-template-columns:1.25fr .9fr .9fr;gap:18px;align-items:start}
+.gallery figure{margin:0}
+.gallery img{width:100%;height:270px;object-fit:cover;border:1px solid var(--rule);background:#fff}
+.gallery figcaption{font-size:.78rem;color:var(--ink-soft);margin-top:9px;line-height:1.6;border-top:1px solid var(--rule);padding-top:8px}
+.gallery figcaption b{display:block;color:var(--red);font-family:var(--mono);font-size:.7rem;letter-spacing:.12em;margin-bottom:3px}
+
+/* detail columns */
+.detail{display:grid;grid-template-columns:1fr 1fr;gap:0 52px}
+.detail__col{border-top:2px solid var(--ink);padding-top:20px}
+.detail h3{font-size:1.3rem;margin:0 0 14px}
+.detail h4{font-size:1.02rem;margin:24px 0 8px;color:var(--red)}
+.detail p,.detail li{font-size:.88rem;color:var(--ink-soft);line-height:1.8}
+.detail ol,.detail ul{margin:8px 0 0;padding-left:20px}
+.detail li{margin-bottom:6px}
+.detail b{color:var(--ink)}
+.inline-photo{margin:18px 0 0;border:1px solid var(--rule);background:#fff}
+.inline-photo img{width:100%;height:210px;object-fit:cover;object-position:top}
+.inline-photo p{font-size:.76rem;color:var(--muted);margin:0;padding:8px 12px;border-top:1px solid var(--rule)}
+
+/* faq */
+.faq{columns:2;column-gap:52px}
+.faq__item{break-inside:avoid;padding:0 0 16px;margin-bottom:16px;border-bottom:1px solid var(--rule-soft)}
+.faq__q{font-family:var(--serif);font-size:1.02rem;font-weight:700;margin:0 0 6px;color:var(--ink)}
+.faq__a{font-size:.87rem;color:var(--ink-soft);line-height:1.8;margin:0}
+
+/* footer */
+footer{padding:52px 0 64px;background:var(--ink);color:var(--rule)}
+footer .kicker{margin-bottom:18px}
+.foot__quote{font-family:var(--serif);font-size:1.35rem;font-style:italic;color:var(--paper);margin:0 0 26px;max-width:38em;line-height:1.6}
+.foot__credits{font-size:.84rem;line-height:2;color:var(--rule);max-width:60em}
+.foot__credits a{color:var(--red-lite);border-bottom-color:var(--olive)}
+.foot__credits a:hover{color:#fff;border-bottom-color:#fff}
+.foot__disc{margin-top:22px;padding-top:18px;border-top:1px solid var(--olive);font-size:.84rem;color:var(--paper);font-weight:700}
+.foot__rule{height:1px;background:var(--olive);margin:30px 0 20px}
+.foot__end{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;font-size:.74rem;color:var(--muted);font-family:var(--mono)}
+
+/* cdn hint */
+#cdn-hint{display:none;background:var(--paper-2);border:1px solid var(--red);color:var(--red);padding:12px 16px;margin-top:14px;font-size:.85rem}
+
+/* motion */
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.rise{animation:rise .55s ease both}
+.d1{animation-delay:.06s}.d2{animation-delay:.13s}.d3{animation-delay:.2s}
+@media (prefers-reduced-motion:reduce){.rise{animation:none}html{scroll-behavior:auto}}
+
+/* responsive */
+@media (max-width:1000px){
+  .hero__grid{grid-template-columns:1fr;gap:26px}
+  .facts{grid-template-columns:1fr 1fr}
+  .fact:nth-child(2){border-right:0}
+  .fact:nth-child(-n+2){border-bottom:1px solid var(--rule)}
+  .gallery{grid-template-columns:1fr 1fr}
+  .gallery figure:first-child{grid-column:1/-1}
+}
+@media (max-width:760px){
+  .wrap{padding:0 20px}
+  .topbar__in{padding:8px 16px;gap:6px}
+  .topbar__label{display:none}
+  .brand{width:100%;margin-right:0}
+  .brand__name{font-size:1rem}
+  .topbar .btn{flex:1;padding:8px 4px;font-size:.7rem;white-space:nowrap;gap:3px}
+  .btn__arrow{display:none}
+  .t-long{display:none}
+  .t-short{display:inline}
+  .masthead{padding:22px 0 14px}
+  .masthead__meta{text-align:left;font-size:.76rem}
+  .hero{padding:6px 0 26px}
+  .hero__photo{display:none}
+  .hero__install{min-width:0;display:block;width:100%}
+  .facts{grid-template-columns:1fr}
+  .fact{border-right:0;border-bottom:1px solid var(--rule)}
+  .fact:last-child{border-bottom:0}
+  .after{padding:48px 0 54px}
+  .cards,.features,.funclist,.flashsteps,.detail,.faq{grid-template-columns:1fr;columns:auto}
+  .feature{padding:24px 0;border-right:0;border-bottom:1px solid var(--rule)}
+  .feature:last-child{border-bottom:0}
+  .features{border-top:1px solid var(--ink)}
+  .gallery{grid-template-columns:1fr}
+  .gallery figure:first-child{grid-column:auto}
+  .gallery img{height:230px}
+  .boxsel{grid-template-columns:1fr;margin-top:26px}
+  .boxsel__fig{padding:0;border-right:0;max-width:300px;margin:0 auto;width:100%}
+  .boxsel__txt{padding:24px 0 0}
+  .boxsel__txt h3{font-size:1.45rem}
+  .detail__col+.detail__col{margin-top:34px}
+  section.band{padding:52px 0}
+}
+</style>
+<!-- esp-web-tools：主源 jsdelivr（国内访问更稳定），失败时自动回退 unpkg。 -->
+<script type="module" src="https://cdn.jsdelivr.net/npm/esp-web-tools@10/dist/web/install-button.js"></script>
+<script>
+  window.addEventListener('error', function (e) {
+    var t = e && e.target;
+    if (t && t.tagName === 'SCRIPT' && /jsdelivr\.net/.test(t.src || '')) {
+      var s = document.createElement('script');
+      s.type = 'module';
+      s.src = 'https://unpkg.com/esp-web-tools@10/dist/web/install-button.js';
+      document.head.appendChild(s);
+    }
+  }, true);
+  setTimeout(function () {
+    if (!customElements.get('esp-web-install-button')) {
+      document.getElementById('cdn-hint').style.display = 'block';
+    }
+  }, 8000);
+</script>
+</head>
+
+<body>
+
+<!-- A 常驻条：品牌 + 两按钮，无版本位 -->
+<div class="topbar">
+  <div class="topbar__in">
+    <div class="brand"><span class="brand__name">Pico-Plus · 遥控器</span></div>
+    <a class="btn btn--sm btn--red" href="#download"><span class="btn__arrow">↓</span><span class="t-long"> 下载 App</span><span class="t-short">App</span></a>
+    <a class="btn btn--sm btn--paper" href="#flash"><span class="t-long">一键刷机</span><span class="t-short">刷机</span></a>
+  </div>
+</div>
+
+<!-- B 刊头 -->
+<header class="masthead">
+  <div class="wrap masthead__row">
+    <div>
+      <div class="kicker">Read Pico · 墨水屏阅读器的手机遥控</div>
+      <h1 class="hero__title" style="font-family:var(--serif);font-size:clamp(1.85rem,3vw,2.6rem);line-height:1.14;margin:14px 0 10px">把这台墨水屏，变成顺手的遥控器。</h1>
+      <p class="dek" style="font-size:1.02rem">两种模式，一屏切换。</p>
+    </div>
+    <div class="masthead__meta">
+      适用硬件：<b>MindReset RDP-G01-W</b> 墨水屏阅读器（ESP32-S3）<br>
+      本固件为第三方修改版，与 MindReset 官方无关。
+    </div>
+  </div>
+</header>
+
+<main>
+
+<!-- C 功能：这台遥控器能做什么 -->
+<section class="band" id="remote">
+  <div class="wrap">
+    <div class="sec__head"><span class="sec__no">01 / REMOTE</span><h2>这台遥控器能做什么</h2></div>
+    <p class="sec__dek">九个键，两种模式。模式键短按切换模式，长按切换光标步长。</p>
+    <div class="features">
+      <div class="feature">
+        <div class="feature__no">MODE 01</div>
+        <h3>视频态</h3>
+        <p>像普通遥控器：上一首、播放暂停、下一首、音量加减、翻页、主页、返回都在键面上。看视频、听歌、翻文档都够用。</p>
+      </div>
+      <div class="feature">
+        <div class="feature__no">MODE 02</div>
+        <h3>鼠标态</h3>
+        <p>方向键移动光标，轻点确认，翻页键翻页，适合点选页面上的小目标。左右倾斜设备也能翻页，不必摸键。</p>
+      </div>
+      <div class="feature">
+        <div class="feature__no">HOW</div>
+        <h3>一个模式键</h3>
+        <p>短按在视频态与鼠标态之间切换；长按切换光标步长。隐藏操作写在提示行，不占按键字面。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- D 版本：各版本唯一渲染处 -->
+<section class="band" id="versions" style="padding:44px 0">
+  <div class="wrap">
+    <div class="sec__head"><span class="sec__no">02 / VERSIONS</span><h2>版本</h2></div>
+    <div class="facts" style="grid-template-columns:1fr 1fr">
+      <div class="fact"><div class="fact__k">配套 App</div><div class="fact__v">配套 App：1.9.28（versionCode 61）</div></div>
+      <div class="fact"><div class="fact__k">固件</div><div class="fact__v">固件：0.3.9-pico26.12.7-release</div></div>
+    </div>
+    <p class="hero__note">以上版本由出件真相源自动注入。</p>
+  </div>
+</section>
+
+<!-- E 下载：链接与出件绑定 -->
+<section class="band" id="download" style="padding:44px 0">
+  <div class="wrap">
+    <div class="sec__head"><span class="sec__no">03 / DOWNLOAD</span><h2>下载</h2></div>
+    <div class="funclist" style="grid-template-columns:1fr">
+      <div class="func"><div class="func__b"><b>安卓 App</b><span class="mono">安卓 App｜ReadPicoPush-1.9.28-61-6248d4d6.apk · 6248d4d6 · 168,549 B</span>
+        <p style="margin:8px 0 0"><a class="btn btn--sm btn--red" href="apk/ReadPicoPush-1.9.28-61-6248d4d6.apk" download><span class="btn__arrow">↓</span> 下载 App</a></p></div></div>
+      <div class="func"><div class="func__b"><b>固件工厂包</b><span class="mono">固件工厂包｜crosspoint_readpico-release-0.3.9-pico26.12.7-release-6889de4e_factory.bin · 6889de4e · 4,463,968 B</span>
+        <p style="margin:8px 0 0"><a class="btn btn--sm btn--red" href="firmware/crosspoint_readpico-release-0.3.9-pico26.12.7-release-6889de4e_factory.bin" download><span class="btn__arrow">↓</span> 下载固件</a></p></div></div>
+    </div>
+    <p class="hero__note">文件名与校验值取自实际出件，不用文字描述版本。</p>
+  </div>
+</section>
+
+<!-- F 升级三步 -->
+<section class="band" id="upgrade" style="padding:44px 0">
+  <div class="wrap">
+    <div class="sec__head"><span class="sec__no">04 / UPGRADE</span><h2>升级三步</h2></div>
+    <ol class="steps" style="max-width:760px;list-style:none;padding:0">
+      <li>手机装好配套 App（仅安卓），点「连接并监听点词」保持连接。</li>
+      <li>电脑上用 Chrome / Edge 打开本页一键刷机；或把固件包放 TF 卡，在设备「设置 → 升级和恢复」中安装。</li>
+      <li>升级后在设备「设置 → 关于」核对固件版本串。</li>
+    </ol>
+  </div>
+</section>
+
+<!-- G 常见问题 -->
+<section class="band" id="help" style="padding:44px 0">
+  <div class="wrap">
+    <div class="sec__head"><span class="sec__no">05 / HELP</span><h2>常见问题</h2></div>
+    <div class="faq">
+      <div class="faq__item"><p class="faq__q">支持苹果手机吗？</p><p class="faq__a">只支持安卓，不支持苹果 iOS（系统限制）。部分 Android 10/11 机型需开启定位服务并授予位置权限，否则扫描不到设备。</p></div>
+      <div class="faq__item"><p class="faq__q">刷机用什么浏览器？</p><p class="faq__a">刷机需电脑版 Chrome 或 Edge；暂不支持手机浏览器和 Safari。找不到串口时换一根数据线或换 USB 口。</p></div>
+      <div class="faq__item"><p class="faq__q">App 和固件要一起更新吗？</p><p class="faq__a">固件与 App 建议同时更新；旧版 App 在多台设备并存时可能连到非目标设备。</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- 一键刷机锚点（复用 esp-web-tools 基线脚本） -->
+<section class="band" id="flash" style="padding:44px 0">
+  <div class="wrap">
+    <div class="sec__head"><span class="sec__no">FLASH</span><h2>一键刷机</h2></div>
+    <div class="hero__install">
+      <div class="kicker">USB 数据线 + 电脑版 Chrome / Edge</div>
+      <p>首次整片刷机写入固件工厂包；已刷过固件的设备可联网 OTA 或放 TF 卡升级。</p>
+      <esp-web-install-button manifest="firmware/manifest-26.11.29.json"></esp-web-install-button>
+      <p class="hero__note" id="cdn-hint">刷机组件加载失败，请检查网络后刷新。</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<!-- H 页脚 -->
+<footer>
+  <div class="wrap">
+    <div class="kicker kicker--onink">Credits &amp; Disclaimer</div>
+    <p class="foot__quote">站在原版肩膀上的一次改造。感谢上游，也请对自己的设备负责。</p>
+    <div class="foot__credits">
+      Read Pico 第三方修改版 · 基于 kiikoread r95 改造 · 与 MindReset 官方无关 · 固件按「原样」提供，刷机有风险，请自行承担。
+    </div>
+    <div class="foot__end"><span>PICO-PLUS · 遥控器</span><span>ESP32-S3 · 中文页面</span></div>
+  </div>
+</footer>
+
+</body>
+</html>

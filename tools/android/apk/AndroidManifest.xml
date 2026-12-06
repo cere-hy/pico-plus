@@ -11,8 +11,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.readpico.push"
-    android:versionCode="60"
-    android:versionName="1.9.27">
+    android:versionCode="61"
+    android:versionName="1.9.28">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 

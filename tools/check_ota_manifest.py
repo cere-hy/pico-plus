@@ -69,7 +69,9 @@ def version_parts(s):
     """等价 ota_release.c:17 version_parts：X.Y.Z-picoYY.MM.DD。"""
     if not s or len(s) > 32:
         return False
-    return bool(re.match(r"^\d{1,5}\.\d{1,5}\.\d{1,5}-pico\d{1,5}\.\d{1,5}\.\d{1,5}$", s)) \
+    # 43 批：pico 日期后可带形态标签尾缀（-release / -42ui2），等价 ota_release.c
+    # version_parts 的「尾缀只含字母数字、不参与比较键」放宽。
+    return bool(re.match(r"^\d{1,5}\.\d{1,5}\.\d{1,5}-pico\d{1,5}\.\d{1,5}\.\d{1,5}(-[A-Za-z0-9]+)?$", s)) \
         or bool(re.match(r"^\d{1,5}\.\d{1,5}\.\d{1,5}(-rc\d{1,5})?$", s))
 
 

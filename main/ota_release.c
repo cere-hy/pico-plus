@@ -42,7 +42,18 @@ static bool version_parts(const char *s, unsigned parts[4]) {
         parts[i] = (unsigned)n; s = end;
         if (i < 2 && *s++ != '.') return false;
     }
-    if (*s) return false;
+    // 43 批发布收口：pico 日期后可带一个「形态标签」尾缀（-42ui2 / -release 等），
+    // 它是同一日期的构建形态，不是比较键——比较仍只按 pico 日期排。没有这条，
+    // 发布串 0.3.9-pico26.12.7-release 与基线 42ui2 都解析失败 → compare 恒 0 →
+    // OTA 永远显示「已是最新」，从 42ui2 / 线上 26.11.31 都升不上来（首发布核心风险）。
+    // 安全边界：尾缀必须 '-' 起头且只含字母数字；含 '.' '/' 等一律拒绝。前缀
+    // X.Y.Z 与 pico 日期的数值比较不变，尾缀不会造成版本回退。
+    if (*s) {
+        if (*s++ != '-') return false;
+        if (!isalnum((unsigned char)*s)) return false;
+        for (; *s; ++s)
+            if (!isalnum((unsigned char)*s)) return false;
+    }
     parts[3] = 1;                              // 有 pico 键 > 任何无键版本
     return true;
 }

@@ -144,6 +144,13 @@ public final class RemoteControlPanel {
 
     /** 打开设置页内的调试面板；打开即订阅，关闭即注销。 */
     public void show() {
+        // 43 批发布收口：show() 重入守卫。切态/连点会在同一帧内两次调 show()，
+        // 旧实现每次都 new Dialog + addListener —— 面板叠两层、订阅泄漏两份。
+        // 已在显示就只刷新，不再重建对话框与订阅（ subscription 与 dialog 一一对应）。
+        if (dialog != null && dialog.isShowing()) {
+            refresh();
+            return;
+        }
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);

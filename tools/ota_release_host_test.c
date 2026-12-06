@@ -40,6 +40,14 @@ int main(void) {
  assert(pico_version_compare("0.3.9-pico26.11.26","0.3.9-pico26.11.25")>0);
  assert(pico_version_compare("0.3.9-pico26.11.25","0.3.9-pico26.11.26")<0);
  assert(pico_version_compare("0.3.9-pico26.11.25","0.3.9-pico26.11.25")==0);
+ // 43 批发布收口：pico 日期后可带形态标签尾缀（-release / -42ui2），只按日期比较。
+ // 这三条是「42ui2 / 线上 26.11.31 → release」升级能触发的前提——没有它们，
+ // version_parts 对带尾缀的版本串解析失败、compare 恒 0、OTA 永不提示。
+ assert(pico_version_compare("0.3.9-pico26.12.7-release","0.3.9-pico26.12.6-42ui2")>0);
+ assert(pico_version_compare("0.3.9-pico26.12.7-release","0.3.9-pico26.11.31")>0);
+ assert(pico_version_compare("0.3.9-pico26.12.7-release","0.3.9-pico26.12.7-release")==0);
+ // 尾缀非法（含点/斜杠）仍拒绝：不因放宽而接纳任意垃圾版本串。
+ assert(pico_version_compare("0.3.9-pico26.12.7-re.lease","0.3.9-pico26.12.6")==0);
 
  // R4：白名单收缩为自家单前缀；原厂两前缀一律拒绝；name 禁斜杠 / 查询 / .. / 非 .bin。
  assert(pico_release_url_valid("https://cere-hy.github.io/pico-plus/firmware/Read_Pico.bin"));

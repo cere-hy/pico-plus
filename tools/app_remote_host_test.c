@@ -463,6 +463,32 @@ int main(void) {
               strstr(g_log, "step -> 中") != NULL,
           "40g：模式按钮单行回归——无副字、切档回执行「步长→X」；短按仍切态，档位进 param（1|1<<2=5）");
 
+    /* 40i（43 批）· 唯一隐藏交互的硬判据：短按切态档位不变 / 长按档位+1 模式不变 /
+     * 连按三次回默认。此前「模式键短按切态、长按调步长」只靠 40g 顺带覆盖，
+     * 本条把它单独立牙——隐藏交互第一次有自己的断言。 */
+    reset_all();
+    ctx.now_ms = 12000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    app_remote.on_enter(&ctx);
+    // ① 短按：切态，档位保持
+    s_mode = 1; s_step_idx = 2;
+    tap_rect(&ctx, mode_btn);
+    const bool short_keeps_step = (s_mode == 0u) && (s_step_idx == 2u);
+    // ② 长按：档位 +1（2→0），模式不变
+    s_mode = 1; s_step_idx = 2;
+    g_paint[0] = 0;
+    hold_rect(&ctx, mode_btn);
+    const bool hold_keeps_mode = (s_mode == 1u) && (s_step_idx == 0u);
+    // ③ 连按三次：0→1→2→0 回默认
+    s_mode = 1; s_step_idx = 0;
+    hold_rect(&ctx, mode_btn);
+    hold_rect(&ctx, mode_btn);
+    hold_rect(&ctx, mode_btn);
+    const bool triple_back = (s_step_idx == 0u) && (s_mode == 1u);
+    check(short_keeps_step && hold_keeps_mode && triple_back,
+          "40i：短按切态档位不变 / 长按档位+1 模式不变 / 连按三次回默认");
+
     /* 39e · 体感：鼠标态左/右倾都带 param=1，只翻页不碰光标。 */
     reset_all();
     ctx.now_ms = 9000;
