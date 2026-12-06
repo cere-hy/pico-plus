@@ -68,9 +68,29 @@ void ui_text_box(uint8_t* fb, EpdRect box, int px, const char* text,
                  enum EpdFontFlags align, bool inverted) {
     (void)fb; (void)box; (void)px; (void)align; (void)inverted; paint_add(text);
 }
+/* 42 批 U1：字模宽度粗算——CJK 记 1 个 px、ASCII 记半个 px。只用于「会不会
+ * 越过可用宽」的判据，不追像素级一致；与 ui_kit 的「全角宽、半角窄」同序。 */
+int ui_text_fixed_width_px(int px, const char* text) {
+    if (!text || px <= 0) return 0;
+    int w = 0;
+    const unsigned char* p = (const unsigned char*)text;
+    while (*p) {
+        const int step = *p < 0x80 ? 1
+                       : (*p & 0xE0) == 0xC0 ? 2
+                       : (*p & 0xF0) == 0xE0 ? 3 : 4;
+        w += (step == 1) ? px / 2 : px;
+        p += step;
+    }
+    return w;
+}
+/* 40b：记录所有单行直绘的最右沿，用来咬「状态区不溢出」。 */
+static int g_text_right_max;
 void ui_text(uint8_t* fb, int x, int y_top, int px, const char* text,
              enum EpdFontFlags align, bool inverted) {
-    (void)fb; (void)x; (void)y_top; (void)px; (void)align; (void)inverted; paint_add(text);
+    (void)fb; (void)y_top; (void)align; (void)inverted;
+    const int right = x + ui_text_fixed_width_px(px, text);
+    if (right > g_text_right_max) g_text_right_max = right;
+    paint_add(text);
 }
 void ui_hairline(uint8_t* fb, int y, int x, int w, uint8_t color) {
     (void)fb; (void)y; (void)x; (void)w; (void)color;
@@ -401,8 +421,10 @@ int main(void) {
                             strstr(g_paint, "轻点") && strstr(g_paint, "播放/暂停") &&
                             strstr(g_paint, "翻页");
     rm_set_mode_hint();
-    const bool mouse_hint = strstr(s_hint_buf, "方向键移光标") &&
-                            strstr(s_hint_buf, "轻点=确认") && !strstr(s_hint_buf, "点按发送");
+    const bool mouse_hint = strstr(s_hint_buf, "方向键=移光标") &&
+                            strstr(s_hint_buf, "轻点=确认") &&
+                            strstr(s_hint_buf, "翻页键=翻页") &&
+                            !strstr(s_hint_buf, "点按发送") && !strstr(s_hint_buf, "步长");
     const bool exits_kept = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
     const bool budget = (160 + 28 <= RM_STATUS_H) && (RM_STATUS_H <= 200);
     s_mode = 0;
@@ -414,19 +436,24 @@ int main(void) {
     check(mouse_face && mouse_hint && exits_kept && budget && restored,
           "39c/39i：鼠标态九键换字、提示替换通用行、退出两行常留、190 px 预算、视频态逐字复原");
 
-    /* 39f · 模式键长按步长 80→40→20→80；步长只进方向键 param。 */
+    /* 39f → 40c · 模式键长按档位 大→中→小→大；副字随档刷新、短按仍切态。
+     * 40d：固定像素断言（80/40/20）作废——设备只知道档位编号，像素由 APK 按屏宽算。 */
     reset_all();
     ctx.now_ms = 8000;
     s_link_up = true;
     s_state = PUSH_STATE_CONNECTED;
     s_mode_saved = 1;
     app_remote.on_enter(&ctx);
+    g_paint[0] = 0;
     hold_rect(&ctx, mode_btn);
-    const bool step1 = (s_step_idx == 1u) && strstr(s_hint_buf, "步长40") != NULL;
+    const bool step1 = (s_step_idx == 1u) && strstr(g_paint, "长按=步长：中") &&
+                       !strstr(g_paint, "长按=步长：大");
+    g_paint[0] = 0;
     hold_rect(&ctx, mode_btn);
-    const bool step2 = (s_step_idx == 2u) && strstr(s_hint_buf, "步长20") != NULL;
+    const bool step2 = (s_step_idx == 2u) && strstr(g_paint, "长按=步长：小");
+    g_paint[0] = 0;
     hold_rect(&ctx, mode_btn);
-    const bool step0 = (s_step_idx == 0u) && strstr(s_hint_buf, "步长80") != NULL;
+    const bool step0 = (s_step_idx == 0u) && strstr(g_paint, "长按=步长：大");
     const uint8_t step_before = s_step_idx;
     tap_rect(&ctx, mode_btn); // 短按仍切态
     const bool short_is_mode = (s_step_idx == step_before) && (s_mode == 0u);
@@ -434,8 +461,8 @@ int main(void) {
     tap_key(&ctx, 0);
     const bool step_in_param = (s_last_event == REMOTE_EV_PREV && s_last_param == 5u);
     check(step1 && step2 && step0 && short_is_mode && step_in_param &&
-              strstr(g_log, "step -> 40 px") != NULL,
-          "39f：模式键长按 80→40→20→80，短按仍切态，步长进 param（1|1<<2=5）");
+              strstr(g_log, "step -> 中") != NULL,
+          "39f/40c：模式键长按 大→中→小→大，副字随档刷新；短按仍切态，档位编号进 param（1|1<<2=5）");
 
     /* 39e · 体感：鼠标态左/右倾都带 param=1，只翻页不碰光标。 */
     reset_all();
@@ -501,6 +528,57 @@ int main(void) {
           "35b：倾斜 event=10 带 param=1（鼠标态），回执文案写明模式");
     check(strstr(g_log, "tilt event=10 sent=1 mode=1 ang=+27") != NULL,
           "35j：触发日志含 ang=+27（带符号、与发帧同一角度）");
+
+    /* 40b · 测量先行：300 px 槽位放 40 字文案必须截尾补省略号且不越界；
+     * 状态区真路径注入 60 字提示，整行最右沿不得越过可用宽（30476 的机器牙）。 */
+    reset_all();
+    ctx.now_ms = 12000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 1;
+    app_remote.on_enter(&ctx);
+    g_paint[0] = 0;
+    const int used = rm_text_fit(NULL, UI_MARGIN, 0, 300, 22,
+            "方向键=移光标 轻点=确认 翻页键=翻页 长按=步长：中 这一段故意写超宽用于测量");
+    const bool fit_ok = (used <= 300) && strstr(g_paint, "…") != NULL &&
+                        strstr(g_paint, "这一段故意写超宽用于测量") == NULL;
+    strcpy(s_hint_buf,
+           "方向键=移光标 轻点=确认 翻页键=翻页 长按=步长：中 这一段故意写超宽用于测量并在真路径再延长一截");
+    g_text_right_max = 0;
+    paint_page();
+    const bool page_ok = (g_text_right_max <= ui_w() - UI_MARGIN) &&
+                         strstr(g_paint, "并在真路径再延长一截") == NULL;
+    check(fit_ok && page_ok,
+          "40b：超长文案测量→截尾补省略号，最右沿不出可用宽（30476 的机器牙）");
+
+    /* 40c · 副字两态：鼠标态带档位名，视频态只写「长按=步长」。 */
+    s_mode = 1; s_step_idx = 2;
+    rm_set_mode_hint();          /* 不继承 40b 注入的长文案，避免用例互相耦合 */
+    paint_page();
+    const bool sub_mouse = strstr(g_paint, "长按=步长：小") != NULL;
+    s_mode = 0;
+    rm_set_mode_hint();
+    paint_page();
+    const bool sub_video = strstr(g_paint, "长按=步长") != NULL &&
+                           strstr(g_paint, "长按=步长：") == NULL;
+    check(sub_mouse && sub_video,
+          "40c：模式按钮副字——鼠标态带档位名、视频态只留长按提示（U5 独立槽位）");
+
+    /* 40f · 二态循环回归 + 退出两行常留（U4 复验）。 */
+    reset_all();
+    ctx.now_ms = 13000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 0;
+    app_remote.on_enter(&ctx);
+    tap_rect(&ctx, rm_mode_rect());
+    paint_page();
+    const bool mouse_exits = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
+    tap_rect(&ctx, rm_mode_rect());
+    paint_page();
+    const bool video_exits = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
+    check(mouse_exits && video_exits && s_mode == 0u,
+          "40f：二态循环回归，鼠标/视频两态退出两行都常留（U4 复验）");
 
     printf("app_remote_host_test: %d checks, %d red\n", s_checks, s_red);
     return s_red == 0 ? 0 : 1;

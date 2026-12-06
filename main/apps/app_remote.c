@@ -12,6 +12,9 @@
  * 逐格映射：方向键移光标、PAGE 原位改「轻点」、腾出的 PAUSE 位写「翻页」、
  * PLAY 做播放/暂停 toggle；体感改做上下翻页、不再移光标。bit4 媒体覆盖废弃。
  * 键面跨态换字先抹底再画（修 30436 叠字），帧仍 24 B、事件号仍一个没加。
+ * 42 批：UI 排版规范落码——状态区文案「测量先行」（rm_text_fit 量宽→截尾补省略号，
+ * 修 30476 画到屏外）；步长从长句挪到模式按钮副字（U5 动态值独立槽位），设备只显示
+ * 档位名（大/中/小），像素由 APK 按屏宽换算；其余重绘点沿用「先抹后画」审计。
  *
  * 为什么开关与模式都放设备侧：传感器电源只能设备管（APK 碰不到）；模式放设备侧
  * 还有一个结构好处——每帧自带 param，APK 无状态路由，「两个状态源不同步」这个
@@ -114,7 +117,9 @@ extern const app_desc_t app_dashboard;
 
 /// 按键下方提示行（tap 结果 / 模式操作说明 / 体感回执）。40 批最长一行是
 /// 「光标：方向键移动 翻页轻点 步长80」约 54 B，留一倍余量。
-static char s_hint_buf[128] = "点按发送；无订阅链路 30 秒后退回首页";
+/// 42 批：加长到 192 B——测量截尾的缓冲与最长文案留同一档余量（128 B 只够
+/// 42 个汉字，真机注入长文案会先被缓冲区截断、绕过量宽判据）。
+static char s_hint_buf[192] = "点按发送；无订阅链路 30 秒后退回首页";
 static int64_t s_idle_ms;
 static int64_t s_last_arm_ms;
 static rm_link_t s_link = RM_LINK_WAIT;
@@ -165,12 +170,16 @@ static const char* rm_mode_tag(uint8_t m) {
     return m == RM_MODE_MOUSE ? "mouse" : "video";
 }
 
-/// 步长档 → 像素。索引越界按 80（默认档）——与 param 解码端的兜底同口径。
-static uint8_t rm_step_px(void) {
+/**
+ * 步长档 → 档位名（42 批）。设备只说「大/中/小」，**不说像素**：像素是 APK 按
+ * 屏宽算的（W/12、W/24、W/48，夹 20..320），设备若显示像素，就会重演 40 批
+ * 「显示值 ≠ 真实值」。档位编号才是两端共用的唯一真相（param bit2..3）。
+ */
+static const char* rm_step_cn(void) {
     switch (s_step_idx) {
-        case 1: return 40;
-        case 2: return 20;
-        default: return 80;
+        case 1: return "中";
+        case 2: return "小";
+        default: return "大";
     }
 }
 
@@ -243,9 +252,10 @@ static uint32_t rm_key_param(uint8_t ev) {
 /// 压到一行 18 字以内（屏宽 684），退出提示两行仍常留。
 static void rm_set_mode_hint(void) {
     if (s_mode == RM_MODE_MOUSE) {
-        snprintf(s_hint_buf, sizeof(s_hint_buf),
-                 "方向键移光标 体感/翻页=翻页 轻点=确认 步长%u",
-                 (unsigned)rm_step_px());
+        // 42 批 U1+U5：步长段已挪到模式按钮副字，此行只留操作分工。
+        // 全句 20 字，960 宽屏下量宽约 480 px，远小于可用宽 936 px。
+        snprintf(s_hint_buf, sizeof(s_hint_buf), "%s",
+                 "方向键=移光标 轻点=确认 翻页键=翻页");
     } else {
         snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "点按发送；无订阅链路 30 秒后退回首页");
     }
@@ -385,6 +395,17 @@ static void draw_key(uint8_t* fb, int idx) {
                 rm_key_en(idx), EPD_DRAW_ALIGN_CENTER, false);
 }
 
+/**
+ * U2（42 批）· 先抹后画的全调用点审计。凡是返回 APP_REDRAW_AREA / PAGE 的路径，
+ * 重绘前必须已经擦过：
+ *   - rm_mode_cycle → rm_redraw_keys（整块 fill）+ rm_paint_status（fill 起手）
+ *   - rm_step_cycle → 只动状态区，rm_paint_status fill 起手
+ *   - 体感开关点击 → 只动状态区，rm_paint_status fill 起手
+ *   - 体感回执刷新 → 只动状态区，同上
+ *   - render（整页）→ ui_clear_page + draw_key 全量
+ * 键面只允许经 rm_redraw_keys 重画；`draw_key(` 的直接调用点仅 render 与
+ * rm_redraw_keys 两处（结构牙 40b 咬这一条）。
+ */
 /// 39b（30436 残影）：跨态整块键面换字时，先按背景色擦掉九宫格整块再逐键重画。
 /// 只重画不擦，旧字会从新字的笔画缝里透出来（墨水屏局部刷新的典型叠字）。
 /// 与 37 批状态区「先 fill 再画」同源；整块擦一次连键间 gap 一起清，不做逐键擦。
@@ -393,6 +414,46 @@ static void rm_redraw_keys(uint8_t* fb) {
     const int bottom = rm_key_rect(RM_ROWS * RM_COLS - 1).y + RM_KEY_H + 4;
     ui_fill_round_rect(fb, (EpdRect){0, top, ui_w(), bottom - top}, 0, 0xFF);
     for (int i = 0; i < RM_ROWS * RM_COLS; ++i) draw_key(fb, i);
+}
+
+/**
+ * U1（42 批）· 测量先行：状态区单行文案先按字模量宽，放得下才原样画；放不下
+ * 按码点截断并补省略号，**绝不越过 x + max_w**。30476 的故障是提示行直接
+ * ui_text 直绘、没有宽度约束，长句把末段画到屏外。
+ *
+ * 只用于状态区左对齐行；按钮内文案仍由 ui_text_box 自适应缩放（那是控件语义）。
+ * 返回实际绘制宽度（0 = 空串或没有可用宽度）。
+ */
+static int rm_text_fit(uint8_t* fb, int x, int y_top, int max_w, int px, const char* text) {
+    if (!text || !text[0] || max_w <= 0) return 0;
+    const int full = ui_text_fixed_width_px(px, text);
+    if (full <= max_w) {
+        ui_text(fb, x, y_top, px, text, EPD_DRAW_ALIGN_LEFT, false);
+        return full;
+    }
+    const char* ell = "…";
+    const int ell_w = ui_text_fixed_width_px(px, ell);
+    char buf[192];   /* 960 宽屏 22 px 字模约 42 字，192 B 足够 */
+    size_t n = 0;
+    int w = 0;
+    const unsigned char* p = (const unsigned char*)text;
+    while (*p) {
+        const size_t step = *p < 0x80u ? 1u
+                          : (*p & 0xE0u) == 0xC0u ? 2u
+                          : (*p & 0xF0u) == 0xE0u ? 3u : 4u;
+        if (n + step + 4 >= sizeof(buf)) break; /* 给省略号留字节 */
+        memcpy(buf + n, p, step);
+        n += step;
+        buf[n] = 0;
+        const int nw = ui_text_fixed_width_px(px, buf);
+        if (nw + ell_w > max_w) { n -= step; buf[n] = 0; break; }
+        w = nw;
+        p += step;
+    }
+    if (n == 0) return 0;
+    strncat(buf, ell, sizeof(buf) - strlen(buf) - 1);
+    ui_text(fb, x, y_top, px, buf, EPD_DRAW_ALIGN_LEFT, false);
+    return w + ell_w;
 }
 
 /// 只画状态区。render 与「状态区局部刷新」共用这一份：两块画法必须一模一样，
@@ -410,19 +471,29 @@ static void rm_paint_status(uint8_t* fb) {
     const EpdRect rm = rm_mode_rect();
     // 模式与开关的关系写在框里：开关关时模式框仍是灰框（可见但不暗示已生效）。
     ui_draw_choice_round_rect(fb, rm, UI_BTN_RADIUS, s_mode != 0);
+    // 42 批两行制（U5）：主字=模式；副字=长按语义 + 当前档位名（仅鼠标态）。
+    // 步长不再拼在提示行尾部，动态值有固定槽位；两行都在 56 px 按钮内。
     char mode_line[24];
     snprintf(mode_line, sizeof(mode_line), "模式：%s", rm_mode_cn(s_mode));
-    ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 12, rm.width - 16, 32}, 30,
+    char mode_sub[24];
+    if (s_mode == RM_MODE_MOUSE) {
+        snprintf(mode_sub, sizeof(mode_sub), "长按=步长：%s", rm_step_cn());
+    } else {
+        snprintf(mode_sub, sizeof(mode_sub), "%s", "长按=步长");
+    }
+    ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 2, rm.width - 16, 30}, 26,
                 mode_line, EPD_DRAW_ALIGN_CENTER, false);
+    ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 34, rm.width - 16, 18}, 15,
+                mode_sub, EPD_DRAW_ALIGN_CENTER, false);
 
-    ui_text(fb, UI_MARGIN, sy + 72, UI_PX_CAPTION, rm_link_text(),
-            EPD_DRAW_ALIGN_LEFT, false);
-    ui_text(fb, UI_MARGIN, sy + 104, UI_PX_CAPTION, s_hint_buf,
-            EPD_DRAW_ALIGN_LEFT, false);
-    ui_text(fb, UI_MARGIN, sy + 134, UI_PX_CAPTION,
-            "退出：物理下键 → 功能菜单 → 首页", EPD_DRAW_ALIGN_LEFT, false);
-    ui_text(fb, UI_MARGIN, sy + 160, UI_PX_CAPTION,
-            "返回遥控：右下角箭头", EPD_DRAW_ALIGN_LEFT, false);
+    // U1：四行左对齐文案统一走测量→截尾，禁止直绘溢出（30476）。
+    const int line_w = ui_w() - 2 * UI_MARGIN;
+    rm_text_fit(fb, UI_MARGIN, sy + 72, line_w, UI_PX_CAPTION, rm_link_text());
+    rm_text_fit(fb, UI_MARGIN, sy + 104, line_w, UI_PX_CAPTION, s_hint_buf);
+    rm_text_fit(fb, UI_MARGIN, sy + 134, line_w, UI_PX_CAPTION,
+                "退出：物理下键 → 功能菜单 → 首页");
+    rm_text_fit(fb, UI_MARGIN, sy + 160, line_w, UI_PX_CAPTION,
+                "返回遥控：右下角箭头");
 }
 
 static void render(app_ctx_t* ctx, uint8_t* fb) {
@@ -510,7 +581,8 @@ static app_redraw_t rm_mode_cycle(app_ctx_t* ctx) {
 /// 模式键长按：步长 80→40→20→80。只改状态区（键面不变），下一帧按键立刻生效。
 static app_redraw_t rm_step_cycle(app_ctx_t* ctx) {
     s_step_idx = (uint8_t)((s_step_idx + 1u) % 3u);
-    ESP_LOGI(TAG, "step -> %u px (mode=%u)", (unsigned)rm_step_px(), (unsigned)s_mode);
+    ESP_LOGI(TAG, "step -> %s (idx=%u mode=%u)", rm_step_cn(), (unsigned)s_step_idx,
+             (unsigned)s_mode);
     rm_set_mode_hint();
     rm_paint_status(ctx->fb);
     return APP_REDRAW_AREA;
