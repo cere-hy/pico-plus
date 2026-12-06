@@ -52,6 +52,17 @@ static unsigned s_chapter_lead_width;
 static size_t s_lead_skip;
 static unsigned s_lead_height;
 
+/* 47 批：分页断点。pending 由 setter 写入，build 开头一次性取走放进 active，
+   build 结束（成败都算）清 active。take_line 只在分页期看到 active != SIZE_MAX，
+   绘制期恒为 SIZE_MAX，所以同一个静态量不会污染绘制与测量。
+   47th: the pagination break. The setter writes `pending`; a build takes it into
+   `active` once and clears `active` on both exits. take_line only sees a non-SIZE_MAX
+   value while paginating, so drawing and measuring are never affected. */
+static size_t s_break_pending = SIZE_MAX;
+static size_t s_break_active = SIZE_MAX;
+
+void book_layout_set_break_offset(size_t off) { s_break_pending = off; }
+
 static const blk_t* s_blocks;
 static size_t s_block_count;
 // 布局代次：重排或释放后自增，页内位图缓存靠它失效。/ Bumped on rebuild or free so page bitmap caches expire.
@@ -680,7 +691,15 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
     bool line_has_space = false;
     s_line[0] = 0;
     *paragraph_end = false;
-    while (end < limit && s_text[end] != '\r' && s_text[end] != '\n') {
+    /* 47：本行不得跨过分页断点。截断后宽度由下面的逐字累加天然重算，所以上一页的
+       末行是「截至锚点前一个字」的完整一行，既不丢字，也不会留一页只有一行的残页。
+       47: this line may not cross the pagination break. The width below is accumulated
+       glyph by glyph, so it is recomputed for the cut automatically: the previous page
+       ends with a complete line up to the byte before the anchor -- nothing lost, and
+       no one-line page left behind. */
+    const size_t line_cap = (s_break_active != SIZE_MAX && s_break_active > visible_off)
+                                ? s_break_active : SIZE_MAX;
+    while (end < limit && end < line_cap && s_text[end] != '\r' && s_text[end] != '\n') {
         size_t n = codepoint_size(s_text + end, s_len - end);
         if (!n) return false;
         uint32_t cp = codepoint_value(s_text + end, n);
@@ -878,6 +897,14 @@ static bool build_vertical(size_t len) {
     while (off < len) {
         size_t visible_off = skip_image_spacing(off);
         if (visible_off != off) { off = visible_off; continue; }
+        /* 47：竖排同一规则——锚点所在的列成为新页首列，列序与满列都不变。
+           47: same rule vertically -- the anchor's column becomes the new page's first
+           column, with column order and full columns unchanged. */
+        if (s_break_active != SIZE_MAX && off >= s_break_active) {
+            if (s_pages[s_count - 1] < off && !append_page(off)) return false;
+            used = 0;
+            s_break_active = SIZE_MAX;
+        }
         const blk_t* block = block_at(off);
         if (block && block->image >= 0 && off == block->offset) {
             int img_w = 0, img_h = 0;
@@ -964,9 +991,16 @@ bool book_layout_build_blocks(const char* utf8, size_t len, const blk_t* blocks,
     s_line = heap_caps_malloc(s_line_capacity, PSRAM_CAPS);
     size_t off = s_lead_skip;
     if (!s_line) goto fail;
+    // 47：断点只对本次建版生效，只消费一次；三条出口（竖排成功、横排成功、失败）
+    // 都会把 active 清回 SIZE_MAX，绘制与测量因此永远看不到断点。
+    // 47: the break belongs to this build only and is consumed once; all three exits
+    // (vertical ok, horizontal ok, fail) clear active, so drawing never sees a break.
+    s_break_active = s_break_pending;
+    s_break_pending = SIZE_MAX;
     if (s_vertical) {
         if (!build_vertical(len)) goto fail;
         ttf_font_select(TTF_FONT_SLOT_SYSTEM);
+        s_break_active = SIZE_MAX;
         return true;
     }
     size_t visible_off = skip_image_spacing(off);
@@ -982,6 +1016,16 @@ bool book_layout_build_blocks(const char* utf8, size_t len, const blk_t* blocks,
     while (off < len) {
         size_t visible = skip_image_spacing(off);
         if (visible != off) { off = visible; continue; }
+        /* 47：锚点成为页首。行首已到断点、而本页已经排过内容时先换页——上一页因此
+           是「截至锚点前一个字」的完整一页，新页从锚点起按页首→页尾满屏。
+           47: the anchor becomes a page head. Once the line start reaches the break and
+           this page already holds content, break here: the previous page ends at the
+           byte before the anchor and the new page starts at it, filling head to foot. */
+        if (s_break_active != SIZE_MAX && off >= s_break_active) {
+            if (s_pages[s_count - 1] < off && !append_page(off)) goto fail;
+            used = 0;
+            s_break_active = SIZE_MAX;
+        }
         const blk_t* block = block_at(off);
         if (block && block->image >= 0 && off == block->offset) {
             int img_w = 0, img_h = 0;
@@ -1029,9 +1073,11 @@ bool book_layout_build_blocks(const char* utf8, size_t len, const blk_t* blocks,
     // Measuring moves the cursor across spans; hand it back so the UI and status bar still
     // start from the system face.
     ttf_font_select(TTF_FONT_SLOT_SYSTEM);
+    s_break_active = SIZE_MAX;
     return true;
 fail:
     ttf_font_select(TTF_FONT_SLOT_SYSTEM);
+    s_break_active = SIZE_MAX;
     book_layout_free();
     return false;
 }

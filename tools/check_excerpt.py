@@ -904,7 +904,11 @@ def check_b54_offline_reader():
     if "s_media_offline = true" not in body:
         bad("B54 book_enter_offline() never raises s_media_offline: both the gate and the "
             "footer line would stay asleep")
-    if "reader_relayout(" not in body:
+    # 47：掉盘重排改走唯一重锚定出口（reader_reanchor_at），判据只关心「是否重排」，
+    # 不绑定函数名——两条路径任一在场即满足。
+    # 47: the offline re-typeset now goes through the single re-anchor exit; the check
+    # cares about a reflow happening, not about the callee's name.
+    if "reader_relayout(" not in body and "reader_reanchor_at(" not in body:
         bad("B54 book_enter_offline() does not re-typeset: the page table keeps the face "
             "that is about to disappear")
     if re.search(r"\bfree_book\s*\(\s*\)", body):

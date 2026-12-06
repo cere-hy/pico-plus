@@ -19,6 +19,17 @@
 bool book_layout_build(const char* utf8, size_t len, EpdRect rect, int px);
 /// 借用块表；标题字号加8，块间单换行；原文与块表须存活至free。/ Borrow blocks; headings add 8 px, with one newline between blocks; text and blocks must outlive layout.
 bool book_layout_build_blocks(const char* utf8, size_t len, const blk_t* blocks, size_t count, EpdRect rect, int px);
+/// 分页断点：下一次 build 在 off 处强制分页，使 off 字节成为某页的页首；只生效一次。
+/// off 落在行内时，该行在 off 前截断，行宽按截断后的内容重算——不丢一个字，也不会
+/// 留下一页只有一行的残页（47 批：锚点成为页首，绘制恒为页首→页尾满屏）。
+/// 传 SIZE_MAX 取消；build 无论成败都会消费并清掉它，绘制永远看不到它。
+/// Pagination break: the next build forces a page start at byte `off`, so the anchor
+/// becomes a page start; consumed once. A line straddling `off` is cut there and its
+/// width recomputed, so no glyph is lost and no one-line page is left behind (batch 47:
+/// the anchor becomes the page head, drawing stays page-head to page-end, always full).
+/// SIZE_MAX clears it; a build consumes and clears it whether it succeeds or fails, so
+/// drawing never sees it.
+void book_layout_set_break_offset(size_t off);
 /// 借用字体 run 表（来自同一次 html_text 解析），绘制与测量按段换字体；传 NULL 恢复单字体。
 /// 与块表同样是借用，须存活到 free；run 表里的未装载槽自动退回系统字体。
 /// Borrow the font run table from the same html_text parse so measuring and drawing switch

@@ -550,6 +550,14 @@ static size_t s_anchor_off = SIZE_MAX;
  * 46d: the first-glyph anchor at PAGE_BEGIN time. A receipt must match it as well as
  * the page number; the component keeps its page-number filter (wire and APK unchanged). */
 static size_t s_companion_page_anchor = SIZE_MAX;
+/* 47 批：当前页表是否已经消费过锚点。页表每次重建（reader_relayout_cols）都置 false，
+   重锚定出口落页后置 true。draw_reader 的尺寸守卫因此不能再只看「建版矩形相同」——
+   伴读进出会以同一几何重建页表，旧的 `built == want → return` 会把待消费的锚点
+   直接喂死（46 批缺陷②）。/ 47th: whether the current page table has consumed its
+   anchor. Every rebuild clears it and the re-anchor exit sets it. The size guard may no
+   longer trust "same build rect" alone: companion entry/exit rebuilds at the same
+   geometry, and the old `built == want -> return` ate the pending anchor (defect 2). */
+static bool s_anchor_consumed = true;
 /* save_progress() 在地图区块之前，先声明首字锚点查询（定义在视觉页地图区块内）。 */
 static size_t reader_screen_anchor(size_t page);
 static uint32_t s_file_size;
@@ -4337,14 +4345,88 @@ static bool reader_relayout_cols(const char *text, size_t len, blk_t *blocks, si
     book_layout_set_image_bleed_width(cols <= 1 ? UI_LOCK_WIDTH : build_rect.width);
     if (!book_layout_build_blocks(text, len, blocks, count, build_rect, px))
         return false;
+    /* 47：新页表尚未消费锚点。成功路径由 reader_reanchor_at 落页后置 true；
+       失败回滚与换章路径各自负责，守卫据此不会提前 return。 */
+    /* 47: a fresh page table has not consumed any anchor yet. The success path sets it
+       in reader_reanchor_at after landing; rollback and chapter loads own their own. */
+    s_anchor_consumed = false;
     /* 伴读态：右栏是摘要覆盖层（非逻辑页），视觉页恒 1 个正文逻辑页 → 地图按 1 建；
        建版矩形仍是 70% 主栏宽（本出口同批发布，两处不失步）。关态逐字不变。 */
     reader_rebuild_page_map(reader_companion_active() ? 1 : cols);
     return true;
 }
-static bool reader_relayout(EpdRect body) {
-    return reader_relayout_cols(s_text, s_text_len, s_blocks, s_block_count, body, s_px,
-                                reader_column_count());
+
+/* 47 批 · 唯一重锚定出口 -----------------------------------------------------------
+   46 批把「取锚点 → 重排 → 落页」只写在 ensure_body_orientation 里，其余重排入口各走
+   「页首字节重映射」，伴读进出则先自己 reader_relayout() 再被尺寸守卫拦下——17 处
+   s_page 赋值里只有 1 处真正由锚点驱动。本出口把成功路径收成一处：调用方只改几何
+   与设置，落页、跳转锚、摘要失效、重发哨兵全部在这里写。
+
+   anchor 是章内 UTF-8 字节（屏幕首字 / 跳转目标 / 续读字节）。它交给排版引擎做强制
+   分页，所以锚点必然成为新页表的页首——绘制回到「页首 → 页尾」的满屏模型，46b 的
+   from_off 退居二线，只留给双栏右栏这类栏内偏移。
+   The single re-anchor exit. Batch 46 wrote "capture → reflow → land" only inside
+   ensure_body_orientation; every other reflow remapped from the page start and companion
+   entry/exit bypassed it. This is that one place: the caller changes geometry/settings,
+   while landing, jump anchor, summary invalidation and the resend sentinel are written
+   here. `anchor` is a chapter byte; the layout engine forces a page start there, so
+   drawing returns to the head-to-foot model (from_off keeps column offsets only). */
+static bool reader_reanchor_at(EpdRect body, int px, int cols, size_t anchor) {
+    if (!s_text) return false;
+    if (anchor > s_text_len) anchor = s_text_len;
+    anchor = first_visible_offset(anchor);
+    book_layout_set_break_offset(anchor);
+    bool ok = reader_relayout_cols(s_text, s_text_len, s_blocks, s_block_count, body, px, cols);
+    /* 无论成败都不把断点留给下一次 build：失败时页表已回滚，残留的断点会在下一次
+       无关重排里凭空分页。 */
+    /* Never leave the break for the next build: on failure the table already rolled
+       back, and a stale break would split an unrelated future reflow. */
+    book_layout_set_break_offset(SIZE_MAX);
+    if (!ok) return false;
+    size_t count = book_layout_page_count();
+    size_t anchor_page = reader_anchor_page(anchor);
+    if (count && anchor_page >= count) anchor_page = count - 1;
+    size_t landing = reader_clamp_visual_page(anchor_page);
+    s_page = landing;
+    s_anchor_off = anchor;
+    /* 旧 jump 锚随页表重定位到同一个字；锚点恰在页首时清掉，reader_page_offset 的
+       旧语义（页首）不受影响。 */
+    /* Relocate the jump anchor to the same glyph; clear it on an exact page start so
+       reader_page_offset keeps its old meaning. */
+    if (s_jump_offset != SIZE_MAX) {
+        s_jump_offset = anchor > book_layout_page_start_offset(landing) ? anchor : SIZE_MAX;
+        s_jump_page = landing;
+    }
+    if (reader_companion_active()) {
+        /* 46d：正文换了一屏字，右栏旧摘要不再对应任何可见正文。 */
+        /* 46d: the body now shows a different run of text; drop the stale summary. */
+        s_companion_summary_has = false;
+        /* 47d：同页不同锚点时页号不变，tts_follow_poll 的「页变了才推」哨兵不会触发。
+           复位哨兵，下一个 tick 带新锚点重发本页 0x1C + 0x19，补 46 批的空窗。 */
+        /* 47d: with the same page number but a different anchor the "page changed"
+           sentinel never fires. Reset it so the next tick re-sends this page's
+           0x1C + 0x19 with the new anchor, closing batch 46's blind spot. */
+        s_tts_last_chapter = s_tts_last_page = SIZE_MAX;
+    }
+    invalidate_prep();
+    s_anchor_consumed = true;
+    return true;
+}
+/* 屏幕首字版本：绝大多数重排入口只改几何/字号，锚点就是这一屏的第一个字。 */
+/* Screen-first-glyph form: most reflows only change geometry or type size. */
+static bool reader_reanchor(EpdRect body) {
+    return reader_reanchor_at(body, s_px, reader_column_count(),
+                              first_visible_offset(reader_screen_anchor(s_page)));
+}
+/* 失败回滚：按旧几何把页表重建回去。它不是重锚定路径（旧锚点在新几何下已无意义），
+   但也不允许被误当作成功路径调用——名字独立，审计里一眼可数。 */
+/* Failure rollback: rebuild at the old geometry. Not a re-anchor path, and named apart
+   so the audit can count it without ambiguity. */
+static bool reader_restore_layout(EpdRect body, int px) {
+    bool ok = reader_relayout_cols(s_text, s_text_len, s_blocks, s_block_count, body, px,
+                                   reader_column_count());
+    s_anchor_consumed = false;
+    return ok;
 }
 
 // 预绘切片钩子（双栏休眠接线的 prep 侧；P1 侦查答案：draw_slice 一次只画一页一行，
@@ -4672,14 +4754,19 @@ static size_t ensure_body_orientation(size_t page) {
     if (!s_text) return page;
     EpdRect want = reader_layout_rect();
     EpdRect built = book_layout_body_rect();
-    if (built.width == want.width && built.height == want.height) return page;
-    // 46b：重排前把「屏幕首字」锚点取出来——页表马上全变，这个旧字节是唯一还能指回
-    // 同一个字的东西。它可能是页内精确字节，也可能落在右栏。
-    // 46b: capture the screen's first-glyph anchor BEFORE the reflow — the old page
-    // table is about to disappear and this byte is the only thing that still points at
-    // the same glyph. It may be an exact byte inside the page, or on the right column.
+    if (built.width == want.width && built.height == want.height && s_anchor_consumed) return page;
+    /* 47：尺寸相同不再是「无事可做」的充分条件——伴读进/出会用同一几何重建页表，
+       那时锚点尚未被消费，必须继续重锚定。46 批只看尺寸就 return，等于把待消费的
+       锚点喂给了哨兵（缺陷②的机械成因）。
+       47: an equal size is no longer proof that nothing needs doing -- companion
+       entry/exit rebuilds at the same geometry with the anchor still unconsumed. Batch
+       46 returned on size alone and fed the pending anchor to the sentinel (defect 2). */
+    // 46b/47：重排前把「屏幕首字」锚点取出来——页表马上全变，这个旧字节是唯一还能
+    // 指回同一个字的东西。它可能是页内精确字节，也可能落在右栏。
+    // Capture the screen's first-glyph anchor BEFORE the reflow: the old page table is
+    // about to disappear and this byte is the only thing still pointing at that glyph.
     const size_t anchor = first_visible_offset(reader_screen_anchor(page));
-    if (!reader_relayout(body_rect())) {
+    if (!reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor)) {
         // 失败就回滚旧版面：尺寸守卫至少放过这一帧，不会画出错版文字。/ Roll back to the
         // previous layout on failure: the size guard still lets this frame through.
         // 出血宽按旧建版的栏数同批回滚发布（s_page_map_columns 与 built 同批，规则同
@@ -4699,39 +4786,15 @@ static size_t ensure_body_orientation(size_t page) {
         // column count (s_page_map_columns shipped with `built`), never at the current
         // setting — a mismatched count would desync map and layout.
         reader_rebuild_page_map(s_page_map_columns);
+        s_anchor_consumed = false;
         copy_text(s_reader_notice, sizeof(s_reader_notice), "排版失败，请重试");
         s_reader_notice_until = esp_timer_get_time() / 1000 + 1800;
         return page;
     }
-    // 地图已在 reader_relayout 单出口内按同一栏数快照重建（建版+建图同批）。
-    // The map already rebuilt inside the reader_relayout single exit at the same column
-    // snapshot (build and map in one batch).
-    size_t count = book_layout_page_count();
-    // 46c：先由锚点字节求出它落在哪一页（含右栏），再折回该视觉页起始页赋给
-    // s_page——整屏起点的不变量不动，右栏坐标由 s_anchor_off 承载、绘制时使用。
-    // 46c: first resolve the page the anchor byte lands on (right column included),
-    // then fold to that visual page's start for s_page. The screen-start invariant
-    // stays; the right-column coordinate rides in s_anchor_off and is used at draw.
-    size_t anchor_page = reader_anchor_page(anchor);
-    if (count && anchor_page >= count) anchor_page = count - 1;
-    size_t landing = reader_clamp_visual_page(anchor_page);
-    s_page = landing;
-    s_anchor_off = anchor;
-    // 旧 jump 锚随页表重定位到同一个字；锚点恰在页首时清掉，reader_page_offset 的
-    // 旧语义（页首）不受影响。/ Relocate the old jump anchor to the same glyph; clear it
-    // when the anchor is the page start so reader_page_offset keeps its old meaning.
-    if (s_jump_offset != SIZE_MAX) {
-        s_jump_offset = anchor > book_layout_page_start_offset(landing) ? anchor : SIZE_MAX;
-        s_jump_page = landing;
-    }
-    // 46d：正文换了一屏字，右栏旧摘要不再对应任何可见正文，作废（仅伴读态）。
-    // 46d: the body now shows a different run of text; the right column's old summary no
-    // longer belongs to any visible glyph, so drop it (companion mode only).
-    if (reader_companion_active()) s_companion_summary_has = false;
-    // 预渲染帧属于旧分页：作废，下一次 kick 按新分页重来。/ A prefetched frame belongs to
-    // the old pagination: drop it and let the next kick redo it.
-    invalidate_prep();
-    return landing;
+    // 47：落页、s_anchor_off、jump 重定位、摘要失效、重发哨兵全部在唯一出口内写完。
+    // 47: landing, anchor, jump relocation, summary invalidation and the resend
+    // sentinel are all written inside the single exit.
+    return s_page;
 }
 static void draw_reader_outer(uint8_t *fb,size_t page) {
     ui_text_set_system_scale(false);
@@ -5810,6 +5873,9 @@ static void free_book(void) {
        book/chapter and clear in the same batch. */
     s_anchor_off = SIZE_MAX;
     s_companion_page_anchor = SIZE_MAX;
+    /* 47：没有书就没有待消费的锚点，守卫从真空态开始。 */
+    /* 47: with no book there is no pending anchor; start from a clean state. */
+    s_anchor_consumed = true;
     // gen25（池化 · 生命周期收口）+ gen26（降栈 12K→6K）：book_prep 的 6K 任务栈随书归还。
     // 数据层硬事实：内部最大块健康常驻 31744，开书后跌到 25600（gen25 在 12K 栈时
     // 跌到 19456）——差正好 6144 = 6×1024，即 kick_prep() 里 `xTaskCreatePinnedToCore
@@ -6090,6 +6156,14 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     unsigned old_lead_height = s_chapter_lead_height;
     unsigned old_lead_width = s_chapter_lead_width;
     reader_dims_ctx_t old_dims_ctx = s_reader_dims_ctx;
+    /* 47：续读/跳转目标由内容字节派生，必须成为新章某页的页首——否则落点仍是「包含
+       该字节那一页」的页首，首字回退。末页模式（last_page）要的是章末，不设断点。
+       47: the resume/jump target is a content byte and must become a page head of the
+       new chapter; otherwise the landing is the head of the page that merely contains
+       it and the first glyph rolls back. Last-page mode wants the chapter end, so no
+       break there. */
+    const bool has_anchor = anchor || source_offset != SIZE_MAX;
+    const size_t want_off = has_anchor ? anchor_offset : offset;
     lock_draw();
     invalidate_prep();
     // 题头几何按当前模式重算，横排留顶部行高、竖排留右侧列宽，绘制与预留不会错开。
@@ -6099,8 +6173,10 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     s_reader_dims_ctx = (reader_dims_ctx_t){chapter, loaded.images, loaded.image_count};
     book_layout_set_image_dims(reader_image_dims, &s_reader_dims_ctx);
     book_layout_set_runs(loaded.runs, loaded.run_count);
+    book_layout_set_break_offset(last_page ? SIZE_MAX : want_off);
     bool ok = reader_relayout_cols(loaded.utf8, loaded.len, loaded.blocks, loaded.count,
                                    body_rect(), s_px, reader_column_count());
+    book_layout_set_break_offset(SIZE_MAX);
     if (!ok) {
         // 回滚前恢复旧章上下文，避免尺寸回调引用已释放的新章图片。/ Restore the previous context before rollback to avoid a freed image list.
         s_reader_dims_ctx = old_dims_ctx;
@@ -6116,7 +6192,7 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
         s_chapter_lead_width = old_lead_width;
         book_layout_set_chapter_lead(old_lead_skip, old_lead_height);
         book_layout_set_chapter_lead_width(old_lead_width);
-        bool restored = s_text && reader_relayout(body_rect());
+        bool restored = s_text && reader_restore_layout(body_rect(), s_px);
         unlock_draw();
         if (!restored) {
             free_book();
@@ -6156,14 +6232,12 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     // 46c：续读/跳转落点由内容字节派生并保留所在栏；46a：锚点存首字精确字节。
     // 46c: resume/jump landings derive from the content byte and keep their column;
     // 46a: the anchor is the exact byte of the first visible glyph.
-    const bool has_anchor = anchor || source_offset != SIZE_MAX;
-    const size_t want_off = has_anchor ? anchor_offset : offset;
-    /* s_page 仍是视觉页起始逻辑页（全仓不变量）；「所在栏」由 s_anchor_off 承载，
+    /* has_anchor / want_off 已前移到重排之前：断点要用它，落点也用它，两处必须同源。
+       s_page 仍是视觉页起始逻辑页（全仓不变量）；「所在栏」由 s_anchor_off 承载，
        右栏锚点因此不再丢失，而章节题头/翻页/页码都还按整屏起点工作。 */
-    /* s_page stays the visual page's starting logical page (a repo-wide invariant);
-       the column lives in s_anchor_off. A right-column anchor is therefore preserved
-       while the chapter heading, turns and page numbers keep working off the screen
-       start. */
+    /* has_anchor / want_off moved above the reflow: the break and the landing share one
+       source. s_page stays the visual page's starting logical page (a repo-wide
+       invariant); the column lives in s_anchor_off. */
     s_page = last_page ? reader_visual_start(reader_visual_count() - 1)
                        : reader_clamp_visual_page(reader_anchor_page(want_off));
     s_jump_offset = has_anchor ? anchor_offset : SIZE_MAX;
@@ -6171,6 +6245,10 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     s_anchor_off = last_page ? first_visible_offset(book_layout_page_start_offset(s_page))
                              : first_visible_offset(want_off);
     if (s_anchor_off >= s_text_len) s_anchor_off = book_layout_page_start_offset(s_page);
+    /* 47：换章已完成落页（断点保证 want_off 就是页首），守卫不再需要补跑重锚定。 */
+    /* 47: the chapter load has landed (the break made want_off a page head); the guard
+       no longer needs to re-anchor on the next draw. */
+    s_anchor_consumed = true;
     if (book_chapter_title(chapter, s_title, sizeof(s_title)) != ESP_OK)
         snprintf(s_title, sizeof(s_title), "第 %u 节", (unsigned)chapter + 1);
     copy_text(s_font_path, sizeof(s_font_path), ttf_font_path());
@@ -7468,6 +7546,12 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     // anchor from load_chapter_at is replaced here, which matches the old semantics:
     // a page turn lands at a page start.
     s_anchor_off = first_visible_offset(book_layout_page_start_offset(s_page));
+    /* 47：翻页是合法直赋点——目标页本来就是页首，锚点随动即页首，不需要重排，
+       因此把「已消费」置真，避免下一次绘制白跑一次重锚定。 */
+    /* 47: a turn is a legal direct assignment -- the destination IS a page start, so the
+       anchor follows it with no reflow; mark it consumed so the next draw does not pay
+       for a redundant re-anchor. */
+    s_anchor_consumed = true;
     s_last_turn_ms = s_stats_activity_ms = ctx->now_ms;
     ++s_stats_pending_turns;
     ++s_session_turns;
@@ -7513,14 +7597,15 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
 static app_redraw_t resize_text(app_ctx_t* ctx, int dir) {
     int next = s_px + dir * BOOK_PX_STEP;
     if (next < BOOK_PX_MIN || next > BOOK_PX_MAX) return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    // 47：锚点是这一屏的第一个字，不是页首字节——页首会丢掉右栏/页内偏移。
+    // 47: the anchor is this screen's first glyph, not the page start (which would drop
+    // an inline or right-column offset).
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     lock_draw();
     invalidate_prep();
     int old = s_px;
-    if (!reader_relayout_cols(s_text, s_text_len, s_blocks, s_block_count, body_rect(), next,
-                              reader_column_count())) {
-        bool restored = reader_relayout_cols(s_text, s_text_len, s_blocks, s_block_count,
-                                             body_rect(), old, reader_column_count());
+    if (!reader_reanchor_at(body_rect(), next, reader_column_count(), anchor)) {
+        bool restored = reader_restore_layout(body_rect(), old);
         unlock_draw();
         if (!restored) {
             free_book();
@@ -7531,7 +7616,6 @@ static app_redraw_t resize_text(app_ctx_t* ctx, int dir) {
         return APP_REDRAW_NONE;
     }
     s_px = next;
-    s_page = reader_visual_start(reader_visual_for_offset(off));
     unlock_draw();
     app_settings_set_book_px(s_px);
     save_progress();
@@ -7547,7 +7631,7 @@ static app_redraw_t apply_reader_layout(app_ctx_t* ctx, int next_px, int next_ma
         next_para > 75 || next_para % 25) return APP_REDRAW_NONE;
     if (next_px == s_px && next_margin == s_margin && next_line == app_settings_book_line_spacing() &&
         next_para == app_settings_book_paragraph_spacing()) return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     int old_px = s_px, old_margin = s_margin;
     uint8_t old_line = app_settings_book_line_spacing();
     uint8_t old_para = app_settings_book_paragraph_spacing();
@@ -7560,15 +7644,14 @@ static app_redraw_t apply_reader_layout(app_ctx_t* ctx, int next_px, int next_ma
     // 正文带随字号与边距变了，题头的预留跟着重算。
     // The body band moved with the size and margin, so the heading's reservation follows.
     refresh_chapter_lead();
-    bool ok = reader_relayout(body_rect());
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else {
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
+    if (!ok) {
         s_px = old_px;
         s_margin = old_margin;
         s_line_spacing = old_line;
         book_layout_set_spacing(old_line, old_para);
         refresh_chapter_lead();
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), old_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -7586,15 +7669,15 @@ static app_redraw_t apply_reader_typography(app_ctx_t* ctx, int tracking_index) 
         return APP_REDRAW_NONE;
     int old_index = app_settings_book_tracking();
     if (tracking_index == old_index) return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     lock_draw();
     invalidate_prep();
     book_layout_set_typography((tracking_index - 2) * 2);
-    bool ok = reader_relayout(body_rect_for_tracking(tracking_index));
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else {
+    bool ok = reader_reanchor_at(body_rect_for_tracking(tracking_index), s_px,
+                                 reader_column_count(), anchor);
+    if (!ok) {
         book_layout_set_typography((old_index - 2) * 2);
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -7608,19 +7691,18 @@ static app_redraw_t apply_reader_indent(app_ctx_t* ctx, int em, int adjustment) 
     if (!s_text || em < 0 || em > 3 || adjustment < -20 || adjustment > 20 ||
         (em == app_settings_book_indent() && adjustment == app_settings_book_indent_adjust()))
         return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     uint8_t old_em = app_settings_book_indent();
     int old_adjustment = app_settings_book_indent_adjust();
     lock_draw();
     invalidate_prep();
     book_layout_set_first_line_indent((unsigned)em);
     book_layout_set_first_line_indent_adjust(adjustment);
-    bool ok = reader_relayout(body_rect());
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else {
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
+    if (!ok) {
         book_layout_set_first_line_indent(old_em);
         book_layout_set_first_line_indent_adjust(old_adjustment);
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -7699,7 +7781,7 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
         vTaskDelay(1);
     }
     lock_draw();
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     invalidate_prep();
     if (kind == 1) app_settings_set_reader_immersive(!previous);
     else if (kind == 9) app_settings_set_typography_enhanced(!previous);
@@ -7707,16 +7789,15 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
         app_settings_set_reader_hide_images(!previous);
         book_layout_set_images_visible(previous);
     }
-    bool ok = reader_relayout(body_rect());
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else {
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
+    if (!ok) {
         if (kind == 1) app_settings_set_reader_immersive(previous);
         else if (kind == 9) app_settings_set_typography_enhanced(previous);
         else {
             app_settings_set_reader_hide_images(previous);
             book_layout_set_images_visible(!previous);
         }
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
         copy_text(s_reader_notice, sizeof(s_reader_notice), "排版失败，请重试");
         s_reader_notice_until = esp_timer_get_time() / 1000 + 1800;
     }
@@ -7794,20 +7875,19 @@ static app_redraw_t reader_return(app_ctx_t *ctx) {
 static app_redraw_t toggle_reader_fullscreen(app_ctx_t* ctx) {
     (void)ctx;
     if (!s_text) return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     lock_draw();
     invalidate_prep();
     s_reader_fullscreen = !s_reader_fullscreen;
     // 全屏切换会换掉整个正文带，题头的预留必须跟着换。
     // Toggling full screen swaps the whole body band, so the heading's reservation must follow.
     refresh_chapter_lead();
-    bool ok = reader_relayout(body_rect());
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
     bool restored = true;
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else {
+    if (!ok) {
         s_reader_fullscreen = !s_reader_fullscreen;
         refresh_chapter_lead();
-        restored = reader_relayout(body_rect());
+        restored = reader_restore_layout(body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) {
@@ -7856,14 +7936,13 @@ static app_redraw_t select_reading_font_item(app_ctx_t* ctx, const ttf_font_item
     char previous[TTF_FONT_PATH_MAX];
     copy_text(previous, sizeof(previous), ttf_font_path());
     if (ttf_font_open(item->path) != ESP_OK) return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     lock_draw();
     invalidate_prep();
-    bool ok = reader_relayout(body_rect());
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else if (previous[0]) {
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
+    if (!ok && previous[0]) {
         (void)ttf_font_open(previous);
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -8590,15 +8669,14 @@ static app_redraw_t adjust_spacing(app_ctx_t* ctx, int control) {
     if (control == 6 && para < 75) para += 25;
     if (control == 17) { line = 150; para = 50; }
     if (line == old_line && para == old_para) return APP_REDRAW_NONE;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     lock_draw();
     invalidate_prep();
     book_layout_set_spacing(line, para);
-    bool ok = reader_relayout(body_rect());
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
-    else {
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
+    if (!ok) {
         book_layout_set_spacing(old_line, old_para);
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -8627,12 +8705,11 @@ static app_redraw_t select_reading_font(app_ctx_t* ctx, int style) {
     }
     app_settings_set_font_path(path);
     s_message[0] = 0;
-    size_t off = book_layout_page_start_offset(s_page);
+    size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     save_progress();
     lock_draw();
     invalidate_prep();
-    bool ok = reader_relayout(body_rect());
-    if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
+    bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
     copy_text(s_font_path, sizeof(s_font_path), ttf_font_path());
     unlock_draw();
     if (!ok) {
@@ -9063,7 +9140,7 @@ static void on_enter(app_ctx_t* ctx) {
         s_book_fonts_applied = book_fonts;
         book_set_embedded_fonts(book_fonts);
         if (s_text && book_kind() == BOOK_KIND_EPUB)
-            (void)load_chapter(ctx, s_chapter, book_layout_page_start_offset(s_page), false);
+            (void)load_chapter(ctx, s_chapter, first_visible_offset(reader_screen_anchor(s_page)), false);
     }
     s_reader_fullscreen = false;
     s_bookmark_edit = s_bookmark_delete_confirm = s_bookmark_delete_error = false;
@@ -9259,9 +9336,12 @@ static void reader_offline_rebind_images(void) {
 /// Card gone while reading: stay in the reader and re-typeset the current page from its
 /// byte offset. Returns true when the reader stays up.
 static bool book_enter_offline(app_ctx_t *ctx) {
-    // 锚点必须最先取：重排一发生，旧页表就没了。
+    // 锚点必须最先取：重排一发生，旧页表就没了。47：取屏幕首字（不是页首），
+    // 掉盘换字面后落回的仍是用户正在看的那一行。
     // The anchor comes first: once the reflow starts, the old page table is gone.
-    const size_t anchor = reader_page_offset(s_page);
+    // 47: take the screen's first glyph, not the page start, so the offline re-typeset
+    // lands on the line the user was reading.
+    const size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     // 快照必须早于 book_close()——那之后书籍元数据被 memset 清零。
     s_off_chapters = book_chapter_count();
     s_off_total_bytes = book_total_bytes();
@@ -9283,7 +9363,8 @@ static bool book_enter_offline(app_ctx_t *ctx) {
     ui_text_set_system_font(false);
     // 先置位再重排：重排链上任何一步想读卡都会被拦住。
     s_media_offline = true;
-    bool ok = s_text && s_text_len && reader_relayout(body_rect());
+    bool ok = s_text && s_text_len &&
+              reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
     if (!ok) {
         // 内存不够重排：只能退回书架。这是 B′ 唯一允许跳书架的出口，必须留痕。
         ESP_LOGE(TAG, "offline relayout failed (text=%p len=%u): falling back to the shelf",
@@ -9293,10 +9374,6 @@ static bool book_enter_offline(app_ctx_t *ctx) {
         unlock_draw();
         return false;
     }
-    size_t count = book_layout_page_count();
-    size_t mapped = book_layout_page_for_offset(anchor);
-    if (count && mapped >= count) mapped = count - 1;
-    if (count) s_page = reader_clamp_visual_page(mapped);
     s_jump_offset = SIZE_MAX;
     reader_offline_rebind_images();
     // 面板/词典/词汇索引都挂在卡上：一并收掉，避免留一个点到就崩的面板。
@@ -10764,14 +10841,21 @@ static void companion_enter(void) {
     // 同批原子：置位与重排连续完成，中间不渲染，不出现「置位先生效、重排后到」。
     // One atomic batch: the state flip and the reflow run back-to-back with no frame
     // in between; there is never a "state first, reflow later" intermediate state.
+    /* 47：伴读开合是缺陷②的现场。锚点先取（旧页表），置位与重排同批，落页由唯一
+       出口写——46 批在这里直接 reader_relayout() 换了页表却没落页，旧页号落进新表
+       就是「跳到全书别处」。
+       47: companion open/close is defect 2's scene. Take the anchor first (old table),
+       flip and reflow in one batch, and let the single exit land it -- batch 46 reflowed
+       here without landing, and the old page number fell into the new table. */
+    const size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     reader_companion_set(true);
-    if (!reader_relayout(body_rect())) {
+    if (!reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor)) {
         // 失败回滚到关态并按旧几何重建（与 select_reading_font_item 同款体例）；
         // 失步时既有切片宽守卫拒画亦为哨位裁定接受的可失败模式。
         // Roll back on failure and rebuild at the old geometry (same shape as the
         // font switch); a size-guard refusal is also an accepted failure mode.
         reader_companion_set(false);
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
         copy_text(s_reader_notice, sizeof(s_reader_notice), "伴读开启失败");
         s_reader_notice_until = esp_timer_get_time() / 1000 + 2200;
         return;
@@ -10800,12 +10884,15 @@ static void companion_exit(void) {
     if (!reader_companion_active()) return;
     // ① 停 0x1C 流 + 置位复位同批重排：置位为关后门槛失效，不再发 0x1C/0x19。
     // Stop the stream + flip the state with one atomic reflow: the gate closes.
+    // 47：锚点先取，落页交给唯一出口——退伴读不再是「换表不落页」。
+    // 47: take the anchor first and let the single exit land it.
+    const size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     reader_companion_set(false);
-    if (!reader_relayout(body_rect())) {
+    if (!reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor)) {
         // 失败回滚：保持伴读态，不发空页、不清档，避免「停了朗读却没退伴读」。
         // 步 4 ④：清单轮「交互留滞」已知边界承接——补一句气泡反馈，不再静默留态。
         reader_companion_set(true);
-        (void)reader_relayout(body_rect());
+        (void)reader_restore_layout(body_rect(), s_px);
         reader_notice_set("退出伴读失败 · 仍在伴读", 2200);
         return;
     }
@@ -11030,7 +11117,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_fonts_reload_pending) {
         s_fonts_reload_pending = false;
         if (s_text && book_kind() == BOOK_KIND_EPUB)
-            (void)load_chapter(ctx, s_chapter, book_layout_page_start_offset(s_page), false);
+            (void)load_chapter(ctx, s_chapter, first_visible_offset(reader_screen_anchor(s_page)), false);
         return APP_REDRAW_PAGE;
     }
     // M2 Step9：详解态不清原书双击翻页判定——覆盖层下单击/双击不产生任何
@@ -11179,12 +11266,11 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (ctx->request_app) return APP_REDRAW_NONE;
     // 目录暂借系统字体，不应把正文按系统字体重新分页。/ The directory borrows the system face without repaginating the reader.
     if (s_view == READING && s_text && strcmp(s_font_path, ttf_font_path())) {
-        size_t off = book_layout_page_start_offset(s_page);
+        size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
         save_progress();
         lock_draw();
         invalidate_prep();
-        bool ok = reader_relayout(body_rect());
-        if (ok) s_page = reader_visual_start(reader_visual_for_offset(off));
+        bool ok = reader_reanchor_at(body_rect(), s_px, reader_column_count(), anchor);
         copy_text(s_font_path, sizeof(s_font_path), ttf_font_path());
         unlock_draw();
         if (!ok) { free_book(); s_view = SHELF; copy_text(s_message, sizeof(s_message), "字体重排失败，请重新打开图书"); }

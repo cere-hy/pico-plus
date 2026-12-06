@@ -30,6 +30,10 @@ LAYOUT = ROOT / "main/book/book_layout.c"
 STUBS = r'''
 #include "hyphen.h"
 static bool s_vertical; /* 宿主单元恒横排 */
+/* 47 批：take_line 读分页断点上限；黄金向量一律不断页（SIZE_MAX），与 46 批逐字节一致。
+   47th: take_line reads the pagination break; golden vectors never break (SIZE_MAX),
+   so the output stays byte-identical to batch 46. */
+static size_t s_break_active = SIZE_MAX;
 /* ---- 宿主桩：等宽字体 + 无块表 + 无禁则 ---- */
 #include <stdbool.h>
 #include <stddef.h>

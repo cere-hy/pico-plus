@@ -123,6 +123,34 @@ static void load_table(const size_t* tab, size_t n){
     for (size_t i=0;i<n;++i) s_pages[i]=tab[i];
     ++s_generation;                       /* 模拟重排：代次前进 */
 }
+
+/* ---- 47a 的等宽行模型 ----------------------------------------------------------
+   每行 40 字节、每页 8 行。brk != SIZE_MAX 时在该字节强制断页——复刻 47 批生产
+   断点判定（take_line 的行上限 + 行首到断点即换页），因此页表性质与生产同形：
+   断点必然成为某页页首，该页从断点起排满 8 行。
+   47a's fixed-pitch row model: 40 bytes per row, 8 rows per page. A non-SIZE_MAX
+   brk forces a page start there, mirroring the production break (take_line's row cap
+   plus "break when the row start reaches the break"), so the page table has the same
+   shape: the break becomes a page head and that page fills all 8 rows. */
+#define ROW_BYTES 40
+#define CAP_LINES 8
+static size_t model_pages[READER_PAGE_MAX];
+static size_t paginate(size_t len, size_t brk){
+    size_t n = 1, off = 0, used = 0;
+    model_pages[0] = 0;
+    while (off < len) {
+        if (used == (size_t)CAP_LINES) { model_pages[n++] = off; used = 0; }
+        size_t next = off + ROW_BYTES;
+        if (brk != SIZE_MAX && brk > off && brk < next) next = brk;
+        if (next > len) next = len;
+        ++used;
+        off = next;
+        if (brk != SIZE_MAX && off == brk && model_pages[n-1] != off) {
+            model_pages[n++] = off; used = 0;
+        }
+    }
+    return n;
+}
 '''
 
 # 生产真函数：字节偏移→逻辑页的下取整映射（book_layout.c 原文抽取）
@@ -145,6 +173,9 @@ static const size_t UNIFORM[]  = {0,100,200,300,400,500,600,700,800,900};
 static int fails;
 static int reds;
 static bool anchor_model = true;
+/* 47：断点模型。true = 47 批（重排时锚点成为页首，绘制页首→页尾满屏）；
+   false = 46 批（页表不因锚点断页，绘制从锚点起、止于页尾）。 */
+static bool break_model = true;
 
 /* 46 批锚点模型的绘制起点：锚点落在落点页内（严格晚于页首）从锚点起，否则页首。
    与 book_layout_draw_page_from 的判据逐字同义（from_off > s_pages[page] && < end）。 */
@@ -191,7 +222,8 @@ static size_t current_anchor(void){
 
 int main(int argc, char** argv){
     setbuf(stdout,NULL);
-    if (argc > 1 && !strcmp(argv[1], "--impl=head")) anchor_model = false;
+    if (argc > 1 && !strcmp(argv[1], "--impl=head")) { anchor_model = false; break_model = false; }
+    if (argc > 1 && !strcmp(argv[1], "--impl=46anchor")) { anchor_model = true; break_model = false; }
     for (size_t i=0;i<CLEN;++i) content[i]='x';
 
     /* 每个页首都放唯一标记字，令"首字不同"可逐字核对。
@@ -293,20 +325,52 @@ int main(int argc, char** argv){
            "摘要锚点->同页不同字（46e）",
            head_accepts ? "接受" : "拒绝", anchor_accepts ? "接受" : "拒绝",
            receipt_ok ? "PASS" : "FAIL");
-    if (head_accepts) ++reds;
+    if (head_accepts && !anchor_model) ++reds;   /* 先红特征只在旧语义下计数 */
     if (!receipt_ok) ++fails;
 
+    /* ---- 案 5（47a）：满屏——锚点取页尾附近（倒数第 2 行），重排后该页必须排满 ----
+       46 批：页表不为锚点断页，绘制从锚点起、止于本页页尾 → 只剩 2 行（下半屏空）。
+       47 批：锚点成为页首，绘制页首→页尾 → 8 行，满屏。
+       Case 5 (47a): the anchor sits two rows above the page end. Batch 46 keeps the old
+       page table and draws from the anchor to the page end (2 rows, half screen empty);
+       batch 47 makes it a page head and fills 8 rows. */
+    if (anchor_model) {
+        const size_t page_span = (size_t)CAP_LINES * ROW_BYTES;
+        const size_t anchor5 = 2 * page_span + (size_t)(CAP_LINES - 2) * ROW_BYTES;
+        size_t n5 = paginate(CLEN, break_model ? anchor5 : SIZE_MAX);
+        load_table(model_pages, n5);
+        reader_rebuild_page_map(1);
+        size_t p5 = book_layout_page_for_offset(anchor5);
+        size_t ps5 = book_layout_page_start_offset(p5);
+        size_t pe5 = p5 + 1 < s_count ? s_pages[p5 + 1] : s_len;
+        /* 46 批从锚点起绘（46b 的 from_off）；47 批断页后页首就是锚点，二者同值。 */
+        size_t start5 = (anchor5 > ps5 && anchor5 < pe5) ? anchor5 : ps5;
+        size_t lines5 = (pe5 - start5) / ROW_BYTES;
+        bool ok5 = (lines5 == (size_t)CAP_LINES);
+        printf("  %-36s 页首=%zu 起绘=%zu 行数=%zu/%d  %s\n",
+               "满屏（锚点距页尾 2 行，47a）", ps5, start5, lines5, CAP_LINES,
+               ok5 ? "PASS" : "FAIL");
+        if (!ok5) ++reds;
+        if (ok5 != break_model) ++fails;
+    } else {
+        printf("  %-36s （head 模型不含断点语义，跳过）\n", "满屏（47a）");
+    }
+
     printf("\nRESULT: %d 项不符合预期（%s 模型），%d 处先红特征\n", fails,
-           anchor_model ? "anchor" : "head", reds);
+           anchor_model ? (break_model ? "anchor+break" : "anchor-no-break") : "head", reds);
     if (!anchor_model) {
         printf("EXPECTED_RED: 46 批前语义下三案+第四案均应红（先红成立）。\n");
         return (fails == 0 && reds == 4) ? 0 : 1;
     }
+    if (!break_model) {
+        printf("EXPECTED_RED(46anchor): 46 批语义下满屏案应红（先红成立）。\n");
+        return (fails == 0 && reds == 1) ? 0 : 1;
+    }
     if (fails) {
-        printf("FAILED: 46 批实现未满足首字符判据。\n");
+        printf("FAILED: 47 批实现未满足首字符+满屏判据。\n");
         return 1;
     }
-    printf("GREEN: 三案 + 第四案全部满足；对照组仍为假绿（鉴别力保留）。\n");
+    printf("GREEN: 三案 + 第四案 + 满屏案全部满足；对照组仍为假绿（鉴别力保留）。\n");
     return 0;
 }
 '''
@@ -343,7 +407,7 @@ def run(impl):
         subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-function', '-Wno-unused-variable', '-g',
                         '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
-        args = [str(exe)] + (['--impl=head'] if impl == 'head' else [])
+        args = [str(exe)] + (['--impl=%s' % impl] if impl != 'anchor' else [])
         proc = subprocess.run(args, capture_output=True, text=True)
         print(proc.stdout, end='')
         if proc.stderr:
@@ -355,7 +419,11 @@ def main():
     impl = 'anchor'
     if '--impl=head' in sys.argv:
         impl = 'head'
+    elif '--impl=46anchor' in sys.argv:
+        impl = '46anchor'
     code = run(impl)
+    if impl == '46anchor' and code == 0:
+        print('\n先红取证：46 批语义（不断页）下满屏案 FAIL，47 批断点后复绿。')
     if impl == 'anchor' and code == 0:
         print('\n验收口径达成：切屏前后首字符逐字相同（anchor 模型 4/4）。')
     return code
