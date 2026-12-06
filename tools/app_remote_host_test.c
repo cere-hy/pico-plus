@@ -421,10 +421,9 @@ int main(void) {
                             strstr(g_paint, "轻点") && strstr(g_paint, "播放/暂停") &&
                             strstr(g_paint, "翻页");
     rm_set_mode_hint();
-    const bool mouse_hint = strstr(s_hint_buf, "方向键=移光标") &&
-                            strstr(s_hint_buf, "轻点=确认") &&
-                            strstr(s_hint_buf, "翻页键=翻页") &&
-                            !strstr(s_hint_buf, "点按发送") && !strstr(s_hint_buf, "步长");
+    /* 42ui2（U7）：提示行只写按钮字面表达不了的信息。本用例只断「不再用通用行」，
+     * 具体文案由 40h 单条咬住，避免两处判据互相牵连。 */
+    const bool mouse_hint = s_hint_buf[0] != 0 && !strstr(s_hint_buf, "点按发送");
     const bool exits_kept = strstr(g_paint, "物理下键") && strstr(g_paint, "右下角箭头");
     const bool budget = (160 + 28 <= RM_STATUS_H) && (RM_STATUS_H <= 200);
     s_mode = 0;
@@ -436,8 +435,8 @@ int main(void) {
     check(mouse_face && mouse_hint && exits_kept && budget && restored,
           "39c/39i：鼠标态九键换字、提示替换通用行、退出两行常留、190 px 预算、视频态逐字复原");
 
-    /* 39f → 40c · 模式键长按档位 大→中→小→大；副字随档刷新、短按仍切态。
-     * 40d：固定像素断言（80/40/20）作废——设备只知道档位编号，像素由 APK 按屏宽算。 */
+    /* 40g（42ui2）· 模式按钮单行回归：按钮内不再有副字「长按=步长」，切档回执行
+     * 给「步长→X」；短按仍切态，档位编号照旧进 param。 */
     reset_all();
     ctx.now_ms = 8000;
     s_link_up = true;
@@ -446,14 +445,14 @@ int main(void) {
     app_remote.on_enter(&ctx);
     g_paint[0] = 0;
     hold_rect(&ctx, mode_btn);
-    const bool step1 = (s_step_idx == 1u) && strstr(g_paint, "长按=步长：中") &&
-                       !strstr(g_paint, "长按=步长：大");
+    const bool step1 = (s_step_idx == 1u) && strstr(g_paint, "步长→中") != NULL &&
+                       strstr(g_paint, "长按=步长") == NULL;
     g_paint[0] = 0;
     hold_rect(&ctx, mode_btn);
-    const bool step2 = (s_step_idx == 2u) && strstr(g_paint, "长按=步长：小");
+    const bool step2 = (s_step_idx == 2u) && strstr(g_paint, "步长→小") != NULL;
     g_paint[0] = 0;
     hold_rect(&ctx, mode_btn);
-    const bool step0 = (s_step_idx == 0u) && strstr(g_paint, "长按=步长：大");
+    const bool step0 = (s_step_idx == 0u) && strstr(g_paint, "步长→大") != NULL;
     const uint8_t step_before = s_step_idx;
     tap_rect(&ctx, mode_btn); // 短按仍切态
     const bool short_is_mode = (s_step_idx == step_before) && (s_mode == 0u);
@@ -462,7 +461,7 @@ int main(void) {
     const bool step_in_param = (s_last_event == REMOTE_EV_PREV && s_last_param == 5u);
     check(step1 && step2 && step0 && short_is_mode && step_in_param &&
               strstr(g_log, "step -> 中") != NULL,
-          "39f/40c：模式键长按 大→中→小→大，副字随档刷新；短按仍切态，档位编号进 param（1|1<<2=5）");
+          "40g：模式按钮单行回归——无副字、切档回执行「步长→X」；短按仍切态，档位进 param（1|1<<2=5）");
 
     /* 39e · 体感：鼠标态左/右倾都带 param=1，只翻页不碰光标。 */
     reset_all();
@@ -539,11 +538,11 @@ int main(void) {
     app_remote.on_enter(&ctx);
     g_paint[0] = 0;
     const int used = rm_text_fit(NULL, UI_MARGIN, 0, 300, 22,
-            "方向键=移光标 轻点=确认 翻页键=翻页 长按=步长：中 这一段故意写超宽用于测量");
+            "长按模式键=调步长 这一段故意写超宽用于测量");
     const bool fit_ok = (used <= 300) && strstr(g_paint, "…") != NULL &&
                         strstr(g_paint, "这一段故意写超宽用于测量") == NULL;
     strcpy(s_hint_buf,
-           "方向键=移光标 轻点=确认 翻页键=翻页 长按=步长：中 这一段故意写超宽用于测量并在真路径再延长一截");
+           "长按模式键=调步长 这一段故意写超宽用于测量并在真路径再延长一截");
     g_text_right_max = 0;
     paint_page();
     const bool page_ok = (g_text_right_max <= ui_w() - UI_MARGIN) &&
@@ -551,18 +550,39 @@ int main(void) {
     check(fit_ok && page_ok,
           "40b：超长文案测量→截尾补省略号，最右沿不出可用宽（30476 的机器牙）");
 
-    /* 40c · 副字两态：鼠标态带档位名，视频态只写「长按=步长」。 */
-    s_mode = 1; s_step_idx = 2;
+    /* 40h · 提示行「长按模式键=调步长」两态同一句且完整在屏内；
+     * 切档回执行 1.6 s 后自动复原提示行（档位值不常占屏）。 */
+    s_mode = 1; s_step_idx = 0;
     rm_set_mode_hint();          /* 不继承 40b 注入的长文案，避免用例互相耦合 */
+    g_paint[0] = 0;
+    g_text_right_max = 0;
     paint_page();
-    const bool sub_mouse = strstr(g_paint, "长按=步长：小") != NULL;
+    const bool hint_mouse = strstr(g_paint, "长按模式键=调步长") != NULL &&
+                            g_text_right_max <= ui_w() - UI_MARGIN;
     s_mode = 0;
     rm_set_mode_hint();
+    g_paint[0] = 0;
+    g_text_right_max = 0;
     paint_page();
-    const bool sub_video = strstr(g_paint, "长按=步长") != NULL &&
-                           strstr(g_paint, "长按=步长：") == NULL;
-    check(sub_mouse && sub_video,
-          "40c：模式按钮副字——鼠标态带档位名、视频态只留长按提示（U5 独立槽位）");
+    const bool hint_video = strstr(g_paint, "长按模式键=调步长") != NULL &&
+                            g_text_right_max <= ui_w() - UI_MARGIN;
+
+    reset_all();
+    ctx.now_ms = 14000;
+    s_link_up = true;
+    s_state = PUSH_STATE_CONNECTED;
+    s_mode_saved = 1;
+    app_remote.on_enter(&ctx);
+    hold_rect(&ctx, rm_mode_rect());
+    const bool flash_shown = strstr(s_hint_buf, "步长→") != NULL;
+    g_paint[0] = 0;
+    ctx.now_ms += 2000;
+    const app_redraw_t flash_tick = app_remote.on_tick(&ctx);
+    const bool flash_gone = flash_tick == APP_REDRAW_AREA &&
+                            strcmp(s_hint_buf, "长按模式键=调步长") == 0 &&
+                            strstr(g_paint, "长按模式键=调步长") != NULL;
+    check(hint_mouse && hint_video && flash_shown && flash_gone,
+          "40h：提示行两态同句且完整在屏内；切档回执行「步长→X」1.6 s 后复原（U7）");
 
     /* 40f · 二态循环回归 + 退出两行常留（U4 复验）。 */
     reset_all();

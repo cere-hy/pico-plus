@@ -111,26 +111,48 @@ def main():
     else:
         bad("40b 宿主缺量宽桩 / 最右沿记录 / 40b 用例")
 
-    # ── 40c：模式按钮两行制，副字带档位名 ─────────────────────────────
-    if '"模式：%s"' in fw and '"长按=步长：%s"' in fw and '"长按=步长"' in fw:
-        ok("40c 模式按钮主字 + 副字（鼠标带档位、视频只留长按提示）")
+    # ── 40g（42ui2）：模式按钮单行回归，提示不进主控件（U7） ──────────
+    # 42 批的两行制（40c）已作废：56 px 按钮塞 26+15 px 两行压到边框，且九宫格
+    # 节奏被单侧打破。判据改为「按钮内只允许一行、且没有副字字面量」。
+    if '"模式：%s"' in fw and '"长按=步长：%s"' not in fw and '"长按=步长"' not in fw:
+        ok("40g 模式按钮只留自身语义「模式：X」，无副字残留")
     else:
-        bad("40c 模式按钮副字缺失或不完整")
+        bad("40g 模式按钮仍有副字「长按=步长」")
+
+    one_box = len(re.findall(r"ui_text_box\(fb, \(EpdRect\)\{rm\.x \+ 8", body))
+    if one_box == 1:
+        ok("40g 模式按钮只画一行 ui_text_box（与体感按钮同基线/字级）")
+    else:
+        bad("40g 模式按钮绘制行数 %d（应为 1）" % one_box)
 
     if all(('"%s"' % c) in fw for c in ("大", "中", "小")) and "rm_step_cn" in fw:
-        ok("40c 档位名 大/中/小 由 rm_step_cn 统一给（设备不显示像素）")
+        ok("40g 档位名 大/中/小 由 rm_step_cn 统一给（设备不显示像素）")
     else:
-        bad("40c rm_step_cn 档位名缺失")
+        bad("40g rm_step_cn 档位名缺失")
 
-    if body.count("ui_text_box(fb, (EpdRect){rm.x + 8") >= 2:
-        ok("40c 按钮内两行各用一次 ui_text_box（56 px 内不挤）")
+    if "40g" in host and "步长→" in host and "长按=步长" in host:
+        ok("40g 宿主单行回归 + 回执行用例在案")
     else:
-        bad("40c 按钮仍只有一行")
+        bad("40g 宿主缺单行回归用例")
 
-    if "40c" in host and "长按=步长：" in host and "长按=步长：" in fw:
-        ok("40c 宿主两态副字用例在案")
+    # ── 40h：提示行只写非显然信息；切档回执行带到期复原 ────────────────
+    # 判据锚在函数体内，不认「别处还有这句字面量」——否则只改实现不改注释也能假绿。
+    hint_body = fw[fw.index("static void rm_set_mode_hint"):]
+    hint_body = hint_body[:hint_body.index("\n}")]
+    step_body = fw[fw.index("static app_redraw_t rm_step_cycle"):]
+    step_body = step_body[:step_body.index("\n}")]
+    if '"长按模式键=调步长"' in hint_body and "方向键" not in hint_body \
+            and '"步长→%s"' in step_body and "s_step_flash_until" in step_body \
+            and "RM_STEP_FLASH_MS" in step_body \
+            and "ctx->now_ms >= s_step_flash_until" in fw:
+        ok("40h 提示行「长按模式键=调步长」；回执行「步长→X」1.6 s 后复原")
     else:
-        bad("40c 宿主缺两态副字用例")
+        bad("40h 提示行文案或回执行/复原缺失（锚在 rm_set_mode_hint / rm_step_cycle 体内）")
+
+    if "40h" in host and "长按模式键=调步长" in host and "步长→" in host:
+        ok("40h 宿主两态提示行 + 回执行复原用例在案")
+    else:
+        bad("40h 宿主缺提示行/复原用例")
 
     # ── 40d：旧断言作废登记 ───────────────────────────────────────────
     if "40d" in ledger and ("作废" in ledger or "停用" in ledger):
@@ -159,12 +181,12 @@ def main():
     else:
         bad("40f 宿主缺二态循环回归用例")
 
-    # ── U1/U2/U3/U5：规范落码的形状 ─────────────────────────────────
-    if '"方向键=移光标 轻点=确认 翻页键=翻页"' in fw and "步长" not in \
-            fw[fw.index('"方向键=移光标'):fw.index('"方向键=移光标') + 60]:
-        ok("U1/U5 提示行瘦身：步长段移出长句，字数固定")
+    # ── U1/U2/U3/U5/U7：规范落码的形状 ──────────────────────────────
+    if '"长按模式键=调步长"' in hint_body and "方向键=移光标" not in body \
+            and "点按发送" not in body:
+        ok("U7 提示行只写按钮字面表达不了的信息，与键面零重复")
     else:
-        bad("U1/U5 提示行仍拼步长或文案不符")
+        bad("U7 提示行仍重复键面字样或缺失")
 
     # U2：键面只允许 render 与 rm_redraw_keys 两处直调 draw_key（按调用形状数，
     # 不数注释里提到的 `draw_key(`）。
@@ -180,10 +202,10 @@ def main():
     else:
         bad("U3 固件仍在显示固定像素")
 
-    # ── U6 / 规范文档：六条必须齐全 ─────────────────────────────────
-    missing = [u for u in ("U1", "U2", "U3", "U4", "U5", "U6") if u not in spec]
+    # ── U6 / 规范文档：七条必须齐全 ─────────────────────────────────
+    missing = [u for u in ("U1", "U2", "U3", "U4", "U5", "U6", "U7") if u not in spec]
     if not missing:
-        ok("U1..U6 六条规范入库 docs/ui-layout-spec.md")
+        ok("U1..U7 七条规范入库 docs/ui-layout-spec.md")
     else:
         bad("规范文档缺条目 " + ",".join(missing))
 
