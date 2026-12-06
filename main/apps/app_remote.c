@@ -13,8 +13,13 @@
  * PLAY 做播放/暂停 toggle；体感改做上下翻页、不再移光标。bit4 媒体覆盖废弃。
  * 键面跨态换字先抹底再画（修 30436 叠字），帧仍 24 B、事件号仍一个没加。
  * 42 批：UI 排版规范落码——状态区文案「测量先行」（rm_text_fit 量宽→截尾补省略号，
- * 修 30476 画到屏外）；步长从长句挪到模式按钮副字（U5 动态值独立槽位），设备只显示
- * 档位名（大/中/小），像素由 APK 按屏宽换算；其余重绘点沿用「先抹后画」审计。
+ * 修 30476 画到屏外）；步长从长句挪到按钮区，设备只显示档位名（大/中/小），像素由
+ * APK 按屏宽换算；其余重绘点沿用「先抹后画」审计。
+ * 42ui2（U7 单行回归）：42 批把「长按=步长：中」塞进模式按钮做副字，56 px 按钮
+ * 塞两行压到边框，九宫格节奏也被单侧打破——这是「塞太多」型 UI 事故。现改回：
+ * 按钮只放自身语义「模式：鼠标」单行；隐藏交互的发现性提示归提示行
+ * 「长按模式键=调步长」；切档瞬间回执行临时显示「步长→中/小/大」1.6 s 后复原。
+ * 规范因此补 U7：提示不进主控件，提示行与按钮字面零重复。
  *
  * 为什么开关与模式都放设备侧：传感器电源只能设备管（APK 碰不到）；模式放设备侧
  * 还有一个结构好处——每帧自带 param，APK 无状态路由，「两个状态源不同步」这个
@@ -119,7 +124,8 @@ extern const app_desc_t app_dashboard;
 /// 「光标：方向键移动 翻页轻点 步长80」约 54 B，留一倍余量。
 /// 42 批：加长到 192 B——测量截尾的缓冲与最长文案留同一档余量（128 B 只够
 /// 42 个汉字，真机注入长文案会先被缓冲区截断、绕过量宽判据）。
-static char s_hint_buf[192] = "点按发送；无订阅链路 30 秒后退回首页";
+/// 42ui2：这一行平时是提示行「长按模式键=调步长」，切档 1.6 s 内临时当回执行。
+static char s_hint_buf[192] = "长按模式键=调步长";
 static int64_t s_idle_ms;
 static int64_t s_last_arm_ms;
 static rm_link_t s_link = RM_LINK_WAIT;
@@ -133,9 +139,12 @@ static bool s_arm_failed;
 /// 阅读并入鼠标，网格下线；NVS 里的旧值 2/3 读出即归 0（见 settings.c）。
 static bool s_tilt_on;
 static uint8_t s_mode;
-/// 鼠标步长档（0=80 / 1=40 / 2=20 px）。40 批：模式键长按循环，状态区显示；
-/// 只活在本页会话里（退出重进回 80），因为它是「这一次瞄准用多细」，不是习惯。
+/// 鼠标步长档（0=大 / 1=中 / 2=小，像素由 APK 按屏宽换算）。模式键长按循环；
+/// 只活在本页会话里（退出重进回默认档 0），因为它是「这一次瞄准用多细」，不是习惯。
 static uint8_t s_step_idx;
+/// 42ui2：切档回执行的到期时刻（0 = 不在闪显）。到点把提示行换回 U7 的常驻文案。
+/// 只用主循环既有 now_ms，不新开时间源。
+static int64_t s_step_flash_until;
 /// 倾斜任务置的待回执：谁在什么时刻发了哪一帧、成没成。任务上下文只写这三个，
 /// 主循环读走后清掉——跨任务的界面文案因此只有一处写者。
 static volatile bool s_tilt_pending;
@@ -150,6 +159,9 @@ static volatile bool s_tilt_pending_ok;
 /// 长按判定。600 ms 与手机侧长按同量级；41 批只保留模式键长按（步长循环），
 /// VOL 长按的媒体覆盖随 bit4 一并废弃。
 #define RM_LONG_MS 600
+
+/// 42ui2：切档回执行的停留时长。1.6 s 够看清「步长→中」，又不至于把提示行常占。
+#define RM_STEP_FLASH_MS 1600
 
 /// param 位域（40 批引入，41 批收敛）：低 2 位模式（仅 0/1）、第 2..3 位步长档。
 /// 为什么仍挤在 param 里：push_sink / remote_evt 三件在冻结锚内，帧 flags 字节
@@ -247,18 +259,13 @@ static uint32_t rm_key_param(uint8_t ev) {
     return 0u;
 }
 
-/// 进态/退态时的那行操作说明。**替换**「点按发送」通用行，不新增行——
-/// 状态区预算 190 px 已用到 188 px（见第 40 批设计稿 §二）。41 批鼠标态文案
-/// 压到一行 18 字以内（屏宽 684），退出提示两行仍常留。
+/**
+ * 提示行（U7，42ui2）：只写**按钮字面表达不了**的信息。键面已经印着「上移/下移/
+ * 轻点/翻页/播放」，再写一遍是重复；唯一非显然的是「长按模式键可以调步长」。
+ * 两态同一句，9 个字（22 px × 9 = 198 px ≪ 可用宽），量宽必过。
+ */
 static void rm_set_mode_hint(void) {
-    if (s_mode == RM_MODE_MOUSE) {
-        // 42 批 U1+U5：步长段已挪到模式按钮副字，此行只留操作分工。
-        // 全句 20 字，960 宽屏下量宽约 480 px，远小于可用宽 936 px。
-        snprintf(s_hint_buf, sizeof(s_hint_buf), "%s",
-                 "方向键=移光标 轻点=确认 翻页键=翻页");
-    } else {
-        snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "点按发送；无订阅链路 30 秒后退回首页");
-    }
+    snprintf(s_hint_buf, sizeof(s_hint_buf), "%s", "长按模式键=调步长");
 }
 
 /* ---- 版式 ---- */
@@ -337,8 +344,10 @@ static const char* rm_link_text(void) {
     switch (s_link) {
         case RM_LINK_BLE_OFF: return "蓝牙已关闭：设置 → 蓝牙 打开后可连";
         case RM_LINK_WAIT:
+            // 42ui2：30 秒无连接退回首页是按钮字面表达不了的时限信息，随链路态走，
+            // 不占提示行（提示行让给「长按模式键=调步长」）。
             return s_arm_failed ? "无法开启广播：检查电量/蓝牙后退出重进"
-                                : "等待手机连接…（已开始广播）";
+                                : "等待手机连接…（30 秒无连接退回首页）";
         case RM_LINK_XFER: return "正在接收…（壁纸/文件），遥控帧照发";
         default: return "已连接：可以直接按键";
     }
@@ -471,20 +480,13 @@ static void rm_paint_status(uint8_t* fb) {
     const EpdRect rm = rm_mode_rect();
     // 模式与开关的关系写在框里：开关关时模式框仍是灰框（可见但不暗示已生效）。
     ui_draw_choice_round_rect(fb, rm, UI_BTN_RADIUS, s_mode != 0);
-    // 42 批两行制（U5）：主字=模式；副字=长按语义 + 当前档位名（仅鼠标态）。
-    // 步长不再拼在提示行尾部，动态值有固定槽位；两行都在 56 px 按钮内。
+    // 42ui2（U7）：按钮只放自己的语义字样——单行「模式：鼠标」，基线/字级与
+    // 体感按钮完全对称。副字删除：56 px 高塞 26 px + 15 px 两行会压到边框，
+    // 九宫格节奏也被单侧打破（42 批的反面教材，见 U7）。
     char mode_line[24];
     snprintf(mode_line, sizeof(mode_line), "模式：%s", rm_mode_cn(s_mode));
-    char mode_sub[24];
-    if (s_mode == RM_MODE_MOUSE) {
-        snprintf(mode_sub, sizeof(mode_sub), "长按=步长：%s", rm_step_cn());
-    } else {
-        snprintf(mode_sub, sizeof(mode_sub), "%s", "长按=步长");
-    }
-    ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 2, rm.width - 16, 30}, 26,
+    ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 12, rm.width - 16, 32}, 30,
                 mode_line, EPD_DRAW_ALIGN_CENTER, false);
-    ui_text_box(fb, (EpdRect){rm.x + 8, rm.y + 34, rm.width - 16, 18}, 15,
-                mode_sub, EPD_DRAW_ALIGN_CENTER, false);
 
     // U1：四行左对齐文案统一走测量→截尾，禁止直绘溢出（30476）。
     const int line_w = ui_w() - 2 * UI_MARGIN;
@@ -524,6 +526,7 @@ static void rm_tilt_set(bool on, app_ctx_t* ctx) {
             ESP_LOGI(TAG, "tilt switch on (mode=%u)", (unsigned)s_mode);
         } else {
             s_tilt_on = false;
+            s_step_flash_until = 0;
             snprintf(s_hint_buf, sizeof(s_hint_buf), "%s",
                      ctx->sensor_ready ? "体感启动失败：传感器忙" : "体感不可用：无传感器");
             ESP_LOGW(TAG, "tilt switch on refused (sensor_ready=%d)", (int)ctx->sensor_ready);
@@ -551,6 +554,7 @@ static app_redraw_t rm_send_key(app_ctx_t* ctx, int idx) {
     const uint8_t ev = k_keys[idx].ev;
     const uint32_t param = rm_key_param(ev);
     const bool sent = remote_input_emit(ev, param);
+    s_step_flash_until = 0;   /* 新回执覆盖「步长→X」，旧的复原倒计时作废 */
     if (sent) {
         snprintf(s_hint_buf, sizeof(s_hint_buf), "%s → 已发送 (event=%u)",
                  rm_key_cn(idx), (unsigned)ev);
@@ -571,6 +575,7 @@ static app_redraw_t rm_mode_cycle(app_ctx_t* ctx) {
     s_mode = (uint8_t)((s_mode + 1u) % RM_MODE_COUNT);
     app_remote_tilt_set_mode(s_mode);
     ESP_LOGI(TAG, "mode -> %s (%u)", rm_mode_tag(s_mode), (unsigned)s_mode);
+    s_step_flash_until = 0;
     rm_set_mode_hint();
     rm_redraw_keys(ctx->fb);
     s_area_keys = true;
@@ -578,12 +583,15 @@ static app_redraw_t rm_mode_cycle(app_ctx_t* ctx) {
     return APP_REDRAW_AREA;
 }
 
-/// 模式键长按：步长 80→40→20→80。只改状态区（键面不变），下一帧按键立刻生效。
+/// 模式键长按：步长大→中→小→大。只改状态区（键面不变），下一帧按键立刻生效。
+/// 42ui2：切档瞬间把提示行临时换成回执行「步长→X」，RM_STEP_FLASH_MS 后复原——
+/// 变化有即时确认，档位值平时不占屏。
 static app_redraw_t rm_step_cycle(app_ctx_t* ctx) {
     s_step_idx = (uint8_t)((s_step_idx + 1u) % 3u);
     ESP_LOGI(TAG, "step -> %s (idx=%u mode=%u)", rm_step_cn(), (unsigned)s_step_idx,
              (unsigned)s_mode);
-    rm_set_mode_hint();
+    snprintf(s_hint_buf, sizeof(s_hint_buf), "步长→%s", rm_step_cn());
+    s_step_flash_until = ctx->now_ms + RM_STEP_FLASH_MS;
     rm_paint_status(ctx->fb);
     return APP_REDRAW_AREA;
 }
@@ -657,8 +665,9 @@ static void rm_on_enter(app_ctx_t* ctx) {
     s_tilt_on = false;
     app_remote_tilt_stop();
     s_mode = app_remote_tilt_mode();
-    // 步长是「这一次瞄多细」，不是习惯：进页回 80 px。
+    // 步长是「这一次瞄多细」，不是习惯：进页回默认档（大）。
     s_step_idx = 0;
+    s_step_flash_until = 0;
     rm_hold_cancel();
     s_area_keys = false;
     s_tilt_pending = false;
@@ -673,6 +682,7 @@ static void rm_on_enter(app_ctx_t* ctx) {
 static void rm_on_exit(app_ctx_t* ctx) {
     (void)ctx;
     rm_hold_cancel();
+    s_step_flash_until = 0;
     // 退页先收摊传感器：这一步与链路收摊彼此独立，谁先谁后都不影响对方。
     rm_tilt_force_off("page exit");
     if (!s_armed_by_page) return;
@@ -692,6 +702,14 @@ static app_redraw_t rm_on_tick(app_ctx_t* ctx) {
     const app_redraw_t hold = rm_hold_poll(ctx);
     if (hold != APP_REDRAW_NONE) return hold;
 
+    // 42ui2：切档回执行到期，把提示行换回 U7 常驻文案（只动状态区，不推键面）。
+    if (s_step_flash_until != 0 && ctx->now_ms >= s_step_flash_until) {
+        s_step_flash_until = 0;
+        rm_set_mode_hint();
+        rm_paint_status(ctx->fb);
+        return APP_REDRAW_AREA;
+    }
+
     const rm_link_t now = rm_link_now();
     if (now != s_link) {
         ESP_LOGI(TAG, "link %d -> %d", (int)s_link, (int)now);
@@ -710,6 +728,7 @@ static app_redraw_t rm_on_tick(app_ctx_t* ctx) {
         s_tilt_pending = false;
         const uint8_t ev = s_tilt_pending_ev;
         const char* side = ev == REMOTE_EV_TILT_L ? "左倾" : "右倾";
+        s_step_flash_until = 0;
         if (s_tilt_pending_ok) {
             snprintf(s_hint_buf, sizeof(s_hint_buf), "体感 %s → 已发送 (event=%u, %s)",
                      side, (unsigned)ev, rm_mode_cn(s_mode));
