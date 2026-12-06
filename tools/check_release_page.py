@@ -15,6 +15,11 @@
 E 区三件（App / 固件 / 词典）必须各 1 行、更多功能 ≥5 项、历史更新含版本条目——
 缺一行下载就是一次线上回归，这类回归由存在性判据拦，不靠人眼。
 
+45 批补：隐藏入口不写字 = 用户找不到。新增「如何进入遥控模式」区块（步骤 ≥3、
+六个动作字面串、双功能行两个语境各写全、退出/返回两行照设备原文）与「双栏阅读」
+详情内的 AI 伴读特征串（字数/分帧/四风格/占位态/API key）。第 14 条内含子判据，
+不另占编号；不新增 companion.html 入口链接。
+
 用法：
   python3 tools/check_release_page.py --inject   # 构建期：从产物注入真值到占位符
   python3 tools/check_release_page.py            # 校验：页面值 vs 真相源
@@ -250,6 +255,43 @@ def check(truth):
         ok("「历史更新」折叠清单存在，%d 条版本" % hist_vers)
     else:
         bad("「历史更新」区块缺失或版本条目不足（%d 条，应 ≥9）" % hist_vers)
+
+    # 判据 14（45 批补）：隐藏入口区块 + 双功能键两个语境 + 设备原文两行。
+    # 子判据「14 附」只在本条内判，不另占编号：双功能行必须同时含首页/阅读页，
+    # 且分别紧邻遥控/框选段落，防「只写一半」。
+    entry_m = re.search(r'<section[^>]*id="entry"[^>]*>.*?</section>', s, re.S)
+    entry = entry_m.group(0) if entry_m else ""
+    steps = len(re.findall(r'<li\b', entry))
+    entry_literals = ["屏幕顶部边缘向下滑", "第 5 个圆钮", "虚线方框",
+                      "遥控 Remote", "框选段落", "功能随所在界面切换"]
+    missing_literals = [v for v in entry_literals if v not in entry]
+    device_lines = ["退出：物理下键 → 功能菜单 → 首页", "返回遥控：右下角箭头"]
+    missing_device = [v for v in device_lines if v not in entry]
+    dual_m = re.search(r'<p[^>]*>([^<]*这颗钮是双功能的[^<]*)</p>', entry)
+    dual = dual_m.group(1) if dual_m else ""
+    dual_ok = bool(
+        "首页" in dual and "阅读页" in dual
+        and re.search(r"首页[^；。]*遥控", dual)
+        and re.search(r"阅读页[^；。]*框选段落", dual)
+    )
+    if entry and "如何进入遥控模式" in entry and steps >= 3 and not missing_literals \
+            and not missing_device and dual_ok:
+        ok("「如何进入遥控模式」区块存在，%d 步；六字面串齐全，双功能行两语境写全，设备原文两行在" % steps)
+    else:
+        bad("进入区块判据失败：区块=%s 步骤=%d 缺字面串=%s 缺设备原文=%s 双功能两语境=%s"
+            % (bool(entry), steps, missing_literals, missing_device, dual_ok))
+
+    # 判据 15（45 批补）：AI 伴读正文并入双栏阅读详情；不新增 companion.html 入口。
+    more_m = re.search(r'<details class="more">\s*<summary><b>双栏阅读</b>.*?</details>', s, re.S)
+    more = more_m.group(0) if more_m else ""
+    companion_literals = ["180～220 字", "Unicode 码点", "3～4 帧", "毒舌双语译者",
+                          "摘要生成中…", "API key"]
+    missing_companion = [v for v in companion_literals if v not in more]
+    if more and not missing_companion and "companion.html" not in s:
+        ok("「双栏阅读」详情含 AI 伴读六特征串，且未新增 companion.html 入口")
+    else:
+        bad("AI 伴读合并判据失败：缺特征串=%s companion.html 出现=%d 次"
+            % (missing_companion, s.count("companion.html")))
 
     print("JUDGEMENT: RELEASE_PAGE %s（%d PASS / %d FAIL）"
           % ("PASS" if red == 0 else "FAIL", okc, red))
