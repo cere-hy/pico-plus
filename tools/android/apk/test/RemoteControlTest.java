@@ -540,13 +540,14 @@ public final class RemoteControlTest {
                         && RemoteEventProto.paramOf(be) == 16777216L && gotParam32d[0] == 0L,
                 "32d：Page 键 param=0；paramOf 按 u32 LE 读出 0/1，大端反例读 16777216；路由对 0/1 态归零");
 
-        // 32e · swipe 方向：param=0 上滑（y 由 0.75h 到 0.25h），param=1 下滑（反向），x 居中。
+        // 32e · swipe 方向：param=0 上滑（y0>y1），param=1 下滑（y0<y1），x 居中。
+        // 48 批：跨度收短（0.12h），本条只守「方向 + 居中」语义，精确跨度由 48a 咬。
         float[] up32e = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(0L, 1080, 1920);
         float[] down32e = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(1L, 1920, 1080);
-        check(up32e[0] == 540f && up32e[1] == 1440f && up32e[3] == 480f
-                        && down32e[0] == 960f && down32e[1] == 270f && down32e[3] == 810f
+        check(up32e[0] == 540f && up32e[1] > up32e[3]
+                        && down32e[0] == 960f && down32e[1] < down32e[3]
                         && up32e[2] == up32e[0] && down32e[2] == down32e[0],
-                "32e：swipe 按 param 选方向（0 上滑 0.75h→0.25h，1 下滑 0.25h→0.75h），x 恒居中");
+                "32e：swipe 按 param 选方向（0 上滑 y0>y1，1 下滑 y0<y1），x 恒居中");
 
         // 32f · 入口日志含 enabled=，开关关闭时明确可辨（同一条日志里读得到）。
         final java.util.List<String> logs32f = new java.util.ArrayList<String>();
@@ -611,8 +612,8 @@ public final class RemoteControlTest {
         check(act35f[0] == RemoteDispatcher.Action.PAGE && ch35f[0] == RemoteDispatcher.Channel.GESTURE
                         && par35f[0] == 1L && act35f[1] == RemoteDispatcher.Action.PAGE
                         && ch35f[1] == RemoteDispatcher.Channel.GESTURE && par35f[1] == 0L
-                        && up35f[0] == 540f && up35f[1] == 480f && up35f[3] == 1440f
-                        && dn35f[1] == 1440f && dn35f[3] == 480f,
+                        && up35f[0] == 540f && up35f[1] < up35f[3]
+                        && dn35f[1] > dn35f[3],
                 "39e：ev10/param1 → PAGE(下滑 1=上滚)；ev11/param1 → PAGE(上滑 0=下滚)，x 居中");
 
         // ============ 组 39（41 批：二态 / 鼠标专精 / toggle）============
@@ -710,6 +711,22 @@ public final class RemoteControlTest {
         check(mouseLog.contains("mode=mouse") && mouseLog.contains("MOUSE/MOUSE_TAP")
                         && !mouseLog.contains("tilt=PAGE"),
                 "39c：鼠标帧日志带 mode=mouse 与 ev=（不误写成 tilt=）");
+
+        // 48a · 翻页跨度收口常量（短距 + 慢速 + 末端驻留），先红靶：旧值 0.5h/200ms/无驻留必红。
+        final float span48 = com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_RATIO;
+        final long dur48 = com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_DURATION_MS;
+        final long dwell48 = com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_DWELL_MS;
+        check(span48 > 0f && span48 <= com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MAX_SPAN_RATIO,
+                "48a：翻页跨度为短距（<= " + com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MAX_SPAN_RATIO + "h，旧 0.5h 红）");
+        check(dur48 >= com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MIN_DURATION_MS,
+                "48a：滑动时长慢速（>= " + com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MIN_DURATION_MS + "ms，旧 200ms 红）");
+        check(dwell48 >= com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MIN_DWELL_MS,
+                "48a：末端驻留 >= " + com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MIN_DWELL_MS + "ms（旧无驻留红）");
+        float[] path48 = com.cere.readpico.wallpaper.RemoteSwipeGeometry.path(0L, 1080, 1920);
+        float spanPx48 = Math.abs(path48[1] - path48[3]);
+        check(spanPx48 <= 1920f * com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_MAX_SPAN_RATIO
+                        && Math.abs(path48[0] - 540f) < 0.01f,
+                "48a：实际 Path 跨度 <= 0.25h 且 x 居中（几何落地，非只改常量）");
 
         System.out.println("RemoteControlTest 结果 / result: " + pass + " checks, " + fail + " failed");
         if (fail != 0) System.exit(1);
