@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.3.9-pico26.12.7-release",
+  "version": "0.3.9-pico26.12.9-reanchor",
   "project": "Read_Pico",
   "board": "RDP-G01-W",
   "layout": "pico-dual-4m-v1",
   "minimum_base_version": "0.3.9-pico26.11.19",
-  "url": "https://cere-hy.github.io/pico-plus/firmware/crosspoint_readpico-release-0.3.9-pico26.12.7-release-232fde92_app.bin",
-  "sha256": "232fde9221fc378dbb3bec11d7b9900d0200381d162008359bcb8829156b7a89",
-  "notes": "43 批发布版：遥控九键（视频态/鼠标态，长按模式键调步长）稳定版；OTA 版本解析允许形态尾缀，修复比较恒 0；App 61/1.9.28 配套。在线链路只下载到 TF 卡并校验，UI 确认后由成熟 TF 安装链升级。",
-  "size": 4398432
+  "url": "https://cere-hy.github.io/pico-plus/firmware/crosspoint_readpico-47reanchor-0.3.9-pico26.12.9-reanchor-c03f9978_app.bin",
+  "sha256": "c03f9978fb8c07e9638ee9501ec4bfd876aa2ead086b1ad1f68b45fc9b5fc137",
+  "notes": "47 批发布版：阅读进度锚点贯通——横竖屏/伴读切换以屏幕首字绝对偏移重排，锚点强制成页首、满屏绘制、伴读摘要重发；修复下半屏空白与进度漂移。App 61/1.9.28 配套不变。在线链路只下载到 TF 卡并校验，UI 确认后由成熟 TF 安装链升级。",
+  "size": 4399584
 }
