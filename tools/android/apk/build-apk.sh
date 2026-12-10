@@ -101,10 +101,8 @@ javac --release 8 -encoding UTF-8 -nowarn \
     -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RenderSpecTest.java"
 java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RenderSpecTest
 
-echo "== 2j/7 节点扫描纯逻辑测试（38 批 36c：null 根/WebView/零尺寸/超深树 + 规范化与上限，零 android 依赖）"
-javac --release 8 -encoding UTF-8 -nowarn \
-    -cp "$HERE/build/obj" -d "$HERE/build/test" "$HERE/test/RemoteNodeScanTest.java"
-java -cp "$HERE/build/test:$HERE/build/obj" dev.readpico.push.RemoteNodeScanTest
+# 48-R3：节点扫描功能已删（面板按钮/逻辑/回调全清），RemoteNodeScanTest 退出出件链、文件留档。
+# 如需复跑旧用例：javac ... test/RemoteNodeScanTest.java && java ... RemoteNodeScanTest（不再自动执行）。
 
 echo "== 2k/7 网格导航纯逻辑测试（39 批 37d/37e/37f：确认返回值/失效重试/四向移动/降级判定，零 android 依赖）"
 javac --release 8 -encoding UTF-8 -nowarn \
@@ -149,6 +147,9 @@ bash "$HERE/../../check_36a11y_gesture.sh" "$APK"
 
 echo "== 7c/7 组 36b/36d/36e 结构牙（配置随改 / 悬浮框生命周期 / 面板按钮文案）"
 python3 "$HERE/../../check_38_gridprobe.py"
+
+echo "== 7c'/7 48-R3 翻页手势结构牙（单 stroke/500ms/无驻留/三档跨度/节点扫描清除）"
+python3 "$HERE/../../check_48_page_swipe.py"
 
 # 7d/8 43 批发布收口挂账牙（40i / show 重入守卫 / fw_tag[127] / exit $rc / 版本 61）：
 # 填补 39 批网格结构牙（37c/37f/37g/37h/37i）随 41 批网格下线后的空号。

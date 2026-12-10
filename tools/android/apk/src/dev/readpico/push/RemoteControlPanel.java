@@ -52,8 +52,8 @@ public final class RemoteControlPanel {
     private TextView logView;
     /** 38 批：遥控总开关按钮（此前只 addView 不设文案，是面板里唯一的空白按钮）。 */
     private Button toggleView;
-    /** 38 批：节点扫描的状态行（3 秒后扫描 / 读数 / 失败原因）。 */
-    private TextView scanView;
+    /** 48-R3：翻页跨度切档按钮（A/B/C），真机不重编译即可切。 */
+    private Button spanView;
 
     /** 订阅句柄：show() 注册、onDismiss 注销，必须成对。 */
     private RemoteEventRouter.Listener subscription;
@@ -170,9 +170,7 @@ public final class RemoteControlPanel {
         TextView hint = new TextView(ctx);
         hint.setTextSize(12);
         hint.setText("遥控功能默认关闭。开启仅在本地验通路；"
-                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。"
-                + "\n节点扫描为诊断功能：需读取当前界面的控件结构（位置与类名），"
-                + "不读取、不记录任何文字内容。");
+                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。");
         hint.setPadding(0, 0, 0, dp(8));
         root.addView(hint);
 
@@ -191,39 +189,19 @@ public final class RemoteControlPanel {
         toggle.setText(toggleLabel());
         root.addView(toggle);
 
-        // 38 批：节点扫描（与总开关是两个控件，各有独立 id/文案，不合并）。
-        final Button scan = new Button(ctx);
-        scan.setText("节点扫描（3 秒后抓当前界面）");
-        scan.setOnClickListener(new View.OnClickListener() {
+        // 48-R3：翻页跨度切档（A/B/C）。真机不重编译就能切，一次编译验三档。
+        final Button span = new Button(ctx);
+        spanView = span;
+        span.setText(spanLabel());
+        span.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                RemoteGestureService svc = RemoteGestureHolder.get();
-                if (svc == null) {
-                    if (scanView != null) scanView.setText("无障碍服务未绑定：请先在系统设置中开启");
-                    Toast.makeText(ctx, "无障碍服务未绑定", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                if (scanView != null) scanView.setText("3 秒后扫描，请切到目标 App");
-                try {
-                    svc.startNodeScan(new RemoteNodeProbe.Listener() {
-                        @Override public void onScan(final String status, RemoteNodeScan.Result r) {
-                            uiHandler.post(new Runnable() {
-                                @Override public void run() {
-                                    if (scanView != null) scanView.setText(status);
-                                }
-                            });
-                        }
-                    });
-                } catch (Throwable t) {
-                    if (scanView != null) scanView.setText("扫描启动失败：" + t.getClass().getSimpleName());
-                }
+                int next = (com.cere.readpico.wallpaper.RemoteSwipeGeometry.spanIndex() + 1) % 3;
+                com.cere.readpico.wallpaper.RemoteSwipeGeometry.setSpanIndex(next);
+                refresh();
+                Toast.makeText(ctx, "翻页跨度切到 " + spanLabel(), Toast.LENGTH_SHORT).show();
             }
         });
-        root.addView(scan);
-
-        scanView = new TextView(ctx);
-        scanView.setTextSize(12);
-        scanView.setPadding(0, 0, 0, dp(8));
-        root.addView(scanView);
+        root.addView(span);
 
         // ① 注入假事件：九种事件按钮，三列排布。
         TextView injTitle = new TextView(ctx);
@@ -332,8 +310,15 @@ public final class RemoteControlPanel {
         return "遥控：" + (isEnabled() ? "开" : "关");
     }
 
+    /** 48-R3：翻页跨度切档按钮文案：档名 + 当前屏高比例。 */
+    private String spanLabel() {
+        return "翻页跨度：" + com.cere.readpico.wallpaper.RemoteSwipeGeometry.spanLabel()
+                + "（" + com.cere.readpico.wallpaper.RemoteSwipeGeometry.spanRatio() + "h）";
+    }
+
     private void refresh() {
         if (toggleView != null) toggleView.setText(toggleLabel());
+        if (spanView != null) spanView.setText(spanLabel());
         if (capsView != null) {
             capsView.setText("能力位：" + capabilityLine()
                     + "\n开关：" + (isEnabled() ? "开" : "关（默认）")

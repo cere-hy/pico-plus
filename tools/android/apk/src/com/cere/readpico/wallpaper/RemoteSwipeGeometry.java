@@ -11,9 +11,14 @@
  * 方向契约（35 批前置 2）：param u32 的 bit0 = 0 → 上滑（短视频下一条 / 阅读
  * 下一页）；bit0 = 1 → 下滑。其余位本批未定义，按 0 处理。
  *
- * English: pure geometry for the PAGE gesture direction. param bit0 selects the
- * direction (0 = swipe up, 1 = swipe down); the service only feeds the returned
- * segment into Path and dispatchGesture.
+ * 48-R3 重定档：48 批把「距离」和「速度」两个变量一起改（0.12h + 500ms + 驻留），
+ * 结果 0.12h 太短翻不动（5 次才翻一页）。本版把速度锁死（单 stroke / 500ms / 无驻留，
+ * 驻留已确认是系统重启元凶、永久删除），只放「距离」一个变量出来，做成真机可切的
+ * 三档 A/B/C = {0.4h, 0.5h, 0.6h}，默认 B（0.5h）。一次编译，真机切档试，选定后钉默认。
+ *
+ * English: pure geometry for the PAGE gesture direction. 48-R3 makes span a
+ * runtime-switchable A/B/C set {0.4, 0.5, 0.6} of screen height (default B=0.5);
+ * speed is locked (single stroke, 500ms, no dwell).
  */
 package com.cere.readpico.wallpaper;
 
@@ -21,25 +26,41 @@ public final class RemoteSwipeGeometry {
     private RemoteSwipeGeometry() {}
 
     /**
-     * 48 批 · 翻页跨度收口（三路共用：视频 ev7 / 鼠标 ev2 / 体感 ev10·11）。
-     * 旧值 0.25h→0.75h（跨度 0.5h）+ 200ms 滑完 + 无末端驻留 →  ACTION_UP 瞬时速度大，
-     * 阅读 App 判为 fling 惯性滚动，一次翻多页、内容断层。现改为短距 + 慢速 + 末端驻留三件套：
-     * 全部参数集中于此（宿主可断言），服务侧只引用，禁止散落魔数。
+     * 48-R3 · 翻页跨度三档（屏高比例，居中对称）：A=0.4h / B=0.5h / C=0.6h。
+     * 真机用面板「翻页跨度 A/B/C」按钮切换，默认 B。选定唯一通过档后把
+     * {@link #SWIPE_SPAN_DEFAULT} 钉到该档，另两档从面板隐藏（常量保留）。
      */
-    /** 短距：总跨度 12% 屏高（旧 50%）；居中对称。 */
-    public static final float SWIPE_SPAN_RATIO = 0.12f;
-    /** 判据阈值：跨度比例上限（短距判据用，独立于实参，保留鉴别力）。 */
-    public static final float SWIPE_MAX_SPAN_RATIO = 0.25f;
+    public static final float[] SWIPE_SPANS = { 0.4f, 0.5f, 0.6f };
+    /** 默认档下标：B（0.5h）。选定真机通过档后改这一个值即可钉死。 */
+    public static final int SWIPE_SPAN_DEFAULT = 1;
+    /** 跨度合法国界（判据用，独立于实参，保证三档都落在 [0.35h, 0.65h]）。 */
+    public static final float SWIPE_SPAN_MIN_BOUND = 0.35f;
+    public static final float SWIPE_SPAN_MAX_BOUND = 0.65f;
+
     /** x / y 的居中锚点比例。 */
     public static final float SWIPE_CENTER_RATIO = 0.5f;
-    /** 慢速：滑动时长 500ms（旧 200ms）。 */
+    /** 慢速：滑动时长 500ms（旧 200ms）。速度锁死，不再随档变化。 */
     public static final long SWIPE_DURATION_MS = 500L;
-    /** 末端驻留：零位移 stroke 时长 150ms，把 ACTION_UP 速度归零、避免 fling。 */
-    public static final long SWIPE_DWELL_MS = 150L;
-    /** 慢速判据阈值：时长下限（独立于实参）。 */
+    /** 时长合法区间（判据用）：[400, 600] ms。 */
     public static final long SWIPE_MIN_DURATION_MS = 400L;
-    /** 驻留判据阈值：驻留下限（独立于实参）。 */
-    public static final long SWIPE_MIN_DWELL_MS = 100L;
+    public static final long SWIPE_MAX_DURATION_MS = 600L;
+
+    /** 当前选中的档位下标（0=A / 1=B / 2=C），volatile 供 UI 线程切换。 */
+    private static volatile int sSpanIdx = SWIPE_SPAN_DEFAULT;
+
+    /** 当前档位下标。 */
+    public static int spanIndex() { return sSpanIdx; }
+
+    /** 切档（越界忽略）。 */
+    public static void setSpanIndex(int i) {
+        if (i >= 0 && i < SWIPE_SPANS.length) sSpanIdx = i;
+    }
+
+    /** 当前档位对应的屏高比例（0.4 / 0.5 / 0.6）。 */
+    public static float spanRatio() { return SWIPE_SPANS[sSpanIdx]; }
+
+    /** 档位显示名：A / B / C。 */
+    public static String spanLabel() { return String.valueOf((char) ('A' + sSpanIdx)); }
 
     /** bit0=1 → 下滑 / swipe down. */
     public static boolean isDown(long param) {
@@ -47,15 +68,15 @@ public final class RemoteSwipeGeometry {
     }
 
     /**
-     * 返回 {x0, y0, x1, y1}：x 恒居中，y 以屏中点为轴、跨度为 SWIPE_SPAN_RATIO·h。
+     * 返回 {x0, y0, x1, y1}：x 恒居中，y 以屏中点为轴、跨度为当前档 spanRatio()·h。
      * 上滑（param bit0=0）= 从下往上；下滑（bit0=1）= 从上往下。方向语义与 35/39 批一致，
-     * 只收短跨度、不改方向。
+     * 只调跨度、不改方向。
      */
     public static float[] path(long param, int w, int h) {
         final boolean down = isDown(param);
         final float x = w * SWIPE_CENTER_RATIO;
         final float yc = h * SWIPE_CENTER_RATIO;
-        final float half = h * SWIPE_SPAN_RATIO * 0.5f;
+        final float half = h * spanRatio() * 0.5f;
         final float y0 = down ? yc - half : yc + half;
         final float y1 = down ? yc + half : yc - half;
         return new float[]{x, y0, x, y1};

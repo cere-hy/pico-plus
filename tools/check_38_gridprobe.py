@@ -131,12 +131,12 @@ def main():
     else:
         bad("36e 存在 setText(\"\") 空文案")
 
-    # 区分：节点扫描与总开关是两个独立控件
-    if re.search(r'final Button scan = new Button\(ctx\);', panel) and \
-            re.search(r'final Button toggle = new Button\(ctx\);', panel):
-        ok("36e 「节点扫描」与「遥控总开关」是两个独立 Button（各有文案，未合并）")
+    # 48-R3：节点扫描按钮已删除。改为断言「总开关独立存在 + 节点扫描已清除」。
+    if re.search(r'final Button toggle = new Button\(ctx\);', panel) and \
+            '节点扫描' not in panel and 'startNodeScan' not in panel:
+        ok("36e 遥控总开关独立存在；节点扫描按钮/回调已按 48-R3 清除")
     else:
-        bad("36e 节点扫描与总开关未分开")
+        bad("36e 总开关缺失或节点扫描未清除（48-R3 应删净）")
 
     print("JUDGEMENT: 38GRIDPROBE %s（%d PASS / %d FAIL）"
           % ("PASS" if red == 0 else "FAIL", okc, red))

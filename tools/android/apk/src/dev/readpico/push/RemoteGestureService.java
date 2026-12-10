@@ -208,6 +208,10 @@ public final class RemoteGestureService extends AccessibilityService {
     /**
      * 竖直滑一屏。35 批把旧的横向右滑改为方向化：param=0 上滑（下一条/下一页），
      * param=1 下滑。API 24+ 支持 dispatchGesture，minSdk 26 满足。
+     *
+     * 48-R3：单段 stroke、500ms、无驻留。零位移驻留 stroke 已确认是系统重启元凶，
+     * 永久删除，任何形式都不得加回（判据咬死 addStroke 只有一段）。跨度由
+     * RemoteSwipeGeometry 的当前档（A/B/C）决定，本方法不持有距离常量。
      */
     private boolean swipe(long param) {
         int w = getResources().getDisplayMetrics().widthPixels;
@@ -216,21 +220,10 @@ public final class RemoteGestureService extends AccessibilityService {
         Path p = new Path();
         p.moveTo(seg[0], seg[1]);
         p.lineTo(seg[2], seg[3]);
-        // 48 批：短距 + 慢速 + 末端驻留三件套（参数集中在 RemoteSwipeGeometry）。
-        // 主 stroke 时长用常量 500ms（旧 200ms 太快，触发 fling）。
         GestureDescription.StrokeDescription move =
                 new GestureDescription.StrokeDescription(
                         p, 0, com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_DURATION_MS);
-        // 末端零位移 stroke：从终点起、位移 0，持续 SWIPE_DWELL_MS，
-        // 把 ACTION_UP 的瞬时速度压到 0，阅读 App 不再判为惯性滚动（不会跳段）。
-        Path hold = new Path();
-        hold.moveTo(seg[2], seg[3]);
-        hold.lineTo(seg[2], seg[3]);
-        GestureDescription.StrokeDescription dwell =
-                new GestureDescription.StrokeDescription(
-                        hold, com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_DURATION_MS,
-                        com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_DWELL_MS);
         return dispatchGesture(new GestureDescription.Builder()
-                .addStroke(move).addStroke(dwell).build(), null, null);
+                .addStroke(move).build(), null, null);
     }
 }
