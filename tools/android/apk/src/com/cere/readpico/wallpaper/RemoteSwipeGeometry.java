@@ -11,14 +11,15 @@
  * 方向契约（35 批前置 2）：param u32 的 bit0 = 0 → 上滑（短视频下一条 / 阅读
  * 下一页）；bit0 = 1 → 下滑。其余位本批未定义，按 0 处理。
  *
- * 48-R3 重定档：48 批把「距离」和「速度」两个变量一起改（0.12h + 500ms + 驻留），
- * 结果 0.12h 太短翻不动（5 次才翻一页）。本版把速度锁死（单 stroke / 500ms / 无驻留，
- * 驻留已确认是系统重启元凶、永久删除），只放「距离」一个变量出来，做成真机可切的
- * 三档 A/B/C = {0.4h, 0.5h, 0.6h}，默认 B（0.5h）。一次编译，真机切档试，选定后钉默认。
+ * 48-R4 定档：速度锁死（单 stroke / 500ms / 无驻留，驻留是系统重启元凶、永久删除），
+ * 只放「距离」一个变量。三档 A/B/C = {0.4h, 0.5h, 0.6h} 运行时可切；真机实测
+ * 小红书卡片界面 0.5h 会跨过一页多、漏中间卡片，故**默认 A（0.4h）**——默认取小
+ * 是安全边界：翻不够能补按，翻过头是内容永久漏看。档位持久化到 SharedPreferences，
+ * 冷启动恢复；面板切档常驻，不隐藏另两档。
  *
- * English: pure geometry for the PAGE gesture direction. 48-R3 makes span a
- * runtime-switchable A/B/C set {0.4, 0.5, 0.6} of screen height (default B=0.5);
- * speed is locked (single stroke, 500ms, no dwell).
+ * English: pure geometry for the PAGE gesture direction. 48-R4 locks speed
+ * (single stroke, 500ms, no dwell) and exposes only span: A/B/C = {0.4,0.5,0.6}
+ * of screen height, default A=0.4 (safe side), persisted via SharedPreferences.
  */
 package com.cere.readpico.wallpaper;
 
@@ -26,16 +27,19 @@ public final class RemoteSwipeGeometry {
     private RemoteSwipeGeometry() {}
 
     /**
-     * 48-R3 · 翻页跨度三档（屏高比例，居中对称）：A=0.4h / B=0.5h / C=0.6h。
-     * 真机用面板「翻页跨度 A/B/C」按钮切换，默认 B。选定唯一通过档后把
-     * {@link #SWIPE_SPAN_DEFAULT} 钉到该档，另两档从面板隐藏（常量保留）。
+     * 48-R4 · 翻页跨度三档（屏高比例，居中对称）：A=0.4h / B=0.5h / C=0.6h。
+     * 面板「翻页跨度」按钮 A→B→C 循环切换，常驻不隐藏；默认 A（0.4h）。
      */
     public static final float[] SWIPE_SPANS = { 0.4f, 0.5f, 0.6f };
-    /** 默认档下标：B（0.5h）。选定真机通过档后改这一个值即可钉死。 */
-    public static final int SWIPE_SPAN_DEFAULT = 1;
+    /** 默认档下标：A（0.4h）。默认取小是安全边界。 */
+    public static final int SWIPE_SPAN_DEFAULT = 0;
     /** 跨度合法国界（判据用，独立于实参，保证三档都落在 [0.35h, 0.65h]）。 */
     public static final float SWIPE_SPAN_MIN_BOUND = 0.35f;
     public static final float SWIPE_SPAN_MAX_BOUND = 0.65f;
+
+    /** 持久化键：SharedPreferences 文件名与档位键（纯字符串，不引入 android 依赖）。 */
+    public static final String PREF_NAME = "remote";
+    public static final String PREF_SPAN_KEY = "page_span_idx";
 
     /** x / y 的居中锚点比例。 */
     public static final float SWIPE_CENTER_RATIO = 0.5f;

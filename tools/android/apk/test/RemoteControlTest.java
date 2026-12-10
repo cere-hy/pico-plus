@@ -712,9 +712,9 @@ public final class RemoteControlTest {
                         && !mouseLog.contains("tilt=PAGE"),
                 "39c：鼠标帧日志带 mode=mouse 与 ev=（不误写成 tilt=）");
 
-        // 48a · 48-R3 翻页跨度三档（A/B/C = 0.4/0.5/0.6h）+ 速度锁定（单 stroke 500ms 无驻留）。
+        // 48a · 48-R4 翻页跨度三档（A/B/C = 0.4/0.5/0.6h）+ 速度锁定（单 stroke 500ms 无驻留）。
         // 旧断言「dwell >= 100ms」已随驻留删除而作废（那是把 bug 写成正面判据，删除）。
-        // 现断言：三档均在 [0.35h,0.65h]、默认档 B=0.5h、时长 ∈[400,600]、Path 几何随档落地。
+        // 现断言：三档均在 [0.35h,0.65h]、默认档 A=0.4h（安全边界）、时长 ∈[400,600]、Path 几何随档落地。
         final float minB = com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_MIN_BOUND;
         final float maxB = com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_MAX_BOUND;
         final long dur48 = com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_DURATION_MS;
@@ -726,9 +726,9 @@ public final class RemoteControlTest {
         for (float s : spans48) allIn48 = allIn48 && s >= minB && s <= maxB;
         check(allIn48, "48a：三档跨度均落在 [0.35h,0.65h]（三档 = "
                 + spans48[0] + "/" + spans48[1] + "/" + spans48[2] + "）");
-        check(com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_DEFAULT == 1
-                        && Math.abs(spans48[1] - 0.5f) < 1e-6f,
-                "48a：默认档 B = 0.5h（真机默认按 B 起验）");
+        check(com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_DEFAULT == 0
+                        && Math.abs(spans48[0] - 0.4f) < 1e-6f,
+                "48a：默认档 A = 0.4h（安全边界：翻不够能补按，翻过头永久漏内容）");
         // 逐档验 Path 几何：跨度像素 ≈ 档位比例·h，x 恒居中。
         boolean geoOk48 = true;
         for (int i = 0; i < spans48.length; i++) {

@@ -19,7 +19,9 @@ package dev.readpico.push;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Path;
 import android.view.accessibility.AccessibilityEvent;
 
@@ -39,6 +41,12 @@ public final class RemoteGestureService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        // 48-R4：翻页跨度档位冷启动恢复（手势在服务里发生，不能只靠面板恢复）。
+        SharedPreferences spanSp = getSharedPreferences(
+                com.cere.readpico.wallpaper.RemoteSwipeGeometry.PREF_NAME, Context.MODE_PRIVATE);
+        com.cere.readpico.wallpaper.RemoteSwipeGeometry.setSpanIndex(
+                spanSp.getInt(com.cere.readpico.wallpaper.RemoteSwipeGeometry.PREF_SPAN_KEY,
+                        com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_DEFAULT));
         nodeProbe = new RemoteNodeProbe(this);
         mouseSession = new RemoteMouseSession(this);
         gridSession = new RemoteGridSession(this, mouseSession);

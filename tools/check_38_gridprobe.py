@@ -57,15 +57,11 @@ def main():
     chk = read(CHK33A)
     build = read(BUILD)
 
-    # ── 36b：33a 判据随改 ────────────────────────────────────────────────────
-    if 'canRetrieveWindowContent="false"' not in cfg:
-        ok("36b 配置里旧值 false 已不存在（36 批旧断言作废）")
+    # ── 36b：48-R4 权限收敛 —— canRetrieveWindowContent 不再申请 ────────────
+    if 'android:canRetrieveWindowContent="true"' not in cfg:
+        ok("36b 48-R4 配置不再申请 canRetrieveWindowContent（权限收敛）")
     else:
-        bad("36b 配置仍是 canRetrieveWindowContent=false")
-    if 'canRetrieveWindowContent="true"' in cfg:
-        ok("36b 配置已声明 canRetrieveWindowContent=true")
-    else:
-        bad("36b 配置缺 canRetrieveWindowContent=true")
+        bad("36b 48-R4 配置仍申请 canRetrieveWindowContent=true（未收敛）")
     if "canRetrieveWindowContent" in chk and "作废" in chk:
         ok("36b 33a 脚本已随改并登记「旧断言作废」")
     else:

@@ -5,12 +5,14 @@
 清五笔挂账，全部是构建期可判的源码形状：
   1. 40i 断言入链：短按切态档位不变 / 长按档位+1 模式不变 / 连按三次回默认；
   2. show() 重入守卫：RemoteControlPanel.show() 有 dialog.isShowing() 早退；
-  3. fw_tag 与真实串对齐：PROJECT_VER=0.3.9-pico26.12.7-release，
-     按 minor*10+patch 必出 [127]（旧 [125] 失真消除）；
+  3. fw_tag 与真实串对齐：PROJECT_VER 从 CMake 动态读取（43 批 26.12.7-release→[127]，
+     47 批起 26.12.9-reanchor→[129]），按 minor*10+patch 编码，判据不钉死具体版本串；
   4. run_26930_gates.sh 补 exit "$rc"：外层退出码与判决同源；
-  5. 版本升级 61/1.9.28：Manifest ↔ UpdateChecker 兜底 ↔ UpdateCheckerTest ↔ CMake release 串。
+  5. 版本三处一致：Manifest ↔ UpdateChecker 兜底 ↔ UpdateCheckerTest，
+     期望值从 Manifest 动态读取（43 批 61/1.9.28 → 48 批 62/1.9.29），不钉死。
 
 不进常驻门禁（门禁项数冻结），由 build-apk.sh 7d 步调用（补 39 批网格牙下线后的空号）。
+历史批钉值改动态读取：升版不再造成假红（47/48 发布纪律：不放宽判据、只去快照钉值）。
 """
 import re
 import sys
@@ -77,12 +79,15 @@ def main():
     else:
         bad("show() 缺重入守卫或其早退分支")
 
-    # ── fw_tag 与真实版本串对齐 ───────────────────────────────────────
-    m = re.search(r'set\(PROJECT_VER\s+"0\.3\.9-pico(\d+)\.(\d+)\.(\d+)-release"\)', cmake)
-    if m and int(m.group(2)) * 10 + int(m.group(3)) == 127:
-        ok("fw_tag：PROJECT_VER=26.12.7-release → minor*10+patch=[127]（旧 [125] 失真消除）")
+    # ── fw_tag 与真实版本串对齐（动态读取，不钉死具体串）───────────────
+    m = re.search(r'set\(PROJECT_VER\s+"0\.3\.9-pico(\d+)\.(\d+)\.(\d+)-(release|reanchor)"\)', cmake)
+    if m:
+        minor, patch = int(m.group(2)), int(m.group(3))
+        expected = minor * 10 + patch
+        ok("fw_tag：PROJECT_VER=26.12.%d-%s → minor*10+patch=[%d]（动态对齐）"
+           % (patch, m.group(4), expected))
     else:
-        bad("PROJECT_VER 非 26.12.7-release 或 fw_tag 编码不再是 minor*10+patch")
+        bad("PROJECT_VER 非 0.3.9-pico<minor>.<patch>-(release|reanchor)，fw_tag 编码失效")
     # fw_tag 算法本体仍在（动态解析 esp_app_get_description，不许硬编码 [127]）
     loop = txt(ROOT / "main/app/app_loop.c")
     if "esp_app_get_description()->version" in loop and "minor * 10 + patch" in loop \
@@ -97,23 +102,28 @@ def main():
     else:
         bad("run_26930_gates.sh 仍只 echo 判决行、未 exit $rc")
 
-    # ── 版本升级 61 / 1.9.28（三处一致）────────────────────────────────
+    # ── 版本三处一致（期望值从 Manifest 动态读取，不钉死）──────────────
     mc = re.search(r'android:versionCode="(\d+)"', manifest)
     mn = re.search(r'android:versionName="([^"]+)"', manifest)
     uc_code = re.search(r'CURRENT_VERSION_CODE\s*=\s*(\d+)', uc)
     uc_name = re.search(r'CURRENT_VERSION_NAME\s*=\s*"([^"]+)"', uc)
-    if mc and mn and (mc.group(1), mn.group(1)) == ("61", "1.9.28"):
-        ok("AndroidManifest = 61 / 1.9.28")
+    want_code = mc.group(1) if mc else '?'
+    want_name = mn.group(1) if mn else '?'
+    if mc and mn and int(want_code) > 0 and want_name:
+        ok("AndroidManifest = %s / %s（真相源）" % (want_code, want_name))
     else:
-        bad("AndroidManifest 版本未升到 61 / 1.9.28")
-    if uc_code and uc_name and (uc_code.group(1), uc_name.group(1)) == ("61", "1.9.28"):
-        ok("UpdateChecker 兜底常量 = 61 / 1.9.28")
+        bad("AndroidManifest 版本字段缺失")
+    if uc_code and uc_name and (uc_code.group(1), uc_name.group(1)) == (want_code, want_name):
+        ok("UpdateChecker 兜底常量 = Manifest 同值 %s / %s" % (want_code, want_name))
     else:
-        bad("UpdateChecker 兜底常量未同步 61 / 1.9.28")
-    if "CURRENT_VERSION_CODE == 61" in uctest and '"1.9.28".equals(UpdateChecker.CURRENT_VERSION_NAME)' in uctest:
-        ok("UpdateCheckerTest 断言随批改到 61 / 1.9.28")
+        bad("UpdateChecker 兜底常量未与 Manifest 对齐（%s/%s vs %s/%s）"
+            % (uc_code.group(1) if uc_code else '?', uc_name.group(1) if uc_name else '?',
+               want_code, want_name))
+    if ("CURRENT_VERSION_CODE == %s" % want_code) in uctest \
+            and ('"%s".equals(UpdateChecker.CURRENT_VERSION_NAME)' % want_name) in uctest:
+        ok("UpdateCheckerTest 断言与 Manifest 同值 %s / %s" % (want_code, want_name))
     else:
-        bad("UpdateCheckerTest 仍断言旧版本")
+        bad("UpdateCheckerTest 断言未与 Manifest 对齐")
 
     # ── 出件链挂位：7d 补空号 ─────────────────────────────────────────
     if "check_43_release.py" in build and "7d" in build:

@@ -48,11 +48,11 @@ else
     red "① 源码缺 android:canPerformGestures=\"true\" —— dispatchGesture 会恒返回 false"
 fi
 
-# ── ② 38 批：节点抓取前置（36 批旧断言「仍为 false」已作废） ──────────────────
+# ── ② 48-R4：权限收敛 —— 不再申请 canRetrieveWindowContent ──────────────────
 if grep -q 'android:canRetrieveWindowContent="true"' "$CFG"; then
-    ok "② 已声明 canRetrieveWindowContent=\"true\"（38 批节点抓取前置；36 批旧断言作废）"
+    red "② 48-R4 仍申请 canRetrieveWindowContent=\"true\"（未收敛）"
 else
-    red "② 缺 canRetrieveWindowContent=\"true\" —— getRootInActiveWindow 会恒返回 null"
+    ok "② 48-R4 不再申请 canRetrieveWindowContent（节点扫描功能已移除，权限收敛）"
 fi
 if grep -q 'android:accessibilityEventTypes="typeAllMask"' "$CFG"; then
     ok "② 事件订阅面未变（typeAllMask；39 批起 onAccessibilityEvent 只把窗口变化转给网格会话）"
@@ -81,14 +81,14 @@ if [ -f "$APK" ]; then
         red "③ 产物 $APK 的编译后 XML 没有 canPerformGestures=true（源码改了没重打包？）"
     fi
 
-    # 36a（38 批新增）：名字匹配 + 资源 id 任意十六进制，不写死 id ——
-    # 36 批把 canPerformGestures 的 id 写死成 0x0101052c 曾把新件误判为红。
+    # 36a（48-R4 改）：验编译后 XML 不再申请 canRetrieveWindowContent ——
+    # 名字匹配 + 资源 id 任意十六进制，不写死 id。
     if [ -x "$AAPT2" ]; then
         if "$AAPT2" dump xmltree --file res/xml/remote_a11y_config.xml "$APK" 2>/dev/null \
                 | grep -Eq 'canRetrieveWindowContent\(0x[0-9a-f]+\)=true'; then
-            ok "36a 产物 $APK 的编译后 XML 含 canRetrieveWindowContent=true"
+            red "36a 48-R4 产物 $APK 的编译后 XML 仍申请 canRetrieveWindowContent=true"
         else
-            red "36a 产物 $APK 的编译后 XML 没有 canRetrieveWindowContent=true"
+            ok "36a 48-R4 产物 $APK 的编译后 XML 不再申请 canRetrieveWindowContent（权限收敛生效）"
         fi
     fi
 else

@@ -11,17 +11,17 @@
   属性因此从未声明；35 批 PAGE 走 dispatchGesture 时缺它 → 系统直接返回 false、
   完全静默。这是能力声明，不是权限扩张。
 
-  38 批：canRetrieveWindowContent 由 false 改 true。网格遥控预研要读当前界面的
-  控件树（38 批只做诊断扫描，39 批才做导航）。这是**真实的能力扩张**：服务从此
-  能读窗口内容。约束写死在三处——① 代码只取数量 / bounds / className /
-  packageName，不读 text / contentDescription，不读就不会落日志；② 面板文案
-  如实告知用户；③ 33a 判据随批改（旧「仍为 false」断言作废，改验 true）。
+  38 批：canRetrieveWindowContent 由 false 改 true（节点扫描诊断所需）。
+  48-R4：删除 canRetrieveWindowContent。节点扫描面板功能已移除，按 R4 清单收敛
+  权限，服务不再申请读取窗口内容。副作用登记为观察项（不并入本批）：
+  isFullscreenVideo() 依赖 getRootInActiveWindow() 取节点类名，能力位移除后根节点
+  可能为空 → 全屏视频时准星挂起判定可能失效，另立观察项，另开一批处理。
+  33a/36b/36a 判据随批改（旧「验 true」断言作废，改验不再申请）。
 -->
 <accessibility-service
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeAllMask"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
-    android:canRetrieveWindowContent="true"
     android:canPerformGestures="true"
     android:description="@string/remote_a11y_desc" />

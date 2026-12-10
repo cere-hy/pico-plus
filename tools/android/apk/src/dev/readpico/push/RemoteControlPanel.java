@@ -65,6 +65,12 @@ public final class RemoteControlPanel {
         // 能力位由 MainActivity 装配时写入 router（媒体壳 / 无障碍运行态各自独立）。
         SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
         router.setEnabled(sp.getBoolean(KEY_ENABLED, false));
+        // 48-R4：翻页跨度档位冷启动恢复（默认 A=0.4h；上次切过的档位跨重启保留）。
+        SharedPreferences spanSp = ctx.getSharedPreferences(
+                com.cere.readpico.wallpaper.RemoteSwipeGeometry.PREF_NAME, Context.MODE_PRIVATE);
+        com.cere.readpico.wallpaper.RemoteSwipeGeometry.setSpanIndex(
+                spanSp.getInt(com.cere.readpico.wallpaper.RemoteSwipeGeometry.PREF_SPAN_KEY,
+                        com.cere.readpico.wallpaper.RemoteSwipeGeometry.SWIPE_SPAN_DEFAULT));
     }
 
     /**
@@ -170,7 +176,9 @@ public final class RemoteControlPanel {
         TextView hint = new TextView(ctx);
         hint.setTextSize(12);
         hint.setText("遥控功能默认关闭。开启仅在本地验通路；"
-                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。");
+                + "无障碍手势需你在 系统设置→无障碍 中手动开启本服务，本面板不主动弹授权框。"
+                + "\n翻页跨度 A/B/C=0.4/0.5/0.6 屏高，默认 A（最保守）：卡片/图文流用 A，"
+                + "纯文字长页可用 B/C；翻不够可补按，翻过头会漏内容。档位重启后保留。");
         hint.setPadding(0, 0, 0, dp(8));
         root.addView(hint);
 
@@ -197,6 +205,12 @@ public final class RemoteControlPanel {
             @Override public void onClick(View v) {
                 int next = (com.cere.readpico.wallpaper.RemoteSwipeGeometry.spanIndex() + 1) % 3;
                 com.cere.readpico.wallpaper.RemoteSwipeGeometry.setSpanIndex(next);
+                // 48-R4：持久化，冷启动恢复同档。
+                ctx.getSharedPreferences(
+                        com.cere.readpico.wallpaper.RemoteSwipeGeometry.PREF_NAME,
+                        Context.MODE_PRIVATE).edit()
+                        .putInt(com.cere.readpico.wallpaper.RemoteSwipeGeometry.PREF_SPAN_KEY, next)
+                        .apply();
                 refresh();
                 Toast.makeText(ctx, "翻页跨度切到 " + spanLabel(), Toast.LENGTH_SHORT).show();
             }
