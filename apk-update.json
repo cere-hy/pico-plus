@@ -1,6 +1,6 @@
 {
-  "versionCode": 61,
-  "versionName": "1.9.28",
-  "url": "https://cere-hy.github.io/pico-plus/apk/ReadPicoPush-1.9.28-61-6248d4d6.apk",
-  "notes": "43 批发布版：设置面板防重入，切态不再叠层；遥控九键两态稳定。本应用不自动下载安装。"
+  "versionCode": 62,
+  "versionName": "1.9.29",
+  "url": "https://cere-hy.github.io/pico-plus/apk/ReadPicoPush-1.9.29-62-213e317f.apk",
+  "notes": "48 批发布版：翻页跨度重置为三档 A/B/C=0.4/0.5/0.6 屏高（默认 A 最保守，重启保留），删零位移驻留（消除系统重启）、删节点扫描、收敛窗口内容读取权限。卡片/图文流可切 A，纯文字长页切 B/C。固件 26.12.9-reanchor 配套不变。本应用不自动下载安装。"
 }
