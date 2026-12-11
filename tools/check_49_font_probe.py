@@ -106,7 +106,7 @@ def run(src):
           and "if (entry == NULL) bench.fault_gid0++;" in cc)
     check("49d2", "prep / render 分相位，bionic 单独一桶",
           "TTF_PROBE_PHASE_PREP" in cc
-          and "if (s_probe_phase == TTF_PROBE_PHASE_PREP) bench.raster_by_prep++;" in cc
+          and "if (probe_slot() == TTF_PROBE_PHASE_PREP) bench.raster_by_prep++;" in cc
           and "if (s_bold_now) bench.raster_by_bionic++;" in cc)
     check("49d3", "bionic 标记在查表前逐字落下（三处绘制循环）",
           cc.count("probe_note_bold(bold);") == 3)

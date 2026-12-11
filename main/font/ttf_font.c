@@ -36,6 +36,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static void* ttf_malloc(size_t size, void* userdata) {
     (void)userdata;
@@ -87,13 +89,23 @@ static void ttf_free(void* ptr, void* userdata) {
 #define TTF_WGHT_MIN 300
 #define TTF_WGHT_MAX 800
 #define TTF_WGHT_DEF 300
-// FatFs 扇区是 4KB；32 槽把最近扇区留在 PSRAM。/ FatFs sector is 4KB; 32 PSRAM slots keep recent sectors.
+// FatFs 扇区是 4KB。50 批把块槽从 32 提到 96：49 批实测单页 20~90 个新字形，
+// 32 槽装不下整页，预取刚装完就被自己挤掉，绘制期又逐字回读（blk 命中 56%、
+// 每字实读 4.4KB）。96×4KB=384KB 全在 PSRAM，按最大连续块降档，绝不回落内部堆。
+// FatFs sectors are 4KB. 50-batch lifts the slot count 32 -> 96: the 49 log showed
+// 20-90 fresh glyphs per page, so a 32-slot cache evicted its own prefetch and the
+// draw fell back to per-glyph reads (56% block hit). 96x4KB = 384KB, PSRAM only,
+// stepped down by the largest free block, never onto the internal heap.
+#ifndef TTF_IO_BLOCK
 #define TTF_IO_BLOCK 4096
-#define TTF_IO_SLOTS 32
+#endif
+#define TTF_IO_SLOTS 96
 // 预取时合并的连续块上限。/ Max contiguous blocks merged in one prefetch read.
-#define TTF_IO_RUN_MAX 8
-#define TTF_PREFETCH_MAX 96
-#define TTF_GATHER_MAX 96
+#define TTF_IO_RUN_MAX 16
+// 块缓存分配后给系统留的 PSRAM 余量（不参与分配）。/ PSRAM headroom kept after the block cache.
+#define TTF_IO_PSRAM_RESERVE (256u * 1024u)
+#define TTF_PREFETCH_MAX 160
+#define TTF_GATHER_MAX 160
 // glyf+gvar 整表映射的预留与硬顶。/ Reserve and hard cap for whole-table glyf+gvar maps.
 #define TTF_MAP_RESERVE (2560u * 1024u)
 #define TTF_MAP_MAX (5u * 1024u * 1024u)
@@ -192,6 +204,7 @@ typedef struct {
     uint32_t f_gvar_ram_len;
     uint8_t* f_io_data;
     uint8_t* f_io_run_buf;
+    uint16_t f_io_slots;               ///< 实际拿到的块槽数（<= TTF_IO_SLOTS）/ slots actually allocated
     uint32_t f_io_base[TTF_IO_SLOTS];
     uint16_t f_io_fill[TTF_IO_SLOTS];
     uint16_t f_io_age[TTF_IO_SLOTS];
@@ -259,6 +272,7 @@ static int s_cur_index = TTF_FONT_SLOT_SYSTEM;
 #define gvar_ram (s_cur->f_gvar_ram)
 #define gvar_ram_off (s_cur->f_gvar_ram_off)
 #define gvar_ram_len (s_cur->f_gvar_ram_len)
+#define io_slots (s_cur->f_io_slots)
 #define io_data (s_cur->f_io_data)
 #define io_run_buf (s_cur->f_io_run_buf)
 #define io_base (s_cur->f_io_base)
@@ -297,14 +311,27 @@ static int s_cur_index = TTF_FONT_SLOT_SYSTEM;
 // The gvar scratch does not move into a slot: one glyph is rasterized at a time, so it
 // is safe to share and saves a dozen KB per slot.
 static ttf_work_t* work;
-static bool bench_on;
-static ttf_bench_stats_t bench;
-static int64_t bench_start_us;
-/* 49 批观测相位：0=前台绘制，1=预排线程。绘制路径由 s_draw_lock 串行，
- * 所以一个全局相位在单个绘制窗口内是稳定的。
- * 49-batch probe phase: 0 = foreground, 1 = prep. Draw windows are serialised by
- * s_draw_lock, so a single global is stable for the duration of one window. */
-static int s_probe_phase;
+/* 50 批量具：窗口按相位各自一份，且只认开窗的任务。
+ * 49 批用一份全局 bench + memset 式 begin：prep 与 paint 一旦同时开窗（排版任务不在
+ * 绘制锁里时就会），后者会把前者的累计清零，读数里出现「paint n=1 却带 33 次 fio」
+ * 这种混样。现在每相位一份、非属主任务不记账，两个窗口互不覆盖。
+ * 50-batch instrument: one stats block per phase, and only the task that opened the
+ * window may write it. 49 used a single global block with a memset-style begin, so a
+ * concurrent prep window could wipe the paint window's numbers (the `paint n=1` sample
+ * carrying 33 fio calls). Per-phase blocks plus an owner check remove that mixing. */
+static TaskHandle_t s_phase_owner[2];
+static ttf_bench_stats_t s_bench[2];
+static int64_t bench_start_us[2];
+
+static inline int probe_slot(void) {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    if (s_phase_owner[TTF_PROBE_PHASE_RENDER] == me) return TTF_PROBE_PHASE_RENDER;
+    if (s_phase_owner[TTF_PROBE_PHASE_PREP] == me) return TTF_PROBE_PHASE_PREP;
+    return -1;
+}
+
+#define bench_on (probe_slot() >= 0)
+#define bench (s_bench[probe_slot() == TTF_PROBE_PHASE_PREP ? TTF_PROBE_PHASE_PREP : TTF_PROBE_PHASE_RENDER])
 /* 当前取字是否落在 bionic 词首加粗段（绘制循环在查表前赋值）。
  * Whether the glyph about to be looked up sits in a bionic bold prefix. */
 static bool s_bold_now;
@@ -388,7 +415,6 @@ static void io_reset(void) {
     io_clock = 0;
     touch_n = 0;
 }
-
 static void io_unmap(void) {
     heap_caps_free(glyf_ram);
     glyf_ram = NULL;
@@ -400,14 +426,32 @@ static void io_unmap(void) {
     gvar_ram_len = 0;
 }
 
+// 块缓存只从 PSRAM 拿，且必须先看最大连续块够不够。内部堆 49 批实测 min_free
+// 只有 10936 B（贴 10.9KB 线），任何一次块分配落到内部堆都会直接压穿护栏。
+// 拿不到就按 96→64→32 降档，仍不够就不建（宁可少缓存，也不借内部堆）。
+// Block cache comes from PSRAM only, gated on the largest free block. The 49 log put
+// internal min_free at 10936 B, i.e. on the line; one block allocation on the internal
+// heap would break the guard. Step 96 -> 64 -> 32, and build nothing rather than borrow.
+static bool io_alloc_slots(int n) {
+    size_t need = (size_t)n * TTF_IO_BLOCK;
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (largest < need + TTF_IO_PSRAM_RESERVE) return false;
+    uint8_t* p = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) return false;
+    io_data = p;
+    io_slots = (uint16_t)n;
+    io_reset();
+    return true;
+}
+
 static bool io_ensure(void) {
     if (io_data == NULL) {
-        io_data = heap_caps_malloc(
-            (size_t)TTF_IO_SLOTS * TTF_IO_BLOCK,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
-        );
-        if (io_data == NULL) return false;
-        io_reset();
+        static const int steps[] = { TTF_IO_SLOTS, 64, 32 };
+        bool ok = false;
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            if (io_alloc_slots(steps[i])) { ok = true; break; }
+        }
+        if (!ok) return false;
     }
     if (io_run_buf == NULL) {
         io_run_buf = heap_caps_malloc(
@@ -456,7 +500,8 @@ static bool io_mapped_covers(uint32_t off, uint32_t len) {
 }
 
 static int io_find(uint32_t base) {
-    for (int i = 0; i < TTF_IO_SLOTS; i++) {
+    int n = io_slots ? io_slots : TTF_IO_SLOTS;
+    for (int i = 0; i < n; i++) {
         if (io_base[i] == base) {
             io_age[i] = ++io_clock;
             return i;
@@ -468,7 +513,8 @@ static int io_find(uint32_t base) {
 static int io_victim(void) {
     int empty = -1;
     int best = 0;
-    for (int i = 0; i < TTF_IO_SLOTS; i++) {
+    int n = io_slots ? io_slots : TTF_IO_SLOTS;
+    for (int i = 0; i < n; i++) {
         if (io_base[i] == UINT32_MAX) {
             empty = i;
             break;
@@ -2008,7 +2054,7 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     int64_t ft = dt - sd - s_probe_alloc_us - s_probe_stroke_us;
     if (ft < 0) ft = 0;
     bench.raster_ft_us += ft;
-    if (s_probe_phase == TTF_PROBE_PHASE_PREP) bench.raster_by_prep++;
+    if (probe_slot() == TTF_PROBE_PHASE_PREP) bench.raster_by_prep++;
     else bench.raster_by_render++;
     if (s_bold_now) bench.raster_by_bionic++;
     if (entry == NULL) bench.fault_gid0++;
@@ -2129,7 +2175,14 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
         if (cache_lookup(cp, pixel_height) != NULL) continue;
         int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
         if (gid < 0 || gid >= num_glyphs) continue;
-        io_touch(file_glyf_off + file_glyph_off(gid), file_glyph_len(gid));
+        uint32_t goff = file_glyf_off + file_glyph_off(gid);
+        // 已在块缓存的就不再进 touch 队列：49 批的队列上限 96 常被重复块占满，
+        // 真正没装的块反而排不进去。预检后队列只装缺块，一页的块一次就能排完。
+        // Skip blocks already resident: the 49 queue cap was regularly filled by
+        // duplicates, leaving genuinely missing blocks unqueued.
+        if (io_find(goff & ~(uint32_t)(TTF_IO_BLOCK - 1)) < 0) {
+            io_touch(goff, file_glyph_len(gid));
+        }
         if (gvar_ready && current_weight != wght_def && gvar_glyph_off != NULL) {
             uint32_t a = gvar_glyph_off[gid];
             uint32_t b = gvar_glyph_off[gid + 1];
@@ -2289,40 +2342,43 @@ void ttf_font_cache_clear(void) {
     io_reset();
 }
 
-void ttf_bench_begin(void) {
-    memset(&bench, 0, sizeof(bench));
-    bench_on = true;
-    s_probe_phase = TTF_PROBE_PHASE_RENDER;
+static void probe_open(int phase) {
+    int slot = (phase == TTF_PROBE_PHASE_PREP)
+        ? TTF_PROBE_PHASE_PREP : TTF_PROBE_PHASE_RENDER;
+    memset(&s_bench[slot], 0, sizeof(s_bench[slot]));
+    s_phase_owner[slot] = xTaskGetCurrentTaskHandle();
     s_bold_now = false;
-    bench_start_us = esp_timer_get_time();
+    bench_start_us[slot] = esp_timer_get_time();
+}
+
+void ttf_bench_begin(void) {
+    probe_open(TTF_PROBE_PHASE_RENDER);
 }
 
 void ttf_bench_end(ttf_bench_stats_t* out) {
-    bench_on = false;
-    bench.total_us = esp_timer_get_time() - bench_start_us;
-    bench.cache_total_kb = (uint32_t)(s_cache_total / 1024);
-    bench.cache_limit_kb = (uint32_t)(TTF_CACHE_LIMIT / 1024);
+    int slot = probe_slot();
+    if (slot < 0) slot = TTF_PROBE_PHASE_RENDER;
+    s_phase_owner[slot] = NULL;
+    ttf_bench_stats_t* b = &s_bench[slot];
+    b->total_us = esp_timer_get_time() - bench_start_us[slot];
+    b->cache_total_kb = (uint32_t)(s_cache_total / 1024);
+    b->cache_limit_kb = (uint32_t)(TTF_CACHE_LIMIT / 1024);
 #ifdef ESP_PLATFORM
-    bench.mem_internal_min_kb =
+    b->mem_internal_min_kb =
         (uint32_t)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024);
-    bench.mem_internal_free_kb =
+    b->mem_internal_free_kb =
         (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
-    bench.mem_psram_free_kb =
+    b->mem_psram_free_kb =
         (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
-    bench.mem_psram_largest_kb =
+    b->mem_psram_largest_kb =
         (uint32_t)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024);
 #endif
-    if (out != NULL) *out = bench;
+    if (out != NULL) *out = *b;
 }
 
 /* ---- 49 批：链路观测入口 ---------------------------------------------------- */
 void ttf_probe_begin(int phase) {
-    memset(&bench, 0, sizeof(bench));
-    bench_on = true;
-    s_probe_phase = (phase == TTF_PROBE_PHASE_PREP)
-        ? TTF_PROBE_PHASE_PREP : TTF_PROBE_PHASE_RENDER;
-    s_bold_now = false;
-    bench_start_us = esp_timer_get_time();
+    probe_open(phase);
 }
 
 bool ttf_probe_active(void) { return bench_on; }
@@ -2375,7 +2431,8 @@ void ttf_probe_dump(const char* tag) {
     if (!bench_on) return;
     if (bench.raster_calls == 0 && bench.fio_calls == 0 && bench.cache_drop == 0
         && bench.cache_evict == 0) {
-        bench_on = false;
+        int slot = probe_slot();
+        if (slot >= 0) s_phase_owner[slot] = NULL;
         return;
     }
     ttf_bench_stats_t st;
@@ -2489,12 +2546,13 @@ static esp_err_t load_opened_font(void) {
 
     font_ready = true;
     ESP_LOGI(
-        TAG, "%s %s, %d glyphs, glyf %u KB%s, gvar %u KB%s, working %u KB",
+        TAG, "%s %s, %d glyphs, glyf %u KB%s, gvar %u KB%s, working %u KB, blk %u x %u B",
         glyf_ram != NULL ? "mapped" : "stream",
         font_path, num_glyphs,
         (unsigned)(file_glyf_len / 1024), glyf_ram != NULL ? " ram" : "",
         (unsigned)(file_gvar_len / 1024), gvar_ram != NULL ? " ram" : "",
-        (unsigned)((file_loca_len + TTF_GLYF_ARENA) / 1024)
+        (unsigned)((file_loca_len + TTF_GLYF_ARENA) / 1024),
+        (unsigned)(io_slots ? io_slots : TTF_IO_SLOTS), (unsigned)TTF_IO_BLOCK
     );
     return ESP_OK;
 }
