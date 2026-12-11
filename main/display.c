@@ -98,6 +98,27 @@ static void use_scan_for(const EpdWaveform* waveform, enum EpdDrawMode mode) {
     epd_lcd_set_prefill_lines(s_bulk_io ? 127 : (fast ? 64 : 32));
 }
 
+/* 49 批：刷新模式取证。只读模式位与耗时，不参与选档。
+ * 49-batch: refresh-mode evidence. Reads the mode bits and elapsed time only. */
+static const char* refresh_mode_name(enum EpdDrawMode mode) {
+    switch (mode & 0xF) {
+        case MODE_GC16: return "GC16";
+        case MODE_GL16: return "GL16";
+        case MODE_DU:   return "DU";
+        default:        return "OTHER";
+    }
+}
+
+static unsigned s_refresh_seq;
+
+static void refresh_log(enum EpdDrawMode mode, EpdRect area, bool full,
+                        int64_t t0, enum EpdDrawError result) {
+    ESP_LOGI(TAG, "refresh: mode=%s area=%d,%d,%d,%d full=%d ms=%lld seq=%u result=%d",
+             refresh_mode_name(mode), area.x, area.y, area.width, area.height,
+             full ? 1 : 0, (long long)((esp_timer_get_time() - t0) / 1000),
+             ++s_refresh_seq, (int)result);
+}
+
 // 自上次整屏 GC16 以来的整页差分次数。局部反馈不计数，否则菜单按压几次就会触发黑白全刷。
 // Whole-page differentials since the last full GC16. Local feedback is excluded so a few taps cannot trigger flashing.
 static int s_page_refreshes;
@@ -604,12 +625,15 @@ static enum EpdDrawError update_display_image_gray_unlocked(EpdiyHighlevelState*
 static enum EpdDrawError update_display_with_unlocked(
     EpdiyHighlevelState* hl, const EpdWaveform* waveform, enum EpdDrawMode mode
 ) {
+    int64_t t0 = esp_timer_get_time();
     pclk_policy_refresh();
     epd_poweron();
     epd_hl_waveform(hl, waveform);
     enum EpdDrawError result = hl_update(hl, waveform, mode, false, NULL, false);
     epd_hl_waveform(hl, &E0470_WAVEFORM);
     rails_keepalive();
+    EpdRect all = { 0, 0, 0, 0 };   /* full=1 时面积字段不参与判读 */
+    refresh_log(mode, all, true, t0, result);
     return result;
 }
 
@@ -617,12 +641,14 @@ static enum EpdDrawError update_display_area_with_unlocked(
     EpdiyHighlevelState* hl, const EpdWaveform* waveform, enum EpdDrawMode mode,
     EpdRect area
 ) {
+    int64_t t0 = esp_timer_get_time();
     pclk_policy_refresh();
     epd_poweron();
     epd_hl_waveform(hl, waveform);
     enum EpdDrawError result = hl_update(hl, waveform, mode, false, &area, false);
     epd_hl_waveform(hl, &E0470_WAVEFORM);
     rails_keepalive();
+    refresh_log(mode, area, false, t0, result);
     return result;
 }
 
@@ -630,12 +656,14 @@ static enum EpdDrawError update_display_area_diff_with_unlocked(
     EpdiyHighlevelState* hl, const EpdWaveform* waveform, enum EpdDrawMode mode,
     EpdRect area
 ) {
+    int64_t t0 = esp_timer_get_time();
     pclk_policy_refresh();
     epd_poweron();
     epd_hl_waveform(hl, waveform);
     enum EpdDrawError result = hl_update(hl, waveform, mode, false, &area, true);
     epd_hl_waveform(hl, &E0470_WAVEFORM);
     rails_keepalive();
+    refresh_log(mode, area, false, t0, result);
     return result;
 }
 
@@ -643,12 +671,14 @@ static enum EpdDrawError update_display_area_full_with_unlocked(
     EpdiyHighlevelState* hl, const EpdWaveform* waveform, enum EpdDrawMode mode,
     EpdRect area
 ) {
+    int64_t t0 = esp_timer_get_time();
     pclk_policy_refresh();
     epd_poweron();
     epd_hl_waveform(hl, waveform);
     enum EpdDrawError result = hl_update(hl, waveform, mode, true, &area, false);
     epd_hl_waveform(hl, &E0470_WAVEFORM);
     rails_keepalive();
+    refresh_log(mode, area, true, t0, result);
     return result;
 }
 

@@ -36,6 +36,41 @@ typedef struct {
     int64_t read_us;
     int64_t raster_us;
     int64_t total_us;
+
+    /* ---- 49 批：字体链路观测位（全部 additive） ----------------------------
+     * 只在 bench_on / probe 窗口内累加；窗口外恒为 0，执行路径不受影响。
+     * 49-batch observability, additive only: counters stay zero outside a probe
+     * window and never alter the drawing path.
+     * ---------------------------------------------------------------------- */
+    uint32_t raster_calls;      ///< 进入栅格化的次数 / rasterize entries
+    int64_t raster_sd_us;       ///< 栅格化期间真正落在 SD read() 的时间
+    int64_t raster_ft_us;       ///< 栅格化期间 stb 计算（扣掉 SD 与分配/描边）
+    int64_t raster_alloc_us;    ///< 字形位图分配耗时
+    int64_t raster_stroke_us;   ///< 描边滤波耗时（bionic/字重调整共用）
+    uint32_t fio_calls;         ///< file_read_at 调用次数（含命中）
+    uint32_t fio_map_calls;     ///< 整表映射/前缀命中（memcpy 路径）
+    uint32_t fio_sd_calls;      ///< 真正下发 SD 的块读次数
+    uint32_t fio_bytes;         ///< 累计取字节
+    uint32_t fio_sd_bytes;      ///< 其中来自 SD 的字节
+    int64_t fio_sd_us;          ///< SD read() 累计耗时
+    int64_t fio_mem_us;         ///< 映射/块缓存 memcpy 累计耗时
+    uint32_t blk_hit;           ///< 4KB 块命中次数
+    uint32_t blk_miss;          ///< 4KB 块未命中次数
+    uint32_t cache_store;       ///< 新字形入缓存条数
+    uint32_t cache_evict;       ///< LRU 淘汰条数
+    uint32_t cache_drop;        ///< 整缓存清空丢弃条数
+    uint32_t cache_total_kb;    ///< 采点时刻全部槽占用（KB）
+    uint32_t cache_limit_kb;    ///< 预算（KB）
+    uint32_t fault_gid0;        ///< 缺字/gid=0/装载失败
+    uint32_t fault_arena;       ///< 缓存命中
+    uint32_t fault_raster;      ///< 走栅格化
+    uint32_t raster_by_prep;    ///< 预排线程触发
+    uint32_t raster_by_render;  ///< 前台绘制触发
+    uint32_t raster_by_bionic;  ///< 触发时正处 bionic 加粗段
+    uint32_t mem_internal_min_kb;  ///< 内部堆历史最低（bootbb 同源）
+    uint32_t mem_internal_free_kb; ///< 采点内部堆可用
+    uint32_t mem_psram_free_kb;    ///< PSRAM 可用
+    uint32_t mem_psram_largest_kb; ///< PSRAM 最大连续块
 } ttf_bench_stats_t;
 
 #define TTF_FONT_BUILTIN "builtin"
@@ -221,3 +256,22 @@ void ttf_font_cache_clear(void);
 size_t ttf_font_cache_clear_all(void);
 void ttf_bench_begin(void);
 void ttf_bench_end(ttf_bench_stats_t* out);
+
+/* ---- 49 批：链路观测入口（additive，零行为改动） ---------------------------
+ * begin/end 包住一次绘制窗口；dump 打一行四段读数（rasterize / fio / fault /
+ * cache），窗口内无取字时自动静默。phase：0=前台绘制，1=预排/预热线程。
+ * 49-batch probe: begin/end wrap one draw window; dump emits one compact line
+ * with the four sections. Silent when the window touched no glyph. phase:
+ * 0 = foreground render, 1 = prep/prewarm thread.
+ * ------------------------------------------------------------------------ */
+#define TTF_PROBE_PHASE_RENDER 0
+#define TTF_PROBE_PHASE_PREP 1
+void ttf_probe_begin(int phase);
+void ttf_probe_end(ttf_bench_stats_t* out);
+/// 打一行四段读数（窗口已闭合的副本）。锁外调用，避免 UART 进入测量区间。
+/// Print one four-section line from a closed snapshot; call outside the draw lock.
+void ttf_probe_log(const ttf_bench_stats_t* st, const char* tag);
+void ttf_probe_dump(const char* tag);
+/// 绘制循环在实际取字前标记该字是否落在 bionic 加粗段。/ Mark bionic state before a lookup.
+void ttf_probe_note_bold(bool bold);
+bool ttf_probe_active(void);

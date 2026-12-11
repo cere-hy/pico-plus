@@ -300,6 +300,20 @@ static ttf_work_t* work;
 static bool bench_on;
 static ttf_bench_stats_t bench;
 static int64_t bench_start_us;
+/* 49 批观测相位：0=前台绘制，1=预排线程。绘制路径由 s_draw_lock 串行，
+ * 所以一个全局相位在单个绘制窗口内是稳定的。
+ * 49-batch probe phase: 0 = foreground, 1 = prep. Draw windows are serialised by
+ * s_draw_lock, so a single global is stable for the duration of one window. */
+static int s_probe_phase;
+/* 当前取字是否落在 bionic 词首加粗段（绘制循环在查表前赋值）。
+ * Whether the glyph about to be looked up sits in a bionic bold prefix. */
+static bool s_bold_now;
+
+// 每字一次的行内标记：窗口外是一次空判断，窗口内是一次 store。
+// Per-glyph inline marker: a cheap test outside a window, one store inside.
+static inline void probe_note_bold(bool bold) {
+    if (bench_on) s_bold_now = bold;
+}
 
 /* ---- 字节序与文件读 / Endian and file I/O ---- */
 static uint16_t be16(const uint8_t* p) {
@@ -355,7 +369,13 @@ static bool io_read_raw(uint32_t offset, void* dst, size_t n) {
         }
         ok = done == n;
     } while (0);
-    if (bench_on) bench.read_us += esp_timer_get_time() - t0;
+    if (bench_on) {
+        int64_t dt = esp_timer_get_time() - t0;
+        bench.read_us += dt;
+        bench.fio_sd_us += dt;
+        bench.fio_sd_calls++;
+        bench.fio_sd_bytes += (uint32_t)n;
+    }
     return ok;
 }
 
@@ -401,12 +421,22 @@ static bool io_ensure(void) {
 static bool io_from_map(uint32_t off, size_t n, void* dst) {
     if (glyf_ram != NULL && off >= glyf_ram_off
         && off + n <= glyf_ram_off + glyf_ram_len) {
+        int64_t t0 = bench_on ? esp_timer_get_time() : 0;
         memcpy(dst, glyf_ram + (off - glyf_ram_off), n);
+        if (bench_on) {
+            bench.fio_map_calls++;
+            bench.fio_mem_us += esp_timer_get_time() - t0;
+        }
         return true;
     }
     if (gvar_ram != NULL && off >= gvar_ram_off
         && off + n <= gvar_ram_off + gvar_ram_len) {
+        int64_t t0 = bench_on ? esp_timer_get_time() : 0;
         memcpy(dst, gvar_ram + (off - gvar_ram_off), n);
+        if (bench_on) {
+            bench.fio_map_calls++;
+            bench.fio_mem_us += esp_timer_get_time() - t0;
+        }
         return true;
     }
     return false;
@@ -449,7 +479,10 @@ static int io_victim(void) {
 }
 
 static bool io_load_block(uint32_t base) {
-    if (io_find(base) >= 0) return true;
+    if (io_find(base) >= 0) {
+        if (bench_on) bench.blk_hit++;
+        return true;
+    }
     if (io_data == NULL && !io_ensure()) return false;
     int slot = io_victim();
     uint8_t* dst = io_data + (size_t)slot * TTF_IO_BLOCK;
@@ -460,7 +493,14 @@ static bool io_load_block(uint32_t base) {
         return false;
     }
     ssize_t got = read(font_fd, dst, TTF_IO_BLOCK);
-    if (bench_on) bench.read_us += esp_timer_get_time() - t0;
+    if (bench_on) {
+        int64_t dt = esp_timer_get_time() - t0;
+        bench.read_us += dt;
+        bench.fio_sd_us += dt;
+        bench.fio_sd_calls++;
+        bench.blk_miss++;
+        if (got > 0) bench.fio_sd_bytes += (uint32_t)got;
+    }
     if (got <= 0) {
         font_file_pos = UINT32_MAX;
         return false;
@@ -474,6 +514,10 @@ static bool io_load_block(uint32_t base) {
 
 static bool file_read_at(uint32_t offset, void* dst, size_t n) {
     if (n == 0) return true;
+    if (bench_on) {
+        bench.fio_calls++;
+        bench.fio_bytes += (uint32_t)n;
+    }
     if (font_mem != NULL) {
         if (io_from_map(offset, n, dst)) return true;
         return io_read_raw(offset, dst, n);
@@ -482,6 +526,7 @@ static bool file_read_at(uint32_t offset, void* dst, size_t n) {
     if (io_from_map(offset, n, dst)) return true;
     if (io_data == NULL && !io_ensure()) return io_read_raw(offset, dst, n);
 
+    int64_t m0 = bench_on ? esp_timer_get_time() : 0;
     uint8_t* out = dst;
     uint32_t pos = offset;
     size_t left = n;
@@ -498,6 +543,7 @@ static bool file_read_at(uint32_t offset, void* dst, size_t n) {
         pos += (uint32_t)take;
         left -= take;
     }
+    if (bench_on) bench.fio_mem_us += esp_timer_get_time() - m0;
     return true;
 }
 
@@ -1792,6 +1838,7 @@ static void cache_reset(void) {
     lru_tail = NULL;
     s_cache_total -= cache_bytes;
     cache_bytes = 0;
+    if (bench_on) bench.cache_drop += (uint32_t)n;
     if (n > 0) {
         ESP_LOGI(TAG, "glyph cache dropped %u entries", (unsigned)n);
     }
@@ -1830,6 +1877,7 @@ static void cache_evict_one(void) {
 
     cache_bytes -= victim->bitmap_bytes + sizeof(*victim);
     s_cache_total -= victim->bitmap_bytes + sizeof(*victim);
+    if (bench_on) bench.cache_evict++;
     heap_caps_free(victim->bitmap);
     heap_caps_free(victim);
 }
@@ -1853,7 +1901,12 @@ static glyph_entry_t* cache_lookup(uint32_t codepoint, int size) {
     return NULL;
 }
 
-static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
+/* 49 批：一次栅格化内部分项耗时，由包装层读走。仅供观测，不参与控制流。
+ * 49-batch: per-phase timings of one rasterize call, read by the wrapper. Observability only. */
+static int64_t s_probe_alloc_us;
+static int64_t s_probe_stroke_us;
+
+static glyph_entry_t* rasterize_glyph_body(uint32_t codepoint, int pixel_height) {
     int gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
     if (!pack_glyph_tree(gid)) return NULL;
 
@@ -1870,6 +1923,7 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     size_t bitmap_bytes = (size_t)width * (size_t)height;
     cache_reserve(bitmap_bytes + sizeof(glyph_entry_t));
 
+    int64_t a0 = bench_on ? esp_timer_get_time() : 0;
     glyph_entry_t* entry = heap_caps_calloc(
         1, sizeof(*entry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
     );
@@ -1883,9 +1937,12 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
             heap_caps_free(entry);
             return NULL;
         }
+        if (bench_on) s_probe_alloc_us = esp_timer_get_time() - a0;
         stbtt_MakeGlyphBitmap(
             &font_info, entry->bitmap, width, height, width, scale, scale, gid
         );
+    } else if (bench_on) {
+        s_probe_alloc_us = esp_timer_get_time() - a0;
     }
 
     if (bitmap_bytes && s_stroke_adjust) {
@@ -1897,7 +1954,9 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
             heap_caps_free(entry);
             return NULL;
         }
+        int64_t w0 = bench_on ? esp_timer_get_time() : 0;
         ttf_stroke_filter_fine(adjusted, entry->bitmap, width, height, pixel_height, s_stroke_adjust);
+        if (bench_on) s_probe_stroke_us += esp_timer_get_time() - w0;
         heap_caps_free(entry->bitmap);
         entry->bitmap = adjusted;
         width += 2*pad; height += 2*pad; x0 -= pad; y0 -= pad;
@@ -1924,7 +1983,35 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     cache_buckets[bucket] = entry;
     cache_bytes += bitmap_bytes + sizeof(*entry);
     s_cache_total += bitmap_bytes + sizeof(*entry);
+    if (bench_on) bench.cache_store++;
     lru_touch(entry);
+    return entry;
+}
+
+// 49 批包装：只在窗口内计时，窗口外原样直通，控制流与返回指针完全相同。
+// 49-batch wrapper: timing only inside a probe window; outside it is a straight
+// pass-through with identical control flow and return value.
+static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
+    if (!bench_on) return rasterize_glyph_body(codepoint, pixel_height);
+    int64_t t0 = esp_timer_get_time();
+    int64_t sd0 = bench.fio_sd_us;
+    s_probe_alloc_us = 0;
+    s_probe_stroke_us = 0;
+    glyph_entry_t* entry = rasterize_glyph_body(codepoint, pixel_height);
+    int64_t dt = esp_timer_get_time() - t0;
+    int64_t sd = bench.fio_sd_us - sd0;
+    if (sd < 0) sd = 0;
+    bench.raster_calls++;
+    bench.raster_sd_us += sd;
+    bench.raster_alloc_us += s_probe_alloc_us;
+    bench.raster_stroke_us += s_probe_stroke_us;
+    int64_t ft = dt - sd - s_probe_alloc_us - s_probe_stroke_us;
+    if (ft < 0) ft = 0;
+    bench.raster_ft_us += ft;
+    if (s_probe_phase == TTF_PROBE_PHASE_PREP) bench.raster_by_prep++;
+    else bench.raster_by_render++;
+    if (s_bold_now) bench.raster_by_bionic++;
+    if (entry == NULL) bench.fault_gid0++;
     return entry;
 }
 
@@ -1934,10 +2021,16 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
     if (bench_on) bench.glyphs++;
     glyph_entry_t* entry = cache_lookup(codepoint, pixel_height);
     if (entry != NULL) {
-        if (bench_on) bench.hits++;
+        if (bench_on) {
+            bench.hits++;
+            bench.fault_arena++;
+        }
         return entry;
     }
-    if (bench_on) bench.misses++;
+    if (bench_on) {
+        bench.misses++;
+        bench.fault_raster++;
+    }
     int64_t t0 = bench_on ? esp_timer_get_time() : 0;
     entry = rasterize_glyph(codepoint, pixel_height);
     if (bench_on) bench.raster_us += esp_timer_get_time() - t0;
@@ -2199,13 +2292,95 @@ void ttf_font_cache_clear(void) {
 void ttf_bench_begin(void) {
     memset(&bench, 0, sizeof(bench));
     bench_on = true;
+    s_probe_phase = TTF_PROBE_PHASE_RENDER;
+    s_bold_now = false;
     bench_start_us = esp_timer_get_time();
 }
 
 void ttf_bench_end(ttf_bench_stats_t* out) {
     bench_on = false;
     bench.total_us = esp_timer_get_time() - bench_start_us;
+    bench.cache_total_kb = (uint32_t)(s_cache_total / 1024);
+    bench.cache_limit_kb = (uint32_t)(TTF_CACHE_LIMIT / 1024);
+#ifdef ESP_PLATFORM
+    bench.mem_internal_min_kb =
+        (uint32_t)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024);
+    bench.mem_internal_free_kb =
+        (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+    bench.mem_psram_free_kb =
+        (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
+    bench.mem_psram_largest_kb =
+        (uint32_t)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024);
+#endif
     if (out != NULL) *out = bench;
+}
+
+/* ---- 49 批：链路观测入口 ---------------------------------------------------- */
+void ttf_probe_begin(int phase) {
+    memset(&bench, 0, sizeof(bench));
+    bench_on = true;
+    s_probe_phase = (phase == TTF_PROBE_PHASE_PREP)
+        ? TTF_PROBE_PHASE_PREP : TTF_PROBE_PHASE_RENDER;
+    s_bold_now = false;
+    bench_start_us = esp_timer_get_time();
+}
+
+bool ttf_probe_active(void) { return bench_on; }
+
+void ttf_probe_note_bold(bool bold) { s_bold_now = bold; }
+
+void ttf_probe_end(ttf_bench_stats_t* out) { ttf_bench_end(out); }
+
+// 四段一行一条：rasterize / fio / fault / cache。窗口内没有取字也没有缓存动作时
+// 整段静默，避免空闲帧刷日志。所有时间戳都在窗口闭合之后才打，UART 开销不进入测量。
+// One line per section. Silent when the window touched neither glyphs nor cache, so
+// idle frames do not spam. All printing happens after the window closes: UART cost
+// never lands inside a measured interval.
+void ttf_probe_log(const ttf_bench_stats_t* st, const char* tag) {
+    if (st == NULL) return;
+    const char* t = (tag != NULL) ? tag : "?";
+    if (st->raster_calls > 0) {
+        ESP_LOGI(TAG,
+                 "rasterize=%lldus sd=%lldus ft=%lldus alloc=%lldus stroke=%lldus n=%u (%s)",
+                 (long long)st->raster_us, (long long)st->raster_sd_us,
+                 (long long)st->raster_ft_us, (long long)st->raster_alloc_us,
+                 (long long)st->raster_stroke_us, (unsigned)st->raster_calls, t);
+    }
+    if (st->fio_calls > 0) {
+        ESP_LOGI(TAG,
+                 "fio: map=%lldus sd=%lldus calls=%u sd_calls=%u bytes=%u sdb=%u blk_hit=%u blk_miss=%u (%s)",
+                 (long long)st->fio_mem_us, (long long)st->fio_sd_us,
+                 (unsigned)st->fio_calls, (unsigned)st->fio_sd_calls,
+                 (unsigned)st->fio_bytes, (unsigned)st->fio_sd_bytes,
+                 (unsigned)st->blk_hit, (unsigned)st->blk_miss, t);
+    }
+    ESP_LOGI(TAG,
+             "fault: face=%u arena=%u raster=%u; by=prep:%u/render:%u/bionic:%u (%s)",
+             (unsigned)st->fault_gid0, (unsigned)st->fault_arena,
+             (unsigned)st->fault_raster, (unsigned)st->raster_by_prep,
+             (unsigned)st->raster_by_render, (unsigned)st->raster_by_bionic, t);
+    ESP_LOGI(TAG,
+             "cache: store=%u hit=%u evict=%u drop=%u occ=%uK/%uK (%s)",
+             (unsigned)st->cache_store, (unsigned)st->hits,
+             (unsigned)st->cache_evict, (unsigned)st->cache_drop,
+             (unsigned)st->cache_total_kb, (unsigned)st->cache_limit_kb, t);
+#ifdef ESP_PLATFORM
+    ESP_LOGI(TAG, "mem: imin=%uK ifree=%uK pfree=%uK plarge=%uK (%s)",
+             (unsigned)st->mem_internal_min_kb, (unsigned)st->mem_internal_free_kb,
+             (unsigned)st->mem_psram_free_kb, (unsigned)st->mem_psram_largest_kb, t);
+#endif
+}
+
+void ttf_probe_dump(const char* tag) {
+    if (!bench_on) return;
+    if (bench.raster_calls == 0 && bench.fio_calls == 0 && bench.cache_drop == 0
+        && bench.cache_evict == 0) {
+        bench_on = false;
+        return;
+    }
+    ttf_bench_stats_t st;
+    ttf_probe_end(&st);
+    ttf_probe_log(&st, tag);
 }
 
 static void abandon_font_source(void) {
@@ -2719,6 +2894,7 @@ int ttf_draw_text_px(
         /* 先喂状态机再看字形：缺字也不能让词边界错位。/ Feed the state machine
            before the glyph lookup so a missing glyph cannot shift word boundaries. */
         const bool bold = bionic_bold(&bold_st, cp, cursor);
+        probe_note_bold(bold);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
         blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
@@ -2779,6 +2955,7 @@ int ttf_draw_text_px_spaced(
         /* 先喂状态机再看字形：缺字也不能让词边界错位。/ Feed the state machine
            before the glyph lookup so a missing glyph cannot shift word boundaries. */
         const bool bold = bionic_bold(&bold_st, cp, cursor);
+        probe_note_bold(bold);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
         blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
@@ -3101,6 +3278,7 @@ int ttf_draw_text_px_fitted(
         if (prev_cp != 0) cursor_x += ttf_kern_px(pixel_height, prev_cp, cp);
         prev_cp = cp;
         const bool bold = bionic_bold(&bold_st, cp, cursor);
+        probe_note_bold(bold);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph) blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
         if (glyph) cursor_x += glyph->advance_x;

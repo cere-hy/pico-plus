@@ -5070,10 +5070,17 @@ static void prep_task(void *arg) {
         // no live scratch): clear the handle -> give(done) -> vTaskDelete(NULL).
         if (atomic_load_explicit(&s_prep_stop, memory_order_acquire)) { prep_task_self_stop(); }
         lock_draw();
+        /* 49 批：预排相位单独成窗，prep/render 两桶分开计，bionic 另计。
+         * 49-batch: a separate window for the prep phase so prep and render are
+         * counted apart; bionic gets its own bucket. */
+        ttf_probe_begin(TTF_PROBE_PHASE_PREP);
         while(!atomic_load_explicit(&s_prep_stop,memory_order_acquire)){
             if(reader_prefetch_step()!=0)break;
         }
+        ttf_bench_stats_t prep_probe;
+        ttf_probe_end(&prep_probe);
         unlock_draw();
+        ttf_probe_log(&prep_probe, "prep");
         // 高水位 min-so-far：每轮工作结束采一次，取最小值。
         // High-water min-so-far: sampled at the end of every work round, keeping the minimum.
         UBaseType_t hwm = uxTaskGetStackHighWaterMark(NULL);
@@ -5753,6 +5760,11 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
     s_reader_image_refresh_pending = !app_settings_reader_hide_images() &&
         book_layout_page_image_count(s_page) > 0 && s_page_images;
     lock_draw();
+    /* 49 批：只包计时窗口，绘制路径不因观测改道。窗口在锁内闭合（数值快照），
+     * 打印放到锁外，UART 开销不进绘制与刷屏的测量区间。
+     * 49-batch: timing window only. Closed under the lock; printed outside it so
+     * UART cost never lands inside the measured draw/refresh interval. */
+    ttf_probe_begin(TTF_PROBE_PHASE_RENDER);
     bool cached = !s_toolbar && !s_clear_confirm && s_next_fb &&
                   ((s_next_page == (int)s_page && s_next_generation == book_layout_generation()) ||
                    reader_prefetch_resume(s_page));
@@ -5764,7 +5776,10 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
     // 下一页可能预渲染于数分钟前，复制后以当前时间重绘状态栏。
     // A prefetched page can be minutes old; replace its status with the current time.
     if (cached && reader_status_visible()) reader_status_paint(ctx->fb);
+    ttf_bench_stats_t probe;
+    ttf_probe_end(&probe);
     unlock_draw();
+    ttf_probe_log(&probe, "paint");
     ESP_LOGI(TAG, "paint cached=%d ms=%lld", cached, (esp_timer_get_time() - started) / 1000);
     s_area = reader_area();
     s_reader_footer_pending = !s_reader_fullscreen;
