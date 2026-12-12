@@ -5491,9 +5491,11 @@ static app_redraw_t reader_clock_tick(app_ctx_t *ctx) {
     return APP_REDRAW_AREA;
 }
 static void bulk_io_hold(bool on);   // 54：定义在阅读器尾部 / defined at the reader's tail
+static bool s_bulk_io_first_frame;   // 55：开书后待首帧开表 / armed at open, consumed by the first frame
 static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
-    // 54：开书阶段的 bulk_io 由 open_book 持有、首帧后释放。
-    // 54: the open-phase bulk_io is held by open_book and released after the first frame.
+    // 55：开书阶段的 bulk_io 由 open_book 挂标志、在首帧 present 内开表，刷新返回后关表。
+    // 55: open_book arms the flag; the first frame's present holds it from the frame start
+    // and releases it after the refresh returns.
     // 52 批：只要屏幕在动，后台副文件生成就让位——SD 总线不与绘制抢。
     // 52: any screen work makes the sidecar builder step aside; the SD bus is not shared.
     sidecar_yield_request("present");
@@ -5587,6 +5589,15 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         if (s_reader_panel != READER_PANEL_BACKGROUND_PREVIEW)
             (void)ui_reader_background_prepare(app_settings_book_background_path());
         prepare_inline_image();
+    }
+    // 55 批：开书后第一帧才真正开表——窗口从取帧起点一直盖到刷新返回（下方
+    // bulk_io_hold(false)）。这一段包含 draw 与整个 display，间隔必然大于 display 时长。
+    // 55: the table only turns on at the first frame after open, spanning the frame's
+    // draw and the whole refresh (released below). The interval therefore always
+    // exceeds the display duration.
+    if (s_bulk_io_first_frame) {
+        s_bulk_io_first_frame = false;
+        bulk_io_hold(true);
     }
     int64_t start = esp_timer_get_time();
     const int64_t frame_minute=ui_nav_clock_minute();
@@ -5797,11 +5808,24 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
     s_water_turn_pending = false;
     s_reader_turn_pending = false;
     int64_t started = esp_timer_get_time();
+    /* 55 批：黑区三段拆解。text = 取章节文本/插图准备（含 SD 读），measure/ink/bionic
+     * 由 book_layout 在页内累加，other = 本帧剩余（外框、探针、锁开销）。四段之和与
+     * paint 必须对上；对不上时 other 自己把差额报出来，不藏。
+     * 55: blind-gap split. text = chapter text / inline image preparation (SD reads),
+     * measure/ink/bionic come from book_layout's in-page counters, other = the rest of
+     * the frame (outer frame, probe, lock). The four must reconcile with paint; when they
+     * do not, `other` reports the difference instead of hiding it. */
+    ESP_LOGI(TAG, "layout: text begin");
     (void)ui_reader_background_prepare(app_settings_book_background_path());
     prepare_inline_image();
+    const int64_t text_done = esp_timer_get_time();
+    ESP_LOGI(TAG, "layout: text end dt=%lldus", (long long)(text_done - started));
     s_reader_image_refresh_pending = !app_settings_reader_hide_images() &&
         book_layout_page_image_count(s_page) > 0 && s_page_images;
     lock_draw();
+    // 计数清零放进锁内：预绘任务也在用同一份累加器，锁外清会被它串进来。
+    // Reset under the lock: the prep task accumulates into the same counters.
+    book_layout_phase_reset();
     /* 49 批：只包计时窗口，绘制路径不因观测改道。窗口在锁内闭合（数值快照），
      * 打印放到锁外，UART 开销不进绘制与刷屏的测量区间。
      * 49-batch: timing window only. Closed under the lock; printed outside it so
@@ -5820,9 +5844,22 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
     if (cached && reader_status_visible()) reader_status_paint(ctx->fb);
     ttf_bench_stats_t probe;
     ttf_probe_end(&probe);
+    // 计数在锁内取快照：预绘任务也往同一份累加器写，锁外取会把它的行算进本帧。
+    // Snapshot under the lock: the prep task writes the same counters.
+    int64_t ph_measure_us = 0, ph_ink_us = 0, ph_bionic_us = 0;
+    book_layout_phase_read(&ph_measure_us, &ph_ink_us, &ph_bionic_us);
     unlock_draw();
     ttf_probe_log(&probe, "paint");
-    ESP_LOGI(TAG, "paint cached=%d ms=%lld", cached, (esp_timer_get_time() - started) / 1000);
+    const int64_t paint_us = esp_timer_get_time() - started;
+    ESP_LOGI(TAG, "paint cached=%d ms=%lld", cached, paint_us / 1000);
+    ESP_LOGI(TAG, "layout: measure dt=%lldus", (long long)ph_measure_us);
+    ESP_LOGI(TAG, "layout: bionic dt=%lldus seg=%d",
+             (long long)ph_bionic_us,
+             app_settings_bionic() ? ttf_bionic_segments() : 0);
+    ESP_LOGI(TAG, "layout: ink dt=%lldus", (long long)(ph_ink_us - ph_bionic_us));
+    ESP_LOGI(TAG, "layout: other dt=%lldus total=%lldus",
+             (long long)(paint_us - (text_done - started) - ph_measure_us - ph_ink_us),
+             (long long)paint_us);
     s_area = reader_area();
     s_reader_footer_pending = !s_reader_fullscreen;
     s_mode = mode;
@@ -5908,6 +5945,17 @@ static void arm_mapload(const char* book_path) {
  * get the existing bulk_io margin. The paired log is the criterion.
  */
 static bool s_bulk_io_held;
+/* 55 批：开书持有改成「首帧后释放」标志。54 的写法是 open_book() 直接置 on，可
+ * open_book_impl() 里为上一本书调 free_book()，后者第一行就 bulk_io_hold(false)——
+ * 持有被自己人放下，窗口只剩 12 ms，首帧刷新毫无保护。现在 open_book() 只挂标志，
+ * 真正开表/关表都发生在首帧 present 内部（开表在取帧起点、关表在刷新返回后），
+ * free_book() 碰不到它。
+ * 55: the open-phase hold becomes a "release after the first frame" flag. In 54,
+ * open_book() switched it on, then open_book_impl() called free_book() for the
+ * previous book, whose first line is bulk_io_hold(false) - the hold was dropped by
+ * its own side and the window collapsed to 12 ms, leaving the first refresh
+ * unprotected. Now open_book() only arms the flag; the real on/off happens inside
+ * the first frame's present(), which free_book() cannot touch. */
 static void bulk_io_hold(bool on) {
     if (s_bulk_io_held == on) return;
     s_bulk_io_held = on;
@@ -5916,6 +5964,8 @@ static void bulk_io_hold(bool on) {
 }
 
 static void free_book(void) {
+    // 未出首帧就关书：标志作废，没有帧可保护。/ Closed before the first frame: no frame to protect.
+    s_bulk_io_first_frame = false;
     bulk_io_hold(false);
     // 52 批：关书先停副文件生成，避免后台还在读 ZIP 时书源被关掉。
     // 52: stop the sidecar builder first so the source is never closed under it.
@@ -6133,6 +6183,7 @@ static void prepare_inline_image(void) {
                 free(encoded);
                 continue;
             }
+            book_cover_diag_book(s_book_title[0] ? s_book_title : s_title);
             if (book_image_grayscale(encoded, size, png, width, height, gray,
                                      2u * 1024u * 1024u)) {
                 s_page_images[i] = (reader_image_t){gray, width, height};
@@ -6590,10 +6641,14 @@ static bool open_book(app_ctx_t *ctx, const char *path) {
         copy_text(s_message, sizeof(s_message), "启动记录保存失败，请重试");
         return false;
     }
-    bulk_io_hold(true);
     bool ok = open_book_impl(ctx, path);
     pico_boot_book_end(ok);
-    if (!ok) bulk_io_hold(false);
+    // 55 批：这里只挂标志，不直接开表——open_book_impl() 内会为上一本书调
+    // free_book()，那里会把表关掉。真正开表在首帧 present() 里。
+    // 55: only arm the flag here. open_book_impl() frees the previous book, and
+    // free_book() would drop the hold; the real on/off happens inside present().
+    if (ok) s_bulk_io_first_frame = true;
+    else bulk_io_hold(false);
     return ok;
 }
 static bool open_requested_book(app_ctx_t* ctx) {

@@ -14,6 +14,7 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "hyphen.h"
 #include "settings.h"
 #include "ttf_font.h"
@@ -30,6 +31,24 @@ static size_t* s_pages;
 static size_t s_count;
 static size_t s_capacity;
 static book_layout_draw_cursor_t *s_idle_draw;
+/* 55 批：黑区三段拆解的页内计时。measure = 行几何/断行（take_line 起，到开画前），
+ * ink = 落墨（含反色底、行间引导线、三次 draw 调用），bionic 是 ink 的子集——只在
+ * bionic=on 的那一段落墨期间开表。调用方每帧前 reset、帧后 read，三段之和必须与
+ * 该帧 paint 对上，盖不住的黑区以 other 单独报出来，不许藏。
+ * 55: in-page phase timers for the blind-gap split. measure = line geometry (take_line
+ * through the pre-draw setup), ink = inking (inversion fill, guides, the three draw
+ * calls), bionic is a subset of ink measured only while bionic is on. The caller resets
+ * before a frame and reads after it; the sum must reconcile with that frame's paint, and
+ * any uncovered remainder is reported as `other` rather than hidden. */
+static int64_t s_ph_measure_us, s_ph_ink_us, s_ph_bionic_us;
+void book_layout_phase_reset(void) {
+    s_ph_measure_us = s_ph_ink_us = s_ph_bionic_us = 0;
+}
+void book_layout_phase_read(int64_t *measure_us, int64_t *ink_us, int64_t *bionic_us) {
+    if (measure_us) *measure_us = s_ph_measure_us;
+    if (ink_us) *ink_us = s_ph_ink_us;
+    if (bionic_us) *bionic_us = s_ph_bionic_us;
+}
 static char* s_line;
 static size_t s_line_capacity;
 static EpdRect s_rect;
@@ -1517,15 +1536,21 @@ void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, 
             if (off < end && s_text[off] == '\n') ++off;
             continue;
         }
+        int64_t ph_m0 = esp_timer_get_time();
         size_t next;
         bool paragraph_end, heading;
         int line_px, line_width, indent, margin_before, margin_after;
         uint8_t align;
         if (!take_line(off, s_rect.width, s_rect.x, &next, &paragraph_end, &line_px, &heading,
-                       &line_width, &indent, &align, &margin_before, &margin_after)) { if(s_idle_draw)s_idle_draw->failed=true; return; }
+                       &line_width, &indent, &align, &margin_before, &margin_after)) {
+            s_ph_measure_us += esp_timer_get_time() - ph_m0;
+            if (s_idle_draw) s_idle_draw->failed = true;
+            return;
+        }
         int line_height = line_height_for(line_px);
         int leading = line_leading(used, margin_before);
-        if (!line_fits(used, leading, line_height, rect.height)) return;
+        if (!line_fits(used, leading, line_height, rect.height)) {
+            s_ph_measure_us += esp_timer_get_time() - ph_m0; return; }
         used += leading;
         if (s_line[0]) {
             if (s_reading_line) {
@@ -1579,10 +1604,13 @@ void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, 
             // Drawing follows the runs: width, tracking and justification math are untouched,
             // only the slot each glyph comes from changes.
             ttf_draw_set_runs(s_line_run_count ? s_line_runs : NULL, s_line_run_count);
+            int64_t ph_i0 = esp_timer_get_time();
+            s_ph_measure_us += ph_i0 - ph_m0;
             // 仿生阅读只在这一行落墨期间打开：伪加粗不改 advance，行宽/断行/字距全不受影响。
             // Bionic reading is on only while this line paints; the faux bold never moves an
             // advance, so width, breaking and tracking are untouched.
-            ttf_draw_set_bionic(app_settings_bionic());
+            const bool ph_bionic = app_settings_bionic();
+            ttf_draw_set_bionic(ph_bionic);
             if (line_is_justified(heading, align, final_line, line_width, available)) {
                 // 目标宽度取自 line_ink_width，与上面的反色矩形同源——两处各算一遍正是
                 // 26.9.11 那次「右边少盖半个字」的成因。
@@ -1600,6 +1628,14 @@ void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, 
             ttf_draw_set_runs(NULL, 0);
             ttf_draw_set_bionic(false);
             ttf_font_select(TTF_FONT_SLOT_SYSTEM);
+            int64_t ph_i1 = esp_timer_get_time();
+            s_ph_ink_us += ph_i1 - ph_i0;
+            if (ph_bionic) s_ph_bionic_us += ph_i1 - ph_i0;
+        }
+        else {
+            // 空行不落墨，几何时间不能丢进 ink。
+            // An empty line inks nothing; its geometry time must not fall into ink.
+            s_ph_measure_us += esp_timer_get_time() - ph_m0;
         }
         used = advance_after_line(used, line_height, paragraph_end, heading, margin_after);
         off = next;

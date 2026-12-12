@@ -28,6 +28,10 @@ bool book_image_grayscale(const uint8_t *data, size_t size, bool png,
 bool book_image_dimensions(const uint8_t *data, size_t size, bool png,
                            unsigned *width, unsigned *height);
 
+/// 55 批：给解码失败日志挂书名（只影响日志文本，不参与解码）。
+/// 55: attach a book title to decode-failure logs (log text only, never a decision).
+void book_cover_diag_book(const char *book);
+
 /// 源图取样窗口，按「填满目标再居中裁剪」计算。
 /// 长宽比不同时按长边铺满、裁掉多余的一边，绝不拉伸。
 /// Source sampling window computed as cover-then-centre-crop: the longer side fills the target

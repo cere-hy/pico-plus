@@ -151,3 +151,13 @@ typedef struct {
 /// 每次只画一行或一列，不推屏；返回-1失败、0待续、1完成。只在UI空闲线程调用。
 /// Draw at most one row/column without presenting; -1 failed,0 pending,1 complete. UI idle thread only.
 int book_layout_draw_slice(uint8_t *fb,size_t page,EpdRect rect,int px,book_layout_draw_cursor_t *cursor);
+
+/// 55 批：页内三段计时（黑区拆解）。reset 由调用方在每帧绘制前调，read 在绘制后取；
+/// measure = 断行/行几何，ink = 落墨，bionic 是 ink 的子集（仅 bionic=on 的落墨段）。
+/// 单栏/双栏同一份计数累加，所以 read 拿到的是本帧全部逻辑页之和。
+/// 55: in-page phase timers (blind-gap split). The caller resets before a frame and reads
+/// after it; measure = line breaking and geometry, ink = inking, bionic a subset of ink
+/// taken only while bionic is on. Both columns accumulate into the same counters, so a
+/// read covers every logical page of that frame.
+void book_layout_phase_reset(void);
+void book_layout_phase_read(int64_t *measure_us, int64_t *ink_us, int64_t *bionic_us);

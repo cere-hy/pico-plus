@@ -40,6 +40,19 @@ static void decode_yield(unsigned at) {
 }
 
 static const char* COVER_TAG = "cover";
+/* 55 批：封面/插图解码的失败现场要带书名。解码器内部拿不到书名，由打开图书的一侧
+ * 在解码前挂上；只用于日志，不参与解码决策。
+ * 55: the cover/inline decode failure scene must carry the book title. The decoder
+ * cannot see it, so the opening side arms it before decoding; log-only, never used
+ * for a decode decision. */
+static char s_diag_book[96];
+void book_cover_diag_book(const char *book) {
+    if (!book) { s_diag_book[0] = 0; return; }
+    size_t n = strlen(book);
+    if (n >= sizeof(s_diag_book)) n = sizeof(s_diag_book) - 1;
+    memcpy(s_diag_book, book, n);
+    s_diag_book[n] = 0;
+}
 
 static void *cover_alloc(size_t n) {
     return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -227,8 +240,7 @@ static bool jpegdec_gray(const uint8_t *data, size_t size, unsigned frame_width,
 }
 
 static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
-                      unsigned out_height, uint8_t *out, unsigned max_out_bytes) {
-    // 失败现场必须留全（gen26 真机观察项「JPEG 单图降级」销项）：字节数、SOF 类型、
+                      unsigned out_height, uint8_t *out, unsigned max_out_bytes) {    // 失败现场必须留全（gen26 真机观察项「JPEG 单图降级」销项）：字节数、SOF 类型、
     // 帧尺寸、走的哪条库、目标尺寸。SOF=0xC2（progressive）走 JPEGDEC 软解，
     // 其余走 esp_jpeg 硬解循环——两条路径的失败原因完全不同，日志必须能区分。
     // A failure must leave its full scene (closing the gen26 device observation
@@ -254,6 +266,8 @@ static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
     esp_jpeg_image_cfg_t cfg = { .indata = (uint8_t *)data, .indata_size = (uint32_t)size,
                                  .out_format = JPEG_IMAGE_FORMAT_RGB565 };
     esp_jpeg_image_output_t info = {0};
+    const int64_t jpeg_t0 = esp_timer_get_time();
+    const size_t plarge0 = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     // S25：预算可由调用方收紧（0 = 内置规则）。26.9.24 真机 t=190 s 实证单次
     // esp_jpeg_decode 逼近 6 MB 预算时占住 CPU0 超 5 s 触发 task_wdt——该调用是
     // 单个库函数，内部无法让出，唯一能压它的是输出预算（耗时 ∝ 输出字节）。
@@ -278,7 +292,18 @@ static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
         if (!pixels) continue;
         cfg.outbuf = pixels;
         cfg.outbuf_size = info.output_len;
-        if (esp_jpeg_decode(&cfg, &info) == ESP_OK) {
+        // 55 批：库内 `Error in preparing JPEG image! 8` 一失败就刷 4 行，且不带书名/
+        // 尺寸。这里把库日志压掉，失败由下方一条可读日志统一交代（书名 + 尺寸 +
+        // 解码耗时 + PSRAM 大块前后值），解码逻辑一个字不动。
+        // 55: the library floods four `Error in preparing JPEG image! 8` lines with no
+        // book or size. Mute it here; the single readable line below carries book,
+        // dimensions, decode time and the PSRAM largest block before/after. Decode
+        // logic itself is untouched.
+        esp_log_level_t jpeg_level = esp_log_level_get("JPEG");
+        esp_log_level_set("JPEG", ESP_LOG_NONE);
+        const esp_err_t dec_rc = esp_jpeg_decode(&cfg, &info);
+        esp_log_level_set("JPEG", jpeg_level);
+        if (dec_rc == ESP_OK) {
             // 长边铺满再居中裁剪，长宽比不同也不拉伸。
             // Fill by the longer side and centre-crop, so a different aspect ratio is not stretched.
             const book_crop_t crop = book_cover_crop(info.width, info.height, out_width, out_height);
@@ -313,13 +338,16 @@ static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
         if (decoded) break;
     }
     if (!decoded) {
-        // 八个 scale 档全试过仍失败：把最后一站的 info 与 frame 探测一起留下。
-        // All eight scales failed: leave the last station's info together with the
-        // frame probe (sof=0 means the probe itself could not even read a header).
-        ESP_LOGW(COVER_TAG, "jpeg: esp_jpeg loop exhausted (%u bytes, sof=0x%02x, frame %ux%u, "
-                 "out %ux%u, last info %ux%u len=%u)", (unsigned)size, sof, frame_width,
-                 frame_height, out_width, out_height, (unsigned)info.width, (unsigned)info.height,
-                 (unsigned)info.output_len);
+        // 八个 scale 档全试过仍失败：一条可读日志交代全部现场。
+        // All eight scales failed: one readable line carries the whole scene.
+        ESP_LOGW(COVER_TAG, "jpeg: decode failed book=\"%s\" %u B sof=0x%02x %ux%u out=%ux%u "
+                 "plarge %uK->%uK dt=%lldms (loop exhausted, last info %ux%u len=%u)",
+                 s_diag_book[0] ? s_diag_book : "?", (unsigned)size, sof, frame_width,
+                 frame_height, out_width, out_height,
+                 (unsigned)(plarge0 / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024),
+                 (long long)((esp_timer_get_time() - jpeg_t0) / 1000),
+                 (unsigned)info.width, (unsigned)info.height, (unsigned)info.output_len);
     }
     return decoded;
 }

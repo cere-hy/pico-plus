@@ -84,8 +84,15 @@ def run_all(d):
           "Thread.sleep" not in body(apk, "private void updateGattReady()", "private void resetState()"))
 
     # ---- C 链路卫生 ----
-    check("54C1", "bulk_io on 在开书、off 在首帧与关书（成对）",
-          "bulk_io_hold(true);" in body(book, "static bool open_book(app_ctx_t *ctx, const char *path)", "static bool open_requested_book") and
+    # 55 批修订：54 的「open_book 直接开表」正是 12 ms 空窗的成因，持有改挂标志后
+    # 开表/关表都在首帧 present 内。这里断言的是 55 之后的语义（反向断言，同 52E4 先例）。
+    # 55 revision: 54's direct hold in open_book caused the 12 ms window; the hold is now
+    # armed as a flag and toggled inside the first frame's present. This asserts the 55
+    # semantics (a reversed assertion, same precedent as 52E4).
+    check("54C1", "开书只挂首帧标志、不再直接开表（55 修订）",
+          "bulk_io_hold(true);" not in body(book, "static bool open_book(app_ctx_t *ctx, const char *path)", "static bool open_requested_book") and
+          "if (ok) s_bulk_io_first_frame = true;" in book and
+          "if (s_bulk_io_first_frame) {" in book and
           "bulk_io_hold(false);" in body(book, "static void free_book(void) {", "flush_ticket_stats") and
           book.count("bulk_io_hold(false);") >= 3)
     check("54C2", "bulk_io 日志成对可 grep（on/off 同一行格式）",
@@ -99,8 +106,10 @@ def run_all(d):
           "sidecar retired (54)" in book)
     check("54D2", "关书仍先停生成（52E5 的语义不被退役破坏）",
           "book_sidecar_stop();" in body(book, "static void free_book(void) {", "flush_ticket_stats"))
-    check("54D3", "版本串是本批 probe",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.12-probe54"\)', cmake) is not None)
+    # 55 起版本号随批次前移；本批只要求它仍在这条 probe 线上。
+    # From 55 the version moves with each batch; this only requires staying on the probe line.
+    check("54D3", "版本串在本批 probe 线上",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe5\d"\)', cmake) is not None)
 
 
 def main():
