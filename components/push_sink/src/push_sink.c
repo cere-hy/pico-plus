@@ -188,6 +188,58 @@ static bool s_stack_up;                 // 栈是否在运行（钩子维护，�
 static bool s_status_subscribed;        // CCCD 订阅态（BLE_GAP_EVENT_SUBSCRIBE 维护）
                                          // CCCD subscription state (maintained by BLE_GAP_EVENT_SUBSCRIBE)
 
+// 54 批：链路状态机取证 + 壁纸就绪门。/ 54: link-state evidence + wallpaper ready gate.
+// 真机症状是「APK 说推成功、设备界面仍显示未连接，手工断开重连才好」——壁纸在
+// MTU/服务发现完成之前就被写进来了。设备侧没有「服务发现」事件，订阅（CCCD）就是
+// 对端已完成发现并愿意收帧的第一个可证时刻，所以 READY 定在订阅；MTU 单独记录。
+// The symptom: the APK says the push succeeded while the device UI still shows
+// "not connected" until a manual reconnect - the wallpaper landed before MTU and
+// service discovery completed. The device has no discovery event; the CCCD
+// subscription is the first provable moment the peer finished discovery and is
+// willing to receive, so READY is pinned there and the MTU is recorded apart.
+typedef enum {
+    BLE_ST_OFF = 0,
+    BLE_ST_CONNECTED,
+    BLE_ST_MTU,
+    BLE_ST_READY,
+} ble_link_state_t;
+static ble_link_state_t s_ble_state = BLE_ST_OFF;
+static uint16_t s_ble_mtu;
+
+static const char *ble_state_name(void) {
+    switch (s_ble_state) {
+    case BLE_ST_CONNECTED: return "connected";
+    case BLE_ST_MTU:       return "mtu";
+    case BLE_ST_READY:     return "ready";
+    default:               return "off";
+    }
+}
+
+// 54：基线与修后必须同一支固件，否则「修前复现」只是换了个固件再讲一遍故事。
+// 存在 /sdcard/.readpico/ble_gate_off 时关掉就绪门（仍打全量 ble 行），
+// 用来采修前基线；删掉该文件并重启即回到修后行为。判定只在首次用时读一次盘。
+// 54: the baseline and the fix must be the same binary, or "reproduced before the
+// fix" is just another story about a different build. When the file
+// /sdcard/.readpico/ble_gate_off exists the ready gate is off (all `ble` lines
+// still print), which is the pre-fix baseline; delete it and reboot for the fix.
+static bool ble_gate_on(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = access("/sdcard/.readpico/ble_gate_off", F_OK) == 0 ? 0 : 1;
+        ESP_LOGI("ble", "gate=%s (%s)", cached ? "on" : "off",
+                 cached ? "fix path" : "baseline file present");
+    }
+    return cached != 0;
+}
+
+// 每次迁移都留一行 `ble` 前缀：修前基线就靠这串判「壁纸是否早于就绪」。
+// Every transition leaves one `ble`-prefixed line; the pre-fix baseline reads
+// this chain to decide whether the wallpaper beat readiness.
+static void ble_note(ble_link_state_t st, const char *why) {
+    s_ble_state = st;
+    ESP_LOGI("ble", "state=%s mtu=%u (%s)", ble_state_name(), (unsigned)s_ble_mtu, why);
+}
+
 static char s_adv_name[32];           // 当前广播名 / the current advertising name
 // gen22 蓝牙校时：手机下发的真值暂存在这里，由 main 层（time_service）消费后
 // 做漂移学习并同步 PMU——组件不反向调用 main。/ Clock truth from the phone lands
@@ -873,6 +925,7 @@ static void adv_start(void) {
         return;
     }
     ESP_LOGI(TAG, "advertising as %s (svc in scan rsp)", s_adv_name);
+    ESP_LOGI("ble", "advertising name=%s", s_adv_name);
     // 26.9.13 P0-d：广播起来这一刻的堆快照。26.9.12 现场最刺眼的一条就是「面板判红
     // 14.0 K，`advertising as` 却照打」——两行之间没有任何堆数字，读完只能猜闸门
     // 是「判过了」还是「没参与」。这一份让两者可分辨：largest ≥ 闸门 = 真判过；
@@ -1279,6 +1332,7 @@ static bool do_commit(void) {
         (void)remove(PUSH_WALLPAPER_PATH); // 覆盖旧壁纸；ENOENT 正常
         if (rename(PUSH_PART_PATH, PUSH_WALLPAPER_PATH) != 0) {
             ESP_LOGE(TAG, "wallpaper: install part errno=%d", errno);
+            ESP_LOGW("ble", "wallpaper end ok=0 errno=%d", errno);
             nvs_clear_session();
             reply_err(PUSH_ERR_NO_CARD);
             return false;
@@ -1289,6 +1343,8 @@ static bool do_commit(void) {
         portENTER_CRITICAL(&s_ui_lock);
         s_ui.wallpaper_landed = true;
         portEXIT_CRITICAL(&s_ui_lock);
+        ESP_LOGI("ble", "wallpaper end ok=1 (state=%s mtu=%u)",
+                 ble_state_name(), (unsigned)s_ble_mtu);
         reply_wall_ack();
         return true;
     }
@@ -1599,6 +1655,16 @@ void push_sink_commit_abort(int err) {
 // battery and a creatable partial - all before the machine sees the frame, so a
 // refusal leaves the machine untouched.
 static int begin_precheck(const push_begin_t *b) {
+    // 54：壁纸必须先等到链路 READY（已连接 + 已订阅），否则字节全收进来、落盘、
+    // 回 ACK，手机却仍显示未连接——原故障正是这条时序。非壁纸类型不受影响。
+    // 54: a wallpaper must wait for READY (connected + subscribed); otherwise every
+    // byte lands, the ACK goes out, and the phone still shows "not connected" - the
+    // exact original ordering failure. Other body types are untouched.
+    if (b->type == PUSH_TYPE_WALLPAPER && ble_gate_on() && s_ble_state != BLE_ST_READY) {
+        ESP_LOGW("ble", "wallpaper rejected: not ready (state=%s mtu=%u)",
+                 ble_state_name(), (unsigned)s_ble_mtu);
+        return PUSH_ERR_BUSY;
+    }
     if (b->type == PUSH_TYPE_WORD && !dict_available()) return PUSH_ERR_NO_DICT;
     if (!battery_ok()) return PUSH_ERR_LOW_BATTERY;
     if (!push_part_probe()) return PUSH_ERR_NO_CARD;
@@ -2242,6 +2308,10 @@ static void on_ctrl_write(const uint8_t *data, size_t len) {
         push_event_t evt;
         memset(&evt, 0, sizeof(evt));
         evt.begin = &b;
+        if (b.type == PUSH_TYPE_WALLPAPER) {
+            ESP_LOGI("ble", "wallpaper begin bytes=%u (state=%s mtu=%u)",
+                     (unsigned)b.total_len, ble_state_name(), (unsigned)s_ble_mtu);
+        }
         exec_actions(push_session_event(&s_sess, PUSH_EVT_BEGIN, &evt));
         return;
     }
@@ -2339,6 +2409,10 @@ static int push_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR && attr_handle == s_status_handle) {
         // 读回退通道：把最近一条 STATUS 原文交出去。/ The read fallback: hand out
         // the last STATUS verbatim.
+        // 54：读回 STATUS 同样证明对端已完成服务发现（不走订阅的手机走这条路），
+        // 所以它也是 READY 的合法入口。54: reading STATUS proves discovery just as
+        // a subscription does (phones on the read fallback never subscribe).
+        if (s_ble_state != BLE_ST_READY) ble_note(BLE_ST_READY, "status read");
         const int rc = os_mbuf_append(ctxt->om, s_last_status, (uint16_t)s_last_status_len);
         unlock();
         return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -2379,6 +2453,8 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
         lock();
         s_conn_handle = event->connect.conn_handle;
         s_notify_retry_left = 3; // gen14：每个连接周期 3 次重投配额 / 3 retries per cycle
+        s_ble_mtu = 23;
+        ble_note(BLE_ST_CONNECTED, "connect");
         ESP_LOGI(TAG, "phone connected");
         exec_actions(push_session_event(&s_sess, PUSH_EVT_CONNECT, NULL));
         // gen26.2：CAPS + 回流**不在此处**做——此刻 peer 尚未订阅，notify 全丢
@@ -2400,6 +2476,11 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnected: %d", event->disconnect.reason);
+        // 54：断开即回 OFF——下一次连接的壁纸必须重新等 READY，不能继承上一轮的订阅态。
+        // 54: a disconnect drops to OFF; the next connection's wallpaper must wait for
+        // READY again and never inherits the previous subscription.
+        ESP_LOGI("ble", "disconnected reason=%d", event->disconnect.reason);
+
         // 26.9.13 P0-d：断开这一刻的堆快照。26.9.12 的日志里**没有任何断开行**，
         // 于是「连接失效」到底是分配失败、8 s 监督超时还是应用收摊，只能猜三选一。
         // 这里把 reason 与当时的 free/largest 定格在同一行附近：reason=8（监督超时）
@@ -2418,6 +2499,7 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
         lock();
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_status_subscribed = false;
+        s_ble_state = BLE_ST_OFF;
         // gen26.5：能力声明随连接作废。对端进程可能已被杀，能力不可跨连接继承——
         // 重连后 0x17 一律回到 legacy，等 APK 重新发 0x09（旧 APK 不发即恒 legacy）。
         // gen26.5: the capability declaration dies with the connection. The peer
@@ -2445,6 +2527,16 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
             s_status_subscribed = event->subscribe.cur_notify != 0;
             ESP_LOGI(TAG, "status notify %s (reason %u)",
                      s_status_subscribed ? "on" : "off", (unsigned)event->subscribe.reason);
+            // 54：订阅 = 对端完成服务发现并愿意收帧的第一可证时刻，在这里置 READY。
+            // 54: subscription is the first provable moment discovery finished and the
+            // peer accepts frames; READY is pinned here.
+            if (s_status_subscribed) {
+                ble_note(BLE_ST_READY, "subscribed");
+            } else if (s_ble_state == BLE_ST_READY) {
+                s_ble_state = BLE_ST_MTU; // 退订就不再是 READY，但链路仍在
+                ESP_LOGI("ble", "state=%s mtu=%u (unsubscribed)",
+                         ble_state_name(), (unsigned)s_ble_mtu);
+            }
             if (s_status_subscribed) {
                 // gen26.2：订阅是 peer 可收帧的首个时刻——CAPS + 回流离线队列改在
                 // 此交付（connect 时做会被全丢 + 吃词，根因见 ai_on_subscribed）。
@@ -2460,6 +2552,8 @@ static int push_gap_cb(struct ble_gap_event *event, void *arg) {
         return 0;
 
     case BLE_GAP_EVENT_MTU:
+        s_ble_mtu = event->mtu.value;
+        ble_note(s_ble_state == BLE_ST_READY ? BLE_ST_READY : BLE_ST_MTU, "mtu");
         ESP_LOGI(TAG, "mtu %u", (unsigned)event->mtu.value);
         return 0;
 

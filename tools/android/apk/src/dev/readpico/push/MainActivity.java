@@ -307,6 +307,11 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
     private boolean mtuDone = false;
     private boolean svcDone = false;
     private int svcStatus = -1;
+    /* 54：本连接是否真正就绪（MTU 回调到 + 服务发现成功 + 写特征就位）。
+     * 旧判定 ready() 只查 "wpCtrl != null && gatt != null"：断连后 wpCtrl 不回收，
+     * 重连瞬间旧特征配新 gatt 立刻“就绪”，壁纸便抢在 MTU/服务发现之前写入——
+     * 正是「APK 说推成功、设备仍显示未连接」的时序。 */
+    private volatile boolean gattReady = false;
     private int writeStatus = -1;
     private boolean dscDone = false;
     private byte[] lastStatus = null;
@@ -372,6 +377,12 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                         && newState == BluetoothGatt.STATE_DISCONNECTED) {
                     failReason = "连接中断（GATT status=" + status + "）";
                 }
+                if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                    // 54：断连即回收特征与 READY——重连不得复用上一轮的就绪态。
+                    gattReady = false;
+                    wpCtrl = null;
+                    wpData = null;
+                }
                 connState = newState;
                 lock.notifyAll();
             }
@@ -386,6 +397,7 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                 mtuDone = true;
                 lock.notifyAll();
             }
+            updateGattReady();
         }
 
         @Override
@@ -405,6 +417,7 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                     }
                 } catch (Throwable ignored) { }
             }
+            updateGattReady();
         }
 
         @Override
@@ -1122,6 +1135,10 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                 uiLog("connectGatt 返回 null");
                 return;
             }
+            // 54：新链路一律从「未就绪」起步，等本轮的 MTU + 服务发现回调。
+            gattReady = false;
+            wpCtrl = null;
+            wpData = null;
             if (!waitFlag(STATE_CONNECTED_WAIT, CONNECT_TIMEOUT_MS)) {
                 return;
             }
@@ -1873,6 +1890,20 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
 
     /* ---- 小工具 ---- */
 
+    /** 54：一次连接内的 READY = MTU 回调到 + 服务发现成功 + 两个写特征就位。
+     *  任一条件未到都不许推壁纸——不再用 sleep 或猜时长。 */
+    private void updateGattReady() {
+        boolean ready;
+        synchronized (lock) {
+            ready = mtuDone && svcDone && svcStatus == BluetoothGatt.GATT_SUCCESS
+                    && wpCtrl != null && wpData != null;
+        }
+        if (ready && !gattReady) {
+            uiLog("BLE 就绪：MTU=" + mtuValue + "，服务/特征已发现");
+        }
+        gattReady = ready;
+    }
+
     private void resetState() {
         synchronized (lock) {
             connState = -1;
@@ -1886,6 +1917,10 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
             scanDone = false;
             failReason = null;
         }
+        // 54：一轮连接开始，READY 与上一轮的特征一起作废。
+        gattReady = false;
+        wpCtrl = null;
+        wpData = null;
         foundAddr = null;
         foundToken = -1;
         foundName = null;
@@ -2197,6 +2232,10 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
             uiLog("connectGatt 返回 null");
             return false;
         }
+        // 54：新链路一律从「未就绪」起步，等本轮的 MTU + 服务发现回调。
+        gattReady = false;
+        wpCtrl = null;
+        wpData = null;
         if (!waitFlag(STATE_CONNECTED_WAIT, CONNECT_TIMEOUT_MS)) {
             return false;
         }
@@ -3818,7 +3857,7 @@ public class MainActivity extends Activity implements RemoteEventRouter.Log {
                 return gatt != null;
             }
             @Override public String currentMac() { return foundAddr; }
-            @Override public boolean ready() { return wpCtrl != null && gatt != null; }
+            @Override public boolean ready() { return gattReady && wpCtrl != null && wpData != null && gatt != null; }
         });
     }
 

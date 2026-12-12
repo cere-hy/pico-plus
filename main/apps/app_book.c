@@ -5490,7 +5490,10 @@ static app_redraw_t reader_clock_tick(app_ctx_t *ctx) {
     s_reader_clock_pending=true;
     return APP_REDRAW_AREA;
 }
+static void bulk_io_hold(bool on);   // 54：定义在阅读器尾部 / defined at the reader's tail
 static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
+    // 54：开书阶段的 bulk_io 由 open_book 持有、首帧后释放。
+    // 54: the open-phase bulk_io is held by open_book and released after the first frame.
     // 52 批：只要屏幕在动，后台副文件生成就让位——SD 总线不与绘制抢。
     // 52: any screen work makes the sidecar builder step aside; the SD bus is not shared.
     sidecar_yield_request("present");
@@ -5754,10 +5757,14 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     int64_t glyph_us = ttf_probe_glyph_us();
     if (glyph_us < 0) glyph_us = 0;
     if (glyph_us > draw_us) glyph_us = draw_us;
-    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) display=%lld join=%lld ms",
+    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) display=%lld join=%lld ms bionic=%d",
              draw_us / 1000, glyph_us / 1000, (draw_us - glyph_us) / 1000,
-             (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000);
+             (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000,
+             app_settings_bionic() ? 1 : 0);
     ttf_probe_glyph_reset();
+    // 54：首帧已出，开书阶段的 IO 窗口结束，交回默认预填余量。
+    // 54: the first frame is out; the open-phase IO window is over.
+    bulk_io_hold(false);
     guard_draw_result(ctx->hl, err);
     if ((s_view==SHELF || s_view==MANAGE) && err==EPD_DRAW_SUCCESS) {
         if ((redraw==APP_REDRAW_PAGE || redraw==APP_REDRAW_FULL) && shelf_cover_frame_ready()) s_cover_dirty_mask=0;
@@ -5892,7 +5899,24 @@ static void arm_mapload(const char* book_path) {
     (void)esp_timer_start_once(s_mapload_timer, 1800 * 1000);
 }
 
+/* 54 批：开书阶段握住扫描预填余量（prefill 127），首帧结束即释放。
+ * 真机 53 的欠载全部发生在「后台 IO + 刷新」同窗；开书阶段的 ZIP/图片读取是
+ * 现网唯一还会和扫描抢总线的窗口，按 bulk_io 的既有机制给它加余量。
+ * 54: hold the scan-prefill margin (127) across the open phase and release it
+ * right after the first frame. Every 53 underrun sat in a "background IO + scan"
+ * window; the open-phase ZIP/image reads are the only such window left, so they
+ * get the existing bulk_io margin. The paired log is the criterion.
+ */
+static bool s_bulk_io_held;
+static void bulk_io_hold(bool on) {
+    if (s_bulk_io_held == on) return;
+    s_bulk_io_held = on;
+    ESP_LOGI(TAG, "bulk_io %s (prefill %d)", on ? "on" : "off", on ? 127 : 64);
+    display_set_bulk_io(on);
+}
+
 static void free_book(void) {
+    bulk_io_hold(false);
     // 52 批：关书先停副文件生成，避免后台还在读 ZIP 时书源被关掉。
     // 52: stop the sidecar builder first so the source is never closed under it.
     book_sidecar_stop();
@@ -6543,11 +6567,18 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     // Opening puts the book back on the shelf: removal only hides the entry, and reading it
     // again is the signal that it belongs there.
     if (shelf_hidden_load(s_path)) (void)shelf_hidden_save(s_path, false);
-    ESP_LOGI(TAG, "opened kind=%d chapters=%u pages=%u px=%d", book_kind(), (unsigned)book_chapter_count(), (unsigned)reader_visual_count(), s_px);
-    // 首屏之后再生成副文件：首开不承诺更快，收益从第二次开书起兑现。
-    // Build after the first screen: the first open is not promised faster; the second one is.
-    book_sidecar_start(path, ttf_font_path());
-    // 已有副文件时才排映射装载；生成刚起步的这次不排。
+    ESP_LOGI(TAG, "opened kind=%d chapters=%u pages=%u px=%d bionic=%d", book_kind(),
+             (unsigned)book_chapter_count(), (unsigned)reader_visual_count(), s_px,
+             app_settings_bionic() ? 1 : 0);
+    // 54 批：Sidecar 退役。真机 9 次开书 0 次生成成功，且生成期与阅读抢 SD——一页
+    // 命中缓存只要 11 ms 被拖到 3,135 ms、并把 pclk 永久压到 12 MHz。本批起阅读路径
+    // 不再启动任何后台生成（代码冻结不删，读侧保留为休眠回退）。
+    // 54: the sidecar is retired. Nine opens produced zero builds on hardware, and the
+    // builder fought the reader for the SD bus (11 ms cached paint -> 3,135 ms) and pinned
+    // the pclk at 12 MHz for the rest of the session. No generator starts from the reading
+    // path any more; the code stays frozen and the read side remains a dormant fallback.
+    ESP_LOGI(TAG, "sidecar retired (54): no generation on open");
+    // 已有副文件时才排映射装载；现网无 .sdr 文件，这一步恒为 no-op。
     arm_mapload(path);
     return true;
 }
@@ -6559,8 +6590,10 @@ static bool open_book(app_ctx_t *ctx, const char *path) {
         copy_text(s_message, sizeof(s_message), "启动记录保存失败，请重试");
         return false;
     }
+    bulk_io_hold(true);
     bool ok = open_book_impl(ctx, path);
     pico_boot_book_end(ok);
+    if (!ok) bulk_io_hold(false);
     return ok;
 }
 static bool open_requested_book(app_ctx_t* ctx) {

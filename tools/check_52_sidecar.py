@@ -189,8 +189,14 @@ def run(src):
     check("52E3", "副文件失败回退原字体（纯内存池兜底不删）",
           "return -1;" in body(ttf, "static int open_sidecar_for", "static int open_font_file") and
           "return try_open_path(preferred);" in ttf)
-    check("52E4", "开书后启动生成，路径与字体都传入",
-          "book_sidecar_start(path, ttf_font_path())" in book)
+    # 54 批：阅读路径退役生成器（真机 9 起 0 成 + 抢 SD 把一页拖到 3.6 s）。
+    # 判据反过来咬：开书处不许再启动生成，且必须留退役行；关书停生成照旧（52E5）。
+    # 54: the generator is retired from the reading path (9 starts, 0 builds on
+    # hardware, and it stole the SD bus for 3.6 s per page). The tooth is inverted:
+    # no start on open, and the retirement line must exist; 52E5 still holds.
+    check("52E4", "54：开书不再启动生成，且留退役行",
+          "book_sidecar_start(path, ttf_font_path())" not in book and
+          "sidecar retired (54)" in book)
     check("52E5", "关书先停生成再关书源",
           "book_sidecar_stop();" in body(book, "static void free_book(void) {", "flush_ticket_stats"))
 
