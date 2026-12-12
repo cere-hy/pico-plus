@@ -2375,6 +2375,28 @@ static void search_finish(app_ctx_t* ctx, bool apply) {
     ui_text_edit_init(&s_search_input, s_search_draft, sizeof(s_search_draft));
 }
 
+/* 51 批：书 tag = FNV-1a(书名 stem) 低 32 位，与 tools/subset_font.py 同算法；
+ * 固件按这个 tag 找 `subset-<字体>-<tag>.ttf`，找不到就装主字体。 */
+static void apply_book_font_tag(const char* path) {
+    const char* base = strrchr(path, '/');
+    base = base != NULL ? base + 1 : path;
+    char stem[128];
+    strlcpy(stem, base, sizeof(stem));
+    char* dot = strrchr(stem, '.');
+    if (dot != NULL) *dot = '\0';
+    uint32_t h = 2166136261u;
+    for (const unsigned char* q = (const unsigned char*)stem; *q != 0; ++q) {
+        h ^= (uint32_t)*q;
+        h *= 16777619u;
+    }
+    char tag[16];
+    snprintf(tag, sizeof(tag), "%08x", (unsigned)h);
+    ttf_font_set_book_tag(tag);
+    ESP_LOGI(TAG, "book font tag=%s (%s)", tag, stem);
+}
+
+void app_book_apply_font_tag(const char* path) { apply_book_font_tag(path); }
+
 static bool pending_reserve(const char* path) {
     if (pending_find(path)) return true;
     pending_progress_t* p = heap_caps_malloc(sizeof(*p), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -5721,8 +5743,15 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
         ++s_du_count;
         s_du_ms = esp_timer_get_time() / 1000;
     } else s_du_count = 0;
-    ESP_LOGI(TAG, "present draw=%lld display=%lld join=%lld ms", (drawn - start) / 1000,
+    // 51 批：draw 段拆字形/其余。刷新（含面板 SPI 传输）在 display 段，不混进来。
+    const int64_t draw_us = drawn - start;
+    int64_t glyph_us = ttf_probe_glyph_us();
+    if (glyph_us < 0) glyph_us = 0;
+    if (glyph_us > draw_us) glyph_us = draw_us;
+    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) display=%lld join=%lld ms",
+             draw_us / 1000, glyph_us / 1000, (draw_us - glyph_us) / 1000,
              (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000);
+    ttf_probe_glyph_reset();
     guard_draw_result(ctx->hl, err);
     if ((s_view==SHELF || s_view==MANAGE) && err==EPD_DRAW_SUCCESS) {
         if ((redraw==APP_REDRAW_PAGE || redraw==APP_REDRAW_FULL) && shelf_cover_frame_ready()) s_cover_dirty_mask=0;
@@ -6404,6 +6433,7 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     if (err == ESP_OK) {
         s_book_fonts_applied = app_settings_book_fonts();
         book_set_embedded_fonts(s_book_fonts_applied);
+        apply_book_font_tag(path);
     }
     if (err != ESP_OK) {
         pending_progress_t* pending = pending_find(path);
@@ -9442,6 +9472,7 @@ static void book_leave_offline(app_ctx_t *ctx) {
     // 换了一张卡 / 内容被改过：章节数或总字节对不上，锚点就失去意义——回该章开头，
     // 不拿旧偏移去跳一本已经不是那本书的书。
     // A different card (or an edited file) invalidates the anchor: restart the chapter.
+    apply_book_font_tag(s_path);
     size_t chapter = s_chapter;
     if (chapter >= book_chapter_count())
         chapter = book_chapter_count() ? book_chapter_count() - 1 : 0;

@@ -56,6 +56,15 @@ typedef struct {
     int64_t fio_mem_us;         ///< 映射/块缓存 memcpy 累计耗时
     uint32_t blk_hit;           ///< 4KB 块命中次数
     uint32_t blk_miss;          ///< 4KB 块未命中次数
+    /* ---- 51 批：读路径归因（additive） -------------------------------------
+     * map  = io_from_map 整表命中，零 SD；
+     * blk  = 4KB 块缓存（含预热批量装载）；
+     * inner= 缓存未建立时的裸读（栅格化内部直读），映射必须一并覆盖它。
+     * 51-batch read-path attribution; inner is the raw read the map has to absorb.
+     * ---------------------------------------------------------------------- */
+    uint32_t fio_src_map;       ///< 整表映射命中次数
+    uint32_t fio_src_blk;       ///< 块缓存路径次数
+    uint32_t fio_src_inner;     ///< 裸读（缓存外）次数
     uint32_t cache_store;       ///< 新字形入缓存条数
     uint32_t cache_evict;       ///< LRU 淘汰条数
     uint32_t cache_drop;        ///< 整缓存清空丢弃条数
@@ -192,6 +201,13 @@ int ttf_draw_text_px_rotated(
 /// One vertical column: glyphs run down from the em box at (x, y), with ideographs and kana
 /// upright, fullwidth stops lifted to the top-right corner and Latin and brackets turned 90°.
 /// tracking_px goes between glyphs and spreads a column's slack. Returns the height consumed.
+/// 51 批：当前书的子集标签（8 位 hex）。置空则不启用子集装载。
+/// 51-batch: subset tag for the current book; empty disables subset loading.
+void ttf_font_set_book_tag(const char* tag);
+/// 本页字形耗时（get_glyph 命中+栅格），供 draw 段拆分读取。
+int64_t ttf_probe_glyph_us(void);
+void ttf_probe_glyph_reset(void);
+
 int ttf_draw_text_px_vertical(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, uint8_t fg, uint8_t bg

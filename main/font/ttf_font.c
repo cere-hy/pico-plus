@@ -107,7 +107,11 @@ static void ttf_free(void* ptr, void* userdata) {
 #define TTF_PREFETCH_MAX 160
 #define TTF_GATHER_MAX 160
 // glyf+gvar 整表映射的预留与硬顶。/ Reserve and hard cap for whole-table glyf+gvar maps.
-#define TTF_MAP_RESERVE (2560u * 1024u)
+// 51 批：子集件 1.5~2.0MB，2.5MB 余量会把 3.3MB 的 largest 直接挡在门外；
+// 降到 1MB 后仍给系统留住一整页余量，映射失败照旧退回块缓存。
+// 51: a 2.5 MB reserve rejected a 1.9 MB subset against a 3.3 MB largest; 1 MB
+// keeps a page of headroom and still falls back to the block cache on refusal.
+#define TTF_MAP_RESERVE (1024u * 1024u)
 #define TTF_MAP_MAX (5u * 1024u * 1024u)
 
 static const char* TAG = "ttf_font";
@@ -319,6 +323,10 @@ static ttf_work_t* work;
  * window may write it. 49 used a single global block with a memset-style begin, so a
  * concurrent prep window could wipe the paint window's numbers (the `paint n=1` sample
  * carrying 33 fio calls). Per-phase blocks plus an owner check remove that mixing. */
+/* 51 批：本页字形耗时（get_glyph 命中+栅格）。draw 段拆分只用它，
+ * 贴图与清屏留在 other，传输在 display 段，不混进这里。 */
+static int64_t s_glyph_us;
+
 static TaskHandle_t s_phase_owner[2];
 static ttf_bench_stats_t s_bench[2];
 static int64_t bench_start_us[2];
@@ -565,12 +573,23 @@ static bool file_read_at(uint32_t offset, void* dst, size_t n) {
         bench.fio_bytes += (uint32_t)n;
     }
     if (font_mem != NULL) {
-        if (io_from_map(offset, n, dst)) return true;
+        if (io_from_map(offset, n, dst)) {
+            if (bench_on) bench.fio_src_map++;
+            return true;
+        }
+        if (bench_on) bench.fio_src_inner++;
         return io_read_raw(offset, dst, n);
     }
     if (font_fd < 0) return false;
-    if (io_from_map(offset, n, dst)) return true;
-    if (io_data == NULL && !io_ensure()) return io_read_raw(offset, dst, n);
+    if (io_from_map(offset, n, dst)) {
+        if (bench_on) bench.fio_src_map++;
+        return true;
+    }
+    if (io_data == NULL && !io_ensure()) {
+        if (bench_on) bench.fio_src_inner++;
+        return io_read_raw(offset, dst, n);
+    }
+    if (bench_on) bench.fio_src_blk++;
 
     int64_t m0 = bench_on ? esp_timer_get_time() : 0;
     uint8_t* out = dst;
@@ -614,8 +633,11 @@ static int u32_cmp(const void* a, const void* b) {
 static bool io_load_run(uint32_t base, int blocks) {
     if (blocks <= 1) return io_load_block(base);
     if (blocks > TTF_IO_RUN_MAX) blocks = TTF_IO_RUN_MAX;
-    if (io_run_buf == NULL
-        || !io_read_raw(base, io_run_buf, (size_t)blocks * TTF_IO_BLOCK)) {
+    if (io_run_buf == NULL) return io_load_block(base);
+    // 预热批量装载同样算块路径：它进的也是 4KB 块缓存。
+    // A warm-run load is still a block-path load: it fills the same 4 KB cache.
+    if (bench_on) bench.fio_src_blk++;
+    if (!io_read_raw(base, io_run_buf, (size_t)blocks * TTF_IO_BLOCK)) {
         bool ok = true;
         for (int i = 0; i < blocks; i++) {
             if (!io_load_block(base + (uint32_t)i * TTF_IO_BLOCK)) ok = false;
@@ -668,30 +690,49 @@ static bool try_map_table(
     uint32_t off, uint32_t len, uint8_t** ram, uint32_t* ram_off,
     uint32_t* ram_len, const char* name
 ) {
-    if (*ram != NULL || len < 4096 || len > TTF_MAP_MAX) return false;
+    if (*ram != NULL) return true;
+    // 拒绝也必须留痕：`map: reject <原因>` 是下一轮日志的第一判据。
+    // A refusal must leave a trace: `map: reject <why>` is the first thing read next round.
+    if (len < 4096) {
+        ESP_LOGI(TAG, "map: reject %s tiny (%u B)", name, (unsigned)len);
+        return false;
+    }
+    if (len > TTF_MAP_MAX) {
+        ESP_LOGI(
+            TAG, "map: reject %s over %u MB (len %u KB)",
+            name, (unsigned)(TTF_MAP_MAX / (1024 * 1024)), (unsigned)(len / 1024)
+        );
+        return false;
+    }
     size_t largest = heap_caps_get_largest_free_block(
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
     );
     if (largest < (size_t)len + TTF_MAP_RESERVE) {
         ESP_LOGI(
-            TAG, "%s %u KB, skip map (largest %u KB)",
-            name, (unsigned)(len / 1024), (unsigned)(largest / 1024)
+            TAG, "map: reject %s largest %u KB < need %u KB (%u + reserve %u)",
+            name, (unsigned)(largest / 1024),
+            (unsigned)((len + TTF_MAP_RESERVE) / 1024),
+            (unsigned)(len / 1024), (unsigned)(TTF_MAP_RESERVE / 1024)
         );
         return false;
     }
     uint8_t* p = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p == NULL) return false;
+    if (p == NULL) {
+        ESP_LOGI(TAG, "map: reject %s alloc failed (%u KB)", name, (unsigned)(len / 1024));
+        return false;
+    }
     int64_t t0 = esp_timer_get_time();
     if (!io_read_raw(off, p, len)) {
         heap_caps_free(p);
+        ESP_LOGI(TAG, "map: reject %s read failed", name);
         return false;
     }
     *ram = p;
     *ram_off = off;
     *ram_len = len;
     ESP_LOGI(
-        TAG, "mapped %s %u KB in %dms",
-        name, (unsigned)(len / 1024),
+        TAG, "map: %s %u MB ok (%s, %dms)",
+        name, (unsigned)((len + 512 * 1024 - 1) / (1024 * 1024)), font_path,
         (int)((esp_timer_get_time() - t0) / 1000)
     );
     return true;
@@ -799,11 +840,46 @@ static int try_open_path(const char* path) {
     return fd;
 }
 
+/* 51 批：子集件优先。命名约定 `<dir>/subset-<字体stem>-<书tag>.ttf`；
+ * 找不到就原路装主字体，行为与 50 批完全一致（双层结构的下层）。
+ * 51: subset first by the `subset-<stem>-<tag>.ttf` convention; otherwise the
+ * original face loads exactly as in batch 50 - that is the fallback layer. */
+static char s_book_tag[24];
+
+void ttf_font_set_book_tag(const char* tag) {
+    strlcpy(s_book_tag, tag != NULL ? tag : "", sizeof(s_book_tag));
+}
+
+static int open_subset_for(const char* preferred) {
+    if (s_book_tag[0] == '\0') return -1;
+    const char* base = font_basename(preferred);
+    if (base == NULL || base[0] == '\0' || strncmp(base, "subset-", 7) == 0) return -1;
+    char stem[TTF_FONT_NAME_MAX];
+    strlcpy(stem, base, sizeof(stem));
+    char* dot = strrchr(stem, '.');
+    if (dot != NULL) *dot = '\0';
+    const char* slash = strrchr(preferred, '/');
+    const size_t dir = slash != NULL ? (size_t)(slash - preferred + 1) : 0;
+    char path[TTF_FONT_PATH_MAX];
+    const int n = snprintf(
+        path, sizeof(path), "%.*ssubset-%s-%s.ttf",
+        (int)dir, preferred, stem, s_book_tag
+    );
+    if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
+    const int fd = try_open_path(path);
+    if (fd >= 0) {
+        ESP_LOGI(TAG, "subset: hit tag=%s", s_book_tag);
+    }
+    return fd;
+}
+
 static int open_font_file(const char* preferred) {
     if (preferred == NULL || ttf_font_path_is_builtin(preferred)
         || is_junk_name(font_basename(preferred))) {
         return -1;
     }
+    const int sub = open_subset_for(preferred);
+    if (sub >= 0) return sub;
     return try_open_path(preferred);
 }
 
@@ -2063,6 +2139,7 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
 
 static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
     if (!font_ready) return NULL;
+    const int64_t g0 = bench_on ? esp_timer_get_time() : 0;
     pixel_height = clamp_px(pixel_height);
     if (bench_on) bench.glyphs++;
     glyph_entry_t* entry = cache_lookup(codepoint, pixel_height);
@@ -2070,6 +2147,7 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
         if (bench_on) {
             bench.hits++;
             bench.fault_arena++;
+            s_glyph_us += esp_timer_get_time() - g0;
         }
         return entry;
     }
@@ -2079,9 +2157,15 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
     }
     int64_t t0 = bench_on ? esp_timer_get_time() : 0;
     entry = rasterize_glyph(codepoint, pixel_height);
-    if (bench_on) bench.raster_us += esp_timer_get_time() - t0;
+    if (bench_on) {
+        bench.raster_us += esp_timer_get_time() - t0;
+        s_glyph_us += esp_timer_get_time() - g0;
+    }
     return entry;
 }
+
+int64_t ttf_probe_glyph_us(void) { return s_glyph_us; }
+void ttf_probe_glyph_reset(void) { s_glyph_us = 0; }
 
 /* ---- 绘制期的字体切换 / Faces during a draw ---- */
 
@@ -2343,6 +2427,7 @@ void ttf_font_cache_clear(void) {
 }
 
 static void probe_open(int phase) {
+    s_glyph_us = 0;
     int slot = (phase == TTF_PROBE_PHASE_PREP)
         ? TTF_PROBE_PHASE_PREP : TTF_PROBE_PHASE_RENDER;
     memset(&s_bench[slot], 0, sizeof(s_bench[slot]));
@@ -2404,11 +2489,14 @@ void ttf_probe_log(const ttf_bench_stats_t* st, const char* tag) {
     }
     if (st->fio_calls > 0) {
         ESP_LOGI(TAG,
-                 "fio: map=%lldus sd=%lldus calls=%u sd_calls=%u bytes=%u sdb=%u blk_hit=%u blk_miss=%u (%s)",
+                 "fio: map=%lldus sd=%lldus calls=%u sd_calls=%u bytes=%u sdb=%u blk_hit=%u blk_miss=%u"
+                 " src_map=%u src_blk=%u src_inner=%u (%s)",
                  (long long)st->fio_mem_us, (long long)st->fio_sd_us,
                  (unsigned)st->fio_calls, (unsigned)st->fio_sd_calls,
                  (unsigned)st->fio_bytes, (unsigned)st->fio_sd_bytes,
-                 (unsigned)st->blk_hit, (unsigned)st->blk_miss, t);
+                 (unsigned)st->blk_hit, (unsigned)st->blk_miss,
+                 (unsigned)st->fio_src_map, (unsigned)st->fio_src_blk,
+                 (unsigned)st->fio_src_inner, t);
     }
     ESP_LOGI(TAG,
              "fault: face=%u arena=%u raster=%u; by=prep:%u/render:%u/bionic:%u (%s)",
