@@ -4,10 +4,15 @@
 """55 批 · probe（黑区三段 / bulk_io 持有 / 账面收口）的结构牙。
 
 只验结构与可复现的静态行为；三问的数值要真机日志。四组：
-  A 黑区拆解：paint 窗内有 text/measure/bionic/ink/other 五段留痕，other 是显式残差；
+  A 黑区拆解：paint 窗内有 text 段留痕，measure/bionic/ink/other 四段在 draw_reader，
+    other 是显式残差；
   B bulk_io：开书只挂标志，开表/关表都在首帧 present 内，free_book 碰不到；
   C bionic 重采：开书行与 present 行仍带档位（冷缓存重采靠这两行对表）；
   D 账面：版本串、JPEG 单条可读日志、库噪声被压且恢复。
+
+56 修订（按 56 令第五条）：原 55A3 断言「paint − text − measure − ink」，
+但 other 本身就这么定义，等式恒真、没有判别力，已废止；改为判残差的表达式
+形态。原 55A2/55A4 的打点位置随 56 上移到 draw_reader，断言同步改指。
 
 变异模式每次只应精确红一条。
 """
@@ -49,19 +54,23 @@ def load():
 def run_all(d):
     book, layout, cover, cmake = d["book"], d["layout"], d["cover"], d["cmake"]
     paint = body(book, "static app_redraw_t paint_reading", "/* ---- 文件与进度")
+    dr = body(book, "static void draw_reader(uint8_t *fb,size_t page,int64_t text_us)",
+              "// 预渲染目标解析")
 
     # ---- A 黑区三段 ----
     check("55A1", "paint 窗里有 text begin/end 两行",
           '"layout: text begin"' in paint and '"layout: text end dt=%lldus"' in paint)
-    check("55A2", "measure / bionic / ink / other 四段各一行",
-          '"layout: measure dt=%lldus"' in paint and '"layout: bionic dt=%lldus seg=%d"' in paint and
-          '"layout: ink dt=%lldus"' in paint and '"layout: other dt=%lldus total=%lldus"' in paint)
-    check("55A3", "other 是显式残差（paint - text - measure - ink），不是拍脑袋常数",
-          "paint_us - (text_done - started) - ph_measure_us - ph_ink_us" in paint)
-    check("55A4", "页内计数器在锁内清零、锁外读取",
-          paint.find("lock_draw();") >= 0 and
-          paint.find("lock_draw();") < paint.find("book_layout_phase_reset();") <
-          paint.find("book_layout_phase_read("))
+    fp = body(book, "static void frame_phases_log(void) {", "// 56 批：五段打点从")
+    check("55A2", "measure / bionic / ink / other 四段各一行（56 起在解锁后的统一出口）",
+          '"layout: measure dt=%lldus"' in fp and '"layout: bionic dt=%lldus seg=%d"' in fp and
+          '"layout: ink dt=%lldus"' in fp and '"layout: other dt=%lldus total=%lldus"' in fp)
+    check("55A3", "other 是显式残差（total − measure − ink），不写成和式恒真",
+          "s_frame_ph.other_us = dr_us - ph_m - ph_i;" in dr and
+          "paint_us - (text_done - started) - ph_measure_us" not in paint)
+    check("55A4", "页内计数器在绘制前清零、落墨后读取",
+          dr.find("book_layout_phase_reset();") >= 0 and
+          dr.find("book_layout_phase_reset();") < dr.find("book_layout_draw_page_from(") and
+          dr.find("book_layout_phase_read(") > dr.find("boxsel_draw(fb);"))
     check("55A5", "measure 在断行失败/行高不足的提前返回前也结账",
           layout.count("s_ph_measure_us += esp_timer_get_time() - ph_m0;") >= 3)
     check("55A6", "bionic 只统计 bionic=on 的落墨段（子集，不重复计）",
@@ -93,8 +102,8 @@ def run_all(d):
           "opened kind=%d chapters=%u pages=%u px=%d bionic=%d" in book)
 
     # ---- D 账面 ----
-    check("55D1", "版本串是本批 probe",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.13-probe55"\)', cmake) is not None)
+    check("55D1", "版本串仍在本条 probe 线（55 起逐批前移，不锁死批号）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(5[5-9]|[6-9]\d)"\)', cmake) is not None)
     check("55D2", "JPEG 失败只有一条可读日志（书名+尺寸+耗时+大块前后）",
           '"jpeg: decode failed book=\\"%s\\"' in cover and "plarge %uK->%uK dt=%lldms" in cover and
           "esp_jpeg loop exhausted" not in cover)
@@ -123,7 +132,7 @@ def main():
             "no-free-clear": ("book", "    s_bulk_io_first_frame = false;\n    bulk_io_hold(false);",
                               "    bulk_io_hold(false);"),
             "jpeg-noisy": ("cover", 'esp_log_level_set("JPEG", ESP_LOG_NONE);', ""),
-            "ver-stale": ("cmake", "0.3.9-pico26.12.13-probe55", "0.3.9-pico26.12.12-probe54"),
+            "ver-stale": ("cmake", "probe56", "probe54"),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

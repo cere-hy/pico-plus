@@ -2381,6 +2381,43 @@ static glyph_entry_t* rasterize_glyph_body(uint32_t codepoint, int pixel_height)
     return entry;
 }
 
+/* 56 批：光栅口径证伪用的轮廓点数。只读 glyf 头的 numberOfContours 与
+ * endPtsOfContours 末项，不解析轮廓、不调 stb——落点选在 ft 计时窗口之外，
+ * 所以这个读数只增加分母，不改变被测的 ft 时间。
+ * 简单字形：点数 = 末控制点下标 + 1。
+ * 复合字形：numberOfContours < 0，沿组件链递归累加（最多 4 层、每层 64 个组件）。
+ * 56: contour-point denominator. Reads only numberOfContours and the last
+ * endPtsOfContours entry from the glyf header - no outline parse, no stb call -
+ * and runs outside the ft timing window so it adds a denominator, not cost. */
+static int glyph_point_count(const stbtt_fontinfo* info, int gid, int depth) {
+    if (info == NULL || info->data == NULL || depth > 4) return 0;
+    const int g = stbtt__GetGlyfOffset(info, gid);
+    if (g < 0) return 0;
+    const unsigned char* d = info->data + g;
+    const int n = (int)(short)(((unsigned)d[0] << 8) | d[1]);
+    if (n == 0) return 0;
+    if (n > 0) {
+        if (n > 0x4000) return 0;                       // 结构自洽性护栏
+        const int last = (int)(short)(((unsigned)d[10 + (n - 1) * 2] << 8) |
+                                      d[10 + (n - 1) * 2 + 1]);
+        return last >= 0 ? last + 1 : 0;
+    }
+    int total = 0;
+    int p = 10;
+    for (int k = 0; k < 64; ++k) {
+        const unsigned flags = ((unsigned)d[p] << 8) | d[p + 1];
+        const int idx = ((int)d[p + 2] << 8) | d[p + 3];
+        total += glyph_point_count(info, idx, depth + 1);
+        p += 4;
+        p += (flags & 0x0001) ? 4 : 2;                  // ARG_1_AND_2_ARE_WORDS
+        if (flags & 0x0008) p += 2;                     // WE_HAVE_A_SCALE
+        else if (flags & 0x0040) p += 4;                // WE_HAVE_AN_X_AND_Y_SCALE
+        else if (flags & 0x0080) p += 8;                // WE_HAVE_A_TWO_BY_TWO
+        if (!(flags & 0x0020)) break;                   // MORE_COMPONENTS
+    }
+    return total;
+}
+
 // 49 批包装：只在窗口内计时，窗口外原样直通，控制流与返回指针完全相同。
 // 49-batch wrapper: timing only inside a probe window; outside it is a straight
 // pass-through with identical control flow and return value.
@@ -2404,6 +2441,10 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     if (probe_slot() == TTF_PROBE_PHASE_PREP) bench.raster_by_prep++;
     else bench.raster_by_render++;
     if (s_bold_now) bench.raster_by_bionic++;
+    // 56 批：点数在 ft 窗口之外累计（上面 dt/ft 已定型），只做分母。
+    // 56: points accumulate after the ft window closed; denominator only.
+    bench.raster_pts += (uint32_t)glyph_point_count(
+        &font_info, stbtt_FindGlyphIndex(&font_info, (int)codepoint), 0);
     if (entry == NULL) bench.fault_gid0++;
     return entry;
 }
@@ -2753,10 +2794,11 @@ void ttf_probe_log(const ttf_bench_stats_t* st, const char* tag) {
     const char* t = (tag != NULL) ? tag : "?";
     if (st->raster_calls > 0) {
         ESP_LOGI(TAG,
-                 "rasterize=%lldus sd=%lldus ft=%lldus alloc=%lldus stroke=%lldus n=%u (%s)",
+                 "rasterize=%lldus sd=%lldus ft=%lldus alloc=%lldus stroke=%lldus n=%u pts=%u (%s)",
                  (long long)st->raster_us, (long long)st->raster_sd_us,
                  (long long)st->raster_ft_us, (long long)st->raster_alloc_us,
-                 (long long)st->raster_stroke_us, (unsigned)st->raster_calls, t);
+                 (long long)st->raster_stroke_us, (unsigned)st->raster_calls,
+                 (unsigned)st->raster_pts, t);
     }
     if (st->fio_calls > 0) {
         ESP_LOGI(TAG,

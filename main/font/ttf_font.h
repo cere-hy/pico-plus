@@ -43,6 +43,13 @@ typedef struct {
      * window and never alter the drawing path.
      * ---------------------------------------------------------------------- */
     uint32_t raster_calls;      ///< 进入栅格化的次数 / rasterize entries
+    /* 56 批：光栅口径证伪。累计本轮光栅字形的轮廓点数（简单字形 = 末控制点下标 +1，
+     * 复合字形 = 各组件递归之和）。只读 glyf 头，不解析轮廓、不进 stb 调用，且在
+     * ft 计时窗口**之外**累加，所以 pts 只增读数、不动被测值。
+     * 56: rasterizer-denominator check. Total contour points of every glyph rasterized
+     * in this window. Reads only the glyf header (no outline parse, no stb call) and
+     * accumulates *outside* the ft timing window, so it adds a reading, not cost. */
+    uint32_t raster_pts;
     int64_t raster_sd_us;       ///< 栅格化期间真正落在 SD read() 的时间
     int64_t raster_ft_us;       ///< 栅格化期间 stb 计算（扣掉 SD 与分配/描边）
     int64_t raster_alloc_us;    ///< 字形位图分配耗时

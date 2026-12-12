@@ -4965,12 +4965,49 @@ static void reader_companion_overlay(uint8_t* fb, EpdRect right_rect) {
              ttf_font_ready() ? "reader" : "bitmap");
 }
 
-static void draw_reader(uint8_t *fb,size_t page) {
+// 56 批：五段读数先落在这里，由调用方**解锁之后**打印。UART 每帧五行、约
+// 30 ms，留在锁内会直接把这帧的 draw 顶高 30 ms——测量工具不能改被测量。
+// 56: the five numbers land here first and are printed by the caller *after*
+// unlocking. Five UART lines cost ~30 ms; printing inside the lock would push
+// the frame's own draw time up by that much - a probe must not move its target.
+typedef struct {
+    int64_t text_us, measure_us, bionic_us, ink_us, other_us, total_us;
+    int seg;
+    bool valid;
+} frame_phases_t;
+static frame_phases_t s_frame_ph;
+
+static void frame_phases_log(void) {
+    if (!s_frame_ph.valid) return;
+    s_frame_ph.valid = false;
+    ESP_LOGI(TAG, "layout: text dt=%lldus", (long long)s_frame_ph.text_us);
+    ESP_LOGI(TAG, "layout: measure dt=%lldus", (long long)s_frame_ph.measure_us);
+    ESP_LOGI(TAG, "layout: bionic dt=%lldus seg=%d",
+             (long long)s_frame_ph.bionic_us, s_frame_ph.seg);
+    ESP_LOGI(TAG, "layout: ink dt=%lldus", (long long)s_frame_ph.ink_us);
+    ESP_LOGI(TAG, "layout: other dt=%lldus total=%lldus",
+             (long long)s_frame_ph.other_us, (long long)s_frame_ph.total_us);
+}
+
+// 56 批：五段打点从 paint_reading 搬到本函数入口，覆盖开书首屏（55 只覆盖
+// turn）。text_us 由调用侧给出——翻页是真实的取文本/插图准备耗时，开书首屏
+// 在 open_book 里已装载，传 0。measure/bionic/ink 由 book_layout 页内累加，
+// other = total − measure − ink 是显式残差，不兜底、不猜。
+// 56: the five-phase probes move here from paint_reading so the first screen is
+// covered too (55 only saw turns). text_us comes from the caller: the real
+// text/inline-prep cost on a turn, 0 on the opening frame where open_book has
+// already loaded it. measure/bionic/ink come from book_layout's in-page counters;
+// other = total - measure - ink is an explicit residual, never a fallback.
+static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
+    const int64_t dr0 = esp_timer_get_time();
     // 先同步方向再取正文矩形：翻横屏/开合面板后的第一帧就在这里重排。
     // Sync the orientation before taking the body rect: the first frame after an
     // orientation flip or a panel open/close reflows right here.
     page = ensure_body_orientation(page);
     ui_text_set_system_scale(false);ui_clear_page(fb);
+    // 计数器在绘制前清零，读取放在落墨全部结束之后（见函数尾）。
+    // Reset before drawing; the read sits after all inking (see the tail).
+    book_layout_phase_reset();
     // 视觉页寻址：单栏下左栏即传入页、右栏不存在，与旧路径逐位一致；双栏时同一入口
     // 给出两栏逻辑页，右栏按栏矩形增绘（本步休眠：cols==1 时右栏分支与 JOINT 分支
     // 都退化成与旧路径相同的单次 draw_page）。JOINT 页独占视觉页，draw_page 对它
@@ -5011,6 +5048,17 @@ static void draw_reader(uint8_t *fb,size_t page) {
         reader_companion_overlay(fb, reader_column_rect(area, cols, 1));
     draw_reader_outer(fb, page);
     boxsel_draw(fb);
+    int64_t ph_m = 0, ph_i = 0, ph_b = 0;
+    book_layout_phase_read(&ph_m, &ph_i, &ph_b);
+    const int64_t dr_us = text_us + (esp_timer_get_time() - dr0);
+    s_frame_ph.text_us = text_us;
+    s_frame_ph.measure_us = ph_m;
+    s_frame_ph.bionic_us = ph_b;
+    s_frame_ph.ink_us = ph_i - ph_b;
+    s_frame_ph.other_us = dr_us - ph_m - ph_i;
+    s_frame_ph.total_us = dr_us;
+    s_frame_ph.seg = app_settings_bionic() ? ttf_bionic_segments() : 0;
+    s_frame_ph.valid = true;
 }
 // 预渲染目标解析：给定当前逻辑页，求「下一视觉页」的左右逻辑页。
 // Resolve the prefetch target: from the current logical page, the next visual page's
@@ -5420,8 +5468,11 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
         return;
     }
     if (s_view == READING && s_text) {
-        draw_reader(fb, s_page);
+        // 开书首屏（PAGE/FULL）走这里：文本已在 open_book 装载，text 段记 0。
+        // The opening frame (PAGE/FULL) lands here; text was loaded in open_book, so 0.
+        draw_reader(fb, s_page, 0);
         unlock_draw();
+        frame_phases_log();
         return;
     }
     ui_clear_page(fb);
@@ -5823,13 +5874,14 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
     s_reader_image_refresh_pending = !app_settings_reader_hide_images() &&
         book_layout_page_image_count(s_page) > 0 && s_page_images;
     lock_draw();
-    // 计数清零放进锁内：预绘任务也在用同一份累加器，锁外清会被它串进来。
-    // Reset under the lock: the prep task accumulates into the same counters.
-    book_layout_phase_reset();
     /* 49 批：只包计时窗口，绘制路径不因观测改道。窗口在锁内闭合（数值快照），
      * 打印放到锁外，UART 开销不进绘制与刷屏的测量区间。
+     * 56 批：计数器清零与五段打印全部移进 draw_reader，这里不再重复——
+     * 一份数据只有一个出口，首屏与翻页才会同口径。
      * 49-batch: timing window only. Closed under the lock; printed outside it so
-     * UART cost never lands inside the measured draw/refresh interval. */
+     * UART cost never lands inside the measured draw/refresh interval.
+     * 56: reset and the five-phase print both live in draw_reader now; one source,
+     * one exit, so the opening frame and a turn are measured the same way. */
     ttf_probe_begin(TTF_PROBE_PHASE_RENDER);
     bool cached = !s_toolbar && !s_clear_confirm && s_next_fb &&
                   ((s_next_page == (int)s_page && s_next_generation == book_layout_generation()) ||
@@ -5838,28 +5890,17 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
         memcpy(ctx->fb, s_next_fb, fb_bytes());
         draw_reader_outer(ctx->fb,s_page);
     }
-    else draw_reader(ctx->fb, s_page);
+    else draw_reader(ctx->fb, s_page, text_done - started);
     // 下一页可能预渲染于数分钟前，复制后以当前时间重绘状态栏。
     // A prefetched page can be minutes old; replace its status with the current time.
     if (cached && reader_status_visible()) reader_status_paint(ctx->fb);
     ttf_bench_stats_t probe;
     ttf_probe_end(&probe);
-    // 计数在锁内取快照：预绘任务也往同一份累加器写，锁外取会把它的行算进本帧。
-    // Snapshot under the lock: the prep task writes the same counters.
-    int64_t ph_measure_us = 0, ph_ink_us = 0, ph_bionic_us = 0;
-    book_layout_phase_read(&ph_measure_us, &ph_ink_us, &ph_bionic_us);
     unlock_draw();
     ttf_probe_log(&probe, "paint");
     const int64_t paint_us = esp_timer_get_time() - started;
     ESP_LOGI(TAG, "paint cached=%d ms=%lld", cached, paint_us / 1000);
-    ESP_LOGI(TAG, "layout: measure dt=%lldus", (long long)ph_measure_us);
-    ESP_LOGI(TAG, "layout: bionic dt=%lldus seg=%d",
-             (long long)ph_bionic_us,
-             app_settings_bionic() ? ttf_bionic_segments() : 0);
-    ESP_LOGI(TAG, "layout: ink dt=%lldus", (long long)(ph_ink_us - ph_bionic_us));
-    ESP_LOGI(TAG, "layout: other dt=%lldus total=%lldus",
-             (long long)(paint_us - (text_done - started) - ph_measure_us - ph_ink_us),
-             (long long)paint_us);
+    frame_phases_log();
     s_area = reader_area();
     s_reader_footer_pending = !s_reader_fullscreen;
     s_mode = mode;
