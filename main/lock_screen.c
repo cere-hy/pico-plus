@@ -27,7 +27,7 @@
 // 但横竖屏乘积恒等（684×1216 == 1216×684），故字节数恒为 415872，pico 观感零变。
 #define FRAME_BYTES ((size_t)ui_w() * (size_t)ui_h() / 2u)
 #ifndef LOCK_SCREEN_CACHE_PARENT
-#define LOCK_SCREEN_CACHE_PARENT "/sdcard/.readpico"
+#define LOCK_SCREEN_CACHE_PARENT "/sdcard/.pico/cache"
 #endif
 #define LOCK_ART_PATH LOCK_SCREEN_CACHE_PARENT "/locks/pin-background.bin"
 #define ART_MAGIC UINT32_C(0x50414432)

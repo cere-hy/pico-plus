@@ -43,21 +43,21 @@ static const char* TAG = "vocab";
 // 宿主测试会用 -D 覆盖这三条，指向临时目录。
 // The host test overrides these three with -D to point at a temp directory.
 #ifndef VOCAB_DIR
-#define VOCAB_DIR "/sdcard/.readpico"
+#define VOCAB_DIR "/sdcard/.pico/user"
 #endif
 #ifndef VOCAB_PATH
-#define VOCAB_PATH "/sdcard/.readpico/vocab.txt"
+#define VOCAB_PATH "/sdcard/.pico/user/vocab.txt"
 #endif
 #ifndef VOCAB_TMP
-#define VOCAB_TMP "/sdcard/.readpico/.vocab.tmp"
+#define VOCAB_TMP "/sdcard/.pico/user/.vocab.tmp"
 #endif
 // 虚拟书：把 TSV 渲染成排版好的 TXT，交给现成阅读器打开。
 // The virtual book: the TSV rendered into a laid-out TXT the existing reader opens.
 #ifndef VOCAB_VIEW
-#define VOCAB_VIEW "/sdcard/.readpico/vocab_view.txt"
+#define VOCAB_VIEW "/sdcard/.pico/user/vocab_view.txt"
 #endif
 #ifndef VOCAB_VIEW_TMP
-#define VOCAB_VIEW_TMP "/sdcard/.readpico/.vocab_view.tmp"
+#define VOCAB_VIEW_TMP "/sdcard/.pico/user/.vocab_view.tmp"
 #endif
 // 每多少词起一章。标题必须写成「第N章」（中间无空格），book_txt.c 的 heading() 才认。
 // Entries per chapter. The title must read "第N章" with no space or book_txt.c's

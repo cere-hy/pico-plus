@@ -3,6 +3,8 @@
 #include "book_cover_auto.h"
 #include "book_epub.h"
 #include "book_title.h"
+#include "book_cover_thumb.h"
+#include "sidecar.h"
 #include <errno.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -12,6 +14,7 @@
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "jpeg_decoder.h"
 #include "JPEGDEC.h"
 #include "png.h"
@@ -484,7 +487,7 @@ static bool cover_cache_key(const char *source, const char *title, const char *a
         .file_size = (uint64_t)st.st_size, .modified = (int64_t)st.st_mtime,
         .path_hash = path_hash, .text_hash = text_hash,
     };
-    return snprintf(path, cap, "/sdcard/.readpico/covers/%016llx-%ux%u.bin",
+    return snprintf(path, cap, SIDECAR_COVERS_DIR "/%016llx-%ux%u.bin",
                     (unsigned long long)path_hash, BOOK_COVER_W, BOOK_COVER_H) < (int)cap;
 }
 
@@ -507,8 +510,7 @@ static bool cover_cache_read(const char *path, const cover_cache_header_t *expec
 
 static void cover_cache_write(const char *path, const cover_cache_header_t *header,
                               const uint8_t out[BOOK_COVER_W * BOOK_COVER_H]) {
-    if (mkdir("/sdcard/.readpico", 0777) && errno != EEXIST) return;
-    if (mkdir("/sdcard/.readpico/covers", 0777) && errno != EEXIST) return;
+    sidecar_env_ready();
     char temp[128];
     if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) return;
     FILE *file = fopen(temp, "wb");
@@ -535,8 +537,15 @@ static bool book_cover_load_gray_impl(const char *path, const char *title, const
     cover_cache_header_t key;
     bool cacheable = cover_cache_key(path, title, author, cache_path, sizeof(cache_path), &key);
     if (!cacheable) return false;
+    // 52 批 B2：书旁 4bpp 缩略图先于设备级 8bpp 缓存；只读一半字节，且跟书走。
+    if (book_cover_thumb_read(path, key.width, key.height, key.file_size, key.modified,
+                              key.path_hash, key.text_hash, out)) {
+        if (auto_cache) *auto_cache = true;
+        return true;
+    }
     if (cover_cache_read(cache_path, &key, out)) return true;
     if (!allow_decode) { if (pending) *pending = true; return false; }
+    const int64_t cover_t0 = esp_timer_get_time();
 
     bool good = false;
     bool cache_result = true;
@@ -631,9 +640,8 @@ static bool book_cover_load_list_gray_impl(const char *path, const char *title, 
         // Persist dimensions and pixels atomically; one small image, never a whole-page decode workspace.
         key.width = *width; key.height = *height;
         char temp[128];
-        if ((!mkdir("/sdcard/.readpico",0777) || errno==EEXIST) &&
-            (!mkdir("/sdcard/.readpico/covers",0777) || errno==EEXIST) &&
-            snprintf(temp,sizeof(temp),"%s.tmp",cache_path)<(int)sizeof(temp)) {
+        sidecar_env_ready();
+        if (snprintf(temp,sizeof(temp),"%s.tmp",cache_path)<(int)sizeof(temp)) {
             file = fopen(temp,"wb");
             if (file) {
                 size_t bytes = (size_t)*width * *height;
@@ -674,7 +682,7 @@ static bool fast_cover_key(const char *source, const char *title, const char *au
     if (!title || !*title) return false;
     memset(header, 0, sizeof(*header));
     if (!cover_cache_key(source, title, author, path, 120, &header->source)) return false;
-    snprintf(path, 120, "/sdcard/.readpico/covers/%016llx-%sfast.bin",
+    snprintf(path, 120, SIDECAR_COVERS_DIR "/%016llx-%sfast.bin",
              (unsigned long long)header->source.path_hash, home ? "home-" : "");
     header->revision = FAST_COVER_REVISION; header->width = key.width; header->height = key.height;
     header->stride = key.stride; header->contrast = key.contrast; header->phase = key.phase;
@@ -704,8 +712,7 @@ static void fast_cache_write(const char *source,const char *title,const char *au
     char path[120], temp[128]; fast_cover_header_t header;
     if (!out || !fast_cover_key(source, title, author, key, path, &header)) return;
     if(size>=0&&(header.source.file_size!=(uint64_t)size||header.source.modified!=modified))return;
-    if ((mkdir("/sdcard/.readpico", 0777) && errno != EEXIST) ||
-        (mkdir("/sdcard/.readpico/covers", 0777) && errno != EEXIST)) return;
+    sidecar_env_ready();
     if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) return;
     header.white_edge = white_edge;
     const size_t bytes = (size_t)key.stride * key.height;

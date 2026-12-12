@@ -150,7 +150,7 @@ void ui_wallpaper_draw_avatar(uint8_t *fb, const uint8_t *pixels, EpdRect area, 
 }
 
 #ifndef UI_WALLPAPER_CACHE_PARENT
-#define UI_WALLPAPER_CACHE_PARENT "/sdcard/.readpico"
+#define UI_WALLPAPER_CACHE_PARENT "/sdcard/.pico/cache"
 #endif
 #define WALL_LOCK_CACHE UI_WALLPAPER_CACHE_PARENT "/locks/wallpaper.bin"
 // 32批 Q3：与 lock_screen.c 同款参数化。横竖屏 ui_w()×ui_h() 乘积恒等，pico 观感零变。

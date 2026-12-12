@@ -35,6 +35,7 @@
 #include "app_transfer_mode.h"
 #include "push_sink.h"
 #include "settings.h"
+#include "sidecar.h"
 #include "lock_pin_flow.h"
 #include "ui_pinpad.h"
 #include "book_lock_collage.h"
@@ -306,7 +307,7 @@ static int settings_main_row_height(void) {
 #define SETTINGS_WIRELESS_ROWS 4
 #define SETTINGS_DISPLAY_ROWS 6
 #define SETTINGS_PERSONAL_ROWS 4
-#define SETTINGS_MAINTENANCE_ROWS 4
+#define SETTINGS_MAINTENANCE_ROWS 5
 #define SETTINGS_WIRELESS_Y (180 + settings_profile_height() + 77)
 #define SETTINGS_DISPLAY_Y (SETTINGS_WIRELESS_Y + SETTINGS_WIRELESS_ROWS * SETTINGS_ROW_H + 78)
 #define SETTINGS_PERSONAL_Y (SETTINGS_DISPLAY_Y + SETTINGS_DISPLAY_ROWS * SETTINGS_ROW_H + 78)
@@ -1433,9 +1434,21 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
     const int personal_icons[]={4,5,SETTINGS_ICON_SLOT_LOCK_PIN,10};
     setting_group(fb,SETTINGS_PERSONAL_Y-49,"个性化功能",SETTINGS_PERSONAL_Y,
                   personal_icons,personal_labels,personal_values,SETTINGS_PERSONAL_ROWS);
-    const char *maintenance_labels[]={"系统升级","保存与恢复","屏幕修复","BOOT 刷机"};
-    const char *maintenance_values[]={"OTA / TF 卡","配置","清除条纹","电脑刷机"};
-    const int maintenance_icons[]={12,8,SETTINGS_ICON_SLOT_PANEL_REPAIR,13};
+    // 52 批 C3：缓存与封面清理是第五行；只清可再生产物，摘抄/书签/进度不动。
+    // 52 C3: cache and cover cleanup is the fifth row; only rebuildable data is cleared.
+    static int s_cache_free_kb = -1;
+    if (s_cache_free_kb < 0) {
+        const uint64_t bytes = sidecar_dir_bytes(SIDECAR_CACHE_DIR) + sidecar_dir_bytes(SIDECAR_COVERS_DIR);
+        s_cache_free_kb = (int)(bytes / 1024u);
+    }
+    char cache_value[48];
+    if (s_cache_free_kb >= 1024)
+        snprintf(cache_value, sizeof(cache_value), "可释放 %d MB", s_cache_free_kb / 1024);
+    else
+        snprintf(cache_value, sizeof(cache_value), "可释放 %d KB", s_cache_free_kb);
+    const char *maintenance_labels[]={"系统升级","保存与恢复","屏幕修复","BOOT 刷机","缓存与封面清理"};
+    const char *maintenance_values[]={"OTA / TF 卡","配置","清除条纹","电脑刷机",cache_value};
+    const int maintenance_icons[]={12,8,SETTINGS_ICON_SLOT_PANEL_REPAIR,13,25};
     setting_group(fb,SETTINGS_MAINTENANCE_Y-49,"升级和恢复",SETTINGS_MAINTENANCE_Y,
                   maintenance_icons,maintenance_labels,maintenance_values,SETTINGS_MAINTENANCE_ROWS);
     // 主列表也要有一行提示位：确认、修复结果都写在这里，不然点了没有任何回音。
@@ -2318,7 +2331,15 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
             snprintf(s_notice,sizeof(s_notice),"屏幕修复中…");
             return APP_REDRAW_PAGE;
         }
-        else {s_boot_pending=false;s_page=SETTINGS_BOOT;}
+        else if(row==3){s_boot_pending=false;s_page=SETTINGS_BOOT;}
+        else {
+            const char* roots[2] = { app_settings_books_dir(), "/sdcard/books" };
+            const uint64_t freed = sidecar_clear_cache(roots, 2);
+            if (freed >= 1024u * 1024u)
+                snprintf(s_notice, sizeof(s_notice), "缓存已清理，释放 %u MB", (unsigned)(freed / (1024u * 1024u)));
+            else
+                snprintf(s_notice, sizeof(s_notice), "缓存已清理，释放 %u KB", (unsigned)(freed / 1024u));
+        }
         return APP_REDRAW_PAGE;
     }
     return APP_REDRAW_NONE;

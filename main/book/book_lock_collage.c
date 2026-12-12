@@ -45,7 +45,7 @@
 #define LOCK_IMAGE_PIXELS (128u * 1024u)
 #define LOCK_FRAME_BYTES (684u * 1216u / 2u)
 #ifndef BOOK_LOCK_CACHE_PARENT
-#define BOOK_LOCK_CACHE_PARENT "/sdcard/.readpico"
+#define BOOK_LOCK_CACHE_PARENT "/sdcard/.pico/cache"
 #endif
 #define LOCK_CACHE_DIR BOOK_LOCK_CACHE_PARENT "/locks"
 #define LOCK_CACHE_VERSION 1u

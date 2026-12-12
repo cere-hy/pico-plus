@@ -29,6 +29,7 @@
 #include "read_pico_buzzer.h"
 #include "read_pico_sd.h"
 #include "ttf_font.h"
+#include "sidecar.h"
 #include "ui_kit.h"
 #include "ui_menu.h"
 
@@ -375,7 +376,12 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     s_probe_pending = false;
     s_read_t0_ms = 0;
     status_set(NULL);
-    if (info.mounted) ttf_font_init();
+    if (info.mounted) {
+        ttf_font_init();
+        // 52 批：SD 可用后建 .pico 三件套，并把旧 .readpico 里的摘抄/生词复制一次。
+        sidecar_env_ready();
+        sidecar_migrate_legacy();
+    }
     ESP_LOGI(TAG, "SD probe complete: %s", esp_err_to_name(err));
     return APP_REDRAW_PAGE;
 }

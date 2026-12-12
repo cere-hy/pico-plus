@@ -204,6 +204,12 @@ int ttf_draw_text_px_rotated(
 /// 51 批：当前书的子集标签（8 位 hex）。置空则不启用子集装载。
 /// 51-batch: subset tag for the current book; empty disables subset loading.
 void ttf_font_set_book_tag(const char* tag);
+/// 52 批：当前书路径，装载时据此找书旁 `.sdr/fontcache.ttf`。
+/// 52-batch: the open book's path; the loader looks for `<book>.sdr/fontcache.ttf`.
+void ttf_font_set_book_path(const char* path);
+/// 本次装载是否用了副文件（日志与判据用）。
+/// Whether the active face came from a sidecar (for logs and the gate).
+bool ttf_font_sidecar_active(void);
 /// 本页字形耗时（get_glyph 命中+栅格），供 draw 段拆分读取。
 int64_t ttf_probe_glyph_us(void);
 void ttf_probe_glyph_reset(void);

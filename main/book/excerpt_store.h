@@ -48,20 +48,20 @@ extern "C" {
 /// #ifndef 与 vocab_log 同款：宿主测试用 -D 注入临时目录，设备侧默认 /sdcard。
 /// The #ifndef matches vocab_log: host tests inject a temp dir, the device keeps /sdcard.
 #ifndef EXCERPT_PATH
-#define EXCERPT_PATH "/sdcard/.readpico/excerpts.txt"
+#define EXCERPT_PATH "/sdcard/.pico/user/excerpts.txt"
 #endif
 #ifndef EXCERPT_DIR
-#define EXCERPT_DIR  "/sdcard/.readpico"
+#define EXCERPT_DIR  "/sdcard/.pico/user"
 #endif
 
 /// P0-5（26.11.2）：虚拟摘抄本。渲染走 tmp → rename，成品路径不变式与生词本同族。
 /// P0-5 (26.11.2): the virtual excerpt book. Render goes through tmp then rename;
 /// the finished-file invariant matches the vocabulary book.
 #ifndef EXCERPT_VIEW
-#define EXCERPT_VIEW     "/sdcard/.readpico/excerpt_view.txt"
+#define EXCERPT_VIEW     "/sdcard/.pico/user/excerpt_view.txt"
 #endif
 #ifndef EXCERPT_VIEW_TMP
-#define EXCERPT_VIEW_TMP "/sdcard/.readpico/.excerpt_view.tmp"
+#define EXCERPT_VIEW_TMP "/sdcard/.pico/user/.excerpt_view.tmp"
 #endif
 /// 渲染上限（送审定案：超出只渲染最近 N 条并在首行注明，不做无界 PSRAM 承诺）。
 /// Render cap (design ruling): beyond N only the most recent are rendered, noted on

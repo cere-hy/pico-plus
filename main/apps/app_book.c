@@ -125,6 +125,8 @@
 #include "book_epub.h"
 #include "book_policy.h"
 #include "book_progress.h"
+#include "book_sidecar.h"
+#include "sidecar.h"
 #include "book_title.h"
 #include "book_ticket.h"
 #include "book_excerpt.h"
@@ -2392,6 +2394,7 @@ static void apply_book_font_tag(const char* path) {
     char tag[16];
     snprintf(tag, sizeof(tag), "%08x", (unsigned)h);
     ttf_font_set_book_tag(tag);
+    ttf_font_set_book_path(path);
     ESP_LOGI(TAG, "book font tag=%s (%s)", tag, stem);
 }
 
@@ -5488,6 +5491,9 @@ static app_redraw_t reader_clock_tick(app_ctx_t *ctx) {
     return APP_REDRAW_AREA;
 }
 static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
+    // 52 批：只要屏幕在动，后台副文件生成就让位——SD 总线不与绘制抢。
+    // 52: any screen work makes the sidecar builder step aside; the SD bus is not shared.
+    sidecar_yield_request("present");
     if (s_reader_clock_pending) {
         s_reader_clock_pending=false;
         if (redraw==APP_REDRAW_AREA && reader_status_visible()) {
@@ -5861,6 +5867,9 @@ static void track_ticket_stats(app_ctx_t* ctx) {
     if (s_stats_pending_ms >= 30000) flush_ticket_stats();
 }
 static void free_book(void) {
+    // 52 批：关书先停副文件生成，避免后台还在读 ZIP 时书源被关掉。
+    // 52: stop the sidecar builder first so the source is never closed under it.
+    book_sidecar_stop();
     // gen24 诊断：关书前后各记一笔内部堆快照（free/最大块）。与 `book: open start`
     // 那行同口径，开大书的瞬时峰值与关书残留直接对表——gen25 定位「长使用周期
     // 内部堆布局退化」的数据点。/ gen24 diagnostics: snapshot the internal heap
@@ -6418,6 +6427,16 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     free_book();
     pico_heap_mark("free");
     s_reader_fullscreen = s_requested_fullscreen;
+    // 52 批：先把书身份立起来，再装字体——副文件校验要用到书 tag 与书路径。
+    // 52: set the book identity before loading the face; the sidecar check needs both.
+    apply_book_font_tag(path);
+    {
+        // 同名同字体重开时 activate() 会认为“已经是这套字体”而跳过重载；副文件生成于
+        // 上一次会话，必须强制重装一次才能命中。没有副文件时不添这一刀。
+        char cache[224];
+        if (sidecar_book_file(path, SIDECAR_FONTCACHE, cache, sizeof(cache)) && access(cache, F_OK) == 0)
+            ttf_font_unload();
+    }
     app_font_activate_reading();
     pico_heap_mark("font");
     if (!pending_reserve(path)) {
@@ -6497,6 +6516,9 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     // again is the signal that it belongs there.
     if (shelf_hidden_load(s_path)) (void)shelf_hidden_save(s_path, false);
     ESP_LOGI(TAG, "opened kind=%d chapters=%u pages=%u px=%d", book_kind(), (unsigned)book_chapter_count(), (unsigned)reader_visual_count(), s_px);
+    // 首屏之后再生成副文件：首开不承诺更快，收益从第二次开书起兑现。
+    // Build after the first screen: the first open is not promised faster; the second one is.
+    book_sidecar_start(path, ttf_font_path());
     return true;
 }
 static bool open_book(app_ctx_t *ctx, const char *path) {
@@ -7036,6 +7058,8 @@ static void scan_shelf(app_ctx_t* ctx) {
             strncat(s_storage, capacity, sizeof(s_storage) - strlen(s_storage) - 1);
         }
         if (s_view == SHELF && app_poll_main_navigation(ctx)) break;
+        // 52 批 C2：每次进书架扫一遍孤儿副文件（PC 直删/推送删书都覆盖）。
+        if (!roots[i].is_flash) (void)sidecar_gc(roots[i].path);
         scan_shelf_dir(ctx, roots[i].path, roots[i].is_flash, favorites, hidden,
                        &truncated, &unreadable, &skipped);
     }

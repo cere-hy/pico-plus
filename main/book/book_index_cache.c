@@ -5,6 +5,7 @@
  * English: Book index cache invalidated by path, size and modification time.
  */
 #include "book_index_cache.h"
+#include "sidecar.h"
 
 #include <errno.h>
 #include <string.h>
@@ -33,7 +34,7 @@ bool book_index_cache_prepare(const char* source, const char* tag, uint32_t vers
         .magic = CACHE_MAGIC, .version = version, .source_size = (uint32_t)st.st_size,
         .modified = (int64_t)st.st_mtime, .path_hash = hash,
     };
-    int n = snprintf(path, cap, "/sdcard/.readpico/index/%016llx-%s.bin",
+    int n = snprintf(path, cap, SIDECAR_CACHE_DIR "/index/%016llx-%s.bin",
                      (unsigned long long)hash, tag);
     return n > 0 && (size_t)n < cap;
 }
@@ -54,8 +55,7 @@ FILE* book_index_cache_open_read(const char* path, const book_index_cache_header
 FILE* book_index_cache_open_write(const char* path, const book_index_cache_header_t* header,
                                   char* temp, size_t temp_cap) {
     if (!path || !header || !temp || !temp_cap) return NULL;
-    if (mkdir("/sdcard/.readpico", 0777) && errno != EEXIST) return NULL;
-    if (mkdir("/sdcard/.readpico/index", 0777) && errno != EEXIST) return NULL;
+    sidecar_env_ready();
     int n = snprintf(temp, temp_cap, "%s.tmp", path);
     if (n <= 0 || (size_t)n >= temp_cap) return NULL;
     FILE* file = fopen(temp, "wb");

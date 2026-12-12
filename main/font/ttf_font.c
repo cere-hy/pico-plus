@@ -31,8 +31,11 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "settings.h"
+#include "sidecar.h"
+#include "font_subset.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -845,9 +848,64 @@ static int try_open_path(const char* path) {
  * 51: subset first by the `subset-<stem>-<tag>.ttf` convention; otherwise the
  * original face loads exactly as in batch 50 - that is the fallback layer. */
 static char s_book_tag[24];
+/* 52 批：当前书的路径，用来找书旁 `.sdr/fontcache.ttf`。只由阅读页在开书后设置。
+ * 52: the open book's path, used to find `<book>.sdr/fontcache.ttf`. Set by the reader. */
+static char s_book_path[TTF_FONT_PATH_MAX];
+static bool s_sidecar_loaded;
 
 void ttf_font_set_book_tag(const char* tag) {
     strlcpy(s_book_tag, tag != NULL ? tag : "", sizeof(s_book_tag));
+}
+
+void ttf_font_set_book_path(const char* path) {
+    strlcpy(s_book_path, path != NULL ? path : "", sizeof(s_book_path));
+}
+
+bool ttf_font_sidecar_active(void) { return s_sidecar_loaded; }
+
+static int fd_reader(void* ctx, uint32_t off, void* dst, uint32_t len) {
+    int fd = *(int*)ctx;
+    if (lseek(fd, (off_t)off, SEEK_SET) < 0) return -1;
+    uint8_t* p = (uint8_t*)dst;
+    uint32_t left = len;
+    while (left) {
+        ssize_t n = read(fd, p, left);
+        if (n <= 0) return -1;
+        p += n;
+        left -= (uint32_t)n;
+    }
+    return 0;
+}
+
+/* 副文件优先：PICO 表里的字体指纹与书 tag 都对上才用，否则静默回原字体。
+ * Sidecar first only when both the face fingerprint and the book tag match. */
+static int open_sidecar_for(const char* preferred) {
+    if (s_book_path[0] == '\0' || ttf_font_path_is_builtin(preferred)) return -1;
+    char path[TTF_FONT_PATH_MAX];
+    if (!sidecar_book_file(s_book_path, SIDECAR_FONTCACHE, path, sizeof(path))) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int fd_ctx = fd;
+    const font_subset_io_t io = { fd_reader, NULL, NULL, &fd_ctx };
+    font_subset_meta_t meta;
+    const uint32_t fp = sidecar_font_fp(preferred);
+    if (!font_subset_read_meta(&io, &meta)) {
+        ESP_LOGI(TAG, "sidecar: reject %s (no PICO)", path);
+        close(fd);
+        return -1;
+    }
+    if (meta.font_fp != fp || meta.book_tag != (uint32_t)strtoul(s_book_tag, NULL, 16)) {
+        ESP_LOGI(TAG, "sidecar: reject %s (fp %08x/%08x tag %08x/%s)",
+                 path, (unsigned)meta.font_fp, (unsigned)fp,
+                 (unsigned)meta.book_tag, s_book_tag[0] ? s_book_tag : "-");
+        close(fd);
+        return -1;
+    }
+    s_sidecar_loaded = true;
+    strlcpy(font_path, path, sizeof(font_path));
+    ESP_LOGI(TAG, "sidecar: hit %s (%u glyphs, src %u KB)",
+             path, (unsigned)meta.glyphs, (unsigned)(meta.source_bytes / 1024));
+    return fd;
 }
 
 static int open_subset_for(const char* preferred) {
@@ -878,6 +936,10 @@ static int open_font_file(const char* preferred) {
         || is_junk_name(font_basename(preferred))) {
         return -1;
     }
+    s_sidecar_loaded = false;
+    const int side = open_sidecar_for(preferred);
+    if (side >= 0) return side;
+    // 51 批的 `subset-<stem>-<tag>.ttf` 仍是第二层；52 批不删它，便于回退对照。
     const int sub = open_subset_for(preferred);
     if (sub >= 0) return sub;
     return try_open_path(preferred);
@@ -2547,6 +2609,7 @@ static void abandon_font_source(void) {
 // Clears the current slot only. The public ttf_font_unload() always acts on slot 0; see
 // the font-slot section further down.
 static void unload_here(void) {
+    s_sidecar_loaded = false;
     font_ready = false;
     cache_reset();
     io_unmap();

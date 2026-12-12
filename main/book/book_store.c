@@ -16,6 +16,7 @@
  */
 #include "book_store.h"
 #include "book_progress.h"
+#include "sidecar.h"
 #include "settings.h"
 
 #include <errno.h>
@@ -218,5 +219,8 @@ esp_err_t book_store_delete(const char* path, bool* removed) {
         if (unlink(path) != 0 && errno != ENOENT) return ESP_FAIL;
     }
     *removed = true;
-    return book_progress_forget(path);
+    // 52 批：一处清干净——.sdr、NVS 进度、旧旁挂；任何一步失败不掩盖删除结果。
+    // 52: one place clears the sidecar, NVS progress and legacy side files.
+    sidecar_remove_for_book(path);
+    return ESP_OK;
 }
