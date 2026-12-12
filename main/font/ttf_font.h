@@ -210,6 +210,14 @@ void ttf_font_set_book_path(const char* path);
 /// 本次装载是否用了副文件（日志与判据用）。
 /// Whether the active face came from a sidecar (for logs and the gate).
 bool ttf_font_sidecar_active(void);
+
+/// 53 批：延迟映射。开书只分配，首屏 present 之后调 begin 才分片读；
+/// 未就绪期间 io_from_map 不命中，翻页走块缓存。完成时打 `mapload end`。
+/// 53: deferred glyf map. Allocate at open, `begin` after the first present, and only
+/// answer from RAM once loaded. Turns still go through the block cache until then.
+bool ttf_font_mapload_begin(void);
+bool ttf_font_mapload_busy(void);
+void ttf_font_mapload_wait(void);
 /// 本页字形耗时（get_glyph 命中+栅格），供 draw 段拆分读取。
 int64_t ttf_probe_glyph_us(void);
 void ttf_probe_glyph_reset(void);

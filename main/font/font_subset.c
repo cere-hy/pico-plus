@@ -335,10 +335,21 @@ bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
                        const uint8_t charset_bmp[FONT_SUBSET_BMP_BYTES],
                        uint8_t* out, uint32_t out_cap, uint32_t* out_len,
                        font_subset_stats_t* stats) {
+    return font_subset_build_ex(io, source_bytes, book_tag, font_fp, charset_bmp,
+                                out, out_cap, out_len, stats, NULL, NULL);
+}
+
+bool font_subset_build_ex(const font_subset_io_t* io, uint32_t source_bytes,
+                          uint32_t book_tag, uint32_t font_fp,
+                          const uint8_t charset_bmp[FONT_SUBSET_BMP_BYTES],
+                          uint8_t* out, uint32_t out_cap, uint32_t* out_len,
+                          font_subset_stats_t* stats,
+                          bool (*yield)(void* ctx), void* yield_ctx) {
     if (!io || !io->read || !charset_bmp || !out || !out_len || !stats) return false;
     memset(stats, 0, sizeof(*stats));
     *out_len = 0;
     stats->source_bytes = source_bytes;
+    stats->cap_bytes = out_cap;
     stats->charset_hash = font_subset_hash(charset_bmp);
     stats->error = "start";
 
@@ -545,17 +556,44 @@ bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
     memset(new_loca, 0, ((uint32_t)out_glyphs + 1u) * sizeof(uint32_t));
     uint32_t glyf_len = 0;
     bool glyf_ok = true;
+    /* 53 批：每 200 个字形让一次位，并把“样本”钉在源字体的真实偏移上。
+     * 200 glyphs per slice so the builder never holds the SD bus for long, and the
+     * content samples are taken from the source loca while it is already parsed. */
+    font_subset_sample_t samp[FONT_SUBSET_SAMPLES];
+    memset(samp, 0, sizeof(samp));
+    int nsamp = 0;
+    uint32_t used_i = 0;
+    uint32_t samp_step = out_glyphs / FONT_SUBSET_SAMPLES;
+    if (samp_step == 0) samp_step = 1;
+    uint32_t in_slice = 0;
     for (uint32_t old = 0; old < (uint32_t)s.num_glyphs; ++old) {
         uint16_t ng = new_of_old[old];
         if (ng == 0xffffu) continue;
         new_loca[ng] = glyf_len;
         uint32_t len = glyph_len(&s, (int32_t)old);
         if (len > 65535u || glyf_len > out_cap || len > out_cap - glyf_len) {
+            stats->last_gid = (uint32_t)old;
             glyf_ok = false;
             break;
         }
+        if (nsamp < FONT_SUBSET_SAMPLES && (used_i % samp_step) == 0) {
+            samp[nsamp].old_gid = (uint16_t)old;
+            samp[nsamp].offset = s.loca_off[old];
+            samp[nsamp].len = (uint16_t)len;
+            ++nsamp;
+        }
+        ++used_i;
         glyf_len = align4(glyf_len + len);
+        if (yield != NULL && ++in_slice >= 200u) {
+            in_slice = 0;
+            if (!yield(yield_ctx)) {
+                stats->error = "aborted";
+                glyf_ok = false;
+                break;
+            }
+        }
     }
+    stats->glyf_bytes = glyf_len;
     new_loca[out_glyphs] = glyf_len;
     if (!glyf_ok) {
         stats->error = "glyf size";
@@ -648,24 +686,31 @@ bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
     memset(post_out, 0, sizeof(post_out));
     put_be32(post_out, 0x00030000u);           // format 3.0，无字形名 / no glyph names
 
-    uint8_t meta[FONT_SUBSET_META_LEN];
+    uint8_t meta[FONT_SUBSET_META_V2_LEN];
     memset(meta, 0, sizeof(meta));
     memcpy(meta, "PICO", 4);
-    put_be16(meta + 4, 1);
-    put_be16(meta + 6, FONT_SUBSET_META_LEN);
+    put_be16(meta + 4, 2);
+    put_be16(meta + 6, FONT_SUBSET_META_V2_LEN);
     put_be32(meta + 8, font_fp);
     put_be32(meta + 12, book_tag);
     put_be32(meta + 16, stats->charset_hash);
     put_be16(meta + 20, (uint16_t)out_glyphs);
     put_be16(meta + 22, 1);
     put_be32(meta + 24, source_bytes);
+    put_be16(meta + 28, (uint16_t)nsamp);
+    for (int i = 0; i < nsamp; ++i) {
+        uint8_t* q = meta + FONT_SUBSET_META_LEN + (size_t)i * 8u;
+        put_be16(q, samp[i].old_gid);
+        put_be16(q + 2, samp[i].len);
+        put_be32(q + 4, samp[i].offset);
+    }
 
     out_table_t tables[10];
     int nt = 0;
     #define ADD_TABLE(T, P, L) do { \
         memcpy(tables[nt].tag, (T), 4); tables[nt].data = (P); tables[nt].len = (L); ++nt; \
     } while (0)
-    ADD_TABLE("PICO", meta, FONT_SUBSET_META_LEN);
+    ADD_TABLE("PICO", meta, FONT_SUBSET_META_V2_LEN);
     ADD_TABLE("cmap", cmap_out, cmap_len);
     ADD_TABLE("glyf", NULL, glyf_len);
     ADD_TABLE("head", head_out, 54);
@@ -731,6 +776,7 @@ bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
     }
     if (glyf_index >= 0) {
         uint32_t gp = 0;
+        in_slice = 0;
         for (uint32_t old = 0; old < (uint32_t)s.num_glyphs; ++old) {
             uint16_t ng = new_of_old[old];
             if (ng == 0xffffu) continue;
@@ -743,9 +789,21 @@ bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
                     break;
                 }
             }
-            if (gp + len > tables[glyf_index].len) { glyf_ok = false; break; }
+            if (gp + len > tables[glyf_index].len) {
+                stats->last_gid = (uint32_t)old;
+                glyf_ok = false;
+                break;
+            }
             memcpy(out + offsets[glyf_index] + gp, gbuf, len);
             gp = align4(gp + len);
+            if (yield != NULL && ++in_slice >= 200u) {
+                in_slice = 0;
+                if (!yield(yield_ctx)) {
+                    stats->error = "aborted";
+                    glyf_ok = false;
+                    break;
+                }
+            }
         }
         if (!glyf_ok) {
             stats->error = "glyf write";
@@ -804,7 +862,8 @@ bool font_subset_read_meta(const font_subset_io_t* io, font_subset_meta_t* out) 
     if (!find_table(dir, n, "PICO", &t) || t.len < FONT_SUBSET_META_LEN) return false;
     uint8_t meta[FONT_SUBSET_META_LEN];
     if (io->read(io->ctx, t.off, meta, sizeof(meta)) != 0) return false;
-    if (memcmp(meta, "PICO", 4) != 0 || be16(meta + 4) != 1) return false;
+    const uint16_t ver = be16(meta + 4);
+    if (memcmp(meta, "PICO", 4) != 0 || (ver != 1 && ver != 2)) return false;
     out->font_fp = be32(meta + 8);
     out->book_tag = be32(meta + 12);
     out->charset_hash = be32(meta + 16);
@@ -812,4 +871,30 @@ bool font_subset_read_meta(const font_subset_io_t* io, font_subset_meta_t* out) 
     out->flags = be16(meta + 22);
     out->source_bytes = be32(meta + 24);
     return true;
+}
+
+int font_subset_read_samples(const font_subset_io_t* io,
+                             font_subset_sample_t out[FONT_SUBSET_SAMPLES]) {
+    if (!io || !io->read || !out) return 0;
+    uint8_t hdr[SFNT_HEADER];
+    if (io->read(io->ctx, 0, hdr, sizeof(hdr)) != 0) return 0;
+    if (memcmp(hdr, "\x00\x01\x00\x00", 4) != 0) return 0;
+    uint16_t n = be16(hdr + 4);
+    if (n == 0 || n > MAX_TABLES) return 0;
+    uint8_t dir[SFNT_HEADER + MAX_TABLES * SFNT_RECORD];
+    if (io->read(io->ctx, 0, dir, SFNT_HEADER + (uint32_t)n * SFNT_RECORD) != 0) return 0;
+    tbl_t t;
+    if (!find_table(dir, n, "PICO", &t) || t.len < FONT_SUBSET_META_V2_LEN) return 0;
+    uint8_t meta[FONT_SUBSET_META_V2_LEN];
+    if (io->read(io->ctx, t.off, meta, sizeof(meta)) != 0) return 0;
+    if (memcmp(meta, "PICO", 4) != 0 || be16(meta + 4) != 2) return 0;
+    int count = (int)be16(meta + 28);
+    if (count > FONT_SUBSET_SAMPLES) count = FONT_SUBSET_SAMPLES;
+    for (int i = 0; i < count; ++i) {
+        const uint8_t* q = meta + FONT_SUBSET_META_LEN + (size_t)i * 8u;
+        out[i].old_gid = be16(q);
+        out[i].len = be16(q + 2);
+        out[i].offset = be32(q + 4);
+    }
+    return count;
 }

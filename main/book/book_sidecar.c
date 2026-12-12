@@ -25,6 +25,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 static const char* TAG = "sidecar";
 
@@ -170,16 +171,28 @@ static bool sidecar_fresh(const char* book, const char* font) {
     return ok;
 }
 
+/* 每 200 个字形让一次位：sd 总线交回渲染，s_stop 则中止。
+ * Every 200 glyphs: give the SD bus back to rendering; abort when asked to stop. */
+static bool gen_yield(void* ctx) {
+    (void)ctx;
+    if (s_stop) return false;
+    vTaskDelay(1);
+    return true;
+}
+
 static bool build_and_write(const char* book, const char* font) {
     const uint32_t chars = font_subset_count(s_bmp);
     if (chars == 0) {
         ESP_LOGW(TAG, "gen fail: empty charset");
         return false;
     }
-    // 51 批实测 3844 字 → 1.72 MB（约 460 B/字）。按 520 B/字 + 192 KB 估，
-    // 封顶 5 MB；分配失败逐档退让。峰值要同时容纳输出缓冲与 ~700 KB 临时表。
-    // Measured 460 B/glyph; budget 520 B/glyph + 192 KB, capped at 5 MB, stepped down.
-    uint32_t cap = chars * 520u + 192u * 1024u;
+    // 53 批：容量不再按“每字多少字节”猜。52 批真机就是死在 chars×520+192 KB
+    // = 2.05 MB 这条估算上（gen fail: glyf size），而宿主因 cap=源字体大小+1MB 从没暴露。
+    // 改成按 PSRAM 当前最大连续块取 3/4，上限 5 MB（与映射闸门同尺），下限 1 MB。
+    // 53: stop guessing bytes per glyph. 52 died on chars*520+192 KB; the host never saw it
+    // because it used source+1 MB. Take 3/4 of the largest PSRAM block, cap 5 MB, floor 1 MB.
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint32_t cap = (uint32_t)(largest / 4u * 3u);
     if (cap < 1024u * 1024u) cap = 1024u * 1024u;
     if (cap > 5u * 1024u * 1024u) cap = 5u * 1024u * 1024u;
     uint8_t* out = NULL;
@@ -190,9 +203,12 @@ static bool build_and_write(const char* book, const char* font) {
         try_cap = try_cap * 3u / 4u;
     }
     if (!out) {
-        ESP_LOGW(TAG, "gen fail: out alloc %u KB", (unsigned)(cap / 1024));
+        ESP_LOGW(TAG, "gen fail: out alloc %u KB (largest %u KB)",
+                 (unsigned)(cap / 1024), (unsigned)(largest / 1024));
         return false;
     }
+    ESP_LOGI(TAG, "gen cap %u KB for %u chars (largest %u KB)",
+             (unsigned)(cap / 1024), (unsigned)chars, (unsigned)(largest / 1024));
     int fd = open(font, O_RDONLY);
     if (fd < 0) {
         heap_caps_free(out);
@@ -208,12 +224,16 @@ static bool build_and_write(const char* book, const char* font) {
     const font_subset_io_t io = { fd_read, psram_alloc, heap_caps_free, &fd_ctx };
     font_subset_stats_t st_stats;
     uint32_t out_len = 0;
-    const bool ok = font_subset_build(&io, size, font_subset_book_tag(stem),
-                                      sidecar_font_fp(font), s_bmp, out, cap,
-                                      &out_len, &st_stats);
+    const bool ok = font_subset_build_ex(&io, size, font_subset_book_tag(stem),
+                                         sidecar_font_fp(font), s_bmp, out, cap,
+                                         &out_len, &st_stats, gen_yield, NULL);
     close(fd);
     if (!ok) {
-        ESP_LOGW(TAG, "gen fail: %s", st_stats.error ? st_stats.error : "build");
+        ESP_LOGW(TAG, "subset rebuild fail %s", st_stats.error ? st_stats.error : "build");
+        ESP_LOGW(TAG, "gen fail: %s (glyphs=%u glyf=%u KB cap=%u KB gid=%u)",
+                 st_stats.error ? st_stats.error : "build", (unsigned)st_stats.glyphs,
+                 (unsigned)(st_stats.glyf_bytes / 1024), (unsigned)(st_stats.cap_bytes / 1024),
+                 (unsigned)st_stats.last_gid);
         heap_caps_free(out);
         return false;
     }
@@ -249,6 +269,7 @@ static bool build_and_write(const char* book, const char* font) {
             (void)sidecar_lru_trim(root);
         }
     }
+    ESP_LOGI(TAG, "subset rebuild end %u KB", (unsigned)(out_len / 1024));
     ESP_LOGI(TAG, "gen ok %u KB glyphs=%u chars=%u missing=%u composite=%u fp=%08x tag=%08x",
              (unsigned)(out_len / 1024), (unsigned)st_stats.glyphs,
              (unsigned)st_stats.mapped, (unsigned)st_stats.missing,
@@ -274,7 +295,8 @@ static void build_task(void* arg) {
     s_bmp = NULL;
     s_running = false;
     s_task = NULL;
-    vTaskDelete(NULL);
+    // 栈在 PSRAM，必须配套删除，否则会按内部堆去 free。
+    vTaskDeleteWithCaps(NULL);
 }
 
 void book_sidecar_start(const char* book_path, const char* font_path) {
@@ -306,8 +328,13 @@ void book_sidecar_start(const char* book_path, const char* font_path) {
     strlcpy(s_font, font_path, sizeof(s_font));
     s_stop = false;
     s_running = true;
+    // M4 判据要的就是这两行：`subset rebuild begin` / `end`，与字体切换一一对应。
     ESP_LOGI(TAG, "gen start %s", book_path);
-    if (xTaskCreate(build_task, "sidecar_gen", 5120, NULL, 1, &s_task) != pdPASS) {
+    ESP_LOGI(TAG, "subset rebuild begin %s", book_path);
+    // 52 真机把内部堆压到 7184 B（护栏 10908）；生成任务的栈不能从内部 RAM 拿。
+    // The 52 run pushed internal free to 7184 B; the builder stack must live in PSRAM.
+    if (xTaskCreateWithCaps(build_task, "sidecar_gen", 6144, NULL, 1, &s_task,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGW(TAG, "gen fail: task");
         heap_caps_free(s_bmp);
         s_bmp = NULL;
@@ -319,7 +346,8 @@ void book_sidecar_start(const char* book_path, const char* font_path) {
 void book_sidecar_stop(void) {
     if (!s_task) return;
     s_stop = true;
-    for (int i = 0; i < 100 && s_task; ++i) vTaskDelay(pdMS_TO_TICKS(20));
+    // 分片让位后，一次 SD 读最多 64 KB，4 秒足够走完当前片并看到 s_stop。
+    for (int i = 0; i < 200 && s_task; ++i) vTaskDelay(pdMS_TO_TICKS(20));
     if (s_task) {
         // 任务卡在 ZIP 解压里时不能强杀（会漏 fd）；留给它自己收尾。
         ESP_LOGW(TAG, "gen stop timeout");

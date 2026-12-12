@@ -40,6 +40,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 
 static void* ttf_malloc(size_t size, void* userdata) {
@@ -206,6 +207,8 @@ typedef struct {
     uint8_t* f_glyf_ram;
     uint32_t f_glyf_ram_off;
     uint32_t f_glyf_ram_len;
+    bool f_glyf_ready;     ///< 53：延迟映射是否已读完 / deferred glyf map fully loaded
+    char f_load_path[TTF_FONT_PATH_MAX];  ///< 实际打开的文件（可能是副文件）/ file actually opened
     uint8_t* f_gvar_ram;
     uint32_t f_gvar_ram_off;
     uint32_t f_gvar_ram_len;
@@ -276,6 +279,7 @@ static int s_cur_index = TTF_FONT_SLOT_SYSTEM;
 #define glyf_ram (s_cur->f_glyf_ram)
 #define glyf_ram_off (s_cur->f_glyf_ram_off)
 #define glyf_ram_len (s_cur->f_glyf_ram_len)
+#define glyf_ready (s_cur->f_glyf_ready)
 #define gvar_ram (s_cur->f_gvar_ram)
 #define gvar_ram_off (s_cur->f_gvar_ram_off)
 #define gvar_ram_len (s_cur->f_gvar_ram_len)
@@ -426,11 +430,109 @@ static void io_reset(void) {
     io_clock = 0;
     touch_n = 0;
 }
+/* ---- 53 批：映射装载（首屏后、分片、完成才生效） ----
+ * 52 批在开书路径里同步读整张 glyf，正是 50 批 draw=1145 ms 的翻版。
+ * 53 批把它挪到首屏 present 之后：先分配、后分片读，读完才把 ready 置起来；
+ * 未就绪时 io_from_map 不命中，翻页照走块缓存，不阻塞任何一次翻页。
+ * Deferred glyf mapping: allocate at open, stream after the first present, and only
+ * let io_from_map answer once the whole table is in place. */
+static TaskHandle_t s_mapload_task;
+static volatile bool s_mapload_cancel;
+static struct {
+    ttf_slot_t* slot;
+    uint32_t off;
+    uint32_t len;
+} s_mapload_job;
+
+static bool mapload_read_at(int fd, uint32_t off, uint8_t* dst, uint32_t len) {
+    if (lseek(fd, (off_t)off, SEEK_SET) < 0) return false;
+    while (len) {
+        ssize_t n = read(fd, dst, len);
+        if (n <= 0) return false;
+        dst += n;
+        len -= (uint32_t)n;
+    }
+    return true;
+}
+
+static void mapload_task(void* arg) {
+    (void)arg;
+    ttf_slot_t* slot = s_mapload_job.slot;
+    uint8_t* dst = slot ? slot->f_glyf_ram : NULL;
+    const uint32_t off = s_mapload_job.off;
+    const uint32_t len = s_mapload_job.len;
+    int fd = (slot && slot->f_load_path[0]) ? open(slot->f_load_path, O_RDONLY) : -1;
+    const int64_t t0 = esp_timer_get_time();
+    uint32_t done = 0;
+    bool ok = fd >= 0 && dst != NULL && len > 0;
+    ESP_LOGI(TAG, "mapload begin %u KB", (unsigned)(len / 1024));
+    while (ok && done < len) {
+        if (s_mapload_cancel) { ok = false; break; }
+        uint32_t n = len - done;
+        if (n > 65536u) n = 65536u;
+        if (!mapload_read_at(fd, off + done, dst + done, n)) { ok = false; break; }
+        done += n;
+        // 每 64 KB 让出一次：翻页请求永远排在前面。
+        vTaskDelay(1);
+    }
+    if (fd >= 0) close(fd);
+    if (ok && done == len && slot == s_cur && !s_mapload_cancel) {
+        slot->f_glyf_ready = true;
+        ESP_LOGI(TAG, "mapload end %u KB in %dms", (unsigned)(len / 1024),
+                 (int)((esp_timer_get_time() - t0) / 1000));
+    } else {
+        ESP_LOGW(TAG, "mapload abort %u/%u KB", (unsigned)(done / 1024),
+                 (unsigned)(len / 1024));
+    }
+    s_mapload_task = NULL;
+    vTaskDeleteWithCaps(NULL);
+}
+
+bool ttf_font_mapload_begin(void) {
+    if (s_mapload_task != NULL || s_cur->f_glyf_ready || s_cur->f_glyf_ram_len == 0) return false;
+    if (s_cur->f_glyf_ram == NULL) {
+        const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (largest < (size_t)s_cur->f_glyf_ram_len + TTF_MAP_RESERVE) {
+            ESP_LOGW(TAG, "mapload skip: largest %u KB < need %u KB",
+                     (unsigned)(largest / 1024),
+                     (unsigned)((s_cur->f_glyf_ram_len + TTF_MAP_RESERVE) / 1024));
+            return false;
+        }
+        uint8_t* p = heap_caps_malloc(s_cur->f_glyf_ram_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (p == NULL) {
+            ESP_LOGW(TAG, "mapload skip: alloc %u KB failed", (unsigned)(s_cur->f_glyf_ram_len / 1024));
+            return false;
+        }
+        s_cur->f_glyf_ram = p;
+    }
+    s_mapload_job.slot = s_cur;
+    s_mapload_job.off = s_cur->f_glyf_ram_off;
+    s_mapload_job.len = s_cur->f_glyf_ram_len;
+    s_mapload_cancel = false;
+    if (xTaskCreateWithCaps(mapload_task, "glyf_map", 3072, NULL, 2, &s_mapload_task,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_mapload_task = NULL;
+        return false;
+    }
+    return true;
+}
+
+bool ttf_font_mapload_busy(void) { return s_mapload_task != NULL; }
+
+void ttf_font_mapload_wait(void) {
+    if (s_mapload_task == NULL) return;
+    s_mapload_cancel = true;
+    for (int i = 0; i < 300 && s_mapload_task != NULL; ++i) vTaskDelay(1);
+}
+
 static void io_unmap(void) {
+    // 装载任务正在写 glyf_ram，先让它退出再释放。
+    ttf_font_mapload_wait();
     heap_caps_free(glyf_ram);
     glyf_ram = NULL;
     glyf_ram_off = 0;
     glyf_ram_len = 0;
+    glyf_ready = false;
     heap_caps_free(gvar_ram);
     gvar_ram = NULL;
     gvar_ram_off = 0;
@@ -474,7 +576,7 @@ static bool io_ensure(void) {
 }
 
 static bool io_from_map(uint32_t off, size_t n, void* dst) {
-    if (glyf_ram != NULL && off >= glyf_ram_off
+    if (glyf_ready && glyf_ram != NULL && off >= glyf_ram_off
         && off + n <= glyf_ram_off + glyf_ram_len) {
         int64_t t0 = bench_on ? esp_timer_get_time() : 0;
         memcpy(dst, glyf_ram + (off - glyf_ram_off), n);
@@ -499,7 +601,7 @@ static bool io_from_map(uint32_t off, size_t n, void* dst) {
 
 static bool io_mapped_covers(uint32_t off, uint32_t len) {
     if (len == 0) return true;
-    if (glyf_ram != NULL && off >= glyf_ram_off
+    if (glyf_ready && glyf_ram != NULL && off >= glyf_ram_off
         && off + len <= glyf_ram_off + glyf_ram_len) {
         return true;
     }
@@ -689,9 +791,9 @@ static void io_flush_touches(void) {
     touch_n = 0;
 }
 
-static bool try_map_table(
+static bool try_map_table_ex(
     uint32_t off, uint32_t len, uint8_t** ram, uint32_t* ram_off,
-    uint32_t* ram_len, const char* name
+    uint32_t* ram_len, const char* name, bool defer_read
 ) {
     if (*ram != NULL) return true;
     // 拒绝也必须留痕：`map: reject <原因>` 是下一轮日志的第一判据。
@@ -710,7 +812,7 @@ static bool try_map_table(
     size_t largest = heap_caps_get_largest_free_block(
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
     );
-    if (largest < (size_t)len + TTF_MAP_RESERVE) {
+    if (!defer_read && largest < (size_t)len + TTF_MAP_RESERVE) {
         ESP_LOGI(
             TAG, "map: reject %s largest %u KB < need %u KB (%u + reserve %u)",
             name, (unsigned)(largest / 1024),
@@ -718,6 +820,14 @@ static bool try_map_table(
             (unsigned)(len / 1024), (unsigned)(TTF_MAP_RESERVE / 1024)
         );
         return false;
+    }
+    if (defer_read) {
+        // 连分配也放到首屏后：开书时 PSRAM 正被排版占着，1.8 s 后 largest 通常更大。
+        // Even the allocation waits: right after open the PSRAM is busy with layout.
+        *ram_off = off;
+        *ram_len = len;
+        ESP_LOGI(TAG, "map: defer %s %u KB (loaded after first screen)", name, (unsigned)(len / 1024));
+        return true;
     }
     uint8_t* p = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p == NULL) {
@@ -739,6 +849,13 @@ static bool try_map_table(
         (int)((esp_timer_get_time() - t0) / 1000)
     );
     return true;
+}
+
+static bool try_map_table(
+    uint32_t off, uint32_t len, uint8_t** ram, uint32_t* ram_off,
+    uint32_t* ram_len, const char* name
+) {
+    return try_map_table_ex(off, len, ram, ram_off, ram_len, name, false);
 }
 
 static const char* font_basename(const char* path) {
@@ -838,6 +955,7 @@ static int try_open_path(const char* path) {
     int fd = open(path, O_RDONLY);
     if (fd >= 0) {
         strlcpy(font_path, path, sizeof(font_path));
+        strlcpy(s_cur->f_load_path, path, sizeof(s_cur->f_load_path));
         ESP_LOGI(TAG, "using %s", path);
     }
     return fd;
@@ -877,6 +995,93 @@ static int fd_reader(void* ctx, uint32_t off, void* dst, uint32_t len) {
     return 0;
 }
 
+
+/* ---- 53 批：副文件内容抽验 ----
+ * 指纹（size^mtime^path）挡不住“同 size、同 2 秒桶内被覆盖”的字体。真正会出事的是
+ * 供错字形，所以装载前从源字体的 loca 里抽 16 个字形，比对偏移与长度；任一失配即弃用
+ * 副文件。成本是 16 次小读 + 一张 loca 表的目录解析，远低于对 18 MB 做 SHA-256。
+ * The fingerprint cannot catch a same-size, same-2s-bucket overwrite. What actually
+ * hurts is wrong glyphs, so 16 source loca entries are compared before the sidecar is
+ * trusted. Cheaper than hashing 18 MB, and it catches the failure that matters. */
+static bool read_font_loca_info(int fd, uint32_t* loca_off, bool* long_fmt, int* ng_out) {
+    uint8_t hdr[12];
+    if (lseek(fd, 0, SEEK_SET) < 0 || read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) return false;
+    if (memcmp(hdr, "\x00\x01\x00\x00", 4) != 0 && memcmp(hdr, "true", 4) != 0) return false;
+    const int n = (int)((hdr[4] << 8) | hdr[5]);
+    if (n <= 0 || n > 64) return false;
+    uint8_t dir[64 * 16];
+    if (read(fd, dir, (size_t)n * 16) != (ssize_t)((size_t)n * 16)) return false;
+    uint32_t loca = 0, loca_len = 0, head = 0, maxp = 0;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* q = dir + (size_t)i * 16;
+        const uint32_t off = ((uint32_t)q[8] << 24) | ((uint32_t)q[9] << 16) | ((uint32_t)q[10] << 8) | q[11];
+        const uint32_t len = ((uint32_t)q[12] << 24) | ((uint32_t)q[13] << 16) | ((uint32_t)q[14] << 8) | q[15];
+        if (memcmp(q, "loca", 4) == 0) { loca = off; loca_len = len; }
+        else if (memcmp(q, "head", 4) == 0) { head = off; }
+        else if (memcmp(q, "maxp", 4) == 0) { maxp = off; }
+    }
+    if (loca == 0 || head == 0 || maxp == 0) return false;
+    uint8_t b[4];
+    if (lseek(fd, (off_t)(head + 50), SEEK_SET) < 0 || read(fd, b, 2) != 2) return false;
+    *long_fmt = ((b[0] << 8) | b[1]) != 0;
+    if (lseek(fd, (off_t)(maxp + 4), SEEK_SET) < 0 || read(fd, b, 2) != 2) return false;
+    *ng_out = (b[0] << 8) | b[1];
+    if (*ng_out <= 0 || loca_len == 0) return false;
+    *loca_off = loca;
+    return true;
+}
+
+static bool sample_loca_ok(int fd, uint32_t loca_off, bool long_fmt, int ng,
+                           const font_subset_sample_t* sm) {
+    if (sm->old_gid + 1 >= ng) return false;
+    uint8_t b[8];
+    uint32_t a, c;
+    if (long_fmt) {
+        if (lseek(fd, (off_t)(loca_off + (uint32_t)sm->old_gid * 4u), SEEK_SET) < 0) return false;
+        if (read(fd, b, 8) != 8) return false;
+        a = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+        c = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7];
+    } else {
+        if (lseek(fd, (off_t)(loca_off + (uint32_t)sm->old_gid * 2u), SEEK_SET) < 0) return false;
+        if (read(fd, b, 4) != 4) return false;
+        a = (uint32_t)(((b[0] << 8) | b[1]) * 2);
+        c = (uint32_t)(((b[2] << 8) | b[3]) * 2);
+    }
+    return a == sm->offset && (uint32_t)(c - a) == (uint32_t)sm->len;
+}
+
+static bool sidecar_samples_ok(const char* source) {
+    char path[TTF_FONT_PATH_MAX];
+    if (!s_book_path[0] || !sidecar_book_file(s_book_path, SIDECAR_FONTCACHE, path, sizeof(path))) return true;
+    int fd_sc = open(path, O_RDONLY);
+    if (fd_sc < 0) return true;
+    int ctx = fd_sc;
+    const font_subset_io_t io = { fd_reader, NULL, NULL, &ctx };
+    font_subset_sample_t sm[FONT_SUBSET_SAMPLES];
+    const int n = font_subset_read_samples(&io, sm);
+    close(fd_sc);
+    if (n <= 0) return true;  // v1 副文件没有样本，交给指纹与像素门
+    int fd = open(source, O_RDONLY);
+    if (fd < 0) return false;
+    uint32_t loca_off = 0;
+    bool long_fmt = false;
+    int num = 0;
+    bool ok = read_font_loca_info(fd, &loca_off, &long_fmt, &num);
+    int bad = 0;
+    if (ok) {
+        for (int i = 0; i < n; ++i) {
+            if (!sample_loca_ok(fd, loca_off, long_fmt, num, &sm[i])) { ++bad; break; }
+        }
+    }
+    close(fd);
+    if (!ok || bad) {
+        ESP_LOGW(TAG, "subset: fingerprint stale (%d/%d samples mismatched)", bad, n);
+        return false;
+    }
+    ESP_LOGI(TAG, "subset: fingerprint content ok (%d samples)", n);
+    return true;
+}
+
 /* 副文件优先：PICO 表里的字体指纹与书 tag 都对上才用，否则静默回原字体。
  * Sidecar first only when both the face fingerprint and the book tag match. */
 static int open_sidecar_for(const char* preferred) {
@@ -894,7 +1099,8 @@ static int open_sidecar_for(const char* preferred) {
         close(fd);
         return -1;
     }
-    if (meta.font_fp != fp || meta.book_tag != (uint32_t)strtoul(s_book_tag, NULL, 16)) {
+    if (meta.font_fp != fp || meta.book_tag != (uint32_t)strtoul(s_book_tag, NULL, 16)
+        || !sidecar_samples_ok(preferred)) {
         ESP_LOGI(TAG, "sidecar: reject %s (fp %08x/%08x tag %08x/%s)",
                  path, (unsigned)meta.font_fp, (unsigned)fp,
                  (unsigned)meta.book_tag, s_book_tag[0] ? s_book_tag : "-");
@@ -902,9 +1108,12 @@ static int open_sidecar_for(const char* preferred) {
         return -1;
     }
     s_sidecar_loaded = true;
-    strlcpy(font_path, path, sizeof(font_path));
-    ESP_LOGI(TAG, "sidecar: hit %s (%u glyphs, src %u KB)",
-             path, (unsigned)meta.glyphs, (unsigned)(meta.source_bytes / 1024));
+    // font_path 是源字体身份（设置页/日志认它）；f_load_path 才是真正打开的文件。
+    // mapload 的独立 fd 必须读 f_load_path，否则会用源字体的文件配副文件的偏移。
+    strlcpy(font_path, preferred, sizeof(font_path));
+    strlcpy(s_cur->f_load_path, path, sizeof(s_cur->f_load_path));
+    ESP_LOGI(TAG, "sidecar: hit %s (%u glyphs, src %u KB) face=%s",
+             path, (unsigned)meta.glyphs, (unsigned)(meta.source_bytes / 1024), preferred);
     return fd;
 }
 
@@ -2662,8 +2871,13 @@ static esp_err_t load_opened_font(void) {
     // CFF 没有 glyf 表，长度为零，不必去映射。
     // A CFF face has no glyf table; its length is zero and there is nothing to map.
     if (file_glyf_len) {
-        try_map_table(
-            file_glyf_off, file_glyf_len, &glyf_ram, &glyf_ram_off, &glyf_ram_len, "glyf"
+        // 53 批：副文件的 glyf 只有 1.7 MB，值得映射，但不该在首屏前读——那正是
+        // 50 批 draw=1145 ms 的翻版。先只分配，首屏 present 后再分片读。
+        // The sidecar's glyf is only ~1.7 MB and worth mapping, but not before the first
+        // screen. Allocate now, stream it in after present.
+        try_map_table_ex(
+            file_glyf_off, file_glyf_len, &glyf_ram, &glyf_ram_off, &glyf_ram_len, "glyf",
+            s_sidecar_loaded
         );
     }
 
@@ -2698,9 +2912,9 @@ static esp_err_t load_opened_font(void) {
     font_ready = true;
     ESP_LOGI(
         TAG, "%s %s, %d glyphs, glyf %u KB%s, gvar %u KB%s, working %u KB, blk %u x %u B",
-        glyf_ram != NULL ? "mapped" : "stream",
+        glyf_ready ? "mapped" : (glyf_ram_len > 0 ? "mapload-pending" : "stream"),
         font_path, num_glyphs,
-        (unsigned)(file_glyf_len / 1024), glyf_ram != NULL ? " ram" : "",
+        (unsigned)(file_glyf_len / 1024), glyf_ready ? " ram" : "",
         (unsigned)(file_gvar_len / 1024), gvar_ram != NULL ? " ram" : "",
         (unsigned)((file_loca_len + TTF_GLYF_ARENA) / 1024),
         (unsigned)(io_slots ? io_slots : TTF_IO_SLOTS), (unsigned)TTF_IO_BLOCK

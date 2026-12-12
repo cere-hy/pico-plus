@@ -5866,10 +5866,38 @@ static void track_ticket_stats(app_ctx_t* ctx) {
     s_stats_last_ms = ctx->now_ms;
     if (s_stats_pending_ms >= 30000) flush_ticket_stats();
 }
+/* 53 批：首屏之后才允许映射装载。用一次性定时器而不是 present 的返回点，
+ * 是因为 present 有十条提前 return 分支；1.8 s 后首屏必然已经推完（实测 1.6–1.75 s），
+ * 日志时间戳能证明 mapload begin 落在 present 之后。
+ * Arm the mapping 1.8 s after open: every present path has already returned by then. */
+static esp_timer_handle_t s_mapload_timer;
+
+static void mapload_timer_cb(void* arg) {
+    (void)arg;
+    (void)ttf_font_mapload_begin();
+}
+
+static void arm_mapload(const char* book_path) {
+    char cache[224];
+    if (!book_path || !sidecar_book_file(book_path, SIDECAR_FONTCACHE, cache, sizeof(cache))) return;
+    if (access(cache, F_OK) != 0) return;
+    if (s_mapload_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = mapload_timer_cb,
+            .name = "mapload",
+        };
+        if (esp_timer_create(&args, &s_mapload_timer) != ESP_OK) return;
+    }
+    (void)esp_timer_stop(s_mapload_timer);
+    (void)esp_timer_start_once(s_mapload_timer, 1800 * 1000);
+}
+
 static void free_book(void) {
     // 52 批：关书先停副文件生成，避免后台还在读 ZIP 时书源被关掉。
     // 52: stop the sidecar builder first so the source is never closed under it.
     book_sidecar_stop();
+    if (s_mapload_timer) (void)esp_timer_stop(s_mapload_timer);
+    ttf_font_mapload_wait();
     // gen24 诊断：关书前后各记一笔内部堆快照（free/最大块）。与 `book: open start`
     // 那行同口径，开大书的瞬时峰值与关书残留直接对表——gen25 定位「长使用周期
     // 内部堆布局退化」的数据点。/ gen24 diagnostics: snapshot the internal heap
@@ -6519,6 +6547,8 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     // 首屏之后再生成副文件：首开不承诺更快，收益从第二次开书起兑现。
     // Build after the first screen: the first open is not promised faster; the second one is.
     book_sidecar_start(path, ttf_font_path());
+    // 已有副文件时才排映射装载；生成刚起步的这次不排。
+    arm_mapload(path);
     return true;
 }
 static bool open_book(app_ctx_t *ctx, const char *path) {

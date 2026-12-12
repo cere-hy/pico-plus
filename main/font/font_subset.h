@@ -24,6 +24,13 @@
 
 #define FONT_SUBSET_BMP_BYTES 8192u  /* 0x10000 位 / 8 */
 #define FONT_SUBSET_META_LEN 32u
+/* 53 批：PICO v2 追加 16 组字形样本，用来在装载端做“内容抽验”。
+ * 指纹（size/mtime/path）只能识别“文件换了”，识别不了“同 size 同 mtime 桶内被覆盖”；
+ * 样本比对的是源字体 loca 里的真实偏移与长度，挡住的是真正会出事的场景——供错字形。
+ * PICO v2 appends 16 glyph samples for a content check on load: offset+length from the
+ * source loca, which is what actually catches a same-size same-mtime swap. */
+#define FONT_SUBSET_SAMPLES 16
+#define FONT_SUBSET_META_V2_LEN (FONT_SUBSET_META_LEN + FONT_SUBSET_SAMPLES * 8u)
 
 typedef struct {
     /// 从源字体 offset 读 len 字节，成功返回 0。/ Read len bytes; return 0 on success.
@@ -41,6 +48,9 @@ typedef struct {
     uint32_t composite;       ///< 复合字形个数 / composite glyphs
     uint32_t output_bytes;    ///< 输出 TTF 字节数 / output TTF size
     uint32_t charset_hash;    ///< 码位位图 FNV-1a / bitmap hash
+    uint32_t glyf_bytes;      ///< 输出 glyf 字节数 / output glyf size
+    uint32_t cap_bytes;       ///< 本次输出缓冲容量 / output buffer capacity
+    uint32_t last_gid;        ///< 失败时正在处理的 gid / gid in flight on failure
     bool composite_closed;    ///< 闭包完整 / closure complete
     const char* error;        ///< 失败原因（静态串）/ failure reason (static string)
 } font_subset_stats_t;
@@ -55,6 +65,14 @@ typedef struct {
     uint16_t flags;        ///< bit0: long loca / bit0: long loca
 } font_subset_meta_t;
 
+/// PICO v2 的字形样本：源字体里的 gid、glyf 偏移、字节长度。
+/// Glyph sample in PICO v2: source gid, glyf offset and byte length.
+typedef struct {
+    uint16_t old_gid;
+    uint16_t len;
+    uint32_t offset;
+} font_subset_sample_t;
+
 /// 生成子集。charset_bmp 为 8192 字节位图（bit = 码位）。
 /// Build a subset from an 8 KB BMP bitmap. `out_cap` must fit the result.
 bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
@@ -63,9 +81,23 @@ bool font_subset_build(const font_subset_io_t* io, uint32_t source_bytes,
                        uint8_t* out, uint32_t out_cap, uint32_t* out_len,
                        font_subset_stats_t* stats);
 
+/// 同上，每 200 个字形调一次 yield（可为 NULL）。用于后台让位 SD 总线。
+/// Same as font_subset_build, calling `yield` every 200 glyphs (may be NULL).
+bool font_subset_build_ex(const font_subset_io_t* io, uint32_t source_bytes,
+                          uint32_t book_tag, uint32_t font_fp,
+                          const uint8_t charset_bmp[FONT_SUBSET_BMP_BYTES],
+                          uint8_t* out, uint32_t out_cap, uint32_t* out_len,
+                          font_subset_stats_t* stats,
+                          bool (*yield)(void* ctx), void* yield_ctx);
+
 /// 读 TTF 的 PICO 表；不是副文件/损坏返回 false。
 /// Read the PICO table; false when the file is not a sidecar or is damaged.
 bool font_subset_read_meta(const font_subset_io_t* io, font_subset_meta_t* out);
+
+/// 读 PICO v2 的字形样本。v1 副文件没有样本，返回 0（调用方按“无样本”处理）。
+/// Read PICO v2 glyph samples; v1 sidecars have none and return 0.
+int font_subset_read_samples(const font_subset_io_t* io,
+                             font_subset_sample_t out[FONT_SUBSET_SAMPLES]);
 
 /// 码位位图操作：置位/查询/哈希/是否为空。
 /// Bitmap helpers: set, test, hash, empty check.
