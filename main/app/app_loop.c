@@ -508,7 +508,12 @@ static void switch_to(
     const int probe_from=app_index_of(*current);
 #endif
     bool main_source = main_page_ready(ctx, *current);
-    bool shelf_source = main_source && app_index_of(*current) == 1;
+    /* 60 D：shelf_source 不再依赖 main_page_ready()。59 用 main_source && index==1，
+     * 但离开书架时 current 已在阅读子视图（s_view==READING），main_page_visible()
+     * 判假 → 旗子恒丢。书架退出是「离开 app_book 这个主页面 app」这一动作本身，
+     * 与当下 s_view 无关；只要 current 是 app_book（index 1）就算书架退出。 */
+    bool shelf_source = app_index_of(*current) == 1;
+    (void)main_source;
     display_main_transition_cancel();
     if ((*current)->on_exit != NULL) (*current)->on_exit(ctx);
 #ifdef KIIKO_LOCAL_LATENCY
@@ -2391,8 +2396,13 @@ void app_loop_run(const app_loop_config_t* config) {
             ctx.consumed = true;
             if (go_back) {
                 bool main_source = main_page_ready(&ctx, current);
-                bool shelf_source = main_source && app_index_of(current) == 1;
+                /* 60 D：同 switch_to —— 离开书架不依赖 main_page_visible()（阅读时恒假）。 */
+                bool shelf_source = app_index_of(current) == 1;
+                (void)main_source;
                 display_main_transition_cancel();
+                /* 60 D：返回键回书架是独立的一条链（不走 switch_to），59 只在那条链落行，
+                 * 这条链一直没打点——用户按返回键回书架自然没有证据。事件处直接落行。 */
+                if (shelf_source) ESP_LOGI(TAG, "shelf exit: shelf_exit=1");
                 menu_open = return_app ? return_to_menu : true;
                 menu_leaf = return_app ? return_menu_leaf : ui_menu_leaf_for_app(current);
                 if (return_app) {

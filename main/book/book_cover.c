@@ -54,6 +54,20 @@ void book_cover_diag_book(const char *book) {
     s_diag_book[n] = 0;
 }
 
+/* 60 A：插图解码分段累计器。s_img_probe 只由插图路径 begin() 打开，封面路径恒 false。
+ * 解码器内部把「解码到 RGB」累加进 s_f2、「转灰/缩放」累加进 s_f3；app_book.c 负责
+ * f1(load)、读走 f2/f3 打点、以及总账 img: dec，三段各自有出处、能对账。 */
+static bool s_img_probe;
+static int64_t s_f2_us, s_f3_us;
+void book_cover_img_probe_begin(void) { s_img_probe = true; s_f2_us = s_f3_us = 0; }
+void book_cover_img_probe_read(int64_t *f2, int64_t *f3) {
+    if (f2) *f2 = s_f2_us;
+    if (f3) *f3 = s_f3_us;
+    s_img_probe = false;
+}
+#define IMG_F2_ADD(us) do { if (s_img_probe) s_f2_us += (us); } while (0)
+#define IMG_F3_ADD(us) do { if (s_img_probe) s_f3_us += (us); } while (0)
+
 static void *cover_alloc(size_t n) {
     return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
@@ -255,12 +269,15 @@ static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
     uint8_t sof = 0;
     unsigned frame_width = 0, frame_height = 0;
     if (book_jpeg_frame(data, size, &sof, &frame_width, &frame_height) && sof == 0xC2) {
+        const int64_t sw_t0 = esp_timer_get_time();
         if (!jpegdec_gray(data, size, frame_width, frame_height, out_width, out_height, out)) {
+            IMG_F2_ADD(esp_timer_get_time() - sw_t0);  /* 软解成功/失败都记账 */
             ESP_LOGW(COVER_TAG, "jpeg: JPEGDEC software path failed (%u bytes, sof=0x%02x, "
                      "frame %ux%u, out %ux%u)", (unsigned)size, sof, frame_width, frame_height,
                      out_width, out_height);
             return false;
         }
+        IMG_F2_ADD(esp_timer_get_time() - sw_t0);
         return true;
     }
     esp_jpeg_image_cfg_t cfg = { .indata = (uint8_t *)data, .indata_size = (uint32_t)size,
@@ -301,9 +318,12 @@ static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
         // logic itself is untouched.
         esp_log_level_t jpeg_level = esp_log_level_get("JPEG");
         esp_log_level_set("JPEG", ESP_LOG_NONE);
+        const int64_t dec_t0 = esp_timer_get_time();
         const esp_err_t dec_rc = esp_jpeg_decode(&cfg, &info);
+        IMG_F2_ADD(esp_timer_get_time() - dec_t0);
         esp_log_level_set("JPEG", jpeg_level);
         if (dec_rc == ESP_OK) {
+            const int64_t gray_t0 = esp_timer_get_time();
             // 长边铺满再居中裁剪，长宽比不同也不拉伸。
             // Fill by the longer side and centre-crop, so a different aspect ratio is not stretched.
             const book_crop_t crop = book_cover_crop(info.width, info.height, out_width, out_height);
@@ -331,6 +351,7 @@ static bool jpeg_gray(const uint8_t *data, size_t size, unsigned out_width,
                 }
                 decoded = true;
             }
+            IMG_F3_ADD(esp_timer_get_time() - gray_t0);
             free(xmap);
             free(ymap);
         }
@@ -477,8 +498,15 @@ bool book_image_grayscale(const uint8_t *data, size_t size, bool png,
     if (!data || !size || !out || !out_width || !out_height ||
         out_width > 1216 || out_height > 1216 || (size_t)out_width * out_height > 684u * 1216u)
         return false;
-    return png ? png_gray_input(data, size, NULL, out_width, out_height, out)
-               : jpeg_gray(data, size, out_width, out_height, out, max_out_bytes);
+    if (png) {
+        /* PNG 逐行解码与转灰混合在 png_gray_input 内，无法干净拆段；整段记入 f2，
+         * f3 记 0 —— 三段仍闭合，判读时按「PNG 走 f2」口径看。 */
+        const int64_t t0 = esp_timer_get_time();
+        const bool ok = png_gray_input(data, size, NULL, out_width, out_height, out);
+        IMG_F2_ADD(esp_timer_get_time() - t0);
+        return ok;
+    }
+    return jpeg_gray(data, size, out_width, out_height, out, max_out_bytes);
 }
 
 

@@ -2457,18 +2457,31 @@ static bool book_font_memo_read(const char* book_path, char* font, size_t cap) {
     return true;
 }
 
-static void book_font_memo_write(const char* book_path) {
-    if (!book_path || !book_path[0]) return;
+/* 60 E：字体路径必须由调用方传实际生效的那套（ttf_font_path()），不能读全局设置——
+ * 全局是「无记忆书的默认」，删掉全局写入后它仍是旧值，写进 memo 就成了记错字体。 */
+static void book_font_memo_write(const char* book_path, const char* font_path) {
+    /* 60 E：59 全日志零条 `font memo:` 成功行，三个静默 return 点无法区分卡在哪一条。
+     * 每个 return 点各补一行 fail，重编切一次字体即可定位；定位后按真机结果修。 */
+    if (!book_path || !book_path[0]) { ESP_LOGW(TAG, "font memo fail: empty path"); return; }
     char file[224], tmp[240];
-    if (!book_font_memo_file(book_path, file, sizeof(file))) return;
+    if (!book_font_memo_file(book_path, file, sizeof(file))) {
+        ESP_LOGW(TAG, "font memo fail: sidecar_book_dir rejected path=%.120s", book_path);
+        return;
+    }
     // 内置闪存上的书没有 `.sdr`（白名单只放 /sdcard），静默跳过即可，不报错。
     // Books on internal flash have no `.sdr` (the whitelist only allows /sdcard).
-    if (!sidecar_write_allowed(file)) return;
+    if (!sidecar_write_allowed(file)) {
+        ESP_LOGW(TAG, "font memo fail: write not allowed file=%.120s", file);
+        return;
+    }
     FILE* f = sidecar_atomic_begin(file, tmp, sizeof(tmp));
-    if (!f) return;
+    if (!f) {
+        ESP_LOGW(TAG, "font memo fail: atomic_begin failed file=%.120s", file);
+        return;
+    }
     char tag[16];
     book_stem_tag(book_path, tag, sizeof(tag));
-    const char* font = app_settings_font_path();
+    const char* font = font_path;
     fprintf(f, "tag=%s\npath=%s\n", tag, font ? font : "");
     if (!sidecar_atomic_commit(f, file, tmp)) {
         ESP_LOGW(TAG, "font memo write failed: %s", file);
@@ -6346,6 +6359,67 @@ typedef struct {
 } img_dec_t;
 static img_dec_t s_img_dec;
 static int64_t s_img_dec_us;   /* 最近一次 prepare_inline_image 的墙钟；open 的 p4 读它 */
+static bool s_thumb_hit;       /* 60 A：本次 prepare 是否命中磁盘侧缩图缓存 */
+
+/* 60 A：书内插图解码结果的磁盘侧缓存。缓存的是**绘制所需全尺寸灰阶**，不是 1/4 缩图
+ * ——1/4 缩图画到整页只占 1/4 屏，封面会缩小；这里以显示正确为先，走书旁 thumb.bin。
+ * Cache key = 书名 tag + 页号 + 目标尺寸，任一不符即作废重解。只落 SD，不在 DMA 路径
+ * 新增内部堆；读回缓冲用与现路径相同的 PSRAM 分配。 */
+#define INLINE_THUMB_MAGIC 0x4D544832u  /* "MT2\0" */
+typedef struct {
+    uint32_t magic;
+    uint32_t tag;
+    uint32_t page;
+    uint32_t w, h;
+    uint32_t bytes;
+    uint32_t reserved;
+} inline_thumb_header_t;
+
+static bool inline_thumb_path(char* out, size_t cap) {
+    if (!s_path[0]) return false;
+    char file[224];
+    if (!sidecar_book_file(s_path, SIDECAR_INLINE_THUMB, file, sizeof(file))) return false;
+    int n = snprintf(out, cap, "%s", file);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* 命中则把 gray 填进 *out（调用方负责 free）。返回 false = miss 或校验失败，走原路径。 */
+static bool inline_thumb_read(unsigned page, uint32_t tag, uint8_t** out, int* w, int* h) {
+    *out = NULL;
+    char file[224];
+    if (!inline_thumb_path(file, sizeof(file))) return false;
+    FILE* f = fopen(file, "rb");
+    if (!f) return false;
+    inline_thumb_header_t hd;
+    bool ok = fread(&hd, 1, sizeof(hd), f) == sizeof(hd) &&
+              hd.magic == INLINE_THUMB_MAGIC && hd.tag == tag && hd.page == page &&
+              hd.w && hd.h && hd.bytes == hd.w * hd.h;
+    uint8_t* buf = NULL;
+    if (ok) buf = heap_caps_malloc(hd.bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf) ok = fread(buf, 1, hd.bytes, f) == hd.bytes && fgetc(f) == EOF;
+    fclose(f);
+    if (!ok) { free(buf); return false; }
+    *out = buf; *w = hd.w; *h = hd.h;
+    return true;
+}
+
+static void inline_thumb_write(unsigned page, uint32_t tag, const uint8_t* gray, int w, int h) {
+    if (!gray || !w || !h) return;
+    char file[224], tmp[240];
+    if (!inline_thumb_path(file, sizeof(file))) return;
+    if (!sidecar_write_allowed(file)) return;
+    FILE* f = sidecar_atomic_begin(file, tmp, sizeof(tmp));
+    if (!f) return;
+    const inline_thumb_header_t hd = {
+        .magic = INLINE_THUMB_MAGIC, .tag = tag, .page = page,
+        .w = (uint32_t)w, .h = (uint32_t)h, .bytes = (uint32_t)(w * h), .reserved = 0,
+    };
+    bool ok = fwrite(&hd, 1, sizeof(hd), f) == sizeof(hd) &&
+              fwrite(gray, 1, hd.bytes, f) == hd.bytes;
+    if (!ok || !sidecar_atomic_commit(f, file, tmp)) {
+        if (!ok) sidecar_atomic_abort(f, tmp);
+    }
+}
 
 static void prepare_inline_image_impl(void) {
     s_img_dec.page = (unsigned)s_page;
@@ -6392,6 +6466,27 @@ static void prepare_inline_image_impl(void) {
     EpdRect band = book_layout_image_rect();
     size_t pixels_left = (size_t)band.width * band.height;
     int decoded = 0;
+    /* 60 A：单图页（封面页就是一张）先试磁盘侧缓存，命中即跳过整条读卡+解码链。
+     * 只缓存第 0 张；多图页仍走原路径。tag = 书名哈希，与字体记忆同一算法。 */
+    uint32_t thumb_tag = 0;
+    {
+        char tagbuf[16];
+        book_stem_tag(s_path, tagbuf, sizeof(tagbuf));
+        thumb_tag = (uint32_t)strtoul(tagbuf, NULL, 16);
+    }
+    if (count == 1) {
+        const int64_t th0 = esp_timer_get_time();
+        uint8_t* cached = NULL; int cw = 0, ch = 0;
+        if (inline_thumb_read((unsigned)s_page, thumb_tag, &cached, &cw, &ch)) {
+            s_page_images[0] = (reader_image_t){cached, cw, ch};
+            s_thumb_hit = true;
+            s_img_dec.decoded = 1; s_img_dec.dst_w = cw; s_img_dec.dst_h = ch;
+            s_img_dec.px = (size_t)cw * ch;
+            ESP_LOGI(TAG, "shelf: thumb hit=1 page=%u %ux%u dt=%lldus",
+                     (unsigned)s_page, cw, ch, (long long)(esp_timer_get_time() - th0));
+            return;
+        }
+    }
     for (int i = 0; i < count; ++i) {
         int index = -1, width = 0, height = 0;
         if (!reader_image_slot(s_page, i, &index, NULL, &width, &height) ||
@@ -6440,6 +6535,10 @@ static void prepare_inline_image_impl(void) {
                     s_img_dec.src_w = source_w; s_img_dec.src_h = source_h;
                     s_img_dec.dst_w = (unsigned)width; s_img_dec.dst_h = (unsigned)height;
                 }
+                /* 60 A：单图页解码成功后落磁盘缓存（第 0 张、全尺寸灰阶），供下次命中。
+                 * 失败不影响阅读——inline_thumb_write 内部全程静默。 */
+                if (count == 1 && i == 0)
+                    inline_thumb_write((unsigned)s_page, thumb_tag, gray, width, height);
                 s_img_dec.px += pixels;
                 ++s_img_dec.decoded;
                 pixels_left -= pixels;
@@ -6478,15 +6577,25 @@ static void prepare_inline_image_impl(void) {
 static void prepare_inline_image(void) {
     memset(&s_img_dec, 0, sizeof(s_img_dec));
     s_img_dec.slots = -1;
+    s_thumb_hit = false;
+    book_cover_img_probe_begin();   /* 60 A：打开分段累计（只在这条插图路径） */
     const int64_t t0 = esp_timer_get_time();
     prepare_inline_image_impl();
     const int64_t dt = esp_timer_get_time() - t0;
     s_img_dec_us = dt;
-    if (s_img_dec.decoded > 0)
-        ESP_LOGI(TAG, "img: dec dt=%lldus page=%u slots=%d got=%d src=%ux%u dst=%ux%u px=%u bpp=8 shrink=%d",
+    int64_t f2 = 0, f3 = 0;
+    book_cover_img_probe_read(&f2, &f3);
+    if (s_img_dec.decoded > 0) {
+        ESP_LOGI(TAG, "img: dec dt=%lldus page=%u slots=%d got=%d src=%ux%u dst=%ux%u px=%u bpp=8 shrink=%d thumb=%d",
                  (long long)dt, s_img_dec.page, s_img_dec.slots, s_img_dec.decoded,
                  s_img_dec.src_w, s_img_dec.src_h, s_img_dec.dst_w, s_img_dec.dst_h,
-                 (unsigned)s_img_dec.px, (int)s_img_dec.shrink);
+                 (unsigned)s_img_dec.px, (int)s_img_dec.shrink, (int)s_thumb_hit);
+        /* 60 A1：f1=读源+探尺寸，f2=解码到 RGB，f3=转灰/缩图。三段之和 ≈ img: dec 总账。 */
+        int64_t f1 = dt - f2 - f3; if (f1 < 0) f1 = 0;
+        ESP_LOGI(TAG, "img: dec-f1 load dt=%lldus", (long long)f1);
+        ESP_LOGI(TAG, "img: dec-f2 jpeg dt=%lldus", (long long)f2);
+        ESP_LOGI(TAG, "img: dec-f3 gray dt=%lldus", (long long)f3);
+    }
 }
 // 标题匹配要宽松：书内导航与正文的写法常常不同（"第一章 出发" 对 "出发"、"1. Prologue" 对
 // "序章"，竖排书尤其如此）。逐字比较失败时正文标题块不会被跳过，题头与正文就各显示一次。
@@ -6919,12 +7028,22 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
         s_reader_notice_until = esp_timer_get_time() / 1000 + 2000;
     }
     s_turns = s_unsaved = 0;
-    pending_mark_latest(s_path);
-    save_progress();
-    // 打开即重新上书架：移出书架只隐藏条目，重新读这本书就是它该在架上的信号。
-    // Opening puts the book back on the shelf: removal only hides the entry, and reading it
-    // again is the signal that it belongs there.
-    if (shelf_hidden_load(s_path)) (void)shelf_hidden_save(s_path, false);
+    /* 60 A4：rest 窗口内的具名事件计时，rest>20 ms 时打 detail 归因。 */
+    int64_t t_pending = 0, t_progress = 0, t_hidden = 0;
+    {
+        int64_t e0 = esp_timer_get_time();
+        pending_mark_latest(s_path);
+        t_pending = esp_timer_get_time() - e0;
+        e0 = esp_timer_get_time();
+        save_progress();
+        t_progress = esp_timer_get_time() - e0;
+        // 打开即重新上书架：移出书架只隐藏条目，重新读这本书就是它该在架上的信号。
+        // Opening puts the book back on the shelf: removal only hides the entry, and reading it
+        // again is the signal that it belongs there.
+        e0 = esp_timer_get_time();
+        if (shelf_hidden_load(s_path)) (void)shelf_hidden_save(s_path, false);
+        t_hidden = esp_timer_get_time() - e0;
+    }
     /* 59 A：四刀 + 收尾 = open 窗口。sum 只数四刀，rest 是四刀之间的杂项（进度保存、
      * 隐藏书架落盘、页表收尾），cover 是四刀覆盖率——59A1 的要求是 cover ≥98%。 */
     /* 59 A: four knives plus tail equal the window. `rest` is what sits between the knives
@@ -6944,6 +7063,11 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
         ESP_LOGI(TAG, "open: sum dt=%lldus rest=%lldus total=%lldus cover=%.1f%%",
                  (long long)sum, (long long)rest, (long long)total,
                  total > 0 ? 100.0 * (double)sum / (double)total : 0.0);
+        /* 60 A4：rest 异常（>20 ms）时把具名事件摆出来，判据要求可复现且指向可命名的事件。 */
+        if (rest > 20000)
+            ESP_LOGI(TAG, "open: rest detail pending=%lldus save_progress=%lldus shelf_hidden=%lldus unaccounted=%lldus",
+                     (long long)t_pending, (long long)t_progress, (long long)t_hidden,
+                     (long long)(rest - t_pending - t_progress - t_hidden));
     }
     ESP_LOGI(TAG, "opened kind=%d chapters=%u pages=%u px=%d bionic=%d", book_kind(),
              (unsigned)book_chapter_count(), (unsigned)reader_visual_count(), s_px,
@@ -8452,7 +8576,13 @@ static app_redraw_t select_reading_font_item(app_ctx_t* ctx, const ttf_font_item
     if (!item || !strcmp(ttf_font_path(), item->path)) return APP_REDRAW_NONE;
     char previous[TTF_FONT_PATH_MAX];
     copy_text(previous, sizeof(previous), ttf_font_path());
-    if (ttf_font_open(item->path) != ESP_OK) return APP_REDRAW_NONE;
+    /* 60 F：阅读页字体面板才是用户实际反复滚的路径（59 日志 2.1 s / 13 款）。每款实挂载
+     * 打一行 dt；同款已在 60F1 的 font_is_current() 等价判断（上面的 strcmp）短路，不再 load。 */
+    const int64_t fp0 = esp_timer_get_time();
+    esp_err_t fopen_rc = ttf_font_open(item->path);
+    ESP_LOGI(TAG, "font pick: load path=%s dt=%lldus rc=%d",
+             item->path, (long long)(esp_timer_get_time() - fp0), (int)fopen_rc);
+    if (fopen_rc != ESP_OK) return APP_REDRAW_NONE;
     size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     lock_draw();
     invalidate_prep();
@@ -8463,10 +8593,11 @@ static app_redraw_t select_reading_font_item(app_ctx_t* ctx, const ttf_font_item
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
-    app_settings_set_font_path(item->path);
-    // 59 E：这一刀只在这本书里发生，就记在这本书的副文件里；别的书不受影响。
-    // 59 E: this choice was made in THIS book, so remember it here only.
-    book_font_memo_write(s_path);
+    // 60 E：删掉 app_settings_set_font_path —— 59 那句旧码在写记忆的同时改了全局，
+    // 别的书跟着变。阅读页内切字体只写这本书的副文件，不再碰全局默认。
+    // 60 E: drop app_settings_set_font_path - 59's leftover wrote the global alongside the
+    // per-book memo, so other books followed. In-reader choice now touches only this book.
+    book_font_memo_write(s_path, ttf_font_path());
     copy_text(s_font_path, sizeof(s_font_path), item->path);
     save_progress();
     return APP_REDRAW_PAGE;
@@ -9223,9 +9354,8 @@ static app_redraw_t select_reading_font(app_ctx_t* ctx, int style) {
         snprintf(s_message, sizeof(s_message), "请将 %s 字体放入所选字体目录", names[style]);
         return APP_REDRAW_PAGE;
     }
-    app_settings_set_font_path(path);
-    // 59 E：同上——记住的是「这本书用这套字」，不是「所有书都改用这套字」。
-    book_font_memo_write(s_path);
+    // 60 E：同上——删掉全局写入，只记这本书。
+    book_font_memo_write(s_path, ttf_font_path());
     s_message[0] = 0;
     size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     save_progress();

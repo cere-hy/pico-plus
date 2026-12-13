@@ -125,8 +125,8 @@ def run_all(d):
     # ---- D 纪律 ----
     # 59：旧线放宽——本批之后版本串已前进到 probe59，旧判据只咬「不是更早的批」。
     check("58D1", "版本串是本批 probe58 或其后继（59 起允许，不把新批判红）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe5[89][a-z]?"\)', cmake) is not None)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe5[89][a-z]?', cmake)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:5[89]|6\d)[a-z]?"\)', cmake) is not None)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(?:5[89]|6\d)[a-z]?', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 136
     # 59：136 已被后续批次继承，判据改成「不早于 136、且不撞 131–135」。
     check("58D2", "身份码 = minor*10+patch ≥136，131–135 均已用",

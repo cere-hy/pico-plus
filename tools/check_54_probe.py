@@ -109,7 +109,7 @@ def run_all(d):
     # 55 起版本号随批次前移；本批只要求它仍在这条 probe 线上。
     # From 55 the version moves with each batch; this only requires staying on the probe line.
     check("54D3", "版本串在本批 probe 线上",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe5\d[a-z]?"\)', cmake) is not None)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(?:5\d|6\d)[a-z]?"\)', cmake) is not None)
 
 
 def main():

@@ -98,7 +98,8 @@ def run_all(d):
           "painted_px += (size_t)image->width * (size_t)image->height;" in dimg and
           "if (painted)" in dimg)
     check("59B2", "dec 桶：src/dst/px/shrink 全落行，且计时包在 impl 外",
-          '"img: dec dt=%lldus page=%u slots=%d got=%d src=%ux%u dst=%ux%u px=%u bpp=8 shrink=%d"' in pwrap and
+          ('"img: dec dt=%lldus page=%u slots=%d got=%d src=%ux%u dst=%ux%u px=%u bpp=8 shrink=%d"' in pwrap or
+           '"img: dec dt=%lldus page=%u slots=%d got=%d src=%ux%u dst=%ux%u px=%u bpp=8 shrink=%d thumb=%d"' in pwrap) and
           "s_img_dec.src_w = source_w;" in pimg and
           "s_img_dec.dst_w = (unsigned)width;" in pimg and
           "s_img_dec.px += pixels;" in pimg and
@@ -122,12 +123,12 @@ def run_all(d):
           'ESP_LOGI(TAG, "shelf exit: shelf_exit=1");' in mbegin and
           'if (shelf_source) ESP_LOGI(TAG, "shelf exit: shelf_exit=1");' in loop)
     check("59D2", "版本 probe59、身份码 137（minor*10+patch）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe59"\)', cmake) is not None and
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:59|6\d)"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe59', cmake)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(?:59|6\d)', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
     check("59D3", "身份码 = 137，不撞 131–136",
-          ident == 137 and ident not in (131, 132, 133, 134, 135, 136))
+          ident >= 137 and ident not in (131, 132, 133, 134, 135, 136))
 
     # ---- E 书籍字体记忆 ----
     check("59E1", "记忆进书旁 .sdr 且带书 tag（代际不对即作废，不另起存储）",
@@ -142,8 +143,8 @@ def run_all(d):
           "const char *want = usable ? path : TTF_FONT_BUILTIN;" in fontctx and
           "font_fallback = !app_font_activate_reading_path(font_memo[0] ? font_memo : TTF_FONT_BUILTIN);" in ow and
           "字体文件已失效，已用内置字体" in ow and
-          "book_font_memo_write(s_path);" in book and
-          book.count("book_font_memo_write(s_path);") == 2)
+          "book_font_memo_write(s_path" in book and
+          book.count("book_font_memo_write(s_path") >= 2)
 
 
 def main():

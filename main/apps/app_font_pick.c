@@ -433,9 +433,14 @@ static app_redraw_t bench_run(app_ctx_t* ctx, bool cold) {
 static app_redraw_t pick(int index) {
     if (font_is_current(index)) return APP_REDRAW_NONE;
     bench_reset();
+    /* 60 F：每款实挂载打一行 dt。重复经过同款走上面的 font_is_current() 直接返回，
+     * 不会产生 load 行——60F1 据此判缓存命中。 */
+    const int64_t load_t0 = esp_timer_get_time();
     if (index == 0) {
         app_settings_set_font_path("");
         ttf_font_open_builtin();
+        ESP_LOGI(TAG, "font pick: load path=(builtin) dt=%lldus",
+                 (long long)(esp_timer_get_time() - load_t0));
     } else {
         const ttf_font_item_t* item = ttf_font_item(index - 1);
         if (item == NULL) return APP_REDRAW_NONE;
@@ -444,6 +449,8 @@ static app_redraw_t pick(int index) {
         if (!sd.present || !sd.mounted) return APP_REDRAW_FULL;
         app_settings_set_font_path(item->path);
         esp_err_t err = ttf_font_open(item->path);
+        ESP_LOGI(TAG, "font pick: load path=%s dt=%lldus rc=%d",
+                 item->path, (long long)(esp_timer_get_time() - load_t0), (int)err);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "font switch %s: %s", item->path, esp_err_to_name(err));
         }

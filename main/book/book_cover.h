@@ -32,6 +32,13 @@ bool book_image_dimensions(const uint8_t *data, size_t size, bool png,
 /// 55: attach a book title to decode-failure logs (log text only, never a decision).
 void book_cover_diag_book(const char *book);
 
+/// 60 A：插图解码分段计时器。begin() 清零并打开累计，之后每次 book_image_grayscale()
+/// 把「解码到 RGB」累加进 f2、「转灰/缩放」累加进 f3；调用方读走两段用于 img: dec-f2/f3。
+/// 封面路径不开累计，行为与日志都不受影响。
+/// 60 A: opt-in phase accumulators for inline illustration decode; cover path stays silent.
+void book_cover_img_probe_begin(void);
+void book_cover_img_probe_read(int64_t *f2_us, int64_t *f3_us);
+
 /// 源图取样窗口，按「填满目标再居中裁剪」计算。
 /// 长宽比不同时按长边铺满、裁掉多余的一边，绝不拉伸。
 /// Source sampling window computed as cover-then-centre-crop: the longer side fills the target

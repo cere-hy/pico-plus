@@ -39,6 +39,9 @@
 /* 59 批：本书上一次退出时用的阅读字体（两行 tag=/path=，tag 对不上即作废）。
  * 59: the reading face this book last exited with; the tag line invalidates stale records. */
 #define SIDECAR_FONT_MEMO    "font.id"
+/* 60 批：书内首屏/插图解码结果的磁盘侧缓存（书旁 `<stem>.sdr/thumb.bin`）。
+ * 60: on-disk cache of the decoded inline illustration, keyed by book tag + page. */
+#define SIDECAR_INLINE_THUMB "thumb.bin"
 #define SIDECAR_SDR_LIMIT    64
 
 /// 书的副文件目录：`<dir>/<stem>.sdr`。非 .epub/.txt 返回 false。
