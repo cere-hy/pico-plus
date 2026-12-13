@@ -106,11 +106,20 @@ typedef struct {
  * ------------------------------------------------------------------------ */
 typedef struct {
     int64_t mix_us;        ///< 字形逐像素混合
-    int64_t row_us;        ///< 行循环本体（不含取字与混合）
+    int64_t row_us;        ///< 行循环本体（不含取字、混合与 warm）
     int64_t glyph_us;      ///< get_glyph（命中+栅格）
     int64_t hit_us;        ///< 其中命中取用耗时
     uint32_t glyph_calls;  ///< get_glyph 调用次数
     uint32_t hit_calls;    ///< 其中命中次数
+    /* ---- 58：warm 拆桶 + 绘制期 IO 分账 -------------------------------- */
+    int64_t warm_us;       ///< warm_runs()（每行一次，含块预读 flush）
+    int64_t fio_sd_us;     ///< 绘制窗口内的 SD 读用时
+    uint32_t fio_sd_calls; ///< 绘制窗口内的 SD 读次数
+    uint32_t fio_hit;      ///< 块命中次数
+    uint32_t fio_miss;     ///< 块未命中（实读）块数
+    uint32_t fio_bytes;    ///< 实读字节
+    uint32_t raster_n;     ///< 绘制窗口内现栅格字形数（miss）
+    int64_t raster_us;     ///< 绘制窗口内栅格累计耗时
 } ttf_blit_stats_t;
 
 void ttf_blit_probe_reset(void);

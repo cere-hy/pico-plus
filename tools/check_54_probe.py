@@ -50,7 +50,7 @@ def run_all(d):
     push, book, cmake, apk = d["push"], d["book"], d["cmake"], d["apk"]
 
     # ---- A bionic 单变量 ----
-    present = body(book, "present draw=%lld(glyph=%lld/other=%lld) display=%lld join=%lld ms bionic=%d",
+    present = body(book, "present draw=%lld(glyph=%lld/other=%lld)",
                    "ttf_probe_glyph_reset();")
     check("54A1", "主读数帧 present 行带 bionic=0/1",
           "bionic=%d" in present and "app_settings_bionic() ? 1 : 0" in present)

@@ -345,10 +345,27 @@ static uint32_t s_blit_glyph_calls;
 static uint32_t s_blit_hit_calls;
 // 只有落墨循环里的取字才算 blit 账；断行/量宽也会取字形，那些属于 measure。
 static int s_text_draw_depth;
+/* 58：warm 拆桶。三个绘制函数入口置位，覆盖 warm_runs 与落墨循环——
+ * 57 的 depth 门在循环前才 ++，抓不到 warm；这里另开一层调用深度。
+ * 绘制期 IO 也按这一层记账，与 prep 窗口的 fio 完全分开。 */
+static int s_draw_call_depth;
+static int64_t s_blit_warm_us;
+static int64_t s_blit_fio_sd_us;
+static uint32_t s_blit_fio_sd_calls;
+static uint32_t s_blit_fio_hit;
+static uint32_t s_blit_fio_miss;
+static uint32_t s_blit_fio_bytes;
+static uint32_t s_blit_raster_n;
+static int64_t s_blit_raster_us;
+#define BLIT_DRAW_ON (s_blit_probe && s_draw_call_depth > 0)
 
 void ttf_blit_probe_reset(void) {
     s_blit_mix_us = s_blit_row_us = s_blit_glyph_us = s_blit_hit_us = 0;
     s_blit_glyph_calls = s_blit_hit_calls = 0;
+    s_blit_warm_us = s_blit_fio_sd_us = s_blit_raster_us = 0;
+    s_blit_fio_sd_calls = s_blit_fio_hit = s_blit_fio_miss = 0;
+    s_blit_fio_bytes = s_blit_raster_n = 0;
+    s_draw_call_depth = 0;
     s_blit_probe = true;
 }
 
@@ -361,6 +378,14 @@ void ttf_blit_probe_read(ttf_blit_stats_t *out) {
     out->hit_us = s_blit_hit_us;
     out->glyph_calls = s_blit_glyph_calls;
     out->hit_calls = s_blit_hit_calls;
+    out->warm_us = s_blit_warm_us;
+    out->fio_sd_us = s_blit_fio_sd_us;
+    out->fio_sd_calls = s_blit_fio_sd_calls;
+    out->fio_hit = s_blit_fio_hit;
+    out->fio_miss = s_blit_fio_miss;
+    out->fio_bytes = s_blit_fio_bytes;
+    out->raster_n = s_blit_raster_n;
+    out->raster_us = s_blit_raster_us;
 }
 
 // 锁外调用：UART 不进测量窗口。
@@ -692,25 +717,35 @@ static int io_victim(void) {
 static bool io_load_block(uint32_t base) {
     if (io_find(base) >= 0) {
         if (bench_on) bench.blk_hit++;
+        if (BLIT_DRAW_ON) s_blit_fio_hit++;
         return true;
     }
     if (io_data == NULL && !io_ensure()) return false;
     int slot = io_victim();
     uint8_t* dst = io_data + (size_t)slot * TTF_IO_BLOCK;
-    int64_t t0 = bench_on ? esp_timer_get_time() : 0;
+    const bool dfio = BLIT_DRAW_ON;
+    int64_t t0 = (bench_on || dfio) ? esp_timer_get_time() : 0;
     if (lseek(font_fd, (off_t)base, SEEK_SET) < 0) {
         font_file_pos = UINT32_MAX;
         if (bench_on) bench.read_us += esp_timer_get_time() - t0;
         return false;
     }
     ssize_t got = read(font_fd, dst, TTF_IO_BLOCK);
-    if (bench_on) {
+    if (bench_on || dfio) {
         int64_t dt = esp_timer_get_time() - t0;
-        bench.read_us += dt;
-        bench.fio_sd_us += dt;
-        bench.fio_sd_calls++;
-        bench.blk_miss++;
-        if (got > 0) bench.fio_sd_bytes += (uint32_t)got;
+        if (bench_on) {
+            bench.read_us += dt;
+            bench.fio_sd_us += dt;
+            bench.fio_sd_calls++;
+            bench.blk_miss++;
+            if (got > 0) bench.fio_sd_bytes += (uint32_t)got;
+        }
+        if (dfio) {
+            s_blit_fio_sd_us += dt;
+            s_blit_fio_sd_calls++;
+            s_blit_fio_miss++;
+            if (got > 0) s_blit_fio_bytes += (uint32_t)got;
+        }
     }
     if (got <= 0) {
         font_file_pos = UINT32_MAX;
@@ -794,12 +829,20 @@ static bool io_load_run(uint32_t base, int blocks) {
     // 预热批量装载同样算块路径：它进的也是 4KB 块缓存。
     // A warm-run load is still a block-path load: it fills the same 4 KB cache.
     if (bench_on) bench.fio_src_blk++;
+    const bool dfio = BLIT_DRAW_ON;
+    int64_t d0 = dfio ? esp_timer_get_time() : 0;
     if (!io_read_raw(base, io_run_buf, (size_t)blocks * TTF_IO_BLOCK)) {
         bool ok = true;
         for (int i = 0; i < blocks; i++) {
             if (!io_load_block(base + (uint32_t)i * TTF_IO_BLOCK)) ok = false;
         }
         return ok;
+    }
+    if (dfio) {
+        s_blit_fio_sd_us += esp_timer_get_time() - d0;
+        s_blit_fio_sd_calls++;
+        s_blit_fio_miss += (uint32_t)blocks;
+        s_blit_fio_bytes += (uint32_t)blocks * TTF_IO_BLOCK;
     }
     for (int i = 0; i < blocks; i++) {
         uint32_t b = base + (uint32_t)i * TTF_IO_BLOCK;
@@ -2534,14 +2577,19 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
         bench.fault_raster++;
     }
     int64_t t0 = bench_on ? esp_timer_get_time() : 0;
+    // 58：绘制窗口内的 miss 单独记账——首次落墨时的现栅格是首屏 glyph 的全部。
+    const int64_t r0 = bp ? esp_timer_get_time() : 0;
     entry = rasterize_glyph(codepoint, pixel_height);
     if (bench_on) {
         bench.raster_us += esp_timer_get_time() - t0;
         s_glyph_us += esp_timer_get_time() - g0;
     }
     if (bp) {
-        s_blit_glyph_us += esp_timer_get_time() - b0;
+        const int64_t r1 = esp_timer_get_time();
+        s_blit_glyph_us += r1 - b0;
         s_blit_glyph_calls++;
+        s_blit_raster_us += r1 - r0;
+        s_blit_raster_n++;
     }
     return entry;
 }
@@ -3424,7 +3472,6 @@ int ttf_draw_text_px(
     if (!font_ready || framebuffer == NULL || text == NULL) return x;
     BLIT_ROW_TICK();
     pixel_height = clamp_px(pixel_height);
-    warm_runs(pixel_height, text);
 
     int cursor_x = x;
     br_bold_state_t bold_st = {0, 0};
@@ -3434,6 +3481,11 @@ int ttf_draw_text_px(
         cursor_x = x - measure_width(pixel_height, text);
     }
     BLIT_ROW_ADD();
+
+    ++s_draw_call_depth;
+    const int64_t w0 = s_blit_probe ? esp_timer_get_time() : 0;
+    warm_runs(pixel_height, text);
+    if (s_blit_probe) s_blit_warm_us += esp_timer_get_time() - w0;
 
     const char* cursor = text;
     uint32_t prev_cp = 0;
@@ -3457,6 +3509,7 @@ int ttf_draw_text_px(
         BLIT_ROW_ADD();
     }
     --s_text_draw_depth;
+    --s_draw_call_depth;
     return cursor_x;
 }
 
@@ -3500,12 +3553,16 @@ int ttf_draw_text_px_spaced(
     if (!font_ready || framebuffer == NULL || text == NULL) return x;
     BLIT_ROW_TICK();
     pixel_height = clamp_px(pixel_height);
-    warm_runs(pixel_height, text);
     int cursor_x = x;
     br_bold_state_t bold_st = {0, 0};
     const char* cursor = text;
     uint32_t prev_cp = 0;
     BLIT_ROW_ADD();
+    ++s_draw_call_depth;
+    const int64_t w0 = s_blit_probe ? esp_timer_get_time() : 0;
+    warm_runs(pixel_height, text);
+    if (s_blit_probe) s_blit_warm_us += esp_timer_get_time() - w0;
+
     ++s_text_draw_depth;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
@@ -3527,6 +3584,7 @@ int ttf_draw_text_px_spaced(
         BLIT_ROW_ADD();
     }
     --s_text_draw_depth;
+    --s_draw_call_depth;
     return cursor_x;
 }
 
@@ -3819,7 +3877,6 @@ int ttf_draw_text_px_fitted(
     // Classic mode: ragged right, no gap distribution, straight through the spaced path.
     if (!app_typography_enhanced())
         return ttf_draw_text_px_spaced(framebuffer, x, y, pixel_height, text, tracking_px, fg, bg);
-    warm_runs(pixel_height, text);
 
     // 分配计划来自 ttf_font.h 的**唯一一份**实现：绘制、点词命中、宿主门三处共用。
     // natural 含 tracking——少这一项，用户一开字距预算就系统性错算。
@@ -3839,6 +3896,11 @@ int ttf_draw_text_px_fitted(
     const char *cursor = text;
     uint32_t prev_cp = 0;
     BLIT_ROW_ADD();
+    ++s_draw_call_depth;
+    const int64_t w0 = s_blit_probe ? esp_timer_get_time() : 0;
+    warm_runs(pixel_height, text);
+    if (s_blit_probe) s_blit_warm_us += esp_timer_get_time() - w0;
+
     ++s_text_draw_depth;
     while (*cursor) {
         run_apply((size_t)(cursor - text));
@@ -3872,6 +3934,7 @@ int ttf_draw_text_px_fitted(
         BLIT_ROW_ADD();
     }
     --s_text_draw_depth;
+    --s_draw_call_depth;
     return cursor_x;
 }
 

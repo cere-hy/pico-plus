@@ -4977,6 +4977,11 @@ typedef struct {
     uint32_t glyph_calls;
     uint32_t hit_calls;
     int64_t hit_us;
+    /* 58：warm 拆桶与绘制期 IO。row_other = row - warm，必须与 row 同帧同窗。 */
+    int64_t warm_us, row_other_us;
+    int64_t fio_sd_us, raster_us;
+    uint32_t fio_sd_calls, fio_hit, fio_miss, fio_bytes, raster_n;
+    int64_t glyph_dr_us;
     int seg;
     bool valid;
 } frame_phases_t;
@@ -4995,9 +5000,19 @@ static void frame_phases_log(void) {
     ESP_LOGI(TAG, "blit: mix dt=%lldus", (long long)s_frame_ph.mix_us);
     ESP_LOGI(TAG, "blit: row dt=%lldus", (long long)s_frame_ph.row_us);
     ESP_LOGI(TAG, "blit: clear dt=%lldus", (long long)s_frame_ph.clear_us);
+    ESP_LOGI(TAG, "blit: warm dt=%lldus", (long long)s_frame_ph.warm_us);
+    ESP_LOGI(TAG, "blit: row_other dt=%lldus", (long long)s_frame_ph.row_other_us);
     ESP_LOGI(TAG, "blit: cover glyph=%lldus blit=%lldus gap=%lldus calls=%u",
              (long long)s_frame_ph.glyph_us, (long long)s_frame_ph.blit_us,
              (long long)s_frame_ph.gap_us, (unsigned)s_frame_ph.glyph_calls);
+    /* 58：绘制窗口内的块 IO 单独一行，标签 (draw)；prep 的 fio 账不并进来。 */
+    ESP_LOGI(TAG, "ttf_font: fio: draw sd=%lldus calls=%u hit=%u miss=%u bytes=%u (draw)",
+             (long long)s_frame_ph.fio_sd_us, (unsigned)s_frame_ph.fio_sd_calls,
+             (unsigned)s_frame_ph.fio_hit, (unsigned)s_frame_ph.fio_miss,
+             (unsigned)s_frame_ph.fio_bytes);
+    ESP_LOGI(TAG, "ttf_font: draw-miss n=%u us=%lldus avg=%lldus (probe)",
+             (unsigned)s_frame_ph.raster_n, (long long)s_frame_ph.raster_us,
+             (long long)(s_frame_ph.raster_n ? s_frame_ph.raster_us / s_frame_ph.raster_n : 0));
     ttf_blit_hit_log(s_frame_ph.hit_calls, s_frame_ph.hit_us);
 }
 
@@ -5078,11 +5093,24 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     s_frame_ph.other_us = dr_us - ph_m - ph_i;
     s_frame_ph.total_us = dr_us;
     s_frame_ph.mix_us = blit.mix_us;
-    s_frame_ph.row_us = blit.row_us + book_layout_phase_blit_row_us();
+    /* 58：对外报的 row 保持 57 口径（含 warm），这样 blit = mix + row + gap 仍闭合；
+     * 拆桶用 row_other = row - warm，warm 单独一行。ttf 侧 row 已不含 warm。 */
+    s_frame_ph.row_us = blit.row_us + book_layout_phase_blit_row_us() + blit.warm_us;
     s_frame_ph.clear_us = cl_us;
     s_frame_ph.glyph_us = blit.glyph_us;
     s_frame_ph.glyph_calls = blit.glyph_calls;
     s_frame_ph.blit_us = ph_i - blit.glyph_us;
+    s_frame_ph.warm_us = blit.warm_us;
+    s_frame_ph.row_other_us = s_frame_ph.row_us - blit.warm_us;
+    if (s_frame_ph.row_other_us < 0) s_frame_ph.row_other_us = 0;
+    s_frame_ph.fio_sd_us = blit.fio_sd_us;
+    s_frame_ph.fio_sd_calls = blit.fio_sd_calls;
+    s_frame_ph.fio_hit = blit.fio_hit;
+    s_frame_ph.fio_miss = blit.fio_miss;
+    s_frame_ph.fio_bytes = blit.fio_bytes;
+    s_frame_ph.raster_n = blit.raster_n;
+    s_frame_ph.raster_us = blit.raster_us;
+    s_frame_ph.glyph_dr_us = ttf_probe_glyph_us();
     s_frame_ph.gap_us = s_frame_ph.blit_us - (s_frame_ph.mix_us + s_frame_ph.row_us);
     s_frame_ph.hit_calls = blit.hit_calls;
     s_frame_ph.hit_us = blit.hit_us;
@@ -5848,8 +5876,11 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     int64_t glyph_us = ttf_probe_glyph_us();
     if (glyph_us < 0) glyph_us = 0;
     if (glyph_us > draw_us) glyph_us = draw_us;
-    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) display=%lld join=%lld ms bionic=%d",
+    /* 58：gd = draw_reader 内的取字累计（blit 窗口结束时刻）。present glyph 减 gd
+     * 就是正文绘制之外的取字份额，用来分清绘制线程的钱与 prep 重叠。 */
+    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) gd=%lld display=%lld join=%lld ms bionic=%d",
              draw_us / 1000, glyph_us / 1000, (draw_us - glyph_us) / 1000,
+             s_frame_ph.glyph_dr_us / 1000,
              (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000,
              app_settings_bionic() ? 1 : 0);
     ttf_probe_glyph_reset();

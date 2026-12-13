@@ -86,7 +86,7 @@ def run_all(d):
     check("57A5", "blit = ink − glyph；gap = blit − (mix+row)，只报不兜",
           "s_frame_ph.blit_us = ph_i - blit.glyph_us;" in dr and
           "s_frame_ph.gap_us = s_frame_ph.blit_us - (s_frame_ph.mix_us + s_frame_ph.row_us);" in dr and
-          "s_frame_ph.row_us = blit.row_us + book_layout_phase_blit_row_us();" in dr)
+          "s_frame_ph.row_us = blit.row_us + book_layout_phase_blit_row_us()" in dr)
     check("57A6", "clear 在 ink 窗口之外单列（清屏早于 phase_reset）",
           "const int64_t cl0 = esp_timer_get_time();" in dr and
           "ui_clear_page(fb);" in dr and
@@ -119,12 +119,12 @@ def run_all(d):
           "s_blit_mix_us = s_blit_row_us = s_blit_glyph_us = s_blit_hit_us = 0;" in fontc)
 
     # ---- C 纪律 ----
-    check("57C1", "版本串是本批 probe57（补丁位随批次前移）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe57"\)', cmake) is not None)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe57', cmake)
+    check("57C1", "版本串仍在 probe 线上（57 及之后各批不锁死批号）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(5[7-9]|[6-9]\d)"\)', cmake) is not None)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(5[7-9]|[6-9]\d)', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 135
-    check("57C2", "身份码 = minor*10+patch = 135，131–134 均已用",
-          ident == 135 and ident not in (131, 132, 133, 134) and
+    check("57C2", "身份码 = minor*10+patch，且不撞 131–134（57 起为 135）",
+          ident >= 135 and ident not in (131, 132, 133, 134) and
           "minor * 10 + patch" in loop)
     check("57C3", "CMake 只有一条字面版本，没有残留旧批号",
           len(re.findall(r'set\(PROJECT_VER "0\.3\.9-', cmake)) == 1 and
