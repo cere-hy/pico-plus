@@ -601,7 +601,6 @@ static bool book_cover_load_gray_impl(const char *path, const char *title, const
     }
     if (cover_cache_read(cache_path, &key, out)) return true;
     if (!allow_decode) { if (pending) *pending = true; return false; }
-    const int64_t cover_t0 = esp_timer_get_time();
 
     bool good = false;
     bool cache_result = true;
@@ -778,6 +777,144 @@ static void fast_cache_write(const char *source,const char *title,const char *au
     if (fclose(file)) ok = false;
     if (ok && !rename(temp, path)) return;
     (void)remove(temp);
+}
+
+/* ---- 62 B：一页封面打包 / One pack file per shelf page ---- */
+// 为什么按页打包：热态 9 张散件 = 9 次 open+stat+fread+close，每次都要 FAT 目录查找；
+// 合成一个 ~40 KB 文件后是一次事务，冷态不受影响（冷态仍走逐张解码）。
+// Why pack per page: nine loose files cost nine open+stat+fread+close round trips through
+// the FAT directory; one ~40 KB file is a single transaction, and the cold path is untouched.
+#define COVER_PACK_MAGIC UINT32_C(0x4b504353)   /* "SCPK" */
+#define COVER_PACK_SCHEMA 1u
+typedef struct {
+    uint32_t magic, schema;
+    uint32_t page, count, bytes, stride, height;
+    uint64_t page_tag;
+    fast_cover_header_t row[BOOK_COVER_PACK_SLOTS];
+} cover_pack_header_t;
+
+static bool cover_pack_path(unsigned page, char *out, size_t cap) {
+    return snprintf(out, cap, SIDECAR_COVERS_DIR "/shelf-p%02u.bin", page) < (int)cap;
+}
+
+// 行身份 = 完整 fast 头的折叠。任一行换了源文件、尺寸、对比度或相位，整页失效。
+// Row identity folds the whole fast header: a changed source, geometry, contrast or phase
+// invalidates the page.
+static bool cover_pack_rows(unsigned count, const char *const paths[], const char *const titles[],
+                            const char *const authors[], const book_fast_cover_key_t keys[],
+                            fast_cover_header_t rows[]) {
+    char scratch[120];
+    for (unsigned i = 0; i < count; ++i) {
+        if (!fast_cover_key(paths[i], titles[i], authors[i], keys[i], scratch, &rows[i])) return false;
+    }
+    return true;
+}
+
+bool book_cover_pack_exists(unsigned page) {
+    char path[120];
+    struct stat st;
+    return cover_pack_path(page, path, sizeof(path)) && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+bool book_cover_pack_read(unsigned page, unsigned count,
+                          const char *const paths[BOOK_COVER_PACK_SLOTS],
+                          const char *const titles[BOOK_COVER_PACK_SLOTS],
+                          const char *const authors[BOOK_COVER_PACK_SLOTS],
+                          const book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS],
+                          book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS],
+                          unsigned *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!paths || !titles || !authors || !keys || !slots || count == 0 || count > BOOK_COVER_PACK_SLOTS)
+        return false;
+    fast_cover_header_t rows[BOOK_COVER_PACK_SLOTS];
+    if (!cover_pack_rows(count, paths, titles, authors, keys, rows)) return false;
+    // 几何必须一致才可能同页同文件；不一致时不做猜测，直接回落逐张。
+    // Geometry must agree before a single file can describe the page; otherwise fall back.
+    const unsigned stride = rows[0].stride, height = rows[0].height, bytes = stride * height;
+    for (unsigned i = 1; i < count; ++i)
+        if (rows[i].stride != stride || rows[i].height != height) return false;
+    char path[120];
+    if (!cover_pack_path(page, path, sizeof(path))) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    cover_pack_header_t head;
+    bool good = fread(&head, 1, sizeof(head), file) == sizeof(head) &&
+        head.magic == COVER_PACK_MAGIC && head.schema == COVER_PACK_SCHEMA &&
+        head.page == page && head.count == count &&
+        head.bytes == bytes && head.stride == stride && head.height == height;
+    uint64_t tag = UINT64_C(14695981039346656037);
+    if (good) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (memcmp(&head.row[i], &rows[i], sizeof(fast_cover_header_t)) != 0) { good = false; break; }
+            tag = (tag ^ head.row[i].source.path_hash ^ (uint64_t)head.row[i].source.file_size ^
+                   (uint64_t)head.row[i].source.modified) * UINT64_C(1099511628211);
+        }
+        good = good && tag == head.page_tag;
+    }
+    if (!good) { fclose(file); return false; }
+    for (unsigned i = 0; i < count; ++i) {
+        uint8_t *bits = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!bits) { good = false; break; }
+        if (fread(bits, 1, bytes, file) != bytes ||
+            fast_cover_checksum(bits, bytes) != head.row[i].checksum) {
+            free(bits); good = false; break;
+        }
+        slots[i].bits = bits;
+        slots[i].white_edge = head.row[i].white_edge != 0;
+    }
+    fclose(file);
+    if (!good) {
+        for (unsigned i = 0; i < count; ++i) { free(slots[i].bits); slots[i].bits = NULL; }
+        return false;
+    }
+    if (bytes_out) *bytes_out = (unsigned)(sizeof(head) + (size_t)bytes * count);
+    return true;
+}
+
+bool book_cover_pack_write(unsigned page, unsigned count,
+                           const char *const paths[BOOK_COVER_PACK_SLOTS],
+                           const char *const titles[BOOK_COVER_PACK_SLOTS],
+                           const char *const authors[BOOK_COVER_PACK_SLOTS],
+                           const book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS],
+                           const book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS],
+                           unsigned *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!paths || !titles || !authors || !keys || !slots || count == 0 || count > BOOK_COVER_PACK_SLOTS)
+        return false;
+    fast_cover_header_t rows[BOOK_COVER_PACK_SLOTS];
+    if (!cover_pack_rows(count, paths, titles, authors, keys, rows)) return false;
+    const unsigned stride = rows[0].stride, height = rows[0].height, bytes = stride * height;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!slots[i].bits || rows[i].stride != stride || rows[i].height != height) return false;
+        rows[i].white_edge = slots[i].white_edge ? 1u : 0u;
+        rows[i].checksum = fast_cover_checksum(slots[i].bits, bytes);
+    }
+    cover_pack_header_t head;
+    memset(&head, 0, sizeof(head));
+    head.magic = COVER_PACK_MAGIC; head.schema = COVER_PACK_SCHEMA;
+    head.page = page; head.count = count; head.bytes = bytes;
+    head.stride = stride; head.height = height;
+    uint64_t tag = UINT64_C(14695981039346656037);
+    for (unsigned i = 0; i < count; ++i) {
+        head.row[i] = rows[i];
+        tag = (tag ^ rows[i].source.path_hash ^ (uint64_t)rows[i].source.file_size ^
+               (uint64_t)rows[i].source.modified) * UINT64_C(1099511628211);
+    }
+    head.page_tag = tag;
+    char path[120], temp[132];
+    if (!cover_pack_path(page, path, sizeof(path)) ||
+        snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) return false;
+    sidecar_env_ready();
+    FILE *file = fopen(temp, "wb");
+    if (!file) return false;
+    bool saved = fwrite(&head, 1, sizeof(head), file) == sizeof(head);
+    for (unsigned i = 0; saved && i < count; ++i)
+        saved = fwrite(slots[i].bits, 1, bytes, file) == bytes;
+    if (fclose(file)) saved = false;
+    if (saved && !rename(temp, path)) saved = false;
+    if (!saved) { (void)remove(temp); return false; }
+    if (bytes_out) *bytes_out = (unsigned)(sizeof(head) + (size_t)bytes * count);
+    return true;
 }
 
 static bool file_frame(FILE *file, bool png, uint8_t *sof, unsigned *width, unsigned *height) {

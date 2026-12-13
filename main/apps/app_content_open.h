@@ -77,6 +77,14 @@ void app_book_request_manage(void);
 bool app_book_reader_body_visible(void);
 /// 模式/对比度变化时释放旧格式封面；绘制前由主循环一次调用。/ Drop obsolete cover formats once on mode/contrast changes, before drawing.
 void app_book_cover_mode_changed(void);
+
+/// 62 C：首页空闲把当前书架页的 fast 散件合成一个打包文件（9 次小读，不碰解码）。
+/// 只读已落卡的点阵；任意输入立即放弃半成品。`input_busy` 由主循环按「非首页 / 按下 / 抬手 /
+/// 触摸有效」合成，函数内部不做输入判断，也不阻塞。
+/// 62 C: fold the current shelf page's fast rasters into one pack while the home screen is
+/// idle (nine small reads, no decoding). Any input abandons the partial work; the caller
+/// folds "not home / pressed / released / touching" into `input_busy`.
+void app_book_pack_idle_tick(int64_t now_ms, bool input_busy);
 /// gen26 AI 释义卡入口：主循环从释义 UI 槽取到内容后调用。阅读态且无面板开着时
 /// 暂存释义并开卡（返回 true，调用方随即呈现）；有面板开着或不在阅读态时不抢
 /// 焦点（释义留在预取缓存，下次点同一词秒出）。

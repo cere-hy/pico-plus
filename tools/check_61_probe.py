@@ -114,13 +114,13 @@ def run_all(d):
           '"thumb written bytes=%u page=%u %dx%d"' in thumb)
 
     # ---- D 版本/身份码 ----
-    check("61D1", "版本 probe61",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe61"\)', cmake) is not None and
+    check("61D1", "版本 probe61 或更新（62 起沿用本线）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe6[12]"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
-    check("61D2", "身份码 = 139（不与 131–138 撞码）",
-          ident == 139 and ident not in range(131, 139))
+    check("61D2", "身份码 ≥139（不与 131–138 撞码）",
+          ident >= 139 and ident not in range(131, 139))
 
     # ---- E 60E4 解锁 ----
     check("61E1", "记忆优先、选择器不写全局、设置页全局入口仍在",

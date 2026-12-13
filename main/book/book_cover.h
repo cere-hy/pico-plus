@@ -87,3 +87,28 @@ void book_cover_store_generated(const char *path,const char *title,const char *a
 /// 异步结果仅在来源尺寸/修改时间仍匹配时持久化，防止换书后固化旧像素。
 /// Persist asynchronous pixels only under their original source identity, never a replaced book's key.
 void book_cover_fast_cache_write_checked(const char *path,const char *title,const char *author,book_fast_cover_key_t key,const uint8_t *pixels,bool edge,int64_t size,int64_t modified);
+
+/// 62 B：一页 9 张已处理点阵的打包文件。热态一次 open/read 取代 9 次 FAT 事务。
+/// 逐行存完整 fast 头（来源尺寸/时间、几何、对比度、相位）+ 像素校验和；任一字段不符即整页拒绝。
+/// 62 B: one pack file per shelf page. A warm entry is one open/read instead of nine FAT
+/// transactions. Every row keeps its full fast header (source identity, geometry, contrast,
+/// phase) plus a payload checksum; a single mismatch rejects the whole page.
+#define BOOK_COVER_PACK_SLOTS 9
+typedef struct { uint8_t *bits; bool white_edge; } book_cover_pack_slot_t;
+bool book_cover_pack_read(unsigned page, unsigned count,
+                          const char *const paths[BOOK_COVER_PACK_SLOTS],
+                          const char *const titles[BOOK_COVER_PACK_SLOTS],
+                          const char *const authors[BOOK_COVER_PACK_SLOTS],
+                          const book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS],
+                          book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS],
+                          unsigned *bytes_out);
+bool book_cover_pack_write(unsigned page, unsigned count,
+                           const char *const paths[BOOK_COVER_PACK_SLOTS],
+                           const char *const titles[BOOK_COVER_PACK_SLOTS],
+                           const char *const authors[BOOK_COVER_PACK_SLOTS],
+                           const book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS],
+                           const book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS],
+                           unsigned *bytes_out);
+/// 打包文件是否存在（仅 stat，不读内容）。idle build 用它决定要不要动手。
+/// Whether the pack exists (stat only, no payload read); the idle builder gates on it.
+bool book_cover_pack_exists(unsigned page);

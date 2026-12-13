@@ -194,6 +194,28 @@ void book_cover_jobs_discard(void) {
     book_cover_jobs_cancel(s_generation);
 }
 
+unsigned book_cover_jobs_drop_queued(void) {
+    unsigned dropped = 0;
+    portENTER_CRITICAL(&s_lock);
+    if (s_jobs) for (unsigned i = 0; i < BOOK_COVER_JOB_SLOTS; ++i) {
+        if (s_jobs[i].state != QUEUED) continue;
+        memset(&s_jobs[i].request, 0, sizeof(s_jobs[i].request));
+        s_jobs[i].state = EMPTY;
+        ++dropped;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return dropped;
+}
+
+void book_cover_jobs_retry_slot(unsigned slot) {
+    portENTER_CRITICAL(&s_lock);
+    if (s_jobs && slot < BOOK_COVER_JOB_SLOTS && s_jobs[slot].state != RUNNING) {
+        memset(&s_jobs[slot].request, 0, sizeof(s_jobs[slot].request));
+        s_jobs[slot].state = EMPTY;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
 bool book_cover_jobs_quiesce(unsigned timeout_ms) {
     book_cover_jobs_cancel(s_generation);
     int64_t deadline=esp_timer_get_time()+(int64_t)timeout_ms*1000;

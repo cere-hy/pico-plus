@@ -324,6 +324,22 @@ static struct {
 } s_covers[BOOK_ROWS];
 static unsigned s_cover_pending_mask, s_cover_decode_mask, s_cover_warm_mask;
 static unsigned s_cover_dirty_mask, s_cover_present_mask;
+// 62 D1：失败格在同一页内最多重投两次；没有计数时一格解不出来就永久占位到翻页。
+// 62 D1: a failed slot is re-queued at most twice per page; without a counter one bad
+// cover held its cell as a placeholder until the page changed.
+static uint8_t s_cover_retry[BOOK_ROWS];
+// 62 B：当前页的打包文件状态。0 未知，1 本页已由打包命中，2 本页已完成一次重建。
+// 62 B: pack state for the current page. 0 unknown, 1 served from the pack, 2 rebuilt once.
+static uint8_t s_pack_state;
+static int64_t s_pack_last_ms;
+// 62 C：首页空闲建包的时间锚点与取消标志。
+// 62 C: idle-pack anchor and cancellation flag on the home page.
+static int64_t s_pack_idle_since = -1;
+static int s_pack_idle_page = -1;
+static int s_pack_idle_rows;
+static int s_pack_idle_row = -1;
+static uint8_t *s_pack_idle_bits[BOOK_COVER_PACK_SLOTS];
+static bool s_pack_idle_edge[BOOK_COVER_PACK_SLOTS];
 static int64_t s_cover_warm_after_ms;
 static size_t s_shelf_capacity;
 static int s_count, s_visible_count, s_filter;
@@ -1486,34 +1502,19 @@ static uint8_t *load_shelf_cover_gray(int row, const char *source, const char *t
     return gray;
 }
 
-// 直接读最终点阵：不分配灰阶工作区，也不在每次书架切页重新转换。
-// Read the finished raster: no gray workspace or repeated conversion on shelf paging.
-static bool load_shelf_cover_fast(int row, int index) {
-    if (s_view != SHELF || !app_settings_main_fast_refresh() || row >= BOOK_GRID_ROWS ||
-        !pico_boot_asset_allowed(s_shelf[index].path)) return false;
-    EpdRect image = shelf_cover_image(row);
-    size_t bytes = (size_t)SHELF_FAST_COVER_STRIDE * image.height;
-    if (bytes > SHELF_FAST_COVER_BYTES || heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-        < SHELF_FAST_CACHE_RESERVE + SHELF_FAST_COVER_BYTES) return false;
-    uint8_t *bits = heap_caps_calloc(1, SHELF_FAST_COVER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!bits) return false;
-    book_fast_cover_key_t key = {(unsigned)image.width, (unsigned)image.height, SHELF_FAST_COVER_STRIDE,
-        app_settings_system_contrast(), (image.x&3)|((image.y&3)<<2)};
-    bool edge;
-    if (!book_cover_fast_cache_read(s_shelf[index].path, s_shelf[index].name, s_shelf[index].author,
-                                   key, bits, &edge)) { free(bits); return false; }
-    s_covers[row].fast_bits = bits; s_covers[row].fast_white_edge = edge;
-    s_covers[row].fast_contrast = key.contrast; s_covers[row].fast_phase = key.phase;
-    return true;
-}
-static void save_shelf_cover_fast(int row, int index) {
-    if (!s_covers[row].fast_bits) return;
-    EpdRect image = shelf_cover_image(row);
-    book_fast_cover_key_t key = {(unsigned)image.width, (unsigned)image.height, SHELF_FAST_COVER_STRIDE,
-        s_covers[row].fast_contrast, s_covers[row].fast_phase};
-    book_cover_fast_cache_write(s_shelf[index].path, s_shelf[index].name, s_shelf[index].author,
-                                key, s_covers[row].fast_bits, s_covers[row].fast_white_edge);
-}
+// 62 D2：`load_shelf_cover_fast()` / `save_shelf_cover_fast()` 已删除。
+// 两者在 61 批判读时被查出全工程零调用点——书架从来没有走过「直接读最终点阵」这条路，
+// 封面一律经 jobs 队列。保留一个没人调用的读函数与它的写函数，只会让后来者以为它生效。
+// 62 D2: both helpers are gone. The 61 review found zero call sites project-wide: the shelf
+// never took the "read the finished raster" shortcut, covers always came through the job
+// queue. Leaving an uncalled reader beside its writer is how a dead path looks alive.
+
+// 62 B/C 的前向声明：打包的读写与建包入口定义在 prepare_covers 之后（它们要读 s_shelf），
+// 而调用点在 prepare_cover_batch 尾部。C 里先声明再调用，别让编译器猜。
+// Forward declarations: the pack helpers live beside prepare_covers (they read s_shelf) while
+// their call site sits at the tail of prepare_cover_batch.
+static bool shelf_pack_load(int base, int rows);
+static void shelf_pack_save(void);
 
 static unsigned prepare_cover_batch(app_ctx_t *ctx,bool cache_only) {
     if((s_view!=SHELF&&s_view!=MANAGE)||(!cache_only&&ctx->touch&&ctx->touch->touched))return 0;
@@ -1548,35 +1549,159 @@ static unsigned prepare_cover_batch(app_ctx_t *ctx,bool cache_only) {
         s_covers[row].fast_contrast=request.contrast;s_covers[row].fast_phase=request.phase;
         changed|=bit;s_cover_dirty_mask|=bit;
     }
+    // 62 B2：本页 9 格全齐、打包又没命中 → 重建一次；失败则本页不再重试（换页重来）。
+    // 62 B2: once all rows are ready and the pack was a miss, rebuild it once per page.
+    if (!s_cover_pending_mask && s_pack_state == 3 && s_view == SHELF) shelf_pack_save();
     return changed;
 }
 
-// 分批只用于准备，不能让几张已解码封面先出现在屏幕或点击反馈中。
-// Chunk preparation only: neither page painting nor press feedback reveals an incomplete cover group.
-static bool shelf_cover_frame_ready(void) {
-    return s_view != SHELF || s_cover_pending_mask == 0;
+// 62 A：门控从「整组就绪」改成「单格就绪」。59–61 三批的实测是：9 张串行解码 ~16 s，
+// 而整组门控让这 16 s 里屏幕一格都不动——用户看到的是「封面永远加载不出」。
+// 现在每张 READY 就允许它自己出图，推屏走该格的局部刷新；未就绪的格继续显示占位。
+// 62 A: the gate is per cell, not per group. Measured across 59-61: nine covers decode
+// serially in ~16 s and the group gate froze every cell for that whole time, which is what
+// "covers never load" looked like. A ready cell now paints itself through a local refresh;
+// the rest keep their placeholder.
+static bool shelf_cover_row_ready(int row) {
+    if (s_view != SHELF) return true;
+    if (row < 0 || row >= BOOK_GRID_ROWS) return false;
+    if (s_cover_pending_mask & (1u << row)) return false;
+    if (app_settings_main_fast_refresh()) return fast_cover_matches(row, shelf_cover_image(row));
+    return s_covers[row].gray != NULL;
+}
+static unsigned shelf_cover_ready_mask(void) {
+    unsigned mask = 0;
+    const int rows = shelf_rows();
+    for (int row = 0; row < rows && row < BOOK_GRID_ROWS; ++row)
+        if (shelf_cover_row_ready(row)) mask |= 1u << row;
+    return mask;
 }
 static unsigned shelf_cover_reveal_mask(void) {
-    return shelf_cover_frame_ready() ? s_cover_dirty_mask : 0;
+    if (s_view != SHELF) return s_cover_dirty_mask;
+    return s_cover_dirty_mask & shelf_cover_ready_mask();
+}
+
+// 62 B：一页一个打包文件。热态一次 open/read 取代 9 次 FAT 事务；
+// 头里带每张的完整身份（来源尺寸/时间、几何、对比度、相位）与像素校验和，任一不符整页拒绝。
+// 62 B: one pack per page. A warm entry is one open/read instead of nine FAT transactions;
+// every row carries its full identity and a payload checksum, and one mismatch rejects the page.
+static book_fast_cover_key_t shelf_cover_key(int row) {
+    EpdRect image = shelf_cover_image(row);
+    book_fast_cover_key_t key = {(unsigned)image.width, (unsigned)image.height,
+        (unsigned)SHELF_FAST_COVER_STRIDE, (unsigned)app_settings_system_contrast(),
+        (unsigned)((image.x & 3) | ((image.y & 3) << 2))};
+    return key;
+}
+
+static void shelf_pack_identities(int base, int rows, const char *paths[], const char *titles[],
+                                  const char *authors[], book_fast_cover_key_t keys[]) {
+    for (int row = 0; row < rows; ++row) {
+        const int index = base + row;
+        paths[row] = s_shelf[index].path;
+        titles[row] = s_shelf[index].name;
+        authors[row] = s_shelf[index].author;
+        keys[row] = shelf_cover_key(row);
+    }
+}
+
+static bool shelf_pack_load(int base, int rows) {
+    if (s_view != SHELF || !app_settings_main_fast_refresh()) return false;
+    if (rows <= 0 || rows > BOOK_COVER_PACK_SLOTS || base < 0) return false;
+    for (int row = 0; row < rows; ++row) {
+        const int index = base + row;
+        if (index >= s_visible_count || s_shelf[index].removed) return false;
+    }
+    const char *paths[BOOK_COVER_PACK_SLOTS] = {0}, *titles[BOOK_COVER_PACK_SLOTS] = {0},
+        *authors[BOOK_COVER_PACK_SLOTS] = {0};
+    book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS];
+    book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS] = {{0}};
+    shelf_pack_identities(base, rows, paths, titles, authors, keys);
+    unsigned bytes = 0;
+    if (!book_cover_pack_read((unsigned)(base / rows), (unsigned)rows, paths, titles, authors,
+                              keys, slots, &bytes)) return false;
+    for (int row = 0; row < rows; ++row) {
+        free(s_covers[row].gray); free(s_covers[row].fast_bits);
+        s_covers[row].gray = NULL;
+        s_covers[row].fast_bits = slots[row].bits;
+        s_covers[row].width = keys[row].width; s_covers[row].height = keys[row].height;
+        s_covers[row].fast_white_edge = slots[row].white_edge;
+        s_covers[row].fast_contrast = (uint8_t)keys[row].contrast;
+        s_covers[row].fast_phase = (uint8_t)keys[row].phase;
+        s_covers[row].index = base + row;
+        s_cover_pending_mask &= ~(1u << row);
+        s_cover_dirty_mask |= 1u << row;
+    }
+    s_pack_state = 1;
+    ESP_LOGI(TAG, "shelf page pack: read bytes=%u hits=%d", bytes, rows);
+    return true;
+}
+
+// 全部 9 格都齐了才写：缺一张就写出一份残页，下次读它反而更慢。
+// Write only once all rows are present: a partial pack is slower to read than loose files.
+static void shelf_pack_save(void) {
+    if (s_view != SHELF || !app_settings_main_fast_refresh()) return;
+    const int rows = shelf_rows();
+    if (rows <= 0 || rows > BOOK_COVER_PACK_SLOTS) return;
+    const int base = s_covers[0].index;
+    if (base < 0 || base + rows > s_visible_count) return;
+    const char *paths[BOOK_COVER_PACK_SLOTS] = {0}, *titles[BOOK_COVER_PACK_SLOTS] = {0},
+        *authors[BOOK_COVER_PACK_SLOTS] = {0};
+    book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS];
+    book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS] = {{0}};
+    shelf_pack_identities(base, rows, paths, titles, authors, keys);
+    for (int row = 0; row < rows; ++row) {
+        if (!s_covers[row].fast_bits || !fast_cover_matches(row, shelf_cover_image(row))) return;
+        slots[row].bits = s_covers[row].fast_bits;
+        slots[row].white_edge = s_covers[row].fast_white_edge;
+    }
+    unsigned bytes = 0;
+    if (book_cover_pack_write((unsigned)(base / rows), (unsigned)rows, paths, titles, authors,
+                              keys, slots, &bytes)) {
+        s_pack_state = 2;
+        s_pack_last_ms = esp_timer_get_time() / 1000;
+        ESP_LOGI(TAG, "shelf page pack: rebuilt bytes=%u hits=%d", bytes, rows);
+    } else {
+        s_pack_state = 4;   // 本页放弃重建，换页再试
+    }
 }
 
 static void prepare_covers(app_ctx_t* ctx) {
     if (s_view != SHELF && s_view != MANAGE) return;
     int rows = shelf_rows();
     if (s_covers[0].index != ctx->leaf * rows) {
+        // 62 A3：先问「丢了几张」再换代次——否则换页只是静默清空，日志看不出视口队列生效。
+        // 62 A3: ask how many queued requests die, then bump the generation; otherwise a page
+        // turn is a silent reset and the log cannot show the viewport queue working.
+        const unsigned dropped = book_cover_jobs_drop_queued();
+        if (dropped) ESP_LOGI(TAG, "cover jobs: dropped %u", dropped);
         book_cover_jobs_cancel(s_cover_generation);s_cover_generation=book_cover_jobs_begin();
         s_cover_pending_mask = s_cover_decode_mask = s_cover_warm_mask = 0;
         s_cover_dirty_mask = s_cover_present_mask = 0;
+        s_pack_state = 0;
     }
+    // 62 B：进页先试打包文件。命中即 9 格一次到位、完全不进解码队列。
+    if (s_pack_state == 0 && !shelf_pack_load(ctx->leaf * rows, rows)) s_pack_state = 3;
+    s_pack_idle_page = ctx->leaf;
+    s_pack_idle_rows = rows;
     for (int row = 0; row < rows; ++row) {
         int index = ctx->leaf * rows + row;
         EpdRect image = shelf_cover_image(row);
         bool packed = s_view == SHELF && app_settings_main_fast_refresh();
         if (s_covers[row].index == index &&
             (packed ? fast_cover_matches(row, image) : s_covers[row].gray != NULL)) continue;
-        if (s_covers[row].index == index && !s_covers[row].gray && !s_covers[row].fast_bits) continue;
+        if (s_covers[row].index == index && !s_covers[row].gray && !s_covers[row].fast_bits) {
+            // 62 D1：还在解就等；已经失败两次就认了，占位到翻页为止。
+            // 62 D1: still decoding means wait; two failures mean the cell stays a placeholder.
+            if (s_cover_pending_mask & (1u << row)) continue;
+            if (s_cover_retry[row] >= 2) continue;
+            ++s_cover_retry[row];
+            book_cover_jobs_retry_slot((unsigned)row);
+            ESP_LOGW(TAG, "cover retry slot=%d n=%u path=%s", row,
+                     (unsigned)s_cover_retry[row], s_shelf[index].path);
+        }
         free(s_covers[row].gray); free(s_covers[row].fast_bits);
         s_covers[row].gray = s_covers[row].fast_bits = NULL;
+        if (s_covers[row].index != index) s_cover_retry[row] = 0;
         s_covers[row].index = index;
         s_cover_dirty_mask &= ~(1u<<row);
         if (index >= s_visible_count || index < 0 || s_shelf[index].removed) continue;
@@ -1587,6 +1712,79 @@ static void prepare_covers(app_ctx_t* ctx) {
     }
     prepare_fast_covers();
     (void)prepare_cover_batch(ctx, true);
+}
+
+// 62 C：首页空闲把「已有散件」合成打包文件——只读 9 张小文件，不碰解码。
+// 一次只做一格，任何输入立刻掐断并丢弃半成品；这是顺手补一刀，不是后台任务。
+// 为什么撤回「开机预热 18 张」：那会把整幅解码搬进后台，抢 UI 的 SD 带宽与 CPU；
+// 这里读的是已经落卡的点阵，代价 9 × ~4.4 KB，顺序与用户当前页一致。
+// 62 C: on an idle home screen, fold the loose rasters of the current page into one pack.
+// Nine tiny reads, no decoding, one cell per tick, abandoned on any input. The rejected
+// "warm 18 covers at boot" would have moved whole-image decoding into the background and
+// competed with the UI for SD bandwidth; this reads finished rasters only.
+static void shelf_pack_idle_release(void) {
+    for (int i = 0; i < BOOK_COVER_PACK_SLOTS; ++i) { free(s_pack_idle_bits[i]); s_pack_idle_bits[i] = NULL; }
+}
+
+void app_book_pack_idle_tick(int64_t now_ms, bool input_busy) {
+    if (input_busy) {
+        if (s_pack_idle_row >= 0) {
+            ESP_LOGI(TAG, "shelf page pack: idle build cancelled at slot=%d", s_pack_idle_row);
+            s_pack_idle_row = -1;
+            shelf_pack_idle_release();
+        }
+        s_pack_idle_since = now_ms;
+        return;
+    }
+    if (s_pack_idle_page < 0 || s_count <= 0 || !app_settings_main_fast_refresh()) return;
+    if (book_cover_pack_exists((unsigned)s_pack_idle_page)) {
+        if (s_pack_idle_row >= 0) { s_pack_idle_row = -1; shelf_pack_idle_release(); }
+        s_pack_idle_since = -1;
+        return;
+    }
+    const int rows = s_pack_idle_rows;
+    if (rows <= 0 || rows > BOOK_COVER_PACK_SLOTS) return;
+    if (s_pack_idle_row < 0) {
+        if (s_pack_idle_since < 0) { s_pack_idle_since = now_ms; return; }
+        if (now_ms - s_pack_idle_since < 5000) return;
+        s_pack_idle_row = 0;
+        ESP_LOGI(TAG, "shelf page pack: idle build page=%d rows=%d", s_pack_idle_page, rows);
+    }
+    const int row = s_pack_idle_row;
+    const int base = s_pack_idle_page * rows;
+    const int index = base + row;
+    if (index >= 0 && index < s_visible_count && !s_shelf[index].removed) {
+        const book_fast_cover_key_t key = shelf_cover_key(row);
+        uint8_t *bits = heap_caps_malloc((size_t)key.stride * key.height,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        bool edge = false;
+        if (bits && book_cover_fast_cache_read(s_shelf[index].path, s_shelf[index].name,
+                                               s_shelf[index].author, key, bits, &edge)) {
+            s_pack_idle_bits[row] = bits;
+            s_pack_idle_edge[row] = edge;
+        } else free(bits);
+    }
+    if (++s_pack_idle_row < rows) return;
+    bool complete = true;
+    for (int i = 0; i < rows; ++i) if (!s_pack_idle_bits[i]) complete = false;
+    if (complete) {
+        const char *paths[BOOK_COVER_PACK_SLOTS] = {0}, *titles[BOOK_COVER_PACK_SLOTS] = {0},
+            *authors[BOOK_COVER_PACK_SLOTS] = {0};
+        book_fast_cover_key_t keys[BOOK_COVER_PACK_SLOTS];
+        book_cover_pack_slot_t slots[BOOK_COVER_PACK_SLOTS] = {{0}};
+        shelf_pack_identities(base, rows, paths, titles, authors, keys);
+        for (int i = 0; i < rows; ++i) {
+            slots[i].bits = s_pack_idle_bits[i];
+            slots[i].white_edge = s_pack_idle_edge[i];
+        }
+        unsigned bytes = 0;
+        if (book_cover_pack_write((unsigned)s_pack_idle_page, (unsigned)rows, paths, titles,
+                                  authors, keys, slots, &bytes))
+            ESP_LOGI(TAG, "shelf page pack: idle built bytes=%u", bytes);
+    }
+    s_pack_idle_row = -1;
+    s_pack_idle_since = -1;
+    shelf_pack_idle_release();
 }
 
 // 首帧短暂汇合TF缓存命中，让题头、书架和封面一起显示；冷解码不无限阻塞。
@@ -1679,7 +1877,7 @@ static bool cover_favorite_needs_white_edge(const uint8_t *gray, EpdRect image, 
 static void draw_shelf_cover(uint8_t* fb, EpdRect card, int row, const char* name, bool favorite) {
     EpdRect image = shelf_cover_image(row);
     image.y += card.y - row_rect(row).y;
-    const bool artwork = shelf_cover_frame_ready();
+    const bool artwork = shelf_cover_row_ready(row);
     ui_fill_rect_fast(image, UI_GRAY_LIGHT, fb);
     if (artwork && app_settings_main_fast_refresh() && s_view==SHELF && fast_cover_matches(row,image)) {
         ui_blit_mono_bitmap(fb,image,s_covers[row].fast_bits,SHELF_FAST_COVER_STRIDE);
@@ -6040,7 +6238,11 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     bulk_io_hold(false);
     guard_draw_result(ctx->hl, err);
     if ((s_view==SHELF || s_view==MANAGE) && err==EPD_DRAW_SUCCESS) {
-        if ((redraw==APP_REDRAW_PAGE || redraw==APP_REDRAW_FULL) && shelf_cover_frame_ready()) s_cover_dirty_mask=0;
+        // 62 A：整页重绘只兑现「已经画出图」的那些格；未就绪的格仍是占位，脏位要留住，
+        // 否则它一就绪就没有下一次推屏的理由了。
+        // 62 A: a full repaint settles only the cells that actually painted artwork; a cell
+        // still showing its placeholder keeps its dirty bit, or nothing would push it later.
+        if (redraw==APP_REDRAW_PAGE || redraw==APP_REDRAW_FULL) s_cover_dirty_mask &= ~shelf_cover_ready_mask();
         else if (s_cover_batch_present_pending) s_cover_dirty_mask &= ~s_cover_present_mask;
     }
     s_cover_present_mask=0;

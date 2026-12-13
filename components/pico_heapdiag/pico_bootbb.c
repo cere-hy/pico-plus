@@ -86,6 +86,10 @@ static int64_t s_t0;           // 起点 / origin
 static esp_timer_handle_t s_timer;
 static bool s_active;
 static bool s_gave_up;
+// 62 D3：60 s 停采后置位；poll 只用它压掉心跳，不再压掉补吐。
+// 62 D3: set when sampling stops at 60 s; poll uses it to silence heartbeats only.
+static bool s_stopped;
+#define PICO_BOOTBB_STOP_US 60000000LL
 
 // ---- 26.9.19 S5：三条「一生只打一次」的游标 ------------------------------------
 // 26.9.18 真机上 header/cut/delta/floor/events 全部锁在 `if (from == 0)` 里，
@@ -206,6 +210,22 @@ static void bb_sample(void) {
 
 static void bb_tick(void *arg) {
     (void)arg;
+    // 62 D3：采样窗口 60 s 封口。61 批真机上它跑到 221 s（512 点存满才停），988 行
+    // boot 期日志持续占着串口，把「开机后到底在干什么」淹在堆水位里。
+    // 缓冲不丢：停采之后 poll 仍会把还没吐出去的点补齐，只是不再产生新点。
+    // 62 D3: the sampling window closes at 60 s. On the 61 run it kept going to 221 s
+    // (until the 512-point ring filled) and 988 boot lines drowned the serial port.
+    // Nothing is lost: poll still spills whatever was not printed yet, just no new points.
+    if (esp_timer_get_time() - s_t0 >= PICO_BOOTBB_STOP_US) {
+        if (!s_stopped) {
+            s_stopped = true;
+            esp_timer_stop(s_timer);
+            ESP_LOGW(TAG, "bootbb: stopped at t=%u ms (%u pts, %u notes)",
+                     (unsigned)((esp_timer_get_time() - s_t0) / 1000),
+                     (unsigned)s_n, (unsigned)s_notes);
+        }
+        return;
+    }
     bb_sample();
 }
 
@@ -610,7 +630,7 @@ void pico_bootbb_poll(void) {
     // sampled rising + stored flat = timer alive, heap simply did not move; sampled flat
     // too = the timer died; FULL = the ring filled and later changes are gone.
     const uint32_t now_ms = (uint32_t)(dt / 1000);
-    if (now_ms - s_hb_ms >= PICO_BOOTBB_HB_MS) {
+    if (!s_stopped && now_ms - s_hb_ms >= PICO_BOOTBB_HB_MS) {
         s_hb_ms = now_ms;
         ESP_LOGI(TAG,
                  "[DELAYED-BOOT] hb: t=%u ms, sampled %u, stored %u/%u%s, notes %u/%u, "

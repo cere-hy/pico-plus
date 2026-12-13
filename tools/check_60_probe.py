@@ -141,8 +141,8 @@ def run_all(d):
           "const int64_t fp0 = esp_timer_get_time();" in sel_item)
 
     # ---- 版本/身份码 ----
-    check("60D2", "版本 probe60 或更新（61 起沿用本线）、身份码 ≥138（minor*10+patch，不撞 131–137）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe6[01]"\)', cmake) is not None and
+    check("60D2", "版本 probe60 或更新（61/62 起沿用本线）、身份码 ≥138（minor*10+patch，不撞 131–137）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe6[012]"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0

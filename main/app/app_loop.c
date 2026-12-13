@@ -2297,6 +2297,13 @@ void app_loop_run(const app_loop_config_t* config) {
             if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) held_key = -1;
             present_page(&ctx, current, &gesture, redraw);
         }
+        // 62 C：首页空闲建包。非首页、按下、抬手、触摸有效都算「忙」——一忙就丢半成品，
+        // 这条链从不与输入抢跑。/ 62 C: idle pack build, abandoned the moment anything is busy.
+        {
+            const bool pack_idle_busy = app_index_of(current) != 0 || ctx.pressed || ctx.released ||
+                                        (ctx.touch != NULL && ctx.touch->touched);
+            app_book_pack_idle_tick(ctx.now_ms, pack_idle_busy);
+        }
         if (ctx.user_activity) { last_input_ms = ctx.now_ms; ctx.user_activity = false; }
         uint32_t ble_input = ble_pt_input_serial();
         if (ble_input != last_ble_input) { last_ble_input = ble_input; last_input_ms = ctx.now_ms; }

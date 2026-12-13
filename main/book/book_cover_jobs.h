@@ -26,6 +26,14 @@ bool book_cover_jobs_submit(unsigned generation,unsigned slot,const book_cover_j
 /// 0 pending,1 transfers pixels,-1 failed; missing artwork renders its glyphs only on the UI thread.
 int book_cover_jobs_take(unsigned generation,unsigned slot,book_cover_result_t *result);
 void book_cover_jobs_cancel(unsigned generation);
+/// 62 A3：丢弃尚未开工的排队项并返回条数（正在解的那张跑完为止）。翻页时先问再换代次，
+/// 日志才有「丢了几张」这个数，否则换页只是静默清空。
+/// 62 A3: drop not-yet-started requests and report how many. A page turn asks first, then
+/// bumps the generation, so "how many were dropped" is observable instead of silent.
+unsigned book_cover_jobs_drop_queued(void);
+/// 62 D1：把失败/已取走的槽位复位成空，允许同一请求重投；正在跑的不动。
+/// 62 D1: clear a failed/taken slot so the same request can be re-queued; a running job is left alone.
+void book_cover_jobs_retry_slot(unsigned slot);
 /// 作废当前代次的结果，**不等待解码器**。插拔/换页这类「只要旧结果消失」的场合用它；
 /// `quiesce(0)` 不是它的替代——那是「宣布收口却不等」，B42 牙咬死这种写法。
 /// / Drop the current generation's results without joining the decoder. Use this when
