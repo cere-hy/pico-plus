@@ -4972,6 +4972,10 @@ static void reader_companion_overlay(uint8_t* fb, EpdRect right_rect) {
 // the frame's own draw time up by that much - a probe must not move its target.
 typedef struct {
     int64_t text_us, measure_us, bionic_us, ink_us, other_us, total_us;
+    // 57：ink 再拆三点。glyph 从 get_glyph 直接读，blit = ink − glyph，gap 是没盖住的部分。
+    int64_t mix_us, row_us, clear_us, glyph_us, blit_us, gap_us;
+    uint32_t hit_calls;
+    int64_t hit_us;
     int seg;
     bool valid;
 } frame_phases_t;
@@ -4987,6 +4991,13 @@ static void frame_phases_log(void) {
     ESP_LOGI(TAG, "layout: ink dt=%lldus", (long long)s_frame_ph.ink_us);
     ESP_LOGI(TAG, "layout: other dt=%lldus total=%lldus",
              (long long)s_frame_ph.other_us, (long long)s_frame_ph.total_us);
+    ESP_LOGI(TAG, "blit: mix dt=%lldus", (long long)s_frame_ph.mix_us);
+    ESP_LOGI(TAG, "blit: row dt=%lldus", (long long)s_frame_ph.row_us);
+    ESP_LOGI(TAG, "blit: clear dt=%lldus", (long long)s_frame_ph.clear_us);
+    ESP_LOGI(TAG, "blit: cover glyph=%lldus blit=%lldus gap=%lldus",
+             (long long)s_frame_ph.glyph_us, (long long)s_frame_ph.blit_us,
+             (long long)s_frame_ph.gap_us);
+    ttf_blit_hit_log(s_frame_ph.hit_calls, s_frame_ph.hit_us);
 }
 
 // 56 批：五段打点从 paint_reading 搬到本函数入口，覆盖开书首屏（55 只覆盖
@@ -5004,10 +5015,15 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     // Sync the orientation before taking the body rect: the first frame after an
     // orientation flip or a panel open/close reflows right here.
     page = ensure_body_orientation(page);
-    ui_text_set_system_scale(false);ui_clear_page(fb);
+    ui_text_set_system_scale(false);
+    // 57：clear 不在 ink 窗口（phase_reset 之前），单列出来；三点覆盖的是 ink − glyph。
+    const int64_t cl0 = esp_timer_get_time();
+    ui_clear_page(fb);
+    const int64_t cl_us = esp_timer_get_time() - cl0;
     // 计数器在绘制前清零，读取放在落墨全部结束之后（见函数尾）。
     // Reset before drawing; the read sits after all inking (see the tail).
     book_layout_phase_reset();
+    ttf_blit_probe_reset();
     // 视觉页寻址：单栏下左栏即传入页、右栏不存在，与旧路径逐位一致；双栏时同一入口
     // 给出两栏逻辑页，右栏按栏矩形增绘（本步休眠：cols==1 时右栏分支与 JOINT 分支
     // 都退化成与旧路径相同的单次 draw_page）。JOINT 页独占视觉页，draw_page 对它
@@ -5041,6 +5057,9 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
         if (cols > 1 && right != SIZE_MAX)
             book_layout_draw_page_from(fb, right, reader_column_rect(area, cols, 1), s_px, anchor);
     }
+    // 57：正文落墨一结束就关窗，外框/状态栏/反色选择框的文字不进 blit 账。
+    ttf_blit_stats_t blit;
+    ttf_blit_probe_read(&blit);
     /* 伴读态：右栏不画第二个逻辑页（reader_logical_pages 返 1），只叠覆盖层区域。
        插图页同样走 else 分支——地图按 1 建时 mode 恒 COLUMNS2、JOINT 分支不可达；
        出血宽随本出口发布为主栏宽，页内插图 band 天然收在主栏内，右栏不被盖。 */
@@ -5057,6 +5076,14 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     s_frame_ph.ink_us = ph_i - ph_b;
     s_frame_ph.other_us = dr_us - ph_m - ph_i;
     s_frame_ph.total_us = dr_us;
+    s_frame_ph.mix_us = blit.mix_us;
+    s_frame_ph.row_us = blit.row_us + book_layout_phase_blit_row_us();
+    s_frame_ph.clear_us = cl_us;
+    s_frame_ph.glyph_us = blit.glyph_us;
+    s_frame_ph.blit_us = ph_i - blit.glyph_us;
+    s_frame_ph.gap_us = s_frame_ph.blit_us - (s_frame_ph.mix_us + s_frame_ph.row_us);
+    s_frame_ph.hit_calls = blit.hit_calls;
+    s_frame_ph.hit_us = blit.hit_us;
     s_frame_ph.seg = app_settings_bionic() ? ttf_bionic_segments() : 0;
     s_frame_ph.valid = true;
 }

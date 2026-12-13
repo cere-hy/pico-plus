@@ -87,7 +87,38 @@ typedef struct {
     uint32_t mem_internal_free_kb; ///< 采点内部堆可用
     uint32_t mem_psram_free_kb;    ///< PSRAM 可用
     uint32_t mem_psram_largest_kb; ///< PSRAM 最大连续块
+    /* ---- 57 批：纯命中帧的取用账（additive） -------------------------------
+     * 56 的盲区：只有命中、没有栅格时，dump 整段静默，124 ms 的命中次数只能
+     * 借邻帧推。这里把命中次数与命中耗时单独记下来，纯命中帧也能出一行。
+     * 57-batch: a pure-hit frame used to print nothing; count hits and hit time
+     * so the frame can account for its own get_glyph cost.
+     * ---------------------------------------------------------------------- */
+    uint32_t hit_calls;            ///< 命中取用次数（本窗口）
+    int64_t hit_us;                ///< 命中取用累计耗时（本窗口）
 } ttf_bench_stats_t;
+
+/* ---- 57 批：首屏贴图三点拆解 ---------------------------------------------
+ * blit 窗口由 draw_reader 打开/关闭：mix = 字形像素混合（blit_glyph），
+ * row = 排版循环本体（warm/取字之外的推进与行内收尾），glyph = get_glyph。
+ * 三点都直接计时，不拿 ink 减出来兜底；clear 在 ink 窗口之外，单列。
+ * 57-batch: three directly-timed blit counters plus the get_glyph account.
+ * Nothing is derived by subtracting ink; clear sits outside the ink window.
+ * ------------------------------------------------------------------------ */
+typedef struct {
+    int64_t mix_us;        ///< 字形逐像素混合
+    int64_t row_us;        ///< 行循环本体（不含取字与混合）
+    int64_t glyph_us;      ///< get_glyph（命中+栅格）
+    int64_t hit_us;        ///< 其中命中取用耗时
+    uint32_t glyph_calls;  ///< get_glyph 调用次数
+    uint32_t hit_calls;    ///< 其中命中次数
+} ttf_blit_stats_t;
+
+void ttf_blit_probe_reset(void);
+void ttf_blit_probe_read(ttf_blit_stats_t *out);
+/// 锁外打印纯命中摘要：`glyph hit=N hit_us=Xus avg=Yus (probe)`。
+/// Print the pure-hit summary outside the draw lock.
+void ttf_blit_hit_log(uint32_t hit_calls, int64_t hit_us);
+
 
 #define TTF_FONT_BUILTIN "builtin"
 

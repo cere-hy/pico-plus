@@ -40,15 +40,16 @@ static book_layout_draw_cursor_t *s_idle_draw;
  * calls), bionic is a subset of ink measured only while bionic is on. The caller resets
  * before a frame and reads after it; the sum must reconcile with that frame's paint, and
  * any uncovered remainder is reported as `other` rather than hidden. */
-static int64_t s_ph_measure_us, s_ph_ink_us, s_ph_bionic_us;
+static int64_t s_ph_measure_us, s_ph_ink_us, s_ph_bionic_us, s_ph_row_us;
 void book_layout_phase_reset(void) {
-    s_ph_measure_us = s_ph_ink_us = s_ph_bionic_us = 0;
+    s_ph_measure_us = s_ph_ink_us = s_ph_bionic_us = s_ph_row_us = 0;
 }
 void book_layout_phase_read(int64_t *measure_us, int64_t *ink_us, int64_t *bionic_us) {
     if (measure_us) *measure_us = s_ph_measure_us;
     if (ink_us) *ink_us = s_ph_ink_us;
     if (bionic_us) *bionic_us = s_ph_bionic_us;
 }
+int64_t book_layout_phase_blit_row_us(void) { return s_ph_row_us; }
 static char* s_line;
 static size_t s_line_capacity;
 static EpdRect s_rect;
@@ -1610,6 +1611,7 @@ void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, 
             // Bionic reading is on only while this line paints; the faux bold never moves an
             // advance, so width, breaking and tracking are untouched.
             const bool ph_bionic = app_settings_bionic();
+            const int64_t ph_row0 = esp_timer_get_time();
             ttf_draw_set_bionic(ph_bionic);
             if (line_is_justified(heading, align, final_line, line_width, available)) {
                 // 目标宽度取自 line_ink_width，与上面的反色矩形同源——两处各算一遍正是
@@ -1622,6 +1624,7 @@ void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, 
                 ttf_draw_text_px_spaced(fb, x, baseline, line_px, s_line, s_tracking_px, fg, bg);
             else
                 ttf_draw_text_px(fb, x, baseline, line_px, s_line, EPD_DRAW_ALIGN_LEFT, fg, bg);
+            const int64_t ph_row1 = esp_timer_get_time();
             // 画完把游标还回去：页面其它文字、界面和状态栏都按系统字体走。
             // Hand the cursor back: every other page, the UI and the status bar use the system
             // face.
@@ -1630,6 +1633,9 @@ void book_layout_draw_page_from(uint8_t* fb, size_t page, EpdRect rect, int px, 
             ttf_font_select(TTF_FONT_SLOT_SYSTEM);
             int64_t ph_i1 = esp_timer_get_time();
             s_ph_ink_us += ph_i1 - ph_i0;
+            // 57：行内除绘制调用之外的全部（set_bionic/字体切换/收尾），与 ttf 侧的
+            // 循环推进相加构成 row；绘制调用内部由 mix/glyph/row 各自结账。
+            s_ph_row_us += (ph_row0 - ph_i0) + (ph_i1 - ph_row1);
             if (ph_bionic) s_ph_bionic_us += ph_i1 - ph_i0;
         }
         else {

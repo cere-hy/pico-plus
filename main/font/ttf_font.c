@@ -334,6 +334,58 @@ static ttf_work_t* work;
  * 贴图与清屏留在 other，传输在 display 段，不混进这里。 */
 static int64_t s_glyph_us;
 
+/* 57 批：首屏贴图三点。窗口由 draw_reader 打开，绘制锁保证预排任务不会串进来。
+ * 全部直接计时；mix 在 blit_glyph 内、glyph 在 get_glyph 内、row 在排版循环内。 */
+static bool s_blit_probe;
+static int64_t s_blit_mix_us;
+static int64_t s_blit_row_us;
+static int64_t s_blit_glyph_us;
+static int64_t s_blit_hit_us;
+static uint32_t s_blit_glyph_calls;
+static uint32_t s_blit_hit_calls;
+// 只有落墨循环里的取字才算 blit 账；断行/量宽也会取字形，那些属于 measure。
+static int s_text_draw_depth;
+
+void ttf_blit_probe_reset(void) {
+    s_blit_mix_us = s_blit_row_us = s_blit_glyph_us = s_blit_hit_us = 0;
+    s_blit_glyph_calls = s_blit_hit_calls = 0;
+    s_blit_probe = true;
+}
+
+void ttf_blit_probe_read(ttf_blit_stats_t *out) {
+    s_blit_probe = false;
+    if (out == NULL) return;
+    out->mix_us = s_blit_mix_us;
+    out->row_us = s_blit_row_us;
+    out->glyph_us = s_blit_glyph_us;
+    out->hit_us = s_blit_hit_us;
+    out->glyph_calls = s_blit_glyph_calls;
+    out->hit_calls = s_blit_hit_calls;
+}
+
+// 锁外调用：UART 不进测量窗口。
+void ttf_blit_hit_log(uint32_t hit_calls, int64_t hit_us) {
+    if (hit_calls == 0) return;
+    ESP_LOGI(TAG, "glyph hit=%u hit_us=%lldus avg=%lldus (probe)",
+             (unsigned)hit_calls, (long long)hit_us,
+             (long long)(hit_us / (int64_t)hit_calls));
+}
+
+// 行循环计时的三个小宏：TICK 开窗，ADD 结账并续窗，SKIP 只续窗不结账
+// （取字与混合由各自函数记账，不能在 row 里重复计）。
+#define BLIT_ROW_TICK() int64_t _blit_row_t0 = s_blit_probe ? esp_timer_get_time() : 0
+#define BLIT_ROW_ADD() do { \
+    if (s_blit_probe) { \
+        const int64_t _blit_now = esp_timer_get_time(); \
+        s_blit_row_us += _blit_now - _blit_row_t0; \
+        _blit_row_t0 = _blit_now; \
+    } \
+} while (0)
+#define BLIT_ROW_SKIP() do { \
+    if (s_blit_probe) _blit_row_t0 = esp_timer_get_time(); \
+} while (0)
+
+
 static TaskHandle_t s_phase_owner[2];
 static ttf_bench_stats_t s_bench[2];
 static int64_t bench_start_us[2];
@@ -2452,6 +2504,10 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
 static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
     if (!font_ready) return NULL;
     const int64_t g0 = bench_on ? esp_timer_get_time() : 0;
+    // 57：同一把尺也给 blit 探针，取用耗时不再靠 present 的累计值反推。
+    // 量宽/断行也会调到这里，只有绘制循环内（depth>0）才记账。
+    const bool bp = s_blit_probe && s_text_draw_depth > 0;
+    const int64_t b0 = bp ? esp_timer_get_time() : 0;
     pixel_height = clamp_px(pixel_height);
     if (bench_on) bench.glyphs++;
     glyph_entry_t* entry = cache_lookup(codepoint, pixel_height);
@@ -2459,7 +2515,17 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
         if (bench_on) {
             bench.hits++;
             bench.fault_arena++;
-            s_glyph_us += esp_timer_get_time() - g0;
+            const int64_t dt = esp_timer_get_time() - g0;
+            s_glyph_us += dt;
+            bench.hit_us += dt;
+            bench.hit_calls++;
+        }
+        if (bp) {
+            const int64_t dt = esp_timer_get_time() - b0;
+            s_blit_glyph_us += dt;
+            s_blit_hit_us += dt;
+            s_blit_glyph_calls++;
+            s_blit_hit_calls++;
         }
         return entry;
     }
@@ -2472,6 +2538,10 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
     if (bench_on) {
         bench.raster_us += esp_timer_get_time() - t0;
         s_glyph_us += esp_timer_get_time() - g0;
+    }
+    if (bp) {
+        s_blit_glyph_us += esp_timer_get_time() - b0;
+        s_blit_glyph_calls++;
     }
     return entry;
 }
@@ -2833,6 +2903,16 @@ void ttf_probe_dump(const char* tag) {
     if (bench.raster_calls == 0 && bench.fio_calls == 0 && bench.cache_drop == 0
         && bench.cache_evict == 0) {
         int slot = probe_slot();
+        // 57：纯命中帧不再整段静默——命中次数与耗时都是本帧实测，不借邻帧。
+        if (bench.hit_calls > 0) {
+            ttf_bench_stats_t st;
+            ttf_probe_end(&st);
+            ESP_LOGI(TAG, "glyph hit=%u hit_us=%lldus avg=%lldus (%s)",
+                     (unsigned)st.hit_calls, (long long)st.hit_us,
+                     (long long)(st.hit_us / (int64_t)st.hit_calls),
+                     (tag != NULL) ? tag : "probe");
+            return;
+        }
         if (slot >= 0) s_phase_owner[slot] = NULL;
         return;
     }
@@ -3293,6 +3373,8 @@ int ttf_bionic_segments(void) { return s_bionic_segments; }
 static void blit_glyph(uint8_t* fb, const glyph_entry_t* glyph, int x, int y,
                        uint8_t fg, uint8_t bg, bool bold) {
     if (!glyph || !glyph->bitmap || glyph->width <= 0 || glyph->height <= 0) return;
+    // 57：mix 只包像素循环，取字与推进在别处记账，三段互不重叠。
+    const int64_t m0 = s_blit_probe ? esp_timer_get_time() : 0;
     if (!bold) {
         for (int gy = 0; gy < glyph->height; ++gy) {
             const int yy = y - glyph->top + gy;
@@ -3302,6 +3384,7 @@ static void blit_glyph(uint8_t* fb, const glyph_entry_t* glyph, int x, int y,
                                           mix_ink(alpha, fg, bg) << 4, fb);
             }
         }
+        if (s_blit_probe) s_blit_mix_us += esp_timer_get_time() - m0;
         return;
     }
     const int w = glyph->width;
@@ -3315,6 +3398,7 @@ static void blit_glyph(uint8_t* fb, const glyph_entry_t* glyph, int x, int y,
                                       mix_ink(alpha, fg, bg) << 4, fb);
         }
     }
+    if (s_blit_probe) s_blit_mix_us += esp_timer_get_time() - m0;
 }
 
 /* 喂一个码点并返回是否处于加粗段；新词计入本页段数。*/
@@ -3338,6 +3422,7 @@ int ttf_draw_text_px(
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
 ) {
     if (!font_ready || framebuffer == NULL || text == NULL) return x;
+    BLIT_ROW_TICK();
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
 
@@ -3348,9 +3433,11 @@ int ttf_draw_text_px(
     } else if (align & EPD_DRAW_ALIGN_RIGHT) {
         cursor_x = x - measure_width(pixel_height, text);
     }
+    BLIT_ROW_ADD();
 
     const char* cursor = text;
     uint32_t prev_cp = 0;
+    ++s_text_draw_depth;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
@@ -3360,11 +3447,16 @@ int ttf_draw_text_px(
            before the glyph lookup so a missing glyph cannot shift word boundaries. */
         const bool bold = bionic_bold(&bold_st, cp, cursor);
         probe_note_bold(bold);
+        BLIT_ROW_ADD();
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
-        if (glyph == NULL) continue;
+        BLIT_ROW_SKIP();
+        if (glyph == NULL) { BLIT_ROW_ADD(); continue; }
         blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
+        BLIT_ROW_SKIP();
         cursor_x += glyph->advance_x;
+        BLIT_ROW_ADD();
     }
+    --s_text_draw_depth;
     return cursor_x;
 }
 
@@ -3406,12 +3498,15 @@ int ttf_draw_text_px_spaced(
         return ttf_draw_text_px(framebuffer, x, y, pixel_height, text, EPD_DRAW_ALIGN_LEFT, fg, bg);
     }
     if (!font_ready || framebuffer == NULL || text == NULL) return x;
+    BLIT_ROW_TICK();
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
     int cursor_x = x;
     br_bold_state_t bold_st = {0, 0};
     const char* cursor = text;
     uint32_t prev_cp = 0;
+    BLIT_ROW_ADD();
+    ++s_text_draw_depth;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
@@ -3421,12 +3516,17 @@ int ttf_draw_text_px_spaced(
            before the glyph lookup so a missing glyph cannot shift word boundaries. */
         const bool bold = bionic_bold(&bold_st, cp, cursor);
         probe_note_bold(bold);
+        BLIT_ROW_ADD();
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
-        if (glyph == NULL) continue;
+        BLIT_ROW_SKIP();
+        if (glyph == NULL) { BLIT_ROW_ADD(); continue; }
         blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
+        BLIT_ROW_SKIP();
         cursor_x += glyph->advance_x;
         if (*cursor) cursor_x += tracking_px;
+        BLIT_ROW_ADD();
     }
+    --s_text_draw_depth;
     return cursor_x;
 }
 
@@ -3712,6 +3812,7 @@ int ttf_draw_text_px_fitted(
     int tracking_px, int target_width, uint8_t fg, uint8_t bg
 ) {
     if (!font_ready || !framebuffer || !text || !*text) return x;
+    BLIT_ROW_TICK();
     pixel_height = clamp_px(pixel_height);
     // 经典态：不做两端对齐，直接按自然宽逐字画（ragged right）。这是「关掉 = 回到
     // [122]」在绘制侧的唯一落点——留在这里而不是在调用方，才不会漏掉别的调用点。
@@ -3737,6 +3838,8 @@ int ttf_draw_text_px_fitted(
     br_bold_state_t bold_st = {0, 0};
     const char *cursor = text;
     uint32_t prev_cp = 0;
+    BLIT_ROW_ADD();
+    ++s_text_draw_depth;
     while (*cursor) {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
@@ -3744,9 +3847,12 @@ int ttf_draw_text_px_fitted(
         prev_cp = cp;
         const bool bold = bionic_bold(&bold_st, cp, cursor);
         probe_note_bold(bold);
+        BLIT_ROW_ADD();
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
+        BLIT_ROW_SKIP();
         if (glyph) blit_glyph(framebuffer, glyph, cursor_x, y, fg, bg, bold);
         if (glyph) cursor_x += glyph->advance_x;
+        BLIT_ROW_SKIP();
         if (*cursor) {
             const char* peek = cursor;
             uint32_t next = decode_utf8(&peek);
@@ -3763,7 +3869,9 @@ int ttf_draw_text_px_fitted(
                 ++adjusted;
             }
         }
+        BLIT_ROW_ADD();
     }
+    --s_text_draw_depth;
     return cursor_x;
 }
 

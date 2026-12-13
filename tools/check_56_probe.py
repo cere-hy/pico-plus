@@ -112,14 +112,14 @@ def run_all(d):
           "if (fresh) ++s_bionic_segments;" in fontc)
 
     # ---- D 纪律 ----
-    check("56D1", "版本串是本批 probe",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe56"\)', cmake) is not None)
+    check("56D1", "版本串仍在本条 probe 线（56 起逐批前移，不锁死批号）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(5[5-9]|[6-9]\d)"\)', cmake) is not None)
     # 版本串不在本条 probe 线时，身份码一项交给 D1 单独判，避免一处变异红两条。
     # When the version is not on this probe line, let D1 own that failure alone.
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe56', cmake)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(5[5-9]|[6-9]\d)', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 134
-    check("56D2", "身份码 = minor*10+patch，且不撞 131/132/133（本批 134）",
-          ident == 134 and ident not in (131, 132, 133) and
+    check("56D2", "身份码 = minor*10+patch，从 134 起且不撞 131/132/133",
+          ident >= 134 and ident not in (131, 132, 133) and
           "minor * 10 + patch" in loop)
     check("56D3", "55 的恒真判据已废止（A3 改成残差形态，并断言旧式不出现）",
           'dr_us - ph_m - ph_i' in c55 and
@@ -147,8 +147,8 @@ def main():
             "dup-exit": ("book", "    ESP_LOGI(TAG, \"paint cached=%d ms=%lld\", cached, paint_us / 1000);",
                          "    ESP_LOGI(TAG, \"paint cached=%d ms=%lld\", cached, paint_us / 1000);\n"
                          "    ESP_LOGI(TAG, \"layout: measure dt=%lldus\", 0LL);"),
-            "ver-stale": ("cmake", "0.3.9-pico26.12.14-probe56", "0.3.9-pico26.12.13-probe55"),
-            "id-collide": ("cmake", "0.3.9-pico26.12.14-probe56", "0.3.9-pico26.12.13-probe56"),
+            "ver-stale": ("cmake", "0.3.9-pico26.12.15-probe57", "0.3.9-pico26.12.15-probe54"),
+            "id-collide": ("cmake", "0.3.9-pico26.12.15-probe57", "0.3.9-pico26.12.13-probe57"),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

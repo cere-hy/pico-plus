@@ -161,3 +161,6 @@ int book_layout_draw_slice(uint8_t *fb,size_t page,EpdRect rect,int px,book_layo
 /// read covers every logical page of that frame.
 void book_layout_phase_reset(void);
 void book_layout_phase_read(int64_t *measure_us, int64_t *ink_us, int64_t *bionic_us);
+/// 57 批：落墨窗口里行首/行尾的非绘制耗时（set_bionic、字体切换、循环收尾）。
+/// 57: non-draw line overhead inside the ink window; blit/row split uses it.
+int64_t book_layout_phase_blit_row_us(void);
