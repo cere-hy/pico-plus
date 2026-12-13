@@ -68,10 +68,10 @@ def run_all(d):
     fitted = body(fontc, "int ttf_draw_text_px_fitted(", "void ttf_draw_text_px_bw(")
 
     # ---- A 贴图三点 ----
-    check("57A1", "blit 三行 + 覆盖行齐全（mix/row/clear/cover）",
+    check("57A1", "blit 三行 + 覆盖行齐全（mix/row/clear/cover+calls）",
           all(s in fp for s in ('"blit: mix dt=%lldus"', '"blit: row dt=%lldus"',
                                 '"blit: clear dt=%lldus"',
-                                '"blit: cover glyph=%lldus blit=%lldus gap=%lldus"')))
+                                '"blit: cover glyph=%lldus blit=%lldus gap=%lldus calls=%u"')))
     check("57A2", "mix 直接计时在 blit_glyph 内，普通与加粗两条出口各结一次",
           "const int64_t m0 = s_blit_probe ? esp_timer_get_time() : 0;" in blitfn and
           blitfn.count("s_blit_mix_us += esp_timer_get_time() - m0;") == 2)

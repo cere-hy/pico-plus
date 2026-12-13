@@ -4974,6 +4974,7 @@ typedef struct {
     int64_t text_us, measure_us, bionic_us, ink_us, other_us, total_us;
     // 57：ink 再拆三点。glyph 从 get_glyph 直接读，blit = ink − glyph，gap 是没盖住的部分。
     int64_t mix_us, row_us, clear_us, glyph_us, blit_us, gap_us;
+    uint32_t glyph_calls;
     uint32_t hit_calls;
     int64_t hit_us;
     int seg;
@@ -4994,9 +4995,9 @@ static void frame_phases_log(void) {
     ESP_LOGI(TAG, "blit: mix dt=%lldus", (long long)s_frame_ph.mix_us);
     ESP_LOGI(TAG, "blit: row dt=%lldus", (long long)s_frame_ph.row_us);
     ESP_LOGI(TAG, "blit: clear dt=%lldus", (long long)s_frame_ph.clear_us);
-    ESP_LOGI(TAG, "blit: cover glyph=%lldus blit=%lldus gap=%lldus",
+    ESP_LOGI(TAG, "blit: cover glyph=%lldus blit=%lldus gap=%lldus calls=%u",
              (long long)s_frame_ph.glyph_us, (long long)s_frame_ph.blit_us,
-             (long long)s_frame_ph.gap_us);
+             (long long)s_frame_ph.gap_us, (unsigned)s_frame_ph.glyph_calls);
     ttf_blit_hit_log(s_frame_ph.hit_calls, s_frame_ph.hit_us);
 }
 
@@ -5080,6 +5081,7 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     s_frame_ph.row_us = blit.row_us + book_layout_phase_blit_row_us();
     s_frame_ph.clear_us = cl_us;
     s_frame_ph.glyph_us = blit.glyph_us;
+    s_frame_ph.glyph_calls = blit.glyph_calls;
     s_frame_ph.blit_us = ph_i - blit.glyph_us;
     s_frame_ph.gap_us = s_frame_ph.blit_us - (s_frame_ph.mix_us + s_frame_ph.row_us);
     s_frame_ph.hit_calls = blit.hit_calls;
