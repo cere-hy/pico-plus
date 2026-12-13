@@ -85,7 +85,7 @@ def run_all(d):
           "s_frame_ph.row_other_us = s_frame_ph.row_us - blit.warm_us;" in dr and
           "if (s_frame_ph.row_other_us < 0) s_frame_ph.row_other_us = 0;" in dr)
     check("58A4", "日志出 warm 与 row_other 两行（锁外出口）",
-          '"blit: warm dt=%lldus"' in fp and '"blit: row_other dt=%lldus"' in fp)
+          '"blit: warm dt=%lldus' in fp and '"blit: row_other dt=%lldus"' in fp)
     check("58A5", "闭合口径不变：blit = 落墨 − glyph，gap = blit − (mix+row)",
           "s_frame_ph.blit_us = ph_i - blit.glyph_us;" in dr and
           "s_frame_ph.gap_us = s_frame_ph.blit_us - (s_frame_ph.mix_us + s_frame_ph.row_us);" in dr)
@@ -120,12 +120,12 @@ def run_all(d):
     check("58C2", "draw-miss 行给出本帧 n/us/avg",
           '"ttf_font: draw-miss n=%u us=%lldus avg=%lldus (probe)"' in fp)
     check("58C3", "present 行补 gd：draw_reader 内的取字份额，可与 glyph 对差",
-          "gd=%lld display=" in fp or "gd=%lld display=" in book)
+          "gd=%lld" in fp or "gd=%lld" in book)
 
     # ---- D 纪律 ----
-    check("58D1", "版本串是本批 probe58（补丁位随批次前移）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe58"\)', cmake) is not None)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe58', cmake)
+    check("58D1", "版本串是本批 probe58（补丁位随批次前移，允许 58b 尾缀）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe58[a-z]?"\)', cmake) is not None)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe58[a-z]?', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 136
     check("58D2", "身份码 = minor*10+patch = 136，131–135 均已用",
           ident == 136 and ident not in (131, 132, 133, 134, 135) and

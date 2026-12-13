@@ -4981,6 +4981,9 @@ typedef struct {
     int64_t warm_us, row_other_us;
     int64_t fio_sd_us, raster_us;
     uint32_t fio_sd_calls, fio_hit, fio_miss, fio_bytes, raster_n;
+    /* 58b：warm 明细三列 + 窗口清零前的取字（measure 份额） */
+    uint32_t warm_blocks, warm_bytes, warm_calls;
+    int64_t pre_glyph_us;
     int64_t glyph_dr_us;
     int seg;
     bool valid;
@@ -5000,7 +5003,9 @@ static void frame_phases_log(void) {
     ESP_LOGI(TAG, "blit: mix dt=%lldus", (long long)s_frame_ph.mix_us);
     ESP_LOGI(TAG, "blit: row dt=%lldus", (long long)s_frame_ph.row_us);
     ESP_LOGI(TAG, "blit: clear dt=%lldus", (long long)s_frame_ph.clear_us);
-    ESP_LOGI(TAG, "blit: warm dt=%lldus", (long long)s_frame_ph.warm_us);
+    ESP_LOGI(TAG, "blit: warm dt=%lldus blocks=%u bytes=%u calls=%u",
+             (long long)s_frame_ph.warm_us, (unsigned)s_frame_ph.warm_blocks,
+             (unsigned)s_frame_ph.warm_bytes, (unsigned)s_frame_ph.warm_calls);
     ESP_LOGI(TAG, "blit: row_other dt=%lldus", (long long)s_frame_ph.row_other_us);
     ESP_LOGI(TAG, "blit: cover glyph=%lldus blit=%lldus gap=%lldus calls=%u",
              (long long)s_frame_ph.glyph_us, (long long)s_frame_ph.blit_us,
@@ -5101,6 +5106,10 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     s_frame_ph.glyph_calls = blit.glyph_calls;
     s_frame_ph.blit_us = ph_i - blit.glyph_us;
     s_frame_ph.warm_us = blit.warm_us;
+    s_frame_ph.warm_blocks = blit.warm_blocks;
+    s_frame_ph.warm_bytes = blit.warm_bytes;
+    s_frame_ph.warm_calls = blit.warm_calls;
+    s_frame_ph.pre_glyph_us = blit.pre_glyph_us;
     s_frame_ph.row_other_us = s_frame_ph.row_us - blit.warm_us;
     if (s_frame_ph.row_other_us < 0) s_frame_ph.row_other_us = 0;
     s_frame_ph.fio_sd_us = blit.fio_sd_us;
@@ -5110,7 +5119,9 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     s_frame_ph.fio_bytes = blit.fio_bytes;
     s_frame_ph.raster_n = blit.raster_n;
     s_frame_ph.raster_us = blit.raster_us;
-    s_frame_ph.glyph_dr_us = ttf_probe_glyph_us();
+    /* 58b 修 3：gd 取绘制窗口内的取字（blit 结构），present 的 glyph 取本帧累计——
+     * 两者同源、差就是 measure 期断行取字，58 那 44.3 ms 的谜底在这里。 */
+    s_frame_ph.glyph_dr_us = blit.glyph_us;
     s_frame_ph.gap_us = s_frame_ph.blit_us - (s_frame_ph.mix_us + s_frame_ph.row_us);
     s_frame_ph.hit_calls = blit.hit_calls;
     s_frame_ph.hit_us = blit.hit_us;
@@ -5878,9 +5889,11 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     if (glyph_us > draw_us) glyph_us = draw_us;
     /* 58：gd = draw_reader 内的取字累计（blit 窗口结束时刻）。present glyph 减 gd
      * 就是正文绘制之外的取字份额，用来分清绘制线程的钱与 prep 重叠。 */
-    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) gd=%lld display=%lld join=%lld ms bionic=%d",
+    /* pre = 绘制窗口清零前的取字（measure 份额）；gd = 绘制窗口内取字。
+     * glyph − gd − pre 只能来自窗口外的路径，非零就要追。 */
+    ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) gd=%lld pre=%lld display=%lld join=%lld ms bionic=%d",
              draw_us / 1000, glyph_us / 1000, (draw_us - glyph_us) / 1000,
-             s_frame_ph.glyph_dr_us / 1000,
+             s_frame_ph.glyph_dr_us / 1000, s_frame_ph.pre_glyph_us / 1000,
              (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000,
              app_settings_bionic() ? 1 : 0);
     ttf_probe_glyph_reset();
@@ -6732,6 +6745,9 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     ESP_LOGI(TAG, "sidecar retired (54): no generation on open");
     // 已有副文件时才排映射装载；现网无 .sdr 文件，这一步恒为 no-op。
     arm_mapload(path);
+    // 58b：首次开书量一次 SD 顺序读带宽（只跑一次）。整页 warm 立不立项只认这个数。
+    // One 512 KB sequential read per boot; the merge decision keys off this number alone.
+    ttf_io_bench_seq();
     return true;
 }
 static bool open_book(app_ctx_t *ctx, const char *path) {

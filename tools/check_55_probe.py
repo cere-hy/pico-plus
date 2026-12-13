@@ -103,7 +103,7 @@ def run_all(d):
 
     # ---- D 账面 ----
     check("55D1", "版本串仍在本条 probe 线（55 起逐批前移，不锁死批号）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(5[5-9]|[6-9]\d)"\)', cmake) is not None)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(5[5-9]|[6-9]\d)[a-z]?"\)', cmake) is not None)
     check("55D2", "JPEG 失败只有一条可读日志（书名+尺寸+耗时+大块前后）",
           '"jpeg: decode failed book=\\"%s\\"' in cover and "plarge %uK->%uK dt=%lldms" in cover and
           "esp_jpeg loop exhausted" not in cover)

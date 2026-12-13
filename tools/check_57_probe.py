@@ -120,8 +120,8 @@ def run_all(d):
 
     # ---- C 纪律 ----
     check("57C1", "版本串仍在 probe 线上（57 及之后各批不锁死批号）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(5[7-9]|[6-9]\d)"\)', cmake) is not None)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(5[7-9]|[6-9]\d)', cmake)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(5[7-9]|[6-9]\d)[a-z]?"\)', cmake) is not None)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(5[7-9]|[6-9]\d)[a-z]?', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 135
     check("57C2", "身份码 = minor*10+patch，且不撞 131–134（57 起为 135）",
           ident >= 135 and ident not in (131, 132, 133, 134) and

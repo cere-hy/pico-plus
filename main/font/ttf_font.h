@@ -118,6 +118,11 @@ typedef struct {
     uint32_t fio_hit;      ///< 块命中次数
     uint32_t fio_miss;     ///< 块未命中（实读）块数
     uint32_t fio_bytes;    ///< 实读字节
+    /* 58b：warm 明细三列，与 fio(draw) 对表判合并率 */
+    uint32_t warm_blocks;  ///< warm 实际装载的块数
+    uint32_t warm_bytes;   ///< warm 实际读到的字节
+    uint32_t warm_calls;   ///< warm 发起的读次数（合并后）
+    int64_t pre_glyph_us;  ///< 本窗口清零前已累计的取字（measure 期份额）
     uint32_t raster_n;     ///< 绘制窗口内现栅格字形数（miss）
     int64_t raster_us;     ///< 绘制窗口内栅格累计耗时
 } ttf_blit_stats_t;
@@ -127,6 +132,9 @@ void ttf_blit_probe_read(ttf_blit_stats_t *out);
 /// 锁外打印纯命中摘要：`glyph hit=N hit_us=Xus avg=Yus (probe)`。
 /// Print the pure-hit summary outside the draw lock.
 void ttf_blit_hit_log(uint32_t hit_calls, int64_t hit_us);
+
+/* 58b：512 KB 顺序读带宽（MB/s），开书首次调用生效；整页 warm 立不立项只认这个数。 */
+void ttf_io_bench_seq(void);
 
 
 #define TTF_FONT_BUILTIN "builtin"

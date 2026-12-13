@@ -113,7 +113,7 @@ def run_all(d):
 
     # ---- D 纪律 ----
     check("56D1", "版本串仍在本条 probe 线（56 起逐批前移，不锁死批号）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(5[5-9]|[6-9]\d)"\)', cmake) is not None)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.12\.\d+-probe(5[5-9]|[6-9]\d)[a-z]?"\)', cmake) is not None)
     # 版本串不在本条 probe 线时，身份码一项交给 D1 单独判，避免一处变异红两条。
     # When the version is not on this probe line, let D1 own that failure alone.
     m = re.search(r'pico26\.(\d+)\.(\d+)-probe(5[5-9]|[6-9]\d)', cmake)

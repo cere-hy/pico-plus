@@ -357,6 +357,14 @@ static uint32_t s_blit_fio_miss;
 static uint32_t s_blit_fio_bytes;
 static uint32_t s_blit_raster_n;
 static int64_t s_blit_raster_us;
+/* 58b：warm 明细。s_warm_active 只在 warm_runs() 前后为真，绘制期栅格读不算 warm。 */
+static uint32_t s_blit_warm_blocks;
+static uint32_t s_blit_warm_bytes;
+static uint32_t s_blit_warm_calls;
+static bool s_warm_active;
+/* 58b：窗口清零前先把已累计的取字存下来——那是 measure 期（断行/量宽）的份额，
+ * present 的 glyph 与绘制窗口 gd 之间的差就是它。 */
+static int64_t s_blit_pre_glyph_us;
 #define BLIT_DRAW_ON (s_blit_probe && s_draw_call_depth > 0)
 
 void ttf_blit_probe_reset(void) {
@@ -365,7 +373,13 @@ void ttf_blit_probe_reset(void) {
     s_blit_warm_us = s_blit_fio_sd_us = s_blit_raster_us = 0;
     s_blit_fio_sd_calls = s_blit_fio_hit = s_blit_fio_miss = 0;
     s_blit_fio_bytes = s_blit_raster_n = 0;
+    s_blit_warm_blocks = s_blit_warm_bytes = s_blit_warm_calls = 0;
+    s_warm_active = false;
     s_draw_call_depth = 0;
+    /* 58b 修 3：s_glyph_us 原本只在 probe_open() 清零，blit 窗口读它读到的是上帧残留。
+     * 这里跟着窗口一起清零，present 的 glyph 与 gd 才同源可比；清零前的值留给 pre。 */
+    s_blit_pre_glyph_us = s_glyph_us;
+    s_glyph_us = 0;
     s_blit_probe = true;
 }
 
@@ -386,6 +400,10 @@ void ttf_blit_probe_read(ttf_blit_stats_t *out) {
     out->fio_bytes = s_blit_fio_bytes;
     out->raster_n = s_blit_raster_n;
     out->raster_us = s_blit_raster_us;
+    out->warm_blocks = s_blit_warm_blocks;
+    out->warm_bytes = s_blit_warm_bytes;
+    out->warm_calls = s_blit_warm_calls;
+    out->pre_glyph_us = s_blit_pre_glyph_us;
 }
 
 // 锁外调用：UART 不进测量窗口。
@@ -745,6 +763,11 @@ static bool io_load_block(uint32_t base) {
             s_blit_fio_sd_calls++;
             s_blit_fio_miss++;
             if (got > 0) s_blit_fio_bytes += (uint32_t)got;
+            if (s_warm_active) {
+                s_blit_warm_calls++;
+                s_blit_warm_blocks++;
+                if (got > 0) s_blit_warm_bytes += (uint32_t)got;
+            }
         }
     }
     if (got <= 0) {
@@ -843,6 +866,11 @@ static bool io_load_run(uint32_t base, int blocks) {
         s_blit_fio_sd_calls++;
         s_blit_fio_miss += (uint32_t)blocks;
         s_blit_fio_bytes += (uint32_t)blocks * TTF_IO_BLOCK;
+        if (s_warm_active) {
+            s_blit_warm_calls++;
+            s_blit_warm_blocks += (uint32_t)blocks;
+            s_blit_warm_bytes += (uint32_t)blocks * TTF_IO_BLOCK;
+        }
     }
     for (int i = 0; i < blocks; i++) {
         uint32_t b = base + (uint32_t)i * TTF_IO_BLOCK;
@@ -884,6 +912,34 @@ static void io_flush_touches(void) {
         i = j;
     }
     touch_n = 0;
+}
+
+/* 58b：SD 顺序读分母。整页 warm 立不立项只认这个数：≈2.5 MB/s 说明 207 ms 是带宽地板、
+ * 合并没有收益；≥8 MB/s 才有 100 ms 以上的空间。只跑一次，读进 run 缓冲，不进块缓存。 */
+void ttf_io_bench_seq(void) {
+    static bool s_seq_done;
+    if (s_seq_done) return;
+    s_seq_done = true;
+    if (font_mem != NULL || font_fd < 0 || io_run_buf == NULL) return;
+    const uint32_t chunk = (uint32_t)TTF_IO_RUN_MAX * TTF_IO_BLOCK;
+    const uint32_t total = 512u * 1024u;
+    const int64_t t0 = esp_timer_get_time();
+    uint32_t done = 0;
+    while (done < total) {
+        uint32_t n = total - done;
+        if (n > chunk) n = chunk;
+        if (!io_read_raw(done, io_run_buf, n)) break;
+        done += n;
+    }
+    const int64_t dt = esp_timer_get_time() - t0;
+    font_file_pos = UINT32_MAX;  // 顺序读把位置推走了，让下一次走 lseek。
+    if (done == 0 || dt <= 0) {
+        ESP_LOGW(TAG, "fio: seq failed bytes=%u (probe)", (unsigned)done);
+        return;
+    }
+    const double mbps = ((double)done / 1048576.0) * 1e6 / (double)dt;
+    ESP_LOGI(TAG, "fio: seq %uK dt=%lldus mbps=%.2f (probe)",
+             (unsigned)(done / 1024), (long long)dt, mbps);
 }
 
 static bool try_map_table_ex(
@@ -3483,9 +3539,14 @@ int ttf_draw_text_px(
     BLIT_ROW_ADD();
 
     ++s_draw_call_depth;
+    s_warm_active = s_blit_probe;
     const int64_t w0 = s_blit_probe ? esp_timer_get_time() : 0;
     warm_runs(pixel_height, text);
+    s_warm_active = false;
     if (s_blit_probe) s_blit_warm_us += esp_timer_get_time() - w0;
+    /* 58b 修 1：把 t0 推到 warm 之后。58 漏了这一步，循环首次 ADD 把整个 warm 又收进
+     * row，warm 在 row 里算了两次、gap 被推成 −205 ms。 */
+    BLIT_ROW_SKIP();
 
     const char* cursor = text;
     uint32_t prev_cp = 0;
@@ -3559,9 +3620,14 @@ int ttf_draw_text_px_spaced(
     uint32_t prev_cp = 0;
     BLIT_ROW_ADD();
     ++s_draw_call_depth;
+    s_warm_active = s_blit_probe;
     const int64_t w0 = s_blit_probe ? esp_timer_get_time() : 0;
     warm_runs(pixel_height, text);
+    s_warm_active = false;
     if (s_blit_probe) s_blit_warm_us += esp_timer_get_time() - w0;
+    /* 58b 修 1：把 t0 推到 warm 之后。58 漏了这一步，循环首次 ADD 把整个 warm 又收进
+     * row，warm 在 row 里算了两次、gap 被推成 −205 ms。 */
+    BLIT_ROW_SKIP();
 
     ++s_text_draw_depth;
     while (*cursor != '\0') {
@@ -3897,9 +3963,14 @@ int ttf_draw_text_px_fitted(
     uint32_t prev_cp = 0;
     BLIT_ROW_ADD();
     ++s_draw_call_depth;
+    s_warm_active = s_blit_probe;
     const int64_t w0 = s_blit_probe ? esp_timer_get_time() : 0;
     warm_runs(pixel_height, text);
+    s_warm_active = false;
     if (s_blit_probe) s_blit_warm_us += esp_timer_get_time() - w0;
+    /* 58b 修 1：把 t0 推到 warm 之后。58 漏了这一步，循环首次 ADD 把整个 warm 又收进
+     * row，warm 在 row 里算了两次、gap 被推成 −205 ms。 */
+    BLIT_ROW_SKIP();
 
     ++s_text_draw_depth;
     while (*cursor) {
