@@ -532,6 +532,14 @@ static void switch_to(
         (long long)(esp_timer_get_time()-probe_enter),(long long)(esp_timer_get_time()-probe_start));
 #endif
     ESP_LOGI(TAG, "page -> %s", next->title);
+    /* 59 D：退出书架的旗子挂在**退出动作**上，和 `page ->` 同一处落行。58b 的旗子
+     * 只由显示层 arm/disarm 记着，disarm 抢在消费帧前把它抹了；事件在、证据不在。
+     * 现在事件发生就先落一行，显示层那条（main refresh 前）只是第二份。 */
+    /* 59 D: the shelf-exit flag rides the exit ACTION and prints right next to `page ->`.
+     * In 58b only the display layer held it, and disarm wiped it before the consuming
+     * frame; the event happened but left no evidence. This line is written at the event;
+     * the display-layer line is a second copy. */
+    if (shelf_source) ESP_LOGI(TAG, "shelf exit: shelf_exit=1");
 }
 
 // 菜单页不是 app，单独画。/ The menu is not an app; present it here.

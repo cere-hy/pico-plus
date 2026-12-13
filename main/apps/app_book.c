@@ -2379,7 +2379,7 @@ static void search_finish(app_ctx_t* ctx, bool apply) {
 
 /* 51 批：书 tag = FNV-1a(书名 stem) 低 32 位，与 tools/subset_font.py 同算法；
  * 固件按这个 tag 找 `subset-<字体>-<tag>.ttf`，找不到就装主字体。 */
-static void apply_book_font_tag(const char* path) {
+static void book_stem_tag(const char* path, char* out, size_t cap) {
     const char* base = strrchr(path, '/');
     base = base != NULL ? base + 1 : path;
     char stem[128];
@@ -2391,11 +2391,90 @@ static void apply_book_font_tag(const char* path) {
         h ^= (uint32_t)*q;
         h *= 16777619u;
     }
+    snprintf(out, cap, "%08x", (unsigned)h);
+}
+
+static void apply_book_font_tag(const char* path) {
     char tag[16];
-    snprintf(tag, sizeof(tag), "%08x", (unsigned)h);
+    book_stem_tag(path, tag, sizeof(tag));
+    const char* base = strrchr(path, '/');
+    base = base != NULL ? base + 1 : path;
+    char stem[128];
+    strlcpy(stem, base, sizeof(stem));
+    char* dot = strrchr(stem, '.');
+    if (dot != NULL) *dot = '\0';
     ttf_font_set_book_tag(tag);
     ttf_font_set_book_path(path);
     ESP_LOGI(TAG, "book font tag=%s (%s)", tag, stem);
+}
+
+/* 59 E：书籍字体记忆。落在书旁 `.sdr/font.id`，两行：
+ *     tag=<书名哈希>
+ *     path=<字体路径，空 = 内置>
+ *
+ * 为什么带 tag：`.sdr` 目录只按文件名定位，改名/复制/同名的两本书会共用同一条记录；
+ * tag 与 apply_book_font_tag() 交给 ttf 的是同一个哈希，对不上就整条作废（不删，
+ * 等这本书自己下次重写）。这就是「挂进现有代际管理」——不另起存储，也不信目录名。
+ * 为什么空 path 也算有效：用户选「内置字体」同样是一个选择，必须能被记住，不能
+ * 因为文件不存在就退化成「没记过」再去读全局设置。
+ * 59: per-book font memory in `<book>.sdr/font.id`. The tag line is the FNV-1a of the
+ * book stem - the same hash the TTF layer already uses - so a renamed or copied book
+ * cannot inherit another book's face, and a stale record is ignored instead of applied.
+ * An empty path is a valid record too: "built-in" is a choice and must survive a reopen,
+ * not decay into "no memory" and fall back to the global setting. */
+static bool book_font_memo_file(const char* book_path, char* out, size_t cap) {
+    char dir[224];
+    if (!sidecar_book_dir(book_path, dir, sizeof(dir))) return false;
+    const int n = snprintf(out, cap, "%s/%s", dir, SIDECAR_FONT_MEMO);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool book_font_memo_read(const char* book_path, char* font, size_t cap) {
+    char file[224];
+    font[0] = 0;
+    if (!book_font_memo_file(book_path, file, sizeof(file))) return false;
+    FILE* f = fopen(file, "rb");
+    if (!f) return false;
+    char tag[16] = {0};
+    char line[TTF_FONT_PATH_MAX + 16];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "tag=", 4)) {
+            strlcpy(tag, line + 4, sizeof(tag));
+            tag[strcspn(tag, "\r\n")] = 0;
+        } else if (!strncmp(line, "path=", 5)) {
+            strlcpy(font, line + 5, cap);
+            font[strcspn(font, "\r\n")] = 0;
+        }
+    }
+    fclose(f);
+    char want[16];
+    book_stem_tag(book_path, want, sizeof(want));
+    if (strcmp(tag, want) != 0) {
+        ESP_LOGW(TAG, "font memo: stale tag=%s want=%s, ignored", tag[0] ? tag : "-", want);
+        font[0] = 0;
+        return false;
+    }
+    return true;
+}
+
+static void book_font_memo_write(const char* book_path) {
+    if (!book_path || !book_path[0]) return;
+    char file[224], tmp[240];
+    if (!book_font_memo_file(book_path, file, sizeof(file))) return;
+    // 内置闪存上的书没有 `.sdr`（白名单只放 /sdcard），静默跳过即可，不报错。
+    // Books on internal flash have no `.sdr` (the whitelist only allows /sdcard).
+    if (!sidecar_write_allowed(file)) return;
+    FILE* f = sidecar_atomic_begin(file, tmp, sizeof(tmp));
+    if (!f) return;
+    char tag[16];
+    book_stem_tag(book_path, tag, sizeof(tag));
+    const char* font = app_settings_font_path();
+    fprintf(f, "tag=%s\npath=%s\n", tag, font ? font : "");
+    if (!sidecar_atomic_commit(f, file, tmp)) {
+        ESP_LOGW(TAG, "font memo write failed: %s", file);
+        return;
+    }
+    ESP_LOGI(TAG, "font memo: tag=%s path=%s", tag, font && font[0] ? font : "(builtin)");
 }
 
 void app_book_apply_font_tag(const char* path) { apply_book_font_tag(path); }
@@ -4740,6 +4819,15 @@ static void draw_reader_images(uint8_t *fb, size_t page, EpdRect body) {
         // Center horizontally in the illustration region: with full bleed the image spans the
         // panel and no longer carries the body margins.
         EpdRect band = book_layout_image_rect();
+        /* 59 B：绘制桶。这段是首屏 365 ms 的全部出处，落点却在 phase_read 之后，所以
+         * 四段/blit/fio 都看不见它——只能自己计时。px 与 us/px 一起打：像素数是
+         * 「满屏上限 823,536」还是「缩后真实值」，59B2 就看这一行。 */
+        /* 59 B: the paint bucket. This loop is where the opening frame's 365 ms lives, and
+         * it runs after phase_read, so no text counter can see it. Pixel count and µs/px
+         * travel together: that is how 59B2 decides full-bleed vs shrunk. */
+        const int64_t p0 = esp_timer_get_time();
+        size_t painted_px = 0;
+        int painted = 0;
         for (int i = 0; i < reader_image_slots(page); ++i) {
             int y, width, height;
             if (!reader_image_slot(page, i, NULL, &y, &width, &height)) continue;
@@ -4757,6 +4845,8 @@ static void draw_reader_images(uint8_t *fb, size_t page, EpdRect body) {
                         epd_draw_pixel(left + ix, top + iy,
                             ui_image_dither_gray(inline_ink_gray(image->gray[(size_t)iy * image->width + ix]),
                                                  left + ix, top + iy), fb);
+                painted_px += (size_t)image->width * (size_t)image->height;
+                ++painted;
             } else if (height >= UI_PX_CAPTION + 4 && width >= 70) {
                 char notice[64]; copy_text(notice, sizeof(notice), "此插图暂无法显示");
                 fit_text(notice, UI_PX_CAPTION, width - 8);
@@ -4764,6 +4854,11 @@ static void draw_reader_images(uint8_t *fb, size_t page, EpdRect body) {
                            UI_PX_CAPTION, notice, EPD_DRAW_ALIGN_CENTER, false);
             }
         }
+        const int64_t p1 = esp_timer_get_time();
+        if (painted)
+            ESP_LOGI(TAG, "img: paint dt=%lldus px=%u slots=%d us/px=%.3f (probe)",
+                     (long long)(p1 - p0), (unsigned)painted_px, painted,
+                     painted_px ? (double)(p1 - p0) / (double)painted_px : 0.0);
     }
 }
 
@@ -4989,6 +5084,9 @@ typedef struct {
     bool valid;
 } frame_phases_t;
 static frame_phases_t s_frame_ph;
+/* 59 C：本拍到底有没有重绘。draw_reader 每跑一次 +1，present 前后各读一次——
+ * 58b 用「draw=0」近似它，结果把 9 个亚毫秒重绘帧误判成没画。 */
+static uint32_t s_frame_seq;
 
 static void frame_phases_log(void) {
     if (!s_frame_ph.valid) return;
@@ -5127,6 +5225,7 @@ static void draw_reader(uint8_t *fb,size_t page,int64_t text_us) {
     s_frame_ph.hit_us = blit.hit_us;
     s_frame_ph.seg = app_settings_bionic() ? ttf_bionic_segments() : 0;
     s_frame_ph.valid = true;
+    ++s_frame_seq;   /* 59 C：重绘计数器，present 用它区分「没画」与「画了但亚毫秒」 */
 }
 // 预渲染目标解析：给定当前逻辑页，求「下一视觉页」的左右逻辑页。
 // Resolve the prefetch target: from the current logical page, the next visual page's
@@ -5720,6 +5819,7 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     }
     int64_t start = esp_timer_get_time();
     const int64_t frame_minute=ui_nav_clock_minute();
+    const uint32_t seq_before = s_frame_seq;   /* 59 C：render 前后比一次，判断本拍是否重绘 */
     if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) render(ctx, ctx->fb);
     bool prep = kick_prep();
     int64_t drawn = esp_timer_get_time();
@@ -5884,19 +5984,29 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     } else s_du_count = 0;
     // 51 批：draw 段拆字形/其余。刷新（含面板 SPI 传输）在 display 段，不混进来。
     const int64_t draw_us = drawn - start;
-    int64_t glyph_us = ttf_probe_glyph_us();
-    if (glyph_us < 0) glyph_us = 0;
+    /* 59 C：glyph 与 gd 在**同一时刻**取——绘制窗口收口（ttf_blit_probe_read）时的快照，
+     * glyph = 窗口前 pre + 窗口内 gd。不再读 ttf_probe_glyph_us()：那个量在 blit 窗口
+     * 之后还会被外框/prep 改写，58b 的 33/71 帧「glyph=0 而 gd>0」就是被中途清零的。
+     * 未重绘的拍（差分短刷）不打读数，统一报 -1：58b 那 62 条残留 gd 纯噪音，本批起没有。
+     * 59 C: glyph and gd are taken at ONE instant - the snapshot at the blit window's close,
+     * glyph = pre + gd. ttf_probe_glyph_us() is no longer read: it keeps moving after the
+     * window (outer frame, prep), which is exactly how 33/71 frames read glyph=0 while gd>0.
+     * A frame that did not repaint reports -1: the 62 stale-gd lines of 58b are gone. */
+    const bool drew = s_frame_seq != seq_before;
+    int64_t glyph_us = drew ? (s_frame_ph.glyph_dr_us + s_frame_ph.pre_glyph_us) : -1;
     if (glyph_us > draw_us) glyph_us = draw_us;
-    /* 58：gd = draw_reader 内的取字累计（blit 窗口结束时刻）。present glyph 减 gd
-     * 就是正文绘制之外的取字份额，用来分清绘制线程的钱与 prep 重叠。 */
-    /* pre = 绘制窗口清零前的取字（measure 份额）；gd = 绘制窗口内取字。
-     * glyph − gd − pre 只能来自窗口外的路径，非零就要追。 */
+    const int64_t glyph_ms = drew ? glyph_us / 1000 : -1;
+    const int64_t other_ms = drew ? (draw_us - glyph_us) / 1000 : -1;
+    const int64_t gd_ms = drew ? s_frame_ph.glyph_dr_us / 1000 : -1;
+    const int64_t pre_ms = drew ? s_frame_ph.pre_glyph_us / 1000 : -1;
     ESP_LOGI(TAG, "present draw=%lld(glyph=%lld/other=%lld) gd=%lld pre=%lld display=%lld join=%lld ms bionic=%d",
-             draw_us / 1000, glyph_us / 1000, (draw_us - glyph_us) / 1000,
-             s_frame_ph.glyph_dr_us / 1000, s_frame_ph.pre_glyph_us / 1000,
+             draw_us / 1000, glyph_ms, other_ms, gd_ms, pre_ms,
              (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000,
              app_settings_bionic() ? 1 : 0);
-    ttf_probe_glyph_reset();
+    /* 59 C：present 结尾那次 ttf_probe_glyph_reset() 已去掉——清零只发生在下一次
+     * ttf_blit_probe_reset()，pre 才能把「窗口外取字」完整交给下一帧。 */
+    /* 59 C: the reset at the end of present is gone. Clearing now happens only in the next
+     * ttf_blit_probe_reset(), so `pre` hands the whole out-of-window share to that frame. */
     // 54：首帧已出，开书阶段的 IO 窗口结束，交回默认预填余量。
     // 54: the first frame is out; the open-phase IO window is over.
     bulk_io_hold(false);
@@ -6218,7 +6328,28 @@ static void release_page_images(void) {
     free(s_page_images); s_page_images = NULL; s_page_image_count = 0;
     s_page_images_for = SIZE_MAX;
 }
-static void prepare_inline_image(void) {
+/* 59 B：图片桶。解码发生在开书/换章里（帧外），绘制发生在 draw_reader_outer 里
+ * （帧内、phase_read 之后），两条路以前都没有一个自己的计数器——首屏 359 ms 只能
+ * 落进 other，四个文字桶一个都看不见它。这里把「解了多大、画了多少像素、每像素
+ * 多少微秒」摆出来，59B1/59B2 直接对账。
+ * 59: the image bucket. Decode runs during open/chapter load (outside any frame), paint
+ * inside draw_reader_outer after phase_read - neither had a counter of its own, so the
+ * opening frame's 359 ms could only show up in `other`. Source size, decoded size, pixel
+ * count and cost per pixel are what 59B1/59B2 reconcile against. */
+typedef struct {
+    unsigned page;
+    int slots;            /* -1 = 没走到取槽；0 = 这页无图 */
+    int decoded;
+    unsigned src_w, src_h, dst_w, dst_h;
+    size_t px;
+    bool shrink;
+} img_dec_t;
+static img_dec_t s_img_dec;
+static int64_t s_img_dec_us;   /* 最近一次 prepare_inline_image 的墙钟；open 的 p4 读它 */
+
+static void prepare_inline_image_impl(void) {
+    s_img_dec.page = (unsigned)s_page;
+    s_img_dec.slots = -1;
     // B′ 条件 4：掉盘时当前页位图已经解码在 PSRAM，**绝不再读卡**——这里的每一次
     // 读取都会落到一个已卸载的卷上。缓存保持原样（重排后由 reader_offline_rebind_images
     // 把页号与布局代次重新绑上），翻到别的页则自然不画（槽位不匹配），页脚有「卡已移除」。
@@ -6239,6 +6370,7 @@ static void prepare_inline_image(void) {
     // A missing illustration has no other symptom and every failure path used to be a silent
     // continue; record the outcome instead of guessing.
     int count = reader_image_slots(s_page);
+    s_img_dec.slots = count;
     if (changed_layout_or_image || count > 0) invalidate_prep();
     size_t psram_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!count || count > (int)HTML_TEXT_MAX_BLOCKS) {
@@ -6289,6 +6421,7 @@ static void prepare_inline_image(void) {
                 free(encoded);
                 continue;
             }
+            const size_t want_px = pixels;
             uint8_t *gray = alloc_page_bitmap(&width, &height, &pixels);
             if (gray == NULL) {
                 ESP_LOGW(TAG, "inline %d: no PSRAM for %u px (free %u)",
@@ -6297,10 +6430,18 @@ static void prepare_inline_image(void) {
                 free(encoded);
                 continue;
             }
+            if (pixels != (size_t)want_px) s_img_dec.shrink = true;
             book_cover_diag_book(s_book_title[0] ? s_book_title : s_title);
             if (book_image_grayscale(encoded, size, png, width, height, gray,
                                      2u * 1024u * 1024u)) {
                 s_page_images[i] = (reader_image_t){gray, width, height};
+                // 59 B：尺寸只记首张（一页多图时 dst 取第一张，px 累加），够 59B2 用。
+                if (s_img_dec.decoded == 0) {
+                    s_img_dec.src_w = source_w; s_img_dec.src_h = source_h;
+                    s_img_dec.dst_w = (unsigned)width; s_img_dec.dst_h = (unsigned)height;
+                }
+                s_img_dec.px += pixels;
+                ++s_img_dec.decoded;
                 pixels_left -= pixels;
                 ++decoded;
             } else {
@@ -6329,6 +6470,23 @@ static void prepare_inline_image(void) {
                  (unsigned)(psram_before / 1024),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024));
     }
+}
+/* 59 B：包装只负责计时与落行，行为一律留在 impl 里。计时窗口把 UART 关在外面——
+ * 一行日志约 6 ms，落在窗口内会把被测量的数字顶高 6 ms。 */
+/* 59 B: the wrapper only times and logs; every behaviour stays in impl. The print sits
+ * outside the window: one UART line is ~6 ms and would inflate the number it reports. */
+static void prepare_inline_image(void) {
+    memset(&s_img_dec, 0, sizeof(s_img_dec));
+    s_img_dec.slots = -1;
+    const int64_t t0 = esp_timer_get_time();
+    prepare_inline_image_impl();
+    const int64_t dt = esp_timer_get_time() - t0;
+    s_img_dec_us = dt;
+    if (s_img_dec.decoded > 0)
+        ESP_LOGI(TAG, "img: dec dt=%lldus page=%u slots=%d got=%d src=%ux%u dst=%ux%u px=%u bpp=8 shrink=%d",
+                 (long long)dt, s_img_dec.page, s_img_dec.slots, s_img_dec.decoded,
+                 s_img_dec.src_w, s_img_dec.src_h, s_img_dec.dst_w, s_img_dec.dst_h,
+                 (unsigned)s_img_dec.px, (int)s_img_dec.shrink);
 }
 // 标题匹配要宽松：书内导航与正文的写法常常不同（"第一章 出发" 对 "出发"、"1. Prologue" 对
 // "序章"，竖排书尤其如此）。逐字比较失败时正文标题块不会被跳过，题头与正文就各显示一次。
@@ -6566,6 +6724,12 @@ static void skip_hidden_image_pages(app_ctx_t *ctx, int direction) {
     }
 }
 static bool open_book_impl(app_ctx_t* ctx, const char* path) {
+    /* 59 A：open 四刀。窗口从这一行进到 `opened` 那一行，四刀 + 收尾必须等于它。
+     * 计时点只放在已有的真实阶段上，不为测量挪动任何调用。 */
+    /* 59 A: the open window. Four knives plus the tail must equal entry -> `opened`.
+     * Every timestamp sits on an existing phase boundary; nothing is moved for the probe. */
+    const int64_t op0 = esp_timer_get_time();
+    int64_t op_font_us = 0;   /* p2：open 路径上唯一一次字体装载 */
     s_reader_return_home = false;
     if (!strncmp(path, "/sdcard/", 8)) {
         read_pico_sd_info_t sd = {0};
@@ -6654,7 +6818,25 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
         if (sidecar_book_file(path, SIDECAR_FONTCACHE, cache, sizeof(cache)) && access(cache, F_OK) == 0)
             ttf_font_unload();
     }
-    app_font_activate_reading();
+    /* 59 E：这本书记过的字体优先；没记过才用全局设置。字体文件被删就回退内置，
+     * 提示留到首屏之后（下面 `s_reader_notice[0] = 0` 会把这里写的清掉，所以只记标记）。
+     * 注意 `app_font_activate_reading_path()` 不回写全局设置——全局是「没记过的书」的
+     * 默认值，被一本书改写会让别的书跟着变。 */
+    /* 59 E: the book's remembered face wins; the global setting is only the default for
+     * books with no memory. A vanished file falls back to built-in; the notice waits until
+     * after the first screen (the reset below would swallow it), so only a flag is kept.
+     * The path variant never rewrites the global setting: one book must not leak into others. */
+    char font_memo[TTF_FONT_PATH_MAX];
+    const bool have_font_memo = book_font_memo_read(path, font_memo, sizeof(font_memo));
+    bool font_fallback = false;
+    {
+        const int64_t f0 = esp_timer_get_time();
+        if (have_font_memo)
+            font_fallback = !app_font_activate_reading_path(font_memo[0] ? font_memo : TTF_FONT_BUILTIN);
+        else
+            app_font_activate_reading();
+        op_font_us = esp_timer_get_time() - f0;
+    }
     pico_heap_mark("font");
     if (!pending_reserve(path)) {
         copy_text(s_message, sizeof(s_message), "内存不足，无法打开图书");
@@ -6663,6 +6845,7 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     }
     pico_heap_mark("reserve2");
     esp_err_t err = book_open(path);
+    const int64_t op1 = esp_timer_get_time();   /* 59 A：p1 终点（解析完） */
     // 书源打开后再把书内字体开关接上：EPUB 才有效，TXT 是空操作。
     // Wire the embedded-face switch only after the source is open: it only applies to EPUB,
     // and is a no-op for TXT.
@@ -6717,6 +6900,10 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     }
     skip_hidden_image_pages(ctx, 1);
     if (!s_text) { free_book(); return false; }
+    /* 59 A：p3/p4 的终点。p4 取最近一次 prepare_inline_image 的墙钟（装章末尾会在
+     * 章内调它一次），p3 = 这两点之间扣掉 p4 的其余全部。 */
+    const int64_t op3 = esp_timer_get_time();
+    const int64_t op_p4 = s_img_dec_us;
     s_view = READING;
     s_reader_image_refresh_pending = !app_settings_reader_hide_images() &&
         book_layout_page_image_count(s_page) > 0 && s_page_images;
@@ -6725,6 +6912,12 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     s_clear_confirm = s_batch_confirm = false;
     s_session_read_ms = s_session_turns = 0;
     s_reader_notice[0] = 0;
+    if (font_fallback) {
+        // 59 E：字体文件不见了——提示一次，不打断阅读（气泡 2 s，正文照常出）。
+        // 59 E: the remembered face is gone. One toast, 2 s, and reading continues.
+        copy_text(s_reader_notice, sizeof(s_reader_notice), "字体文件已失效，已用内置字体");
+        s_reader_notice_until = esp_timer_get_time() / 1000 + 2000;
+    }
     s_turns = s_unsaved = 0;
     pending_mark_latest(s_path);
     save_progress();
@@ -6732,6 +6925,26 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     // Opening puts the book back on the shelf: removal only hides the entry, and reading it
     // again is the signal that it belongs there.
     if (shelf_hidden_load(s_path)) (void)shelf_hidden_save(s_path, false);
+    /* 59 A：四刀 + 收尾 = open 窗口。sum 只数四刀，rest 是四刀之间的杂项（进度保存、
+     * 隐藏书架落盘、页表收尾），cover 是四刀覆盖率——59A1 的要求是 cover ≥98%。 */
+    /* 59 A: four knives plus tail equal the window. `rest` is what sits between the knives
+     * (progress save, shelf-hidden write, table teardown); `cover` is their share, and
+     * 59A1 asks for >= 98%. */
+    {
+        const int64_t op_end = esp_timer_get_time();
+        const int64_t p1 = (op1 - op0) - op_font_us;
+        const int64_t p3 = (op3 - op1) - op_p4;
+        const int64_t rest = op_end - op3;
+        const int64_t total = op_end - op0;
+        const int64_t sum = (p1 > 0 ? p1 : 0) + op_font_us + (p3 > 0 ? p3 : 0) + op_p4;
+        ESP_LOGI(TAG, "open: p1 parse dt=%lldus", (long long)(p1 > 0 ? p1 : 0));
+        ESP_LOGI(TAG, "open: p2 font  dt=%lldus", (long long)op_font_us);
+        ESP_LOGI(TAG, "open: p3 chap  dt=%lldus", (long long)(p3 > 0 ? p3 : 0));
+        ESP_LOGI(TAG, "open: p4 img   dt=%lldus", (long long)op_p4);
+        ESP_LOGI(TAG, "open: sum dt=%lldus rest=%lldus total=%lldus cover=%.1f%%",
+                 (long long)sum, (long long)rest, (long long)total,
+                 total > 0 ? 100.0 * (double)sum / (double)total : 0.0);
+    }
     ESP_LOGI(TAG, "opened kind=%d chapters=%u pages=%u px=%d bionic=%d", book_kind(),
              (unsigned)book_chapter_count(), (unsigned)reader_visual_count(), s_px,
              app_settings_bionic() ? 1 : 0);
@@ -8251,6 +8464,9 @@ static app_redraw_t select_reading_font_item(app_ctx_t* ctx, const ttf_font_item
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
     app_settings_set_font_path(item->path);
+    // 59 E：这一刀只在这本书里发生，就记在这本书的副文件里；别的书不受影响。
+    // 59 E: this choice was made in THIS book, so remember it here only.
+    book_font_memo_write(s_path);
     copy_text(s_font_path, sizeof(s_font_path), item->path);
     save_progress();
     return APP_REDRAW_PAGE;
@@ -9008,6 +9224,8 @@ static app_redraw_t select_reading_font(app_ctx_t* ctx, int style) {
         return APP_REDRAW_PAGE;
     }
     app_settings_set_font_path(path);
+    // 59 E：同上——记住的是「这本书用这套字」，不是「所有书都改用这套字」。
+    book_font_memo_write(s_path);
     s_message[0] = 0;
     size_t anchor = first_visible_offset(reader_screen_anchor(s_page));
     save_progress();

@@ -36,6 +36,9 @@
 #define SIDECAR_USER_DIR     "/sdcard/.pico/user"
 #define SIDECAR_LEGACY_DIR   "/sdcard/.readpico"
 #define SIDECAR_FONTCACHE    "fontcache.ttf"
+/* 59 批：本书上一次退出时用的阅读字体（两行 tag=/path=，tag 对不上即作废）。
+ * 59: the reading face this book last exited with; the tag line invalidates stale records. */
+#define SIDECAR_FONT_MEMO    "font.id"
 #define SIDECAR_SDR_LIMIT    64
 
 /// 书的副文件目录：`<dir>/<stem>.sdr`。非 .epub/.txt 返回 false。

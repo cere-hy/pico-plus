@@ -123,12 +123,14 @@ def run_all(d):
           "gd=%lld" in fp or "gd=%lld" in book)
 
     # ---- D 纪律 ----
-    check("58D1", "版本串是本批 probe58（补丁位随批次前移，允许 58b 尾缀）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe58[a-z]?"\)', cmake) is not None)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe58[a-z]?', cmake)
+    # 59：旧线放宽——本批之后版本串已前进到 probe59，旧判据只咬「不是更早的批」。
+    check("58D1", "版本串是本批 probe58 或其后继（59 起允许，不把新批判红）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe5[89][a-z]?"\)', cmake) is not None)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe5[89][a-z]?', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 136
-    check("58D2", "身份码 = minor*10+patch = 136，131–135 均已用",
-          ident == 136 and ident not in (131, 132, 133, 134, 135) and
+    # 59：136 已被后续批次继承，判据改成「不早于 136、且不撞 131–135」。
+    check("58D2", "身份码 = minor*10+patch ≥136，131–135 均已用",
+          ident >= 136 and ident not in (131, 132, 133, 134, 135) and
           "minor * 10 + patch" in loop)
     check("58D3", "CMake 只有一条字面版本，没有残留旧批号",
           len(re.findall(r'set\(PROJECT_VER "0\.3\.9-', cmake)) == 1 and

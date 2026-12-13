@@ -117,18 +117,20 @@ def run_all(d):
           "s_frame_ph.pre_glyph_us = blit.pre_glyph_us;" in dr)
 
     # ---- D 纪律 ----
-    check("58bD1", "版本串是本批 probe58b（补丁位 16，字母尾缀）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe58b"\)', cmake) is not None)
-    m = re.search(r'pico26\.(\d+)\.(\d+)-probe58b', cmake)
+    # 59：旧线放宽——58b 之后版本串前进到 probe59，旧判据只要求「晚于 58」。
+    check("58bD1", "版本串是本批 probe58b 或其后继（59 起允许，不把新批判红）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:58b|59)"\)', cmake) is not None)
+    m = re.search(r'pico26\.(\d+)\.(\d+)-probe(?:58b|59)', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 136
-    check("58bD2", "身份码 = minor*10+patch = 136，与 58 共用不撞 131–135",
-          ident == 136 and ident not in (131, 132, 133, 134, 135) and
+    # 59：136 已被后续批次继承，判据改成「不早于 136、且不撞 131–135」。
+    check("58bD2", "身份码 = minor*10+patch ≥136，不撞 131–135",
+          ident >= 136 and ident not in (131, 132, 133, 134, 135) and
           "minor * 10 + patch" in loop)
     check("58bD3", "CMake 只有一条字面版本，没有残留旧批号",
           len(re.findall(r'set\(PROJECT_VER "0\.3\.9-', cmake)) == 1 and
           len(re.findall(r'probe\d+', cmake)) == 1)
     check("58bD4", "58 的版本判据已放宽（probe58b 不把旧线判红）",
-          "probe58[a-z]?" in c58)
+          "probe5[89][a-z]?" in c58)
 
 
 def main():

@@ -88,8 +88,10 @@ def run_all(d):
           "if (ok) s_bulk_io_first_frame = true;" in ob)
     check("55B3", "present 消费标志并在帧起点开表",
           book.index("if (s_bulk_io_first_frame) {") < book.index("int64_t start = esp_timer_get_time();"))
+    # 59：锚点从 present 尾部的 ttf_probe_glyph_reset() 挪到 present 读数行——那次清零
+    # 已被 59C 删除，判据要咬「关表仍在刷新返回之后」，不是咬某一行还在不在。
     check("55B4", "关表仍在刷新返回后的同一处（首帧 display 之后）",
-          "bulk_io_hold(false);" in body(book, "ttf_probe_glyph_reset();", "guard_draw_result(ctx->hl, err);"))
+          "bulk_io_hold(false);" in body(book, 'ESP_LOGI(TAG, "present draw=', "guard_draw_result(ctx->hl, err);"))
     check("55B5", "free_book 只作废标志，不释放别处的持有",
           "s_bulk_io_first_frame = false;" in body(book, "static void free_book(void) {", "flush_ticket_stats"))
     check("55B6", "开关仍幂等（重复调用不打重复行）",

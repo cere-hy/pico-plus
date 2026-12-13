@@ -112,6 +112,33 @@ bool app_font_activate_reading(void) {
     return changed;
 }
 
+// 59 批：按书侧副文件记住的**指定路径**激活阅读字体。与上面那一版的区别只有两点：
+// 路径来自调用方（这本书上一次退出时用的字体），且**不写全局设置**——全局设置是
+// 「没记过的书」的默认值，被一本书改写会让别的书跟着变。
+// 返回 false = 这个字体不可用（文件被删/读不出），此时已回退内置字体，由调用方提示一次。
+// 59: activate the reading face at a path remembered for THIS book. Two differences from
+// the version above: the path comes from the caller (the book's last face), and the saved
+// global setting is never rewritten - that setting is the default for books with no memory,
+// and one book must not leak its choice into the others.
+// false = the face is unusable (file gone/unreadable); the built-in face is already active
+// and the caller shows the one-time notice.
+bool app_font_activate_reading_path(const char *path) {
+    s_reading = true;
+    ttf_set_stroke_adjust_fine(app_settings_book_weight_fine());
+    ttf_set_antialias(app_settings_book_antialias());
+    struct stat st = {0};
+    const bool usable = path != NULL && path[0] != 0 &&
+                        (ttf_font_path_is_builtin(path) || font_file(path, &st));
+    if (!usable)
+        ESP_LOGI(TAG, "book face unusable -> builtin: %s", path ? path : "(null)");
+    const char *want = usable ? path : TTF_FONT_BUILTIN;
+    bool changed = activate(ttf_font_path_is_builtin(want) ? TTF_FONT_BUILTIN : want);
+    ui_text_set_system_font(false);
+    ui_text_set_system_scale(false);
+    ui_nav_status_font_context(true, changed);
+    return usable;
+}
+
 bool app_font_retry_active(void) {
     return s_reading ? app_font_activate_reading() : app_font_activate_system();
 }

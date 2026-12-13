@@ -229,7 +229,13 @@ void display_main_transition_disarm(void) {
     s_main_armed = NULL;
     s_main_shelf_page = false;
     s_main_band_count = 0;
-    s_main_shelf_exit = false;
+    /* 59 D：shelf_exit 不在这里清。switch_to() 里 arm → present → disarm 是连着的，
+     * 58b 的「事件发生了、旗子没了」就是 disarm 抢在消费帧之前把它抹掉——退出动作
+     * 已经发生，证据不该由下一个无关调用决定去留。改由 main_begin() 消费后清零。
+     * 59 D: s_main_shelf_exit is NOT cleared here. switch_to() arms, presents and disarms
+     * back to back, and 58b's "the event happened, the flag vanished" is exactly disarm
+     * beating the consuming frame. The exit has happened; an unrelated later call must not
+     * decide whether it is remembered. main_begin() clears it after consuming. */
     s_main_changing_page = false;
 }
 
@@ -286,6 +292,11 @@ static enum EpdDrawError main_recover(EpdiyHighlevelState* hl, enum EpdDrawError
 static bool main_begin(EpdiyHighlevelState* hl, enum EpdDrawError* result) {
     const void* owner = s_main_armed;
     const bool shelf_exit = s_main_shelf_exit || s_main_shelf_page;
+    /* 59 D：退出书架单独留一份，消费帧自己落一行（不再只藏在 `main refresh` 的字段里，
+     * 58b 那句被淹没在几十条 refresh 中间，判读时找不到）。 */
+    /* 59 D: keep a dedicated copy so the consuming frame logs its own line - 58b buried it
+     * inside `main refresh` among dozens of refreshes and it could not be found. */
+    const bool shelf_left = s_main_shelf_exit;
     s_main_shelf_page = false;
     const bool changing_page = s_main_changing_page;
     s_main_changing_page = false;
@@ -296,6 +307,7 @@ static bool main_begin(EpdiyHighlevelState* hl, enum EpdDrawError* result) {
     s_main_shelf_exit = false;
     s_main_armed = NULL;
     if (!owner || !hl || !hl->front_fb || !hl->back_fb) return false;
+    if (shelf_left) ESP_LOGI(TAG, "shelf exit: shelf_exit=1");
     if (s_main_fault) { *result = main_recover(hl, EPD_DRAW_SUCCESS); return true; }
     if (!main_nav_geometry()) return false;
     // 8帧整页方案被实机否定；用户接受主页面黑白、亚克力灰阶，黑白改用完整20相。

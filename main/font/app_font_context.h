@@ -19,4 +19,9 @@ void app_font_end_lock(const app_lock_font_t *saved);
 
 bool app_font_activate_system(void);
 bool app_font_activate_reading(void);
+/// 59 批（书籍字体记忆）：按**指定路径**激活阅读字体，不改全局设置。
+/// 返回 false 表示这个字体不可用（文件缺失/打不开），已回退内置字体，调用方负责提示一次。
+/// 59 (per-book font memory): activate a reading face by explicit path without touching the
+/// saved setting. false means the face was unusable and the built-in face is active instead.
+bool app_font_activate_reading_path(const char *path);
 bool app_font_retry_active(void);
