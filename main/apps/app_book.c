@@ -2850,8 +2850,23 @@ static void set_reader_view(book_view_t view) {
     s_reader_tap.pending = false;
     lock_draw();
     invalidate_prep();
-    if (view == READING) app_font_activate_reading();
-    else app_font_activate_system();
+    if (view == READING) {
+        /* 61 B：回正文优先本书字体。s_font_path 是这本书当前期望的字体（开书与阅读页
+         * 换字体时写入），只有它为空（无记忆的书）才回落全局默认。
+         * 旧码无条件走 app_font_activate_reading()（全局），于是"目录 → 正文"一次就把
+         * 本书字体换成全局；紧接着 render() 尾部（本文件下方 s_font_path != ttf_font_path()
+         * 的守卫）按全局重排并把 s_font_path 也同步成全局，连"本书期望值"都被抹掉。
+         * 60 日志没触发只是没走这条路径——不是没爆。
+         * 61 B: returning to the body prefers THIS book's face. s_font_path holds the face
+         * the book expects (written on open and on an in-reader change); only an empty
+         * value (no memory) falls back to the global default. The old unconditional global
+         * call replaced the book's face on the directory->body trip, and the guard further
+         * down then repaginated with the global face and overwrote s_font_path itself. */
+        if (s_font_path[0]) (void)app_font_activate_reading_path(s_font_path);
+        else app_font_activate_reading();
+    } else {
+        app_font_activate_system();
+    }
     s_view = view;
     unlock_draw();
 }
@@ -6408,8 +6423,18 @@ static void inline_thumb_write(unsigned page, uint32_t tag, const uint8_t* gray,
     char file[224], tmp[240];
     if (!inline_thumb_path(file, sizeof(file))) return;
     if (!sidecar_write_allowed(file)) return;
+    /* 61 C：60 批这里 `if (!f) return;` 全程静默，缓存写没写成只能靠"下次 thumb=0"倒推。
+     * 现在失败留一行（begin 与 io 分开，能区分建目录/打开失败和写坏/改名失败），
+     * 成功留一行字节数，读写链能在日志里对上。 */
+    /* 61 C: batch 60 returned silently here, so a failed cache write could only be
+     * inferred from the next thumb=0. Failures now leave one line (begin vs io tells a
+     * create/open failure from a write/rename failure); success logs its byte count so
+     * the read and write sides can be lined up in one log. */
     FILE* f = sidecar_atomic_begin(file, tmp, sizeof(tmp));
-    if (!f) return;
+    if (!f) {
+        ESP_LOGW(TAG, "thumb write fail: begin file=%.120s", file);
+        return;
+    }
     const inline_thumb_header_t hd = {
         .magic = INLINE_THUMB_MAGIC, .tag = tag, .page = page,
         .w = (uint32_t)w, .h = (uint32_t)h, .bytes = (uint32_t)(w * h), .reserved = 0,
@@ -6418,7 +6443,10 @@ static void inline_thumb_write(unsigned page, uint32_t tag, const uint8_t* gray,
               fwrite(gray, 1, hd.bytes, f) == hd.bytes;
     if (!ok || !sidecar_atomic_commit(f, file, tmp)) {
         if (!ok) sidecar_atomic_abort(f, tmp);
+        ESP_LOGW(TAG, "thumb write fail: io file=%.120s", file);
+        return;
     }
+    ESP_LOGI(TAG, "thumb written bytes=%u page=%u %dx%d", (unsigned)hd.bytes, page, w, h);
 }
 
 static void prepare_inline_image_impl(void) {

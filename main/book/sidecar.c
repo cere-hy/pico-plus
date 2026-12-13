@@ -73,6 +73,25 @@ bool sidecar_write_allowed(const char* path) {
     return false;
 }
 
+/* 61 A：判定目录存在不能只看 `errno == EEXIST`。
+ * 逐段建目录时，第一段就是挂载点本身（"/sdcard"）。VFS 把等长前缀特判成 "/"
+ * （components/vfs/vfs.c translate_path），FatFS 的 f_mkdir("/") 把"根目录自身"判成
+ * FR_INVALID_NAME（ff.c: follow_path 置 NS_NONAME → f_mkdir 返回 FR_INVALID_NAME），
+ * 映射到 errno 是 EINVAL，不是 EEXIST。旧码因此在第一段就 return false，52 批起
+ * `.sdr` / `.pico` 下的每一次写入（字体记忆、缩图缓存、封面缓存）全部静默失败。
+ * 改为先 stat：已存在的目录直接跳过，只有真失败才留一行 errno。
+ *
+ * 61 A: never judge "directory exists" by errno == EEXIST alone. The first segment of
+ * any absolute path is the mount point itself ("/sdcard"); VFS special-cases an exact
+ * prefix match to "/", and FatFS reports the root itself as FR_INVALID_NAME (errno
+ * EINVAL), not FR_EXIST. The old check bailed out on that first segment, silently
+ * killing every .sdr/.pico write since batch 52. Stat first, skip what exists, and
+ * leave one errno line when a real mkdir fails. */
+static bool dir_exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static bool ensure_dir(const char* path) {
     char buf[224];
     const size_t len = strlen(path);
@@ -81,16 +100,35 @@ static bool ensure_dir(const char* path) {
     for (char* p = buf + 1; *p; ++p) {
         if (*p != '/') continue;
         *p = '\0';
-        if (mkdir(buf, 0777) != 0 && errno != EEXIST) return false;
+        if (!dir_exists(buf) && mkdir(buf, 0777) != 0 && errno != EEXIST) {
+            // ENOENT = 挂载点还没准备好（掉卡/未挂载），不是建目录失败，不刷错误。
+            // ENOENT means the mount point is not ready (card out / not mounted); that is
+            // not a mkdir failure worth an error line.
+            if (errno != ENOENT) ESP_LOGE(TAG, "mkdir %s errno=%d", buf, errno);
+            *p = '/';
+            return false;
+        }
         *p = '/';
     }
-    return mkdir(buf, 0777) == 0 || errno == EEXIST;
+    if (dir_exists(buf)) return true;
+    if (mkdir(buf, 0777) == 0 || errno == EEXIST) return true;
+    if (errno != ENOENT) ESP_LOGE(TAG, "mkdir %s errno=%d", buf, errno);
+    return false;
 }
 
 void sidecar_env_ready(void) {
-    (void)ensure_dir(SIDECAR_CACHE_DIR);
-    (void)ensure_dir(SIDECAR_COVERS_DIR);
-    (void)ensure_dir(SIDECAR_USER_DIR);
+    // 61 A3：三个目录各建一次并把成功数落行（只在结果变化时打，避免每次开书刷屏）。
+    // 61 A3: build the three directories and report how many succeeded; printed only
+    // when the count changes so opening a book does not spam the console.
+    int ok = 0;
+    ok += ensure_dir(SIDECAR_CACHE_DIR) ? 1 : 0;
+    ok += ensure_dir(SIDECAR_COVERS_DIR) ? 1 : 0;
+    ok += ensure_dir(SIDECAR_USER_DIR) ? 1 : 0;
+    static int s_env_ok = -1;
+    if (ok != s_env_ok) {
+        s_env_ok = ok;
+        ESP_LOGI(TAG, "sidecar env: ready dirs=%d", ok);
+    }
 }
 
 static bool ensure_parent(const char* path) {
