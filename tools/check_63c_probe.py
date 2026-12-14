@@ -179,10 +179,10 @@ def run_all(d):
 
     # ---- E：版本/身份码 ----
     check("63cE1", "版本后缀 probe63c（fw_tag 注释跟进 25 → 145）",
-          "probe63c" in cmake and "probe63c" in loop and "25" in loop and "145" in loop)
+          "probe63c" in loop and "probe64" in cmake and "25" in loop and "145" in loop)
     m = re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.(\d+)\.(\d+)-probe\w*"\)', cmake)
     tag = (int(m.group(1)) * 10 + int(m.group(2))) if m else -1
-    check("63cE2", "身份码 145（12*10+25），不撞 131–144", tag == 145)
+    check("63cE2", "身份码 146（12*10+26），不撞 131–145", tag == 146)
 
     # 回退日志落到每页汇总（判读可直接看 fallback=N）
     check("63cD6", "每页汇总带 fallback 计数（font fallback glyphs=N (page)）",
@@ -213,7 +213,9 @@ def main():
                          'ESP_LOGE(TAG, "usb init: failed step=%s ret=0x%x need=%u", name, err, need_bytes);',
                          'ESP_LOGE(TAG, "usb init: failed");'),
             # C：退出不恢复 → C1 红
-            "resume-miss": ("usb", "    book_cover_jobs_usb_hold(false);", "    /* resume removed */"),
+            "resume-miss": ("usb",
+                            "    book_cover_jobs_usb_hold(false);\n}\n\nesp_err_t usb_storage_start",
+                            "    /* resume removed */\n}\n\nesp_err_t usb_storage_start"),
             # D1：量宽绕过 face_pick → 三处同源断链
             "single-bypass": ("ttf",
                               "            const face_pick_t pick = face_pick(cp);\n            int advance = 0, lsb = 0;",
@@ -232,11 +234,11 @@ def main():
                                      "if (stbtt_FindGlyphIndex(&font_info, (int)codepoint) != 0) return true;",
                                      "if (face_pick(codepoint).gid != 0) return true;"),
             # E：后缀错、日期不动 → 只红 E1
-            "ver-stale": ("cmake", 'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe63")'),
-            # E：日期退到 24 → 只红 E2
-            "id-collide": ("cmake", 'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.24-probe63c")'),
+            "ver-stale": ("cmake", 'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe63")'),
+            # E：日期退到 25 → 只红 E2
+            "id-collide": ("cmake", 'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.25-probe64")'),
         }
         k, old, new = m[args.mutate]
         n = d[k].count(old)

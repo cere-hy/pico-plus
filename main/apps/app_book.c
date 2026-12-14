@@ -200,6 +200,8 @@ static app_redraw_t boxsel_exit(boxsel_exit_t why);
 #include "ui_nav.h"
 #include "ui_click_feedback.h"
 #include "app_transfer_mode.h"
+#include "app_mode.h"
+#include "esp_system.h"
 
 // 阅读工具栏图标盒边长；行内图标在 1096..1216 的工具条里以 1138 为中心。
 // Reader toolbar icon box; the row centres on y=1138 inside the 1096..1216 bar.
@@ -404,6 +406,7 @@ static uint32_t s_progress_revision=UINT32_MAX;
 static bool s_shelf_cache_valid, s_cache_sd_present, s_cache_sd_mounted;
 static uint8_t s_cache_shelf_style;
 static bool s_scan_pending, s_clear_confirm;
+static app_boot_mode_t s_boot_confirm = APP_BOOT_NORMAL;
 static reader_panel_t s_reader_panel;
 static bool s_reader_fullscreen;
 static int64_t s_reader_clock_minute = -1, s_reader_clock_painted_minute = -1;
@@ -2945,7 +2948,7 @@ static void draw_import(uint8_t* fb) {
     ui_text_vc(fb, 342, 107, 34, "导入图书", EPD_DRAW_ALIGN_CENTER, false);
     ui_text(fb, 36, 166, 20, "选择导入方式", EPD_DRAW_ALIGN_LEFT, false);
     ui_hairline(fb, 207, 36, 612, UI_GRAY_LIGHT);
-    static const char *titles[] = {"浏览 TF 卡", "WiFi 传书", "热点传书", "USB 读卡"};
+    static const char *titles[] = {"浏览 TF 卡", "WiFi 传输 / OTA 升级", "热点传书", "USB 读卡"};
     static const char *details[] = {
         "查看目录，打开或管理已有图书", "手机与墨水屏连接同一网络",
         "连接 kiikoread 热点后上传图书", "连接电脑，把图书放入 books 文件夹"
@@ -2960,7 +2963,9 @@ static void draw_import(uint8_t* fb) {
     }
     ui_text(fb, 36, 925, 19, "图书放入 TF 卡的 books 文件夹后会自动出现在书架。",
             EPD_DRAW_ALIGN_LEFT, false);
+    if (s_message[0]) ui_text(fb, 36, 974, 20, s_message, EPD_DRAW_ALIGN_LEFT, false);
     ui_nav_draw(fb, 1);
+    if (s_boot_confirm != APP_BOOT_NORMAL) app_boot_confirm_draw(fb, s_boot_confirm);
 }
 static void draw_batch_confirmation(uint8_t* fb) {
     if (!s_batch_confirm) return;
@@ -9908,14 +9913,10 @@ static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
             if (i == 0) {
                 extern const app_desc_t app_files;
                 ctx->request_app = &app_files;
-            } else {
-                extern const app_desc_t app_transfer;
-                if (i == 1) app_transfer_request_wifi_upload();
-                else if (i == 2) app_transfer_request_hotspot_start();
-                else app_transfer_request_usb_start();
-                ctx->request_app = &app_transfer;
+                return APP_REDRAW_NONE;
             }
-            return APP_REDRAW_NONE;
+            s_boot_confirm = i == 1 ? APP_BOOT_WIFI : i == 2 ? APP_BOOT_HOTSPOT : APP_BOOT_USB;
+            return APP_REDRAW_PAGE;
         }
         return APP_REDRAW_NONE;
     }
@@ -10031,6 +10032,8 @@ static app_redraw_t action_at(app_ctx_t* ctx, uint16_t x, uint16_t y) {
             return open_excerpt_view(ctx, false);
         }
         if (s_view == SHELF && ui_rect_hit(shelf_import_rect(), x, y)) {
+            s_boot_confirm = APP_BOOT_NORMAL;
+            s_message[0] = 0;
             s_view = IMPORT;
             return APP_REDRAW_PAGE;
         }
@@ -11259,6 +11262,21 @@ static bool boxsel_single_finger_priority(app_ctx_t* ctx) {
 }
 
 static app_redraw_t gesture_event(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
+    if (s_boot_confirm != APP_BOOT_NORMAL) {
+        if (ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
+        const int hit = app_boot_confirm_hit(ev->x0, ev->y0);
+        if (hit == 0) { s_boot_confirm = APP_BOOT_NORMAL; s_message[0] = 0; return APP_REDRAW_PAGE; }
+        if (hit == 1) {
+            if (app_boot_mode_set(s_boot_confirm)) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_restart();
+            }
+            s_boot_confirm = APP_BOOT_NORMAL;
+            copy_text(s_message, sizeof(s_message), "启动标志写入失败，请重试");
+            return APP_REDRAW_PAGE;
+        }
+        return APP_REDRAW_NONE;
+    }
     // 框选态独占输入（不变量 1）：单指只走框选，翻页/换页/点词一律到不了下面。
     // The mode owns input (invariant 1): the single finger goes to the selection and
     // never reaches page turns, panel switches or word lookup below.

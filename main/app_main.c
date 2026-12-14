@@ -16,6 +16,9 @@
 #include <sys/time.h>
 
 #include "app_loop.h"
+#include "app_mode.h"
+#include "app_transfer_boot.h"
+#include "nvs_flash.h"
 #include "esp_app_desc.h" // 26.9.6：启动自证版本串（esp_app_get_description()->version）
 #include "app_content_open.h"
 #include "boot_state.h"
@@ -147,15 +150,6 @@ void app_main(void) {
     pico_bootbb_start();
 #endif
 
-    // 62c A：在 BLE/WiFi 协议栈启动之前预占 DMA 扇区缓冲并永久持有。
-    // 放在 bootbb 之后（黑匣子要先拿到未被削过的基线），但必须在 read_pico_init
-    // 之前——后者会拉起协议栈，而 62b 现场显示 DMA 区在协议栈起来后 1 秒内塌到 304 B。
-    // 62c A: reserve the DMA sector buffer before the BLE/WiFi stack starts and hold it
-    // forever. After bootbb (the blackbox wants the un-shaved baseline first) but before
-    // read_pico_init, which brings the radio up; the 62b log shows the DMA region
-    // collapsing to 304 B within a second of that.
-    read_pico_sd_reserve_dma();
-
     // 26.9.6 · 固件自证版本串（审计裁定③：**每版必修**，与 APK 的 0x09 装锚对齐）。
     // 由来：PROJECT_VER 此前只存在于 CMakeLists.txt，固件运行期没有任何一处打印它，
     // 于是 round-3 复验无法区分「26.9.5 在跑但修复无效」与「26.9.4-r2 还在跑」——
@@ -170,6 +164,67 @@ void app_main(void) {
     // acceptance item of every round is this line: prove the baseline before reading
     // any behaviour.
     ESP_LOGI(TAG, "fw: %s", esp_app_get_description()->version);
+
+    // 64 A2：读 boot 标志前先初始化 NVS（app_settings_init 在其后，不能等它）。
+    // 分区异常时不擦除用户数据，照常回落 normal。
+    // 64 A2: NVS must be live before reading the boot flag; app_settings_init runs later.
+    // Never erase user data on partition errors - fall back to normal boot.
+    (void)nvs_flash_init();
+
+    // 64 A2：boot 标志分流。阅读系统写 NVS 标志后重启进入单功能传输场；计数逃生阀
+    // 在 app_boot_mode_begin 内处理（>=2 只清标志回 normal）。
+    // 64 A2: boot-flag branch. The reading system sets an NVS flag and restarts into a
+    // single-purpose transfer scene; the crash escape valve is handled inside.
+    const app_boot_mode_t boot_mode = app_boot_mode_begin();
+
+    // 62c A：在协议栈启动之前预占 DMA 扇区缓冲并永久持有。USB 传输场跳过预占
+    // （64A2：USB 场没有阅读系统读卡，且 MSC 需要内部 DMA）；WiFi/热点场保留。
+    // 62c A: reserve the DMA sector buffer before the radio starts. USB scene skips it
+    // (64A2); WiFi/hotspot scenes keep the 62c semantics.
+    if (boot_mode != APP_BOOT_USB) read_pico_sd_reserve_dma();
+
+    if (boot_mode != APP_BOOT_NORMAL) {
+        // 64 A2：传输分支白名单——只起面板/电源/输入/存储/传输栈/bootbb。
+        // 黑名单（阅读业务、封面队列、大字库惰性加载、开机续读、NimBLE host、controller、
+        // 自动扫卡）一律不走：app_loop 不运行、app_boot_mode_begin 之前未起任何协议栈。
+        // 64 A2: transfer branch whitelist only. Reading business, cover jobs, lazy big
+        // fonts, resume, NimBLE host/controller and the auto scan never run here.
+        read_pico_sd_set_transfer_mode(true);
+        app_settings_init();
+        read_pico_transfer_set_rf_blocked(false);
+        read_pico_handle_t thw;
+        if (read_pico_init(&thw) != ESP_OK) return;
+        rp_boot_mark("hw");
+        if (thw.pmu_ready) restore_time_from_pmu();
+        const bool tvcom_ok = resolve_vcom_at_boot();
+        rp_boot_mark("vcom");
+        pmu_selftest_bind(thw.sensor);
+        app_sleep_bind(thw.touch, thw.sensor);
+        if (!images_match_panel()) return;
+        EpdiyHighlevelState thl = thw.hl;
+        uint8_t* tfb = thw.framebuffer;
+        epd_poweron();
+        read_pico_i2c_census_take();
+        epd_clear();
+        epd_hl_set_all_white(&thl);
+        ui_draw_full_image(tfb, loading_4bpp_bin_start);
+        update_display_from_white(&thl);
+        rp_boot_mark("splash");
+        if (!thw.touch_ready) {
+            ESP_LOGE(TAG, "No touch controller, UI cannot run");
+            return;
+        }
+        if (thw.pmu_ready && !tvcom_ok) vcom_setup_run(&thl, tfb, thw.touch);
+        pico_ota_confirm_running();
+        // 64 A5：三段式内存行延伸到传输各场入口。
+        ESP_LOGI(TAG, "mem[transfer-%s]: internal free=%u largest=%u dma largest=%u",
+                 app_boot_mode_name(boot_mode),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+        app_transfer_boot_run(&thl, tfb, thw.touch, boot_mode);
+        return;
+    }
 
     const esp_reset_reason_t reset = esp_reset_reason();
     ESP_LOGI(TAG, "startup reset=%d stack=%u", (int)reset, (unsigned)uxTaskGetStackHighWaterMark(NULL));

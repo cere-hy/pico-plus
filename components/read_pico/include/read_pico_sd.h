@@ -58,6 +58,11 @@ esp_err_t read_pico_sd_refresh_space(void);
 /// the scan task restarts its idle window when it sees the flag. Affects only when the
 /// free-space number is refreshed - never reads, writes, or mount state.
 void read_pico_sd_space_hold(bool on);
+/// 64 A2：传输模式启动期禁用后台 20 s 空闲空间扫描（会与 USB MSC 抢卡）。
+/// 只停「自动扫卡」这一条后台线，读写与挂载不受影响。
+/// 64 A2: disable the deferred 20 s idle free-space scan during transfer-mode boots
+/// (it would contend with USB MSC for the card). Only the automatic scan stops.
+void read_pico_sd_set_transfer_mode(bool on);
 /// 62c A：在协议栈初始化之前预占一块 DMA 扇区缓冲并永久持有，挂到 sdmmc 的
 /// `dma_aligned_buffer`。幂等；失败只降级不阻塞启动。**必须在 BLE/WiFi 启动前调用**
 /// ——62b 现场 `MALLOC_CAP_DMA` largest 在 t=6.1 s 塌到 304 B，晚于协议栈就抢不到。

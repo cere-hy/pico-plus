@@ -144,7 +144,7 @@ def run_all(d):
     # Accept probe62c and 63 here (later batches extend the list), but the suffix must still
     # be 62c/63 so the 62b mutation keeps failing 62cD1.
     check("62cD1", "版本 probe62c 或 63，fw_tag 占位注释在位",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-(?:probe62c|probe63[abc]?)"\)', cmake) is not None and
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-(?:probe62c|probe63[abc]?|probe64)"\)', cmake) is not None and
           re.search(r"版本日向后进位到 2[234]", loop) is not None)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
@@ -184,11 +184,11 @@ def main():
             # 63 起版本串已推进；目标跟着走，语义不变（后缀错 / 日期退位）。
             # Batch 63 moved the version on; targets follow, semantics unchanged.
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.23-probe62b")'),
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe61")'),
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.21-probe63")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.21-probe64")'),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

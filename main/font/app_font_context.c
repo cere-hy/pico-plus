@@ -83,6 +83,18 @@ static bool activate(const char* path) {
     return ttf_font_open_builtin() == ESP_OK;
 }
 
+// 64 B3：传输模式页面固定内建字体，不读取用户选择的 SD 字库路径（flash 映射零堆负担）。
+// 64 B3: transfer-mode pages pin the built-in face and never touch the saved SD font path.
+bool app_font_activate_builtin(void) {
+    s_reading = false;
+    ttf_set_stroke_adjust(0);
+    ttf_set_antialias(true);
+    bool changed = activate(TTF_FONT_BUILTIN);
+    ui_text_set_system_scale(true);
+    ui_text_set_system_font(false);
+    return changed;
+}
+
 bool app_font_activate_system(void) {
     s_reading = false;
     ttf_set_stroke_adjust(0);

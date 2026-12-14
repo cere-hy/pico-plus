@@ -72,7 +72,7 @@
 static void fit_value(char *value, int width);
 static void settings_card(uint8_t *fb, EpdRect rect, int radius, uint8_t fill, uint8_t edge);
 static char s_notice[96];
-typedef enum { SETTINGS_MAIN, SETTINGS_WIFI, SETTINGS_TIME,
+typedef enum { SETTINGS_MAIN, SETTINGS_TIME,
                SETTINGS_TIME_EDIT, SETTINGS_SHELF_STYLE, SETTINGS_SYSTEM_FONT,
                SETTINGS_SYSTEM_SIZE, SETTINGS_SYSTEM_CONTRAST, SETTINGS_MAIN_REFRESH, SETTINGS_LOCK_STYLE,
                SETTINGS_WALLPAPER, SETTINGS_WALLPAPER_PREVIEW,
@@ -132,7 +132,6 @@ static int s_ble_scroll, s_ble_learning;
 static char s_ble_notice[64];
 static char s_ble_feedback[64];
 static int s_font_page, s_wallpaper_page;
-static bool s_sync_pending;
 static bool s_font_sync_confirm;
 static char s_font_sync_path[TTF_FONT_PATH_MAX];
 static bool s_config_confirm;
@@ -216,7 +215,7 @@ static void upgrade_schedule(bool downloading, uint32_t now) {
     s_update.busy = true;
     s_update.received = 0;
     snprintf(s_update.message, sizeof(s_update.message), "%s", downloading
-        ? "正在下载，短暂断网会自动重连" : "正在连接并检查更新");
+        ? "正在下载，短暂断网会自动重连" : "正在准备升级");
     s_upgrade_offer_pending = !downloading;
     upgrade_remember(now);
 }
@@ -300,11 +299,10 @@ static int settings_main_row_height(void) {
     return 82;
 }
 #define SETTINGS_ROW_H settings_main_row_height()
-// 无线组四行：WiFi / 蓝牙翻页器 / 飞行模式 / 日期与时间。上游 r91 为三行
-// （第三行是「日期与时间」），我方另有飞行模式一行，两者并存。
-// Four wireless rows: Wi-Fi / Bluetooth page-turner / flight mode /
-// date and time. Upstream r91 has three; our flight-mode row joins them.
-#define SETTINGS_WIRELESS_ROWS 4
+// 64 批：无线组只保留蓝牙与日期与时间；WiFi 行与飞行模式行随传输模式隔离移除。
+// 64: the wireless group keeps only Bluetooth and Date & Time; the Wi-Fi row and
+// flight-mode row are removed with transfer-mode isolation.
+#define SETTINGS_WIRELESS_ROWS 2
 #define SETTINGS_DISPLAY_ROWS 6
 #define SETTINGS_PERSONAL_ROWS 4
 #define SETTINGS_MAINTENANCE_ROWS 5
@@ -935,15 +933,6 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
         if (s_notice[0]) ui_text(fb, 36, 996, 22, s_notice, EPD_DRAW_ALIGN_LEFT, false);
         return;
     }
-    if (s_page == SETTINGS_WIFI) {
-        back_header(fb, "WiFi");
-        section(fb, 253, "已保存网络");
-        row(fb, 296, s_main_wifi_saved ? s_main_wifi : "尚未配置", s_main_wifi_saved ? "已保存" : "");
-        row(fb, 408, "连接或更改网络", "前往传输  ›");
-        ui_text(fb, 54, 529, 21, "配网后可在日期与时间中进行 WiFi 对时。", EPD_DRAW_ALIGN_LEFT, false);
-        ui_nav_draw(fb, 3);
-        return;
-    }
     if (s_page == SETTINGS_SYSTEM_FONT) {
         back_header(fb, "系统字体");
         system_font_layout_t l = system_font_layout();
@@ -1121,10 +1110,8 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
         }
         section(fb, 253, "当前时间 · 北京时间");
         row(fb, 296, shown, "");
-        row(fb, 407, "通过 WiFi 对时", "立即同步  ›");
-        row(fb, 518, "手动设置", "编辑  ›");
-        ui_text(fb, 54, 656, 21, "对时成功后由内部时钟持续走时；无需保持联网。", EPD_DRAW_ALIGN_LEFT, false);
-        ui_text(fb, 54, 694, 21, "长时间离线可能产生误差，建议定期重新对时。", EPD_DRAW_ALIGN_LEFT, false);
+        row(fb, 407, "手动设置", "编辑  ›");
+        ui_text(fb, 54, 656, 21, "手动设置后由内部时钟持续走时。", EPD_DRAW_ALIGN_LEFT, false);
         if (s_notice[0]) ui_text(fb, 54, 772, 22, s_notice, EPD_DRAW_ALIGN_LEFT, false);
         ui_nav_draw(fb, 3);
         return;
@@ -1200,27 +1187,8 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
             ui_draw_button(fb, upgrade_confirm_button(s_upgrade_online, true), downloaded ? "立即安装" :
                     (s_upgrade_online ? "开始更新" : "确认升级"), true);
         } else {
-            settings_card(fb, (EpdRect){36, 356, 612, 278}, 22, UI_GRAY_WHITE, 0x70);
-            if (PICO_ONLINE_UPDATES_DISABLED) {
-                // 联网 OTA 停用：只说明还能怎么升级，不画任何会去连官方清单的按钮。
-                // Online OTA disabled: say how else to update, drawing no button that can reach the feed.
-                ui_text(fb, 60, 383, 29, "联网 OTA 已停用", EPD_DRAW_ALIGN_LEFT, false);
-                ui_text(fb, 60, 436, 21, "本固件不连接官方更新源，避免覆盖词典与生词本", EPD_DRAW_ALIGN_LEFT, false);
-                ui_text(fb, 60, 477, 21, "需要升级请用下方 TF 卡升级，或电脑刷机", EPD_DRAW_ALIGN_LEFT, false);
-            } else {
-                ui_text(fb, 60, 383, 29, "联网 OTA", EPD_DRAW_ALIGN_LEFT, false);
-                char detail[96];
-                snprintf(detail, sizeof(detail), "%s", s_update.message[0] ? s_update.message : "连接 WiFi，检查官网发布的新版本");
-                fit_value(detail, 540);
-                ui_text(fb, 60, 436, 21, detail, EPD_DRAW_ALIGN_LEFT, false);
-                if (s_update.state == PICO_UPDATE_AVAILABLE)
-                    ui_text(fb, 60, 477, 24, s_update.release.version, EPD_DRAW_ALIGN_LEFT, false);
-                if (s_update.state == PICO_UPDATE_DOWNLOADING) draw_upgrade_progress(fb);
-                ui_draw_button(fb, (EpdRect){60, 550, 564, 62}, s_update.busy ? "取消联网更新" :
-                        s_update.state == PICO_UPDATE_AVAILABLE ? "开始更新" : "检查更新", s_update.state == PICO_UPDATE_AVAILABLE);
-            }
-            // TF 卡升级这张卡片必须在开关之外画出来：它是停用联网 OTA 之后唯一的升级入口。
-            // The TF-card card must be drawn outside the switch; it is the only update path left.
+            // 64 批：联网 OTA 卡片与检查更新整卡移除；TF 卡升级原样保留。
+            // 64: the online OTA card and check-update button are removed; TF upgrade stays as-is.
             settings_card(fb, (EpdRect){36, 662, 612, 262}, 22, UI_GRAY_WHITE, 0x70);
             ui_text(fb, 60, 689, 29, "TF 卡升级", EPD_DRAW_ALIGN_LEFT, false);
             ui_text(fb, 60, 739, 23, "升级包放入 TF 卡根目录", EPD_DRAW_ALIGN_LEFT, false);
@@ -1396,20 +1364,11 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
         ui_text_vc(fb,588,profile_y+53,20,"编辑",EPD_DRAW_ALIGN_RIGHT,false);
         ui_draw_icon(fb,625,profile_y+profile_h/2,26,UI_ICON_CHEVRON_RIGHT,UI_GRAY_BLACK);
     }
-    char wifi[56];snprintf(wifi,sizeof(wifi),"%s",s_main_wifi_saved?s_main_wifi:"未配置");
-    // 「连接与时间」四行；飞行模式是我方功能，上游 r91 的第三行是「日期与时间」，
-    // 两者并存。行序必须与下方派发（row 分支）逐行一致。
-    // Four rows in 连接与时间; flight mode is ours while upstream r91 puts
-    // 日期与时间 third. Both stay, and the order must match the row dispatch.
-    // gen24.2 块 1：行标签随设置项一起更名——「蓝牙翻页器」→「蓝牙」，
-    // 与子页 toggle「蓝牙总开关」同源（B 模型：一个开关两种用途）。
-    // Block 1: the row label follows the setting - "bluetooth" alongside the
-    // sub-page's "bluetooth master switch" toggle (model B: one switch, two
-    // uses).
-    const char *connection_labels[]={"WiFi","蓝牙","飞行模式","日期与时间"};
-    const char *connection_values[]={wifi,app_settings_ble_turner()?"已开启":"已关闭",
-        app_settings_flight_mode()?"开启":"关闭","设置"};
-    const int connection_icons[]={0,1,SETTINGS_ICON_SLOT_FLIGHT_MODE,6};
+    // 64 批：连接与时间只保留蓝牙与日期与时间两行，行序与下方派发一致。
+    // 64: the connection & time group keeps only Bluetooth and Date & Time.
+    const char *connection_labels[]={"蓝牙","日期与时间"};
+    const char *connection_values[]={app_settings_ble_turner()?"已开启":"已关闭","设置"};
+    const int connection_icons[]={1,6};
     _Static_assert(sizeof(connection_icons)/sizeof(connection_icons[0])==SETTINGS_WIRELESS_ROWS,
                    "each wireless settings row requires an icon");
     setting_group(fb,SETTINGS_WIRELESS_Y-49,"连接与时间",SETTINGS_WIRELESS_Y,
@@ -1447,7 +1406,7 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
     else
         snprintf(cache_value, sizeof(cache_value), "可释放 %d KB", s_cache_free_kb);
     const char *maintenance_labels[]={"系统升级","保存与恢复","屏幕修复","BOOT 刷机","缓存与封面清理"};
-    const char *maintenance_values[]={"OTA / TF 卡","配置","清除条纹","电脑刷机",cache_value};
+    const char *maintenance_values[]={"TF 卡升级","配置","清除条纹","电脑刷机",cache_value};
     const int maintenance_icons[]={12,8,SETTINGS_ICON_SLOT_PANEL_REPAIR,13,25};
     setting_group(fb,SETTINGS_MAINTENANCE_Y-49,"升级和恢复",SETTINGS_MAINTENANCE_Y,
                   maintenance_icons,maintenance_labels,maintenance_values,SETTINGS_MAINTENANCE_ROWS);
@@ -1482,7 +1441,6 @@ static void on_enter(app_ctx_t *ctx) {
     s_scroll_drag_consumed = s_scroll_present_pending = false;
     s_wallpaper_selected = -1;
     s_wallpaper_confirm = s_wallpaper_preview_ok = false;
-    s_sync_pending = false;
     s_font_sync_confirm = false; s_font_sync_path[0] = 0;
     s_config_confirm = false;
     s_panel_repair_pending = false;
@@ -1642,37 +1600,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         if (redraw == APP_REDRAW_AREA) draw_upgrade_progress_delta(ctx->fb);
         return redraw;
     }
-    if (!s_sync_pending) return APP_REDRAW_NONE;
-    s_sync_pending = false;
-    uint32_t utc = 0;
-    read_pico_transfer_status_t network = {0};
-    read_pico_transfer_get_status(&network);
-    esp_err_t err = read_pico_transfer_sync_time(&utc);
-    bool network_time_received = err == ESP_OK;
-    if (network_time_received) {
-        // 临时 WiFi 收尾可能耗时；写入 PMU 时取当前 S3 时间，避免回写旧秒数。
-        // Temporary WiFi teardown takes time; seed the PMU from the current S3 clock.
-        utc = (uint32_t)time(NULL);
-        uint8_t payload[4] = {(uint8_t)utc, (uint8_t)(utc >> 8), (uint8_t)(utc >> 16), (uint8_t)(utc >> 24)};
-        err = read_pico_pmu_cmd(PMU_CMD_TIME_SYNC, payload, sizeof(payload));
-        if (err == ESP_OK) err = read_pico_pmu_cmd(PMU_CMD_TIME_GET, NULL, 0);
-        if (err == ESP_OK) {
-            const pmu_snapshot_t *pmu = read_pico_pmu_get();
-            if (!pmu || !pmu->time_synced || pmu->unix_sec < utc || pmu->unix_sec - utc > 10)
-                err = ESP_ERR_INVALID_RESPONSE;
-        }
-    }
-    ESP_LOGI(TAG, "time sync network=%d ready=%d utc=%lu result=%s",
-             network.mode, network.network_ready, (unsigned long)utc, esp_err_to_name(err));
-    const char *notice = err == ESP_OK ? "WiFi 对时完成，内部时钟已接管" :
-        network_time_received ? "已获取网络时间，内部时钟写入失败" :
-        read_pico_transfer_rf_blocked() ? "飞行模式已开启，请先在无线连接中关闭" :
-        err == ESP_ERR_NOT_FOUND ? "请先在 WiFi 设置中配置网络" :
-        err == ESP_ERR_INVALID_STATE ? "WiFi 尚未连接，请稍后再试" :
-        err == ESP_ERR_TIMEOUT ? "网络对时超时，请检查网络后重试" :
-        "网络对时失败，请检查网络后重试";
-    snprintf(s_notice, sizeof(s_notice), "%s", notice);
-    return APP_REDRAW_PAGE;
+    return APP_REDRAW_NONE;
 }
 
 static EpdRect s_input_area;
@@ -1755,29 +1683,6 @@ static app_redraw_t scroll_gesture(const ui_gesture_event_t *ev, int *offset, in
     return APP_REDRAW_AREA;
 }
 
-// 飞行模式：只切射频（WiFi 与蓝牙），NVS 里的 WiFi 凭据原样保留，关闭后照旧连回原网络。
-// Flight mode: switches the radios (Wi-Fi and Bluetooth) only. The Wi-Fi credentials in NVS stay
-// untouched, so clearing flight mode returns to the same network without re-entering the password.
-static void flight_mode_toggle(void) {
-    const bool on = !app_settings_flight_mode();
-    app_settings_set_flight_mode(on);
-    read_pico_transfer_set_rf_blocked(on);
-    // gen18：飞行模式是用户明示的「全射频关停」——武装中的推流必须让位并留痕，
-    // 否则栈停了、武装还在，倒计时照跑而手机搜不到设备（假武装，覆盖表第 6 行）。
-    // gen18: flight mode is the user's explicit all-radios-off - an open push
-    // arm must yield with a trace, otherwise the stack stops while the arm
-    // lives on: the countdown runs yet no phone can find the device (a false
-    // arm, coverage-table row 6).
-    if (on) push_sink_cancel_why("飞行模式已开启，接收暂停");
-    if (!on) return;
-    // 结束仍在跑的传书或 OTA 会话，让射频立刻下来；蓝牙栈同步拆掉，
-    // 主循环的 ble_pt_sync() 随后也会按设置保持停摆。
-    // End any live transfer or OTA session so the radio drops at once; tear the BLE stack down too,
-    // after which the loop's ble_pt_sync() keeps it down per the setting.
-    read_pico_transfer_stop();
-    (void)ble_pt_stop(2000);
-}
-
 static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
     if (s_page==SETTINGS_SYSTEM_FONT && s_font_sync_confirm) {
         if (ev->type!=UI_GESTURE_TAP) return APP_REDRAW_NONE;
@@ -1849,24 +1754,6 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
             return APP_REDRAW_NONE;
         }
         if (ev->x0 < 60 || ev->x0 >= 624) return APP_REDRAW_NONE;
-        if (y >= 550 && y < 612) {
-            // 停用后这块区域没有按钮；误触也只提示，不排任务、不联网。
-            // No button is drawn here when disabled; a stray tap only explains and never schedules a job.
-            if (PICO_ONLINE_UPDATES_DISABLED) {
-                snprintf(s_upgrade_notice, sizeof(s_upgrade_notice), "%s", "联网 OTA 已停用，请使用 TF 卡升级或电脑刷机");
-                return APP_REDRAW_PAGE;
-            }
-            s_upgrade_notice[0] = 0;
-            if (s_update.busy) { s_upgrade_job = UPGRADE_JOB_NONE; s_upgrade_offer_pending = false; pico_online_cancel_join(); }
-            else if (s_update.state == PICO_UPDATE_AVAILABLE) { s_upgrade_confirm = true; s_upgrade_online = true; }
-            else {
-                upgrade_schedule(false, esp_timer_get_time() / 1000);
-                return APP_REDRAW_PAGE;
-            }
-            pico_online_get_status(&s_update);
-            upgrade_remember(esp_timer_get_time() / 1000);
-            return APP_REDRAW_PAGE;
-        }
         if (y >= 840 && y < 902 && !s_update.busy) {
             (void)pico_ota_inspect(pico_ota_resolve_path(), &s_local_update);
             if (s_local_update.ready) { s_upgrade_confirm = true; s_upgrade_online = false; }
@@ -2006,14 +1893,6 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
         return APP_REDRAW_NONE;
     }
 
-    if (s_page == SETTINGS_WIFI) {
-        if (y >= 408 && y < 478) {
-            extern const app_desc_t app_transfer;
-            app_transfer_request_wifi_setup();
-            ctx->request_app = &app_transfer;
-        }
-        return APP_REDRAW_NONE;
-    }
     if (s_page == SETTINGS_SYSTEM_FONT) {
         system_font_layout_t l=system_font_layout();
         if (ui_rect_hit(l.size,ev->x0,y)) {
@@ -2100,12 +1979,7 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
         return APP_REDRAW_PAGE;
     }
     if (s_page == SETTINGS_TIME) {
-        if (y >= 407 && y < 477) {
-            s_notice[0] = 0; s_sync_pending = true;
-            snprintf(s_notice, sizeof(s_notice), "正在获取网络时间…");
-            return APP_REDRAW_PAGE;
-        }
-        if (y >= 518 && y < 588) { time_open(); return APP_REDRAW_PAGE; }
+        if (y >= 407 && y < 477) { time_open(); return APP_REDRAW_PAGE; }
         return APP_REDRAW_NONE;
     }
     if (s_page == SETTINGS_POWER_SLEEP) {
@@ -2288,15 +2162,9 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
     if (y>=SETTINGS_WIRELESS_Y && y<SETTINGS_WIRELESS_Y+SETTINGS_WIRELESS_ROWS*SETTINGS_ROW_H) {
         row=(y-SETTINGS_WIRELESS_Y)/SETTINGS_ROW_H;
         if(row==0) {
-            extern const app_desc_t app_transfer;app_transfer_request_wifi_setup();ctx->request_app=&app_transfer;return APP_REDRAW_NONE;
-        }
-        if(row==1) {
             s_page=SETTINGS_BLUETOOTH;s_ble_scroll=s_ble_learning=0;s_ble_notice[0]=s_ble_feedback[0]=0;
             ble_pt_raw_t unused;while(ble_pt_pop_raw(&unused)){}return APP_REDRAW_PAGE;
         }
-        // 第三行是我方飞行模式（见绘制处的四行顺序），第四行才是「日期与时间」。
-        // The third row is our flight mode (see the four-row order at draw time); 日期与时间 is fourth.
-        if(row==2) { flight_mode_toggle();return APP_REDRAW_PAGE; }
         s_page=SETTINGS_TIME;return APP_REDRAW_PAGE;
     }
     if(y>=SETTINGS_DISPLAY_Y && y<SETTINGS_DISPLAY_Y+SETTINGS_DISPLAY_ROWS*SETTINGS_ROW_H) {

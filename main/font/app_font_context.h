@@ -18,6 +18,9 @@ void app_font_begin_lock(app_lock_font_t *saved);
 void app_font_end_lock(const app_lock_font_t *saved);
 
 bool app_font_activate_system(void);
+/// 64 B3：固定内建字体（传输模式页面用），不读取/不加载用户 SD 字库。
+/// 64 B3: pin the built-in face (transfer-mode pages), never touching saved SD fonts.
+bool app_font_activate_builtin(void);
 bool app_font_activate_reading(void);
 /// 59 批（书籍字体记忆）：按**指定路径**激活阅读字体，不改全局设置。
 /// 返回 false 表示这个字体不可用（文件缺失/打不开），已回退内置字体，调用方负责提示一次。

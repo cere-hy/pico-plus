@@ -380,15 +380,16 @@ static const char *fw_tag(void) {
         // 不是另存一个字段。62b 用 26.12.21 → 141；62c 与它同日，若仍写 21 就撞 141，
         // 所以版本日向后进位到 22（26.12.22-probe62c）→ 142；63 再进到 23 → 143；
         // 63b 同日补丁（probe63b）再进到 24 → 144；63c（probe63c，正文回退 + USB
-        // 让渡）同日再进到 25 → 145。后续批次照此顺延。不改 fw_tag 的算法、
-        // 不做 probe 后缀特判——只靠版本日进位。
+        // 让渡）同日再进到 25 → 145；64（probe64，传输模式隔离）再进到 26 → 146。
+        // 后续批次照此顺延。不改 fw_tag 的算法、不做 probe 后缀特判——只靠版本日进位。
         // 62c placeholder rule for batches sharing a day: the tag is computed from the
         // version (minor*10+patch), not stored separately. 62b used 26.12.21 -> 141; 62c
         // shares the day, so writing 21 again would collide and the day carries to 22
         // (26.12.22-probe62c) -> 142; 63 carries it to 23 -> 143; the 63b hotfix carries
-        // it to 24 -> 144; 63c (body fallback + USB yield) carries it to 25 -> 145. Later
-        // batches continue the same way. The parser is untouched and there is no
-        // probe-suffix special case; only the day carries.
+        // it to 24 -> 144; 63c (body fallback + USB yield) carries it to 25 -> 145; 64
+        // (transfer-mode isolation) carries it to 26 -> 146. Later batches continue the
+        // same way. The parser is untouched and there is no probe-suffix special case;
+        // only the day carries.
         if (v != NULL && sscanf(v, "%*[^-]-pico%d.%d.%d", &major, &minor, &patch) == 3)
             // minor.patch 的定点编码：minor*10+patch（26.9.9→99，26.9.10→100）。
             // 不能再用 "%d%d" 字符串拼接——patch>=10 时会拼成 910。

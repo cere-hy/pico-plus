@@ -110,6 +110,8 @@ idf_component_register(
         "apps/app_device_settings.c"
         "apps/app_image.c"
         "apps/app_transfer.c"
+        "apps/app_transfer_boot.c"
+        "apps/app_mode.c"
         # 26.11.1：两拍提交泵独立成文件（宿主测试编同一份，见 transfer_commit.h 头注）。
         "apps/transfer_commit.c"
         "apps/usb_storage.c"

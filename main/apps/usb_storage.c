@@ -26,6 +26,24 @@
 #include "ttf_font.h"
 
 static const char *TAG = "usb_storage";
+
+// 64 C1：MSC 存储对象大小硬约束。esp_tinyusb 的 msc_storage_obj_t 内含
+// data_buffer[CONFIG_TINYUSB_MSC_BUFSIZE] + 48 B 元数据（xtensa 实测），且在
+// msc_storage_new() 里用 heap_caps_aligned_calloc(..., MALLOC_CAP_DMA) 一次性申请，
+// 而 62c 基线下的系统 DMA 最大空洞只有 8,192 B（稳态 48 B）。8192 配置下对象
+// 8,240 B 比空洞大 48 B，必报 ESP_ERR_NO_MEM（63c 上机 31516.jpg）。
+// 落到 4096 后对象 4,144 B，留约 4 KB 余量；配置被改回去时编译期直接拒绝。
+// 64 C1: hard constraint on the MSC storage object. It embeds
+// data_buffer[CONFIG_TINYUSB_MSC_BUFSIZE] + 48 B metadata (xtensa-measured) and is
+// allocated in one MALLOC_CAP_DMA call; the system DMA hole is 8,192 B, so the 8192
+// build needed 8,240 B and failed by 48 B. At 4096 the object is 4,144 B. Refuse
+// any build that drifts back at compile time.
+#if CONFIG_TINYUSB_MSC_BUFSIZE != 4096
+#error "CONFIG_TINYUSB_MSC_BUFSIZE must be 4096: MSC storage object must fit the 8192 B DMA hole"
+#endif
+#define MSC_OBJ_META 48
+#define MSC_OBJ_SIZE (CONFIG_TINYUSB_MSC_BUFSIZE + MSC_OBJ_META)
+#define MSC_OBJ_NEED (MSC_OBJ_SIZE)
 static sdmmc_card_t *s_card;
 static tinyusb_msc_storage_handle_t s_storage;
 static usb_phy_handle_t s_serial_phy;
@@ -114,6 +132,8 @@ esp_err_t usb_storage_start(void) {
     // 63c B：入口先落三段式内存。这一行是「开机直接点 USB」那条现场的第一个坐标。
     // 63c B: three-segment memory at entry - the first coordinate of the cold-boot case.
     usb_mem("usb-entry");
+    // 64 C1：对象申请量落档；need 是上限估计，若组件将来导出结构体以 sizeof 为准。
+    ESP_LOGI(TAG, "msc obj sizeof=%u need=%u", (unsigned)MSC_OBJ_SIZE, (unsigned)MSC_OBJ_NEED);
     book_lock_collage_invalidate();
     // gen18：USB 存储要卸载本机 FAT 独享 TF 卡——武装中的推流让位并留痕。
     // 不停 BLE 的话，手机推来的 BEGIN 会在 part_open_append 撞上「卡没了」，

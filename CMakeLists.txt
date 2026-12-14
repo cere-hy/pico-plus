@@ -24,7 +24,11 @@ else()
     # 不撞 131–144。占位规则不变：只靠版本日进位，fw_tag 的算法一个字不动。
     # 63c: body-text fallback + USB cold-boot DMA yield, same day carries to 25 -> tag
     # 145, clear of 131-144. Same placeholder rule: the day carries, fw_tag untouched.
-    set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")
+    # 64：传输功能模式隔离（boot 标志分流 + USB 场跳过 62c 预占 + MSC 对象 4,144 B），
+    # 同日进位到 26 → 身份码 146，不撞 131–145。占位规则照旧。
+    # 64: transfer-mode isolation (boot-flag branch + USB scene skips the 62c reserve +
+    # MSC object 4,144 B), same day carries to 26 -> tag 146, clear of 131-145.
+    set(PROJECT_VER "0.3.9-pico26.12.26-probe64")
 endif()
 
 # ── 可复现构建：SOURCE_DATE_EPOCH → 固定构建时刻 ─────────────────────────────

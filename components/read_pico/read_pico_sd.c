@@ -68,6 +68,9 @@ static uint32_t s_io_next_ms;    // 下次允许探测的时刻（0 = 立刻）
 // f_open/f_read sits on that same lock. A delayed free-space number costs nothing; a
 // stalled reader costs the whole shelf.
 static volatile bool s_space_hold;
+// 64 A2：传输模式启动期禁用后台空闲空间扫描（与 USB MSC 抢卡），仅此一条后台线。
+// 64 A2: transfer-mode boot disables the deferred idle space scan only.
+static volatile bool s_transfer_mode;
 // 62c A：boot 早期预占的 DMA 扇区缓冲，永久持有（无释放路径）。
 //
 // 为什么必须预占：62b 真机日志里 `bootbb: dma floor` 显示 `MALLOC_CAP_DMA` 的 largest
@@ -91,8 +94,11 @@ static volatile bool s_space_hold;
 // no matter what the stack consumes.
 #define SD_DMA_RESERVE_BYTES 4096u   // 8 × 512 B sectors / 8 sectors of 512 B
 static uint8_t *s_dma_reserve;
+// 64：本场是否调用过预占（USB 传输场跳过预占，退出时 restore 必须是 no-op）。
+static bool s_dma_reserve_armed;
 
 void read_pico_sd_reserve_dma(void) {
+    s_dma_reserve_armed = true;
     if (s_dma_reserve) return;
     // 64 B 对齐覆盖 cache line 与 DMA 边界；MALLOC_CAP_DMA 限定在内部 RAM。
     // 64 B alignment covers cache line and DMA boundary; MALLOC_CAP_DMA keeps it internal.
@@ -145,6 +151,12 @@ bool read_pico_sd_release_dma(void) {
 }
 
 bool read_pico_sd_restore_dma(void) {
+    if (!s_dma_reserve_armed) {
+        // 64：USB 传输场从未预占，退出时自然无操作，不重新申请 DMA。
+        // 64: the USB transfer scene never armed the reserve; exit is a clean no-op.
+        ESP_LOGI(TAG, "dma restore: noop (not armed)");
+        return false;
+    }
     if (s_dma_reserve != NULL) return true;
     s_dma_reserve = heap_caps_aligned_alloc(64, SD_DMA_RESERVE_BYTES, MALLOC_CAP_DMA);
     if (s_dma_reserve) {
@@ -903,6 +915,11 @@ static esp_err_t close_card(void) {
 // 26.9.20 S9(b): the deferred free-space scan. It runs AFTER publish and is guarded by the
 // card's identity, because the user can pull or swap the card during the wait and the scan.
 static void probe_fill_space_deferred(sdmmc_card_t *owner, read_pico_sd_info_t *info) {
+    // 64 A2：传输模式不跑自动扫卡（20 s 空闲扫卡实测 3.5 s 会与 MSC 抢卡）。
+    // 传书/读卡需要的容量由 FAT 快照路径提供，不依赖这条后台扫描。
+    // Transfer mode skips the automatic scan; capacity for transfer comes from the
+    // FAT snapshot path instead of this background scan.
+    if (s_transfer_mode) return;
     // 26.9.21 S14(a)：26.9.20 那 1,200 ms 的「让首屏先走」已删除——首屏（书架）当时恰恰
     // 在等同一把卷锁，那 1.2 s 谁也没让过。本版不是又把它加回来：这 20 s 期间**一次锁都
     // 不拿、一个扇区都不读**，与「等一等再抢锁」是两件事。
@@ -1087,6 +1104,11 @@ static bool begin_operation(void) {
 
 void read_pico_sd_space_hold(bool on) {
     s_space_hold = on;
+}
+
+void read_pico_sd_set_transfer_mode(bool on) {
+    s_transfer_mode = on;
+    if (on) s_space_hold = true;
 }
 
 esp_err_t read_pico_sd_refresh_space(void) {

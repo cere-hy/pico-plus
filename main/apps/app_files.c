@@ -25,6 +25,7 @@
 #include "app.h"
 #include "app_content_open.h"
 #include "app_transfer_mode.h"
+#include "app_mode.h"
 #include "book_store.h"
 #include "book_progress.h"
 #include "sidecar.h"
@@ -46,6 +47,9 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_attr.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #define FILE_MAX 96
 #define FILE_ROWS 9
@@ -55,6 +59,7 @@ typedef struct { char path[288]; char name[128]; off_t size; bool is_dir; } file
 // The file list lives in PSRAM. Internal RAM is already around 90% statically used and the BLE
 // controller can only use internal RAM, so a list this big has no business holding any of it.
 static file_item_t *s_files;
+static app_boot_mode_t s_boot_confirm = APP_BOOT_NORMAL;
 
 static bool files_alloc(void) {
     if (!s_files)
@@ -746,13 +751,13 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
         // 4th entry "phone push / Bluetooth send" arrived with ba892c3, but
         // Bluetooth cannot transfer books, so it is removed; that feature's
         // entry is the home push status card (gen18 deep-link, app_dashboard.c).
-        static const char *const methods[] = {"WiFi传输", "热点传输", "USB传输"};
+        static const char *const methods[] = {"WiFi 传输 / OTA 升级", "热点传输", "USB传输"};
         static const char *const details[] = {"同一网络", "连接设备热点", "连接电脑"};
         for (int i = 0; i < 3; ++i) {
             EpdRect card = home_transfer_rect(i);
             ui_fill_round_rect(fb, card, 20, UI_GRAY_WHITE);
             ui_draw_control_frame(fb, card, 20, UI_GRAY_BLACK);
-            ui_text_vc(fb, card.x + card.width / 2, card.y + 35, 21, methods[i],
+            ui_text_vc(fb, card.x + card.width / 2, card.y + 35, i == 0 ? 17 : 21, methods[i],
                        EPD_DRAW_ALIGN_CENTER, false);
             ui_text_vc(fb, card.x + card.width / 2, card.y + 75, 19, details[i],
                        EPD_DRAW_ALIGN_CENTER, false);
@@ -795,6 +800,7 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
         }
     }
     ui_nav_draw(fb, 2);
+    if (s_boot_confirm != APP_BOOT_NORMAL) app_boot_confirm_draw(fb, s_boot_confirm);
 }
 
 static void on_enter(app_ctx_t *ctx) {
@@ -802,6 +808,7 @@ static void on_enter(app_ctx_t *ctx) {
     s_folder = s_requested_folder; s_requested_folder = -1;
     s_view = FILE_VIEW_LIST;
     s_delete_confirm = false;
+    s_boot_confirm = APP_BOOT_NORMAL;
     snprintf(s_dir, sizeof(s_dir), "/sdcard");
     s_page = 0; s_scan_pending = true;
     read_pico_sd_start_probe();
@@ -1024,6 +1031,21 @@ static app_redraw_t rename_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev)
 }
 
 static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
+    if (s_boot_confirm != APP_BOOT_NORMAL) {
+        if (ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
+        const int hit = app_boot_confirm_hit(ev->x0, ev->y0);
+        if (hit == 0) { s_boot_confirm = APP_BOOT_NORMAL; return APP_REDRAW_PAGE; }
+        if (hit == 1) {
+            if (app_boot_mode_set(s_boot_confirm)) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_restart();
+            }
+            s_boot_confirm = APP_BOOT_NORMAL;
+            snprintf(s_message, sizeof(s_message), "启动标志写入失败，请重试");
+            return APP_REDRAW_PAGE;
+        }
+        return APP_REDRAW_NONE;
+    }
     if (s_view == FILE_VIEW_ACTIONS) return action_gesture(ctx, ev);
     if (s_view == FILE_VIEW_RENAME) return rename_gesture(ctx, ev);
     if (s_view == FILE_VIEW_MOVE) {
@@ -1148,12 +1170,8 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
     // removed together with the button - the function is kept as an API and is
     // called directly by the transfer_ui host tests (see app_transfer.c).
     for (int i = 0; !long_press && i < 3; ++i) if (ui_rect_hit(home_transfer_rect(i), ev->x0, ev->y0)) {
-        extern const app_desc_t app_transfer;
-        if (i == 0) app_transfer_request_wifi_upload();
-        else if (i == 1) app_transfer_request_hotspot_start();
-        else app_transfer_request_usb_start();
-        ctx->request_app = &app_transfer;
-        return APP_REDRAW_NONE;
+        s_boot_confirm = i == 0 ? APP_BOOT_WIFI : i == 1 ? APP_BOOT_HOTSPOT : APP_BOOT_USB;
+        return APP_REDRAW_PAGE;
     }
     if (ev->y0 >= 520 && ev->y0 < 975) {
         int row = (ev->y0 - 520) / 91;
@@ -1179,6 +1197,7 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
 }
 
 static app_redraw_t on_key(app_ctx_t *ctx, int key) {
+    if (s_boot_confirm != APP_BOOT_NORMAL) { s_boot_confirm = APP_BOOT_NORMAL; return APP_REDRAW_PAGE; }
     if (s_view == FILE_VIEW_MOVE) { leave_move(false); return APP_REDRAW_PAGE; }
     if (key == 1) { ui_nav_request(ctx, 0); return APP_REDRAW_NONE; }
     if (s_view == FILE_VIEW_RENAME) { ui_keyboard_end(); s_view = FILE_VIEW_ACTIONS; return APP_REDRAW_PAGE; }

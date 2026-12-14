@@ -201,7 +201,7 @@ def run_all(d):
     # C1 checks the suffix (which batch), C2 checks the number derived from the date, so
     # each mutation trips exactly one of them.
     check("63C1", "版本串带 probe63 后缀",
-          'set(PROJECT_VER "0.3.9-pico' in cmake and re.search(r'-probe63[bc]?"', cmake) is not None)
+          'set(PROJECT_VER "0.3.9-pico' in cmake and re.search(r'-probe(?:63[bc]?|64)"', cmake) is not None)
 
     m = re.search(r'set\(PROJECT_VER "0\.3\.9-pico(\d+)\.(\d+)\.(\d+)-probe\w*"\)', cmake)
     tag = (int(m.group(2)) * 10 + int(m.group(3))) if m else -1
@@ -250,12 +250,12 @@ def main():
                             "            width += (int)lroundf(advance * stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height));"),
             # C：后缀错，日期不动 → 只红 C1
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe62c")'),
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe62c")'),
             # C：日期退到 22 → 只红 C2
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.22-probe63")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.22-probe64")'),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

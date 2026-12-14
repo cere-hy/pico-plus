@@ -130,7 +130,7 @@ def run_all(d):
     # C 版本/身份码
     cmake = d["cmake"]
     check("63bC1", "版本后缀 probe63b（fw_tag 注释跟进）",
-          re.search(r'-probe63[b-d]"', cmake) is not None and "probe63b" in d["loop"] and
+          re.search(r'-probe(?:63[b-d]|64)"', cmake) is not None and "probe63b" in d["loop"] and
           "63b 同日补丁" in d["loop"])
     m = re.search(r"pico26\.(\d+)\.(\d+)-probe", cmake)
     tag = (int(m.group(1)) * 10 + int(m.group(2))) if m else -1
@@ -166,12 +166,12 @@ def main():
             "builtin-stale": ("__ttf__", None, None),
             # C：后缀错，日期不动 → 只红 C1
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe63")'),
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe62c")'),
             # C：日期退到 23 → 只红 C2
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.23-probe63c")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.23-probe64")'),
         }
         if args.mutate == "builtin-stale":
             # 用旧的 63 字库替换生成物跑一次，验证 S3 能抓到缺失

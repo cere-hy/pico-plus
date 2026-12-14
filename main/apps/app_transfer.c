@@ -66,6 +66,7 @@
 #include "ui_nav.h"
 #include "ui_wifi_qr.h"
 #include "usb_storage.h"
+#include "app_transfer_boot.h"
 
 static const char* TAG = "transfer_page";
 static book_store_root_t s_root;
@@ -2585,6 +2586,45 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
                       s_settle ? MODE_GL16 : MODE_DU, s_area));
     s_settle = false;
     return true;
+}
+
+// 64 C2/C3：传输模式（boot 分工后的独立页面）复用同一套书源注入与回调，
+// 不另复制第二套启动配置；停止走同一组件入口。
+esp_err_t app_transfer_boot_start(read_pico_transfer_mode_t mode) {
+    s_mode = mode;
+    s_media_lost = false;
+    s_start_pending = true;
+    s_session_started = false;
+    esp_err_t err = book_store_upload_root(&s_root);
+    if (err == ESP_OK) {
+        read_pico_transfer_cfg_t cfg = {
+            .mode = mode, .root_dir = s_root.path, .is_flash = s_root.is_flash,
+            .file_limit = book_store_file_limit(&s_root), .free_bytes_cb = free_bytes, .free_bytes_ctx = &s_root,
+            .file_changed_cb = book_progress_forget, .file_deleted_cb = transfer_file_deleted,
+            .file_moved_cb = transfer_file_moved, .directory_deleted_cb = transfer_directory_deleted,
+            .directory_moved_cb = transfer_directory_moved,
+            .wallpaper_set_cb = transfer_set_wallpaper,
+            .signature_get_cb = transfer_signature_get, .signature_set_cb = transfer_signature_set,
+            .title_get_cb = NULL, .title_set_cb = NULL};
+        err = read_pico_transfer_start(&cfg);
+        s_session_started = err == ESP_OK;
+        read_pico_transfer_get_status(&s_status);
+        if (err == ESP_OK) s_free = book_store_free_bytes(&s_root);
+    }
+    s_start_pending = false;
+    s_status.mode = mode;
+    if (err != ESP_OK) { s_status.state = READ_PICO_TRANSFER_ERROR; s_status.last_error = err; }
+    ESP_LOGI(TAG, "transfer mode start mode=%d result=%s", (int)mode, esp_err_to_name(err));
+    return err;
+}
+
+void app_transfer_boot_stop(void) {
+    read_pico_transfer_stop();
+    s_session_started = false;
+}
+
+void app_transfer_boot_status(read_pico_transfer_status_t *out) {
+    if (out) read_pico_transfer_get_status(out);
 }
 
 static bool transfer_menu_handle_enabled(app_ctx_t* ctx) {

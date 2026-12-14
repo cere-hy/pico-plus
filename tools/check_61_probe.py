@@ -115,7 +115,7 @@ def run_all(d):
 
     # ---- D 版本/身份码 ----
     check("61D1", "版本 probe61 或更新（62 起沿用本线）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe6[1-3][bc]?"\)', cmake) is not None and
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:6[1-3][bc]?|64)"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
@@ -152,11 +152,11 @@ def main():
                                   '        ESP_LOGW(TAG, "thumb write fail: begin file=%.120s", file);\n',
                                   ""),
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.19-probe61")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
                           'set(PROJECT_VER "0.3.9-pico26.12.19-probe60")'),
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.19-probe61")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.18-probe61")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.18-probe64")'),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

@@ -124,7 +124,7 @@ def run_all(d):
 
     # ---- D 版本/身份码 ----
     check("62bD1", "版本 probe62b 或更新（62c 沿用本线）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe6[23][bc]?"\)', cmake) is not None)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:6[23][bc]?|64)"\)', cmake) is not None)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
     check("62bD2", "身份码 ≥141（不与 131–140 撞码）",
@@ -164,11 +164,11 @@ def main():
             # Batch 63 moved the version on; the mutation targets follow it, or --mutate
             # would fail to find its anchor.
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.23-probe63")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.23-probe64")'),
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.26-probe61")'),
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.23-probe63")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.18-probe62b")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.18-probe64")'),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]
