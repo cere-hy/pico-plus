@@ -59,6 +59,15 @@ static uint32_t s_mount_epoch;
 static uint8_t  s_io_fails;      // 连续 0x107 次数（成功即清零）/ consecutive timeouts
 static uint32_t s_io_fail_ms;    // 首次失败时刻（0 = 当前没有连续失败）
 static uint32_t s_io_next_ms;    // 下次允许探测的时刻（0 = 立刻）
+// 62b：封面队列正在读卡时按住空间扫描。为什么必须按住：`f_getfree()` 要遍历整张
+// FAT，实测 3.68 s 全程占着卷锁；同一时刻封面 worker 的 `f_open/f_read` 也在同一把
+// 锁上，两者叠在一起时 worker 会长时间取不到锁，而它一停就再没有第二次机会（见
+// `book_cover_jobs` 的停滞兜底）。少问一次剩余空间是零成本，堵住读卡是硬故障。
+// 62b: hold the free-space scan while the cover queue is reading. `f_getfree()` walks
+// the whole FAT and holds the volume lock for 3.68 s (measured); the cover worker's
+// f_open/f_read sits on that same lock. A delayed free-space number costs nothing; a
+// stalled reader costs the whole shelf.
+static volatile bool s_space_hold;
 // 26.9.23 S24：urge 请求位住在 cached_info.space_urge（头文件 bool 组的原有填充里，
 // 结构体仍 56 B）。**为什么这么绕**：ld 的装箱对符号集敏感，不止对字节数敏感——
 // 实测 uint16 版 s_sd_flags 被 ld 塞进 s_mounted_fs 后的对齐空隙，符号集体积没变，
@@ -806,6 +815,13 @@ static void probe_fill_space_deferred(sdmmc_card_t *owner, read_pico_sd_info_t *
         // 卡已经不是当初那张（拔了 / 换了 / 卸载了）→ 这条扫描线作废。
         // A different card is in the slot now; this scan line is moot.
         if (card != owner) return;
+        // 62b：封面队列在读卡 → 空闲计时归零重来，宁可晚一轮再扫。
+        // 62b: the cover queue is reading, so restart the idle window instead of scanning.
+        if (s_space_hold) {
+            idle_ms = 0;
+            vTaskDelay(pdMS_TO_TICKS(SD_SPACE_IDLE_STEP_MS));
+            continue;
+        }
         if (cached_info.space_urge) break;
         vTaskDelay(pdMS_TO_TICKS(SD_SPACE_IDLE_STEP_MS));
         idle_ms += SD_SPACE_IDLE_STEP_MS;
@@ -965,6 +981,10 @@ static bool begin_operation(void) {
     if (ready) probe_state = 1;
     portEXIT_CRITICAL(&state_lock);
     return ready;
+}
+
+void read_pico_sd_space_hold(bool on) {
+    s_space_hold = on;
 }
 
 esp_err_t read_pico_sd_refresh_space(void) {

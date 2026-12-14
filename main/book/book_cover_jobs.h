@@ -34,6 +34,14 @@ unsigned book_cover_jobs_drop_queued(void);
 /// 62 D1：把失败/已取走的槽位复位成空，允许同一请求重投；正在跑的不动。
 /// 62 D1: clear a failed/taken slot so the same request can be re-queued; a running job is left alone.
 void book_cover_jobs_retry_slot(unsigned slot);
+/// 62b：有作业在等、心跳却超过 `stale_ms` 没动 → 判定停摆，清空全部槽位并换代次，
+/// 返回被清掉的槽位数（0 = 没有停摆）。worker 卡死时 `s_running` 会永远为真，
+/// 后续 submit 全部被挡；这条是唯一的自愈出口。
+/// 62b: work is waiting while the heartbeat has not moved for `stale_ms` -> declare a
+/// stall, clear every slot and bump the generation. Returns how many slots were cleared
+/// (0 = healthy). A blocked worker leaves `s_running` true forever, so this is the only
+/// self-healing exit.
+unsigned book_cover_jobs_recover(unsigned stale_ms);
 /// 作废当前代次的结果，**不等待解码器**。插拔/换页这类「只要旧结果消失」的场合用它；
 /// `quiesce(0)` 不是它的替代——那是「宣布收口却不等」，B42 牙咬死这种写法。
 /// / Drop the current generation's results without joining the decoder. Use this when

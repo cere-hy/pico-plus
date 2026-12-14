@@ -93,9 +93,9 @@ def run_all(d):
           "unsigned book_cover_jobs_drop_queued(void) {" in jobs and
           "if (s_jobs[i].state != QUEUED) continue;" in jobs)
     check("62A4", "仍单 worker、优先级 1、每张让 tick；没有第二个解码任务",
-          jobs.count('xTaskCreate(worker,"covers",12288,NULL,1,NULL)') == 1 and
-          "vTaskDelay(1);" in worker and
-          "free(job.result.pixels);free(job.automatic);vTaskDelay(1);" in worker)
+          jobs.count('xTaskCreate(worker,"covers",12288,NULL,1,&task)') == 1 and
+          jobs.count('xTaskCreate(') == 1 and
+          "free(job.result.pixels);free(job.automatic);++handled;vTaskDelay(1);" in worker)
 
     # ---- B 封面页打包 ----
     check("62B1", "热态一次读整页：pack_read 先试，命中即 9 格到位且落 hits=9",
@@ -142,13 +142,13 @@ def run_all(d):
           "if (!s_stopped && now_ms - s_hb_ms >= PICO_BOOTBB_HB_MS) {" in bootbb)
 
     # ---- E 版本/身份码 ----
-    check("62E1", "版本 probe62",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62"\)', cmake) is not None and
+    check("62E1", "版本 probe62 或更新（62b 沿用本线）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62b?"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
-    check("62E2", "身份码 = 140（12*10+20，不与 131–139 撞码）",
-          ident == 140 and ident not in range(131, 140))
+    check("62E2", "身份码 ≥140（12*10+20 起，不与 131–139 撞码）",
+          ident >= 140 and ident not in range(131, 140))
 
 
 def main():
@@ -179,11 +179,11 @@ def main():
                                  "static bool load_shelf_cover_fast(int row,int index){return false;}\n"
                                  "static bool shelf_pack_load(int base, int rows);\n"),
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.20-probe62")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.21-probe62b")',
                           'set(PROJECT_VER "0.3.9-pico26.12.20-probe61")'),
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.20-probe62")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.18-probe62")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.21-probe62b")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.18-probe62b")'),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

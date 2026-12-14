@@ -51,6 +51,13 @@ esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info);
 /// 更新空间快照，不重挂载、不写卡；勿在 render 中调用。
 /// Refresh allocation statistics without remounting or writing; never call from render.
 esp_err_t read_pico_sd_refresh_space(void);
+/// 62b：按住后台的剩余空间扫描（`f_getfree()` 遍历整张 FAT，实测 3.68 s 占着卷锁）。
+/// 封面队列开工前置位、收工后清位；扫描任务看到置位就把空闲计时归零重来。
+/// 只影响「什么时候问剩余空间」，不影响读写、不影响挂载状态。
+/// 62b: hold the deferred free-space scan. Set while the cover queue is reading the card;
+/// the scan task restarts its idle window when it sees the flag. Affects only when the
+/// free-space number is refreshed - never reads, writes, or mount state.
+void read_pico_sd_space_hold(bool on);
 /// 调用前关闭所有字体、阅读及上传句柄；这是拔卡失效后恢复挂载的唯一入口。
 /// / Close all font, reader and upload handles first; this is the only recovery entry after removal invalidation.
 esp_err_t read_pico_sd_remount(void);

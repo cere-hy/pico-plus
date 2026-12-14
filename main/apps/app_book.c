@@ -1668,6 +1668,26 @@ static void shelf_pack_save(void) {
 static void prepare_covers(app_ctx_t* ctx) {
     if (s_view != SHELF && s_view != MANAGE) return;
     int rows = shelf_rows();
+    // 62b：先问队列有没有停摆。停摆就把本页当成「从没开始」重来一遍——索引置 −1 会让
+    // 下面的换页分支顺手作废旧代次，重试计数与打包状态一并归零。这是 62 批真机
+    // 「进书架 48 s、一格封面没出、一行日志没有」的兜底：worker 阻塞时 take 永远返回 0，
+    // 连重试都不会触发，只有心跳能把它认出来。
+    // 62b: ask first whether the queue has stalled. A stalled page is rebuilt from scratch:
+    // index −1 makes the page branch below void the old generation, and retry/pack state
+    // resets with it. This is the backstop for the 62 build's "48 s on the shelf, zero
+    // covers, zero log lines": a blocked worker leaves take() at 0 forever, so even the
+    // retry counter never fires and only the heartbeat can tell.
+    if (book_cover_jobs_recover(8000)) {
+        for (int r = 0; r < BOOK_ROWS; ++r) {
+            s_cover_retry[r] = 0;
+            free(s_covers[r].gray); free(s_covers[r].fast_bits);
+            s_covers[r].gray = s_covers[r].fast_bits = NULL;
+            s_covers[r].index = -1;
+        }
+        s_cover_pending_mask = s_cover_decode_mask = s_cover_warm_mask = 0;
+        s_cover_dirty_mask = s_cover_present_mask = 0;
+        s_pack_state = 0;
+    }
     if (s_covers[0].index != ctx->leaf * rows) {
         // 62 A3：先问「丢了几张」再换代次——否则换页只是静默清空，日志看不出视口队列生效。
         // 62 A3: ask how many queued requests die, then bump the generation; otherwise a page
