@@ -105,18 +105,35 @@ def run_all(d):
     row_dispatch = body(st, "if (y>=SETTINGS_WIRELESS_Y", "if(y>=SETTINGS_DISPLAY_Y")
     usb_start = body(usb, "esp_err_t usb_storage_start(void) {", "esp_err_t usb_storage_stop(void) {")
 
-    # ---- A1：入口统一确认 → 写标志 → 成功才重启 ----
-    check("64A1", "文件页/导入页入口确认覆盖层命中 → app_boot_mode_set 成功才 esp_restart；日志 mode flag: set",
+    # ---- A1：六个重启入口统一弹模态确认框（两按钮）→ 写标志 → 成功才重启 ----
+    confirm_draw = body(mode, "void app_boot_confirm_draw", "int app_boot_confirm_hit")
+    confirm_hit = body(mode, "int app_boot_confirm_hit", "void app_boot_mode_ready")
+    files_gest_top = body(files, "static app_redraw_t on_gesture", "if (s_view == FILE_VIEW_ACTIONS) return action_gesture")
+    book_gest_top = body(book, "static app_redraw_t gesture_event", "// 框选态独占输入")
+    files_render = body(files, "static void render(app_ctx_t *ctx, uint8_t *fb) {", "static void on_enter")
+    check("64A1", "六个重启入口必弹模态确认框（模式文案 + 取消/确认重启两按钮）；取消不写不重启，确认写标志成功才重启；日志 mode flag: set",
           "void app_boot_confirm_draw(uint8_t *fb, app_boot_mode_t mode);" in modeh and
           "int app_boot_confirm_hit(uint16_t x, uint16_t y);" in modeh and
-          "app_boot_confirm_draw(fb, s_boot_confirm)" in files and
-          "app_boot_confirm_draw(fb, s_boot_confirm)" in book and
-          "if (app_boot_mode_set(s_boot_confirm))" in files_gest and
-          "esp_restart();" in files_gest and
-          "if (app_boot_mode_set(s_boot_confirm))" in book_gest and
-          "esp_restart();" in book_gest and
-          files_gest.find("app_boot_mode_set") < files_gest.find("esp_restart") and
-          book_gest.find("app_boot_mode_set") < book_gest.find("esp_restart") and
+          "EpdRect panel = {54, 396, 576, 330};" in confirm_draw and
+          '"即将重启进入%s"' in confirm_draw and
+          '"USB 读卡模式"' in confirm_draw and '"热点传书模式"' in confirm_draw and
+          '"WiFi 传输 / OTA 升级"' in confirm_draw and
+          'ui_draw_button(fb, confirm_rect(0), "取消", false);' in confirm_draw and
+          'ui_draw_button(fb, confirm_rect(1), "确认重启", true);' in confirm_draw and
+          "if (ui_rect_hit(confirm_rect(0), x, y)) return 0;" in confirm_hit and
+          "if (ui_rect_hit(confirm_rect(1), x, y)) return 1;" in confirm_hit and
+          "return -1;" in confirm_hit and
+          "app_boot_confirm_draw(fb, s_boot_confirm)" in files_render and
+          "ui_nav_draw(fb, 1);\n    if (s_boot_confirm != APP_BOOT_NORMAL) app_boot_confirm_draw(fb, s_boot_confirm);" in book and
+          files_gest_top[files_gest_top.find("{"):].startswith("{\n    if (s_boot_confirm != APP_BOOT_NORMAL) {") and
+          book_gest_top[book_gest_top.find("{"):].startswith("{\n    if (s_boot_confirm != APP_BOOT_NORMAL) {") and
+          "if (hit == 0) { s_boot_confirm = APP_BOOT_NORMAL; return APP_REDRAW_PAGE; }" in files_gest_top and
+          "if (hit == 0) { s_boot_confirm = APP_BOOT_NORMAL; s_message[0] = 0; return APP_REDRAW_PAGE; }" in book_gest_top and
+          files_gest_top.find("if (hit == 0)") < files_gest_top.find("if (hit == 1)") <
+          files_gest_top.find("app_boot_mode_set(s_boot_confirm)") < files_gest_top.find("esp_restart();") and
+          book_gest_top.find("if (hit == 0)") < book_gest_top.find("if (hit == 1)") <
+          book_gest_top.find("app_boot_mode_set(s_boot_confirm)") < book_gest_top.find("esp_restart();") and
+          "s_message" not in body(files, "for (int i = 0; !long_press && i < 3; ++i)", "if (ev->y0 >= 520") and
           '"mode flag: set %s"' in mode and "失败" in files_gest and "失败" in book_gest)
 
     # ---- A2：app_main 最早分流 + USB 场跳过 reserve ----
@@ -235,6 +252,9 @@ def run_all(d):
           "extern const app_desc_t app_files;" in import_act and
           "ctx->request_app = &app_files;" in import_act and
           "s_boot_confirm = i == 1 ? APP_BOOT_WIFI : i == 2 ? APP_BOOT_HOTSPOT : APP_BOOT_USB;" in import_act and
+          "if (i == 0) {\n                extern const app_desc_t app_files;\n                ctx->request_app = &app_files;\n                return APP_REDRAW_NONE;\n            }" in import_act and
+          "s_boot_confirm" not in body(import_act, "if (i == 0) {", "s_boot_confirm = i == 1") and
+          "esp_restart" not in body(import_act, "if (i == 0) {", "s_boot_confirm = i == 1") and
           "app_transfer_request_wifi_upload()" not in import_act and
           "app_transfer_request_hotspot_start()" not in import_act and
           "app_transfer_request_usb_start()" not in import_act and
