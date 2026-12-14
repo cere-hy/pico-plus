@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <string.h>
+#include <esp_heap_caps.h>
 
 #include "../output_common/render_method.h"
 
@@ -146,7 +147,8 @@ static void push_pixels_populate_line(RenderContext_t* ctx, int color) {
     }
 
     // Compute a line mask based on the drawn area
-    uint8_t* dirtyness = malloc(ctx->display_width / 2);
+    uint8_t* dirtyness = heap_caps_malloc(ctx->display_width / 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (dirtyness == NULL) dirtyness = malloc(ctx->display_width / 2);
     assert(dirtyness != NULL);
 
     memset(dirtyness, 0, ctx->display_width / 2);

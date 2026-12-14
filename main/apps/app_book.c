@@ -406,6 +406,7 @@ static uint32_t s_progress_revision=UINT32_MAX;
 static bool s_shelf_cache_valid, s_cache_sd_present, s_cache_sd_mounted;
 static uint8_t s_cache_shelf_style;
 static bool s_scan_pending, s_clear_confirm;
+static int s_shelf_sd_retry; // 64 修复：启动/退出后首挂失败时有限重试 remount，避免书架永久降级 0 本
 static app_boot_mode_t s_boot_confirm = APP_BOOT_NORMAL;
 static reader_panel_t s_reader_panel;
 static bool s_reader_fullscreen;
@@ -10142,6 +10143,7 @@ static void on_enter(app_ctx_t* ctx) {
     s_cover_batch_present_pending = false;
     s_reader_cleanup = false;
     s_poll_ms = 0;
+    s_shelf_sd_retry = 0;
     read_pico_sd_info_t sd = {0};
     esp_err_t media_err = read_pico_sd_get_info(&sd);
     bool reuse = s_shelf_cache_valid && media_err != ESP_ERR_NOT_FINISHED &&
@@ -12212,7 +12214,19 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_scan_pending && ctx->now_ms - s_poll_ms >= 250) {
         s_poll_ms = ctx->now_ms;
         read_pico_sd_info_t info = {0};
-        if (read_pico_sd_get_info(&info) == ESP_ERR_NOT_FINISHED) return APP_REDRAW_NONE;
+        const esp_err_t sd_err = read_pico_sd_get_info(&info);
+        if (sd_err == ESP_ERR_NOT_FINISHED) return APP_REDRAW_NONE;
+        // 64 修复：首挂失败（present 但未 mounted，非“正在挂载”）时有限重试 remount，
+        // 避免传输场退出重启后的第一次挂载失败直接把书架永久降级成 0 本。
+        // 64 fix: on a failed first mount (present but not mounted), retry remount a bounded
+        // number of times instead of permanently degrading the shelf to zero books.
+        if (info.present && !info.mounted && sd_err != ESP_OK && s_shelf_sd_retry < 2) {
+            ++s_shelf_sd_retry;
+            ESP_LOGW(TAG, "shelf sd retry=%d err=%s -> remount", s_shelf_sd_retry,
+                     esp_err_to_name(sd_err));
+            (void)read_pico_sd_remount();
+            return APP_REDRAW_NONE;
+        }
         s_scan_pending = false;
         scan_shelf(ctx);
         if (ctx->request_app) return APP_REDRAW_NONE;

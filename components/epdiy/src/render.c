@@ -405,8 +405,14 @@ void epd_renderer_init(enum EpdInitOptions options) {
     }
 
     ESP_LOGI("epd", "Space used for waveform LUT: %dK", lut_size / 1024);
+    // 64 内存归因：LUT / line_mask / feed_line_buffers 均在渲染任务里读写（非 DMA，
+    // ISR 只读 line_queues 与 line_threads），迁到 PSRAM 可再让出约 2.6 KB 连续内部 RAM。
+    // 64 memory attribution: LUT / line_mask / feed_line_buffers are task-side only (not DMA);
+    // move them to PSRAM to return ~2.6 KB of contiguous internal RAM.
     render_context.conversion_lut
-        = (uint8_t*)heap_caps_malloc(lut_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        = (uint8_t*)heap_caps_malloc(lut_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (render_context.conversion_lut == NULL)
+        render_context.conversion_lut = (uint8_t*)heap_caps_malloc(lut_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
     if (render_context.conversion_lut == NULL) {
         ESP_LOGE("epd", "could not allocate LUT!");
         abort();
@@ -442,7 +448,9 @@ void epd_renderer_init(enum EpdInitOptions options) {
     }
 
     render_context.line_mask
-        = heap_caps_aligned_alloc(16, epd_width() / 4, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        = heap_caps_aligned_alloc(16, epd_width() / 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (render_context.line_mask == NULL)
+        render_context.line_mask = heap_caps_aligned_alloc(16, epd_width() / 4, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
     assert(render_context.line_mask != NULL);
 
     size_t queue_elem_size = render_context.display_width / 4;
@@ -450,8 +458,12 @@ void epd_renderer_init(enum EpdInitOptions options) {
     for (int i = 0; i < NUM_RENDER_THREADS; i++) {
         render_context.line_queues[i] = lq_init(queue_len, queue_elem_size);
         render_context.feed_line_buffers[i] = (uint8_t*)heap_caps_malloc(
-            render_context.display_width, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL
+            render_context.display_width, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
         );
+        if (render_context.feed_line_buffers[i] == NULL)
+            render_context.feed_line_buffers[i] = (uint8_t*)heap_caps_malloc(
+                render_context.display_width, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL
+            );
         assert(render_context.feed_line_buffers[i] != NULL);
         RTOS_ERROR_CHECK(xTaskCreatePinnedToCore(
             render_thread,

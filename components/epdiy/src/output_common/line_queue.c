@@ -22,11 +22,22 @@ LineQueue_t lq_init(int queue_len, int element_size) {
 
     int elem_buf_size = ceil_div(element_size, 16) * 16;
 
-    queue.bufs = calloc(queue.size, elem_buf_size);
+    // 64 内存归因：这里原来 calloc(queue.size, elem_buf_size) 把「指针数组」按
+    // element_size 放大申请（2×64×176 = 22,528 B 内部堆，实际指针数组只需 512 B×2），
+    // 且元素缓冲也全在内部堆，两项合计 ~45 KB，直接把内部最大连续块压到 7 KB。
+    // 指针数组按 sizeof(*queue.bufs) 精确申请；元素缓冲迁 PSRAM，失败回落内部。
+    // 64 memory attribution: the pointer array was calloc'd with element_size instead of
+    // sizeof(pointer) (22.5 KB wasted internal), and all element buffers were internal too,
+    // pushing the largest internal block down to 7 KB. Size the pointer array correctly and
+    // move the movable element buffers to PSRAM with an internal fallback.
+    queue.bufs = heap_caps_calloc(queue.size, sizeof(*queue.bufs), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (queue.bufs == NULL) queue.bufs = calloc(queue.size, sizeof(*queue.bufs));
     assert(queue.bufs != NULL);
 
     for (int i = 0; i < queue.size; i++) {
-        queue.bufs[i] = heap_caps_aligned_alloc(16, elem_buf_size, MALLOC_CAP_INTERNAL);
+        queue.bufs[i] = heap_caps_aligned_alloc(16, elem_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (queue.bufs[i] == NULL)
+            queue.bufs[i] = heap_caps_aligned_alloc(16, elem_buf_size, MALLOC_CAP_INTERNAL);
         assert(queue.bufs[i] != NULL);
     }
 
@@ -39,7 +50,7 @@ void lq_free(LineQueue_t* queue) {
         heap_caps_free(queue->bufs[i]);
     }
 
-    free(queue->bufs);
+    heap_caps_free(queue->bufs);
 }
 
 uint8_t* IRAM_ATTR lq_current(LineQueue_t* queue) {

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """64 批 · 传输功能模式隔离（boot 标志分流 + 界面裁剪 + USB 场终审）结构牙。
 
-判据覆盖 64A1–A6 / 64B1–B6 / 64C1–C5 / 64D1–D4 / 64E1–E2；21 条变异各红其对应判据。
+判据覆盖 64A1–A6 / 64B1–B6 / 64C1–C5 / 64D1–D4 / 64E1–E2 / 64F1–F7；28 条变异各红其对应判据。
 """
 import argparse
 import re
@@ -29,6 +29,12 @@ LOOP = ROOT / "main/app/app_loop.c"
 CMAKE = ROOT / "CMakeLists.txt"
 DEF = ROOT / "sdkconfig.defaults"
 SDK = ROOT / "sdkconfig"
+TRANSFER = ROOT / "components/read_pico_transfer/read_pico_transfer.c"
+OTA = ROOT / "main/ota_online.c"
+LQ = ROOT / "components/epdiy/src/output_common/line_queue.c"
+RENDER = ROOT / "components/epdiy/src/render.c"
+HIGHLEVEL = ROOT / "components/epdiy/src/highlevel.c"
+RENDER_LCD = ROOT / "components/epdiy/src/output_lcd/render_lcd.c"
 
 results = []
 
@@ -73,6 +79,12 @@ def load():
         "cmake": CMAKE.read_text(encoding="utf-8"),
         "def": DEF.read_text(encoding="utf-8"),
         "sdk": SDK.read_text(encoding="utf-8") if SDK.exists() else "",
+        "transfer": TRANSFER.read_text(encoding="utf-8"),
+        "ota": OTA.read_text(encoding="utf-8"),
+        "lq": LQ.read_text(encoding="utf-8"),
+        "render": RENDER.read_text(encoding="utf-8"),
+        "highlevel": HIGHLEVEL.read_text(encoding="utf-8"),
+        "render_lcd": RENDER_LCD.read_text(encoding="utf-8"),
         "wifi_init": wifi_init,
     }
 
@@ -85,6 +97,8 @@ def run_all(d):
     sd, sdh = d["sd"], d["sdh"]
     font, fonth = d["font"], d["fonth"]
     loop, cmake, sdkdef, sdk = d["loop"], d["cmake"], d["def"], d["sdk"]
+    transfer, ota = d["transfer"], d["ota"]
+    lq, render, highlevel, render_lcd = d["lq"], d["render"], d["highlevel"], d["render_lcd"]
 
     branch = body(main, "const app_boot_mode_t boot_mode", "const esp_reset_reason_t reset")
     files_gest = body(files, "static app_redraw_t on_gesture", "static app_redraw_t on_key")
@@ -362,6 +376,71 @@ def run_all(d):
           "tinyusb_driver_install" not in boot and "tinyusb_msc_install_driver" not in boot and
           "usb_storage_start()" in boot_run)
 
+    # ---- F：64 批上机回归修复（热点/SD/配网/内存/OTA/退出） ----
+    check("64F1", "热点/传书启动等 SD 挂载，失败干净收尾并可重试",
+          "read_pico_sd_get_info(&sdin)" in boot and
+          "read_pico_sd_remount();" in boot and
+          "ESP_ERR_TIMEOUT" in boot and
+          "sd wait timeout:" in boot and
+          'ui->last_err == ESP_ERR_TIMEOUT)' in boot and
+          "热点传书启动失败" in boot and
+          "重试启动热点" in boot and
+          "transfer mode start fail mode=%d root_err=%s result=%s" in trans and
+          "read_pico_transfer_stop();" in body(trans, "esp_err_t app_transfer_boot_start", "void app_transfer_boot_stop"))
+
+    check("64F2", "配网 UI：扫描/选网/密码/保存 NVS/遗忘/重连与失败重试",
+          "read_pico_transfer_get_saved_wifi(" in boot and
+          "read_pico_transfer_scan_wifi(s_prov.networks" in boot and
+          "read_pico_transfer_save_wifi(" in boot and
+          "read_pico_transfer_forget_wifi(" in boot and
+          "ui_keyboard_begin(&p->password_input, true);" in boot and
+          "BOOT_VIEW_NETWORKS" in boot and "BOOT_VIEW_PASSWORD" in boot and
+          "配置网络" in boot and "重试连接" in boot and "重新连接" in boot and
+          "扫描失败，请点下方按钮重试" in boot and "保存失败，输入已保留，请重试" in boot)
+
+    check("64F3", "传书启动逐阶段 step 与 wifi step 日志、失败汇总日志",
+          'transfer_mem_log("start-entry")' in transfer and
+          'transfer_mem_log("start-before-wifi-start")' in transfer and
+          'transfer_mem_log("start-ok")' in transfer and
+          'wifi step=init' in transfer and 'wifi step=set_mode' in transfer and
+          'wifi step=set_config' in transfer and 'wifi step=start' in transfer and
+          "start fail step=%s" in transfer and
+          "wifi connect step=connect" in transfer and
+          "WIFI_EVENT_AP_START" in transfer and "WIFI_EVENT_STA_START" in transfer and
+          'mem[%s]: internal free=%u largest=%u dma largest=%u' in transfer)
+
+    check("64F4", "内部堆碎片治理：epdiy 行队列指针数组精确申请，行缓冲/LUT/脏行迁 PSRAM",
+          "sizeof(*queue.bufs)" in lq and
+          "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in lq and
+          "heap_caps_free(queue->bufs)" in lq and
+          "queue.bufs = calloc(queue.size, elem_buf_size)" not in lq and
+          "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in render and
+          "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in highlevel and
+          "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in render_lcd and
+          "esp_heap_caps.h" in render_lcd)
+
+    check("64F5", "OTA 内存文案与门槛日志，先停传书会话释放连续内部块",
+          "请退出传书后重试" not in ota and
+          ota.count("连续内部内存不足，请重试") >= 3 and
+          'log_ota_mem("worker-online")' in ota and
+          'log_ota_mem("worker-gate")' in ota and
+          'log_ota_mem("start-gate")' in ota and
+          "ota_released" in boot and "prov_restart_transfer" in boot and
+          'boot_mem("before-ota")' in boot and 'boot_mem("after-ota")' in boot)
+
+    check("64F6", "退出重启前等探测收尾并卸载 FAT，避免 SD 挂载中间态",
+          "read_pico_sd_get_info(&info) != ESP_ERR_NOT_FINISHED" in leave and
+          "read_pico_sd_sync();" in leave and
+          "transfer mode exit: sd present=%d mounted=%d sync=%s" in leave and
+          leave.find("read_pico_sd_sync();") < leave.find("esp_restart();"))
+
+    check("64F7", "传输页逐阶段 mem 日志覆盖启动/扫描/OTA/退出",
+          'boot_mem("boot-entry")' in boot and 'boot_mem("after-font")' in boot and
+          'boot_mem("before-start")' in boot and 'boot_mem("after-start")' in boot and
+          'boot_mem("before-scan")' in boot and 'boot_mem("after-scan")' in boot and
+          'boot_mem("before-ota")' in boot and 'boot_mem("exit-before-stop")' in boot and
+          'mem[transfer-%s]: internal free=%u largest=%u dma largest=%u' in boot)
+
     # ---- E：版本与身份码 ----
     check("64E1", "版本 probe64（fw_tag 注释跟进 26 → 146）",
           re.search(r'-probe64"\)', cmake) is not None and
@@ -379,6 +458,8 @@ def main():
         "font-missing", "panel-off", "wifi-row-remnant", "airmode-remnant",
         "import-inplace", "tf-browse-touch", "ble-on", "bt-ctrl-on",
         "bufsize-keep", "need-hardcode", "ver-stale", "id-collide",
+        "sd-no-wait", "fail-dirty", "prov-missing", "memlog-off",
+        "lq-internal", "ota-oldtext", "exit-nosync",
     ])
     args = ap.parse_args()
     d = load()
@@ -446,6 +527,23 @@ def main():
                           'set(PROJECT_VER "0.3.9-pico26.12.26-probe63")'),
             "id-collide": ("cmake", 'set(PROJECT_VER "0.3.9-pico26.12.26-probe64")',
                            'set(PROJECT_VER "0.3.9-pico26.12.25-probe64")'),
+            "sd-no-wait": ("boot", "                        (void)read_pico_sd_remount();\n",
+                           ""),
+            "fail-dirty": ("trans", "        read_pico_transfer_stop();\n    }\n    s_start_pending = false;\n",
+                           "    }\n    s_start_pending = false;\n"),
+            "prov-missing": ("boot",
+                             "            ui_keyboard_begin(&p->password_input, true);\n",
+                             ""),
+            "memlog-off": ("transfer",
+                           '    ESP_LOGI("transfer", "mem[%s]: internal free=%u largest=%u dma largest=%u",',
+                           '    ESP_LOGI("transfer", "mem-off[%s]: %u %u %u",'),
+            "lq-internal": ("lq",
+                            "        queue.bufs[i] = heap_caps_aligned_alloc(16, elem_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);\n",
+                            "        queue.bufs[i] = heap_caps_aligned_alloc(16, elem_buf_size, MALLOC_CAP_INTERNAL);\n"),
+            "ota-oldtext": ("ota", 'state_mem_failed("连续内部内存不足，请重试"); goto failed;',
+                            'state_mem_failed("请退出传书后重试"); goto failed;'),
+            "exit-nosync": ("boot", "        const esp_err_t serr = read_pico_sd_sync();\n",
+                            "        const esp_err_t serr = ESP_OK;\n"),
         }
         k, old, new = m[args.mutate]
         n = d[k].count(old)

@@ -14,6 +14,7 @@
 #include "esp_app_format.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_http_client.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
@@ -58,6 +59,15 @@ static bool memory_available(size_t internal_min, size_t internal_block, size_t 
         heap_caps_get_largest_free_block(internal) >= internal_block &&
         heap_caps_get_free_size(external) >= external_min &&
         heap_caps_get_largest_free_block(external) >= 32768;
+}
+static void log_ota_mem(const char *where) {
+    ESP_LOGI("ota", "mem[%s]: internal free=%u largest=%u dma largest=%u psram free=%u largest=%u",
+             where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }
 static void state(pico_update_state_t value, const char *message) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -217,7 +227,7 @@ static int read_chunk(esp_http_client_handle_t client, uint8_t *buffer, int cap,
 static bool check_feed(void) {
     char *json = heap_caps_malloc(8193, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     pico_release_t *release = heap_caps_calloc(1, sizeof(*release), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!json || !release) { state_mem_failed("请退出传书后重试"); goto failed; }
+    if (!json || !release) { state_mem_failed("连续内部内存不足，请重试"); goto failed; }
     // 自家 Pages 单源；同一缓冲区顺序重试，无并发 TLS 连接、无原厂回退源。
     // / Single self-hosted Pages feed; sequential retries in one buffer, no stock fallback.
     static const char *const feeds[] = {PICO_OTA_FEED_URL};
@@ -348,13 +358,15 @@ static void worker(void *unused) {
     wifi_ps_type_t previous_ps = WIFI_PS_MIN_MODEM;
     bool restore_ps = false;
     if (online(&owned) && !atomic_load(&s_cancel)) {
+        log_ota_mem("worker-online");
         // 更新期间关闭无线省电；完成、取消和失败均恢复原策略。
         // Disable radio power saving for updates, then restore it on success, cancellation or failure.
         restore_ps = esp_wifi_get_ps(&previous_ps) == ESP_OK && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
         // 下载专用门：缓冲移 PSRAM 后内部需求大降，16K 为暂定候选；TLS 握手峰值无实测，
         // 25 的 D1 是它的验收。诊断打点全保留，不第三次用推理放行。
+        log_ota_mem("worker-gate");
         if (!memory_available(16384, 8192, 262144))
-            state_mem_failed("请退出传书后重试");
+            state_mem_failed("连续内部内存不足，请重试");
         else if (s_download) (void)download(); else (void)check_feed();
     }
     if (restore_ps) (void)esp_wifi_set_ps(previous_ps);
@@ -373,8 +385,9 @@ static esp_err_t start(bool downloading) {
     if (busy || (downloading && !available)) return ESP_ERR_INVALID_STATE;
     if (s_joinable) { xSemaphoreTake(s_done, portMAX_DELAY); s_joinable = false; }
     // 与 worker 门同值重校准（改一个点验全部家）：只动 internal_min 一个参数。
+    log_ota_mem("start-gate");
     if (!memory_available(16384, 16384, 524288)) {
-        state_mem_failed("请退出传书后重试");
+        state_mem_failed("连续内部内存不足，请重试");
         return ESP_ERR_NO_MEM;
     }
     atomic_store(&s_cancel, false);

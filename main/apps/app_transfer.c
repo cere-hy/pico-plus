@@ -2595,7 +2595,13 @@ esp_err_t app_transfer_boot_start(read_pico_transfer_mode_t mode) {
     s_media_lost = false;
     s_start_pending = true;
     s_session_started = false;
-    esp_err_t err = book_store_upload_root(&s_root);
+    read_pico_sd_info_t sd = {0};
+    const esp_err_t sd_err = read_pico_sd_get_info(&sd);
+    esp_err_t root_err = book_store_upload_root(&s_root);
+    esp_err_t err = root_err;
+    ESP_LOGI(TAG, "transfer mode start mode=%d sd(mounted=%d present=%d err=%s) root=%s root_err=%s",
+             (int)mode, (int)sd.mounted, (int)sd.present, esp_err_to_name(sd_err),
+             root_err == ESP_OK ? s_root.path : "-", esp_err_to_name(root_err));
     if (err == ESP_OK) {
         read_pico_transfer_cfg_t cfg = {
             .mode = mode, .root_dir = s_root.path, .is_flash = s_root.is_flash,
@@ -2611,9 +2617,15 @@ esp_err_t app_transfer_boot_start(read_pico_transfer_mode_t mode) {
         read_pico_transfer_get_status(&s_status);
         if (err == ESP_OK) s_free = book_store_free_bytes(&s_root);
     }
+    if (err != ESP_OK) {
+        // 64 修复：失败也要干净收尾（解绑 netif/wifi/httpd、清状态），不能留下半截会话。
+        // 64 fix: failures must tear down cleanly (netif/wifi/httpd) and never leave a half session.
+        ESP_LOGE(TAG, "transfer mode start fail mode=%d root_err=%s result=%s",
+                 (int)mode, esp_err_to_name(root_err), esp_err_to_name(err));
+        read_pico_transfer_stop();
+    }
     s_start_pending = false;
-    s_status.mode = mode;
-    if (err != ESP_OK) { s_status.state = READ_PICO_TRANSFER_ERROR; s_status.last_error = err; }
+    if (err != ESP_OK) { s_status.mode = mode; s_status.state = READ_PICO_TRANSFER_ERROR; s_status.last_error = err; }
     ESP_LOGI(TAG, "transfer mode start mode=%d result=%s", (int)mode, esp_err_to_name(err));
     return err;
 }

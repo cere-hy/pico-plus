@@ -477,6 +477,20 @@ static bool s_config_busy;
 // Time sync owns SNTP/temporary WiFi; wait for cleanup before network teardown or sleep.
 static bool s_time_active, s_time_automatic, s_time_cancel;
 static uint32_t s_time_pending_utc;
+
+// 64 上机判读：传输各阶段统一三段式内部内存行（internal free/largest + dma largest）。
+// 64 field ruling: one three-segment internal-memory line per transfer stage.
+static void transfer_mem_log(const char *where) {
+#ifdef ESP_PLATFORM
+    ESP_LOGI("transfer", "mem[%s]: internal free=%u largest=%u dma largest=%u",
+             where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+#else
+    (void)where;
+#endif
+}
 static bool cancel_time_sync(bool automatic_only) {
     portENTER_CRITICAL(&s_lock);
     bool active = s_time_active;
@@ -947,6 +961,10 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         }
     }
     portEXIT_CRITICAL(&s_lock);
+    if (!s_rf_blocked && base == WIFI_EVENT && id == WIFI_EVENT_AP_START)
+        ESP_LOGI("transfer", "wifi event ap start");
+    else if (!s_rf_blocked && base == WIFI_EVENT && id == WIFI_EVENT_STA_START)
+        ESP_LOGI("transfer", "wifi event sta start");
     if (disconnected) {
         const wifi_event_sta_disconnected_t *event = data;
         ESP_LOGW("transfer", "sta disconnected reason=%u", event ? (unsigned)event->reason : 0);
@@ -1016,9 +1034,12 @@ void read_pico_transfer_service_poll(void) {
     if (action == 1) {
         esp_err_t err = esp_wifi_connect();
         if (err != ESP_OK) {
+            ESP_LOGE("transfer", "wifi connect step=connect fail ret=%s", esp_err_to_name(err));
             portENTER_CRITICAL(&s_lock);
             connection_lost(&s_connection, now); s_status.last_error = err;
             portEXIT_CRITICAL(&s_lock);
+        } else {
+            ESP_LOGI("transfer", "wifi connect step=connect ok");
         }
     }
 }
@@ -1892,12 +1913,17 @@ bool read_pico_transfer_rf_blocked(void) { return s_rf_blocked; }
 
 void read_pico_transfer_stop(void) {
     if (!cancel_time_sync(false)) return;
+    transfer_mem_log("stop-entry");
     portENTER_CRITICAL(&s_lock); s_stopping = true; portEXIT_CRITICAL(&s_lock);
     if (s_http) { httpd_stop(s_http); s_http = NULL; }
     if (s_started) { esp_wifi_stop(); s_started = false; }
     if (s_events) { esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_events); s_events = NULL; }
     if (s_ip_events) { esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, s_ip_events); s_ip_events = NULL; }
-    if (s_wifi) { esp_wifi_deinit(); s_wifi = false; }
+    if (s_wifi) {
+        esp_err_t derr = esp_wifi_deinit();
+        if (derr != ESP_OK) ESP_LOGW("transfer", "wifi deinit: %s", esp_err_to_name(derr));
+        s_wifi = false;
+    }
     if (s_netif) { esp_netif_destroy_default_wifi(s_netif); s_netif = NULL; }
     if (s_loop_owned) { esp_event_loop_delete_default(); s_loop_owned = false; }
     free(s_buffer); s_buffer = NULL;
@@ -1908,6 +1934,7 @@ void read_pico_transfer_stop(void) {
     s_upload_active = false;
     memset(&s_connection, 0, sizeof(s_connection));
     portEXIT_CRITICAL(&s_lock);
+    transfer_mem_log("stop-done");
 }
 
 esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
@@ -1915,15 +1942,35 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
         (!cfg->network_only && (!cfg->root_dir || !cfg->free_bytes_cb)) ||
         (cfg->root_dir && strlen(cfg->root_dir) >= sizeof(s_root)) ||
         (cfg->mode != READ_PICO_TRANSFER_MODE_AP && cfg->mode != READ_PICO_TRANSFER_MODE_STA)) return ESP_ERR_INVALID_ARG;
-    if (!cancel_time_sync(true)) return ESP_ERR_INVALID_STATE;
+    transfer_mem_log("start-entry");
+    if (!cancel_time_sync(true)) {
+        ESP_LOGE("transfer", "start fail step=cancel_time_sync ret=%s", esp_err_to_name(ESP_ERR_INVALID_STATE));
+        return ESP_ERR_INVALID_STATE;
+    }
     // 飞行模式：保留凭据，只是不让射频起来。/ Flight mode: keep credentials, never raise the radio.
-    if (s_rf_blocked) return ESP_ERR_INVALID_STATE;
-    if (!claim_config()) return ESP_ERR_INVALID_STATE;
-    if (s_wifi || s_netif || s_http) { release_config(); return ESP_ERR_INVALID_STATE; }
+    if (s_rf_blocked) {
+        ESP_LOGE("transfer", "start fail step=rf_blocked ret=%s", esp_err_to_name(ESP_ERR_INVALID_STATE));
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!claim_config()) {
+        ESP_LOGE("transfer", "start fail step=claim_config ret=%s", esp_err_to_name(ESP_ERR_INVALID_STATE));
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_wifi || s_netif || s_http) {
+        ESP_LOGE("transfer", "start fail step=existing_session wifi=%d netif=%d http=%d ret=%s",
+                 (int)s_wifi, s_netif != NULL, s_http != NULL, esp_err_to_name(ESP_ERR_INVALID_STATE));
+        release_config();
+        return ESP_ERR_INVALID_STATE;
+    }
     // 先回收 BLE 内存，再创建 WiFi/HTTP；失败不半途启动。/ Reclaim BLE before WiFi/HTTP allocation; never start partially on a failed stop.
     const esp_err_t reserve = ble_pt_network_acquire();
-    if (reserve != ESP_OK) { release_config(); return reserve; }
+    if (reserve != ESP_OK) {
+        ESP_LOGE("transfer", "start fail step=ble_acquire ret=%s", esp_err_to_name(reserve));
+        release_config();
+        return reserve;
+    }
     s_ble_network_reserved = true;
+    transfer_mem_log("start-after-ble");
     s_cfg = *cfg;
     if (cfg->root_dir) strcpy(s_root, cfg->root_dir);
     else s_root[0] = 0;
@@ -1935,13 +1982,18 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     portEXIT_CRITICAL(&s_lock);
     transfer_credentials_t saved = {0};
     wifi_config_t wifi = {0};
+    const char *step = "load_credentials";
     esp_err_t err = load_credentials(&saved);
     if (err != ESP_OK && cfg->mode == READ_PICO_TRANSFER_MODE_STA) goto fail;
     publish_credentials(&saved);
-    if (cfg->mode == READ_PICO_TRANSFER_MODE_STA && saved.version != 1) { err = ESP_ERR_NOT_FOUND; goto fail; }
+    if (cfg->mode == READ_PICO_TRANSFER_MODE_STA && saved.version != 1) {
+        step = "saved_credentials"; err = ESP_ERR_NOT_FOUND; goto fail;
+    }
     if (!cfg->network_only) {
+        step = "root_stat";
         struct stat st;
         if (stat(cfg->root_dir, &st) || !S_ISDIR(st.st_mode)) { err = ESP_ERR_NOT_FOUND; goto fail; }
+        step = "cleanup";
         unsigned removed = 0, restored = 0;
         if (cleanup_interrupted(cfg->root_dir, &removed, &restored)) {
             ESP_LOGW("transfer", "cleanup failed removed=%u restored=%u", removed, restored);
@@ -1949,17 +2001,27 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
         }
         if (removed || restored) ESP_LOGI("transfer", "cleanup removed=%u restored=%u", removed, restored);
     }
+    transfer_mem_log("start-after-creds");
+    step = "netif_init";
     err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) goto fail;
+    step = "event_loop";
     err = esp_event_loop_create_default();
     if (err == ESP_OK) s_loop_owned = true;
     else if (err != ESP_ERR_INVALID_STATE) goto fail;
+    step = "netif_create";
     err = transfer_create_netif(cfg->mode == READ_PICO_TRANSFER_MODE_AP, &s_netif);
     if (err != ESP_OK) goto fail;
+    transfer_mem_log("start-after-netif");
+    step = "wifi_init";
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
-    err = esp_wifi_init(&init); if (err != ESP_OK) goto fail;
+    err = esp_wifi_init(&init);
+    ESP_LOGI("transfer", "wifi step=init ret=%s", esp_err_to_name(err));
+    if (err != ESP_OK) goto fail;
     s_wifi = true;
+    transfer_mem_log("start-after-wifi-init");
     if (cfg->mode == READ_PICO_TRANSFER_MODE_AP) {
+        step = "read_mac";
         uint8_t mac[6];
         err = esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP); if (err != ESP_OK) goto fail;
         snprintf((char *)wifi.ap.ssid, sizeof(wifi.ap.ssid), "kiikoread-%02X%02X", mac[4], mac[5]);
@@ -1978,21 +2040,33 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
         wifi.sta.pmf_cfg.capable = true;
         wifi.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
     }
+    step = "event_register";
     err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL, &s_events);
     if (err != ESP_OK) goto fail;
     if (cfg->mode == READ_PICO_TRANSFER_MODE_STA) {
+        step = "ip_event_register";
         err = esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, ip_event, NULL, &s_ip_events);
         if (err != ESP_OK) goto fail;
     }
+    step = "wifi_storage";
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM); if (err != ESP_OK) goto fail;
-    err = esp_wifi_set_mode(cfg->mode == READ_PICO_TRANSFER_MODE_AP ? WIFI_MODE_AP : WIFI_MODE_STA); if (err != ESP_OK) goto fail;
-    err = esp_wifi_set_config(cfg->mode == READ_PICO_TRANSFER_MODE_AP ? WIFI_IF_AP : WIFI_IF_STA, &wifi); if (err != ESP_OK) goto fail;
+    step = "wifi_set_mode";
+    err = esp_wifi_set_mode(cfg->mode == READ_PICO_TRANSFER_MODE_AP ? WIFI_MODE_AP : WIFI_MODE_STA);
+    ESP_LOGI("transfer", "wifi step=set_mode ret=%s", esp_err_to_name(err));
+    if (err != ESP_OK) goto fail;
+    step = "wifi_set_config";
+    err = esp_wifi_set_config(cfg->mode == READ_PICO_TRANSFER_MODE_AP ? WIFI_IF_AP : WIFI_IF_STA, &wifi);
+    ESP_LOGI("transfer", "wifi step=set_config ret=%s", esp_err_to_name(err));
+    if (err != ESP_OK) goto fail;
     clear_secret(&wifi, sizeof(wifi)); clear_secret(&saved, sizeof(saved));
+    transfer_mem_log("start-after-config");
     if (!cfg->network_only) {
+        step = "buffer";
         s_buffer = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_buffer) { err = ESP_ERR_NO_MEM; goto fail; }
     }
     if (!cfg->network_only) {
+    step = "httpd_start";
     httpd_config_t http = HTTPD_DEFAULT_CONFIG();
     // 文件元数据和壁纸设置会访问 NVS；HTTP 栈必须在禁用缓存时仍可读取的内部内存。
     // File metadata and wallpaper settings access NVS; the HTTP stack must remain readable while caches are disabled.
@@ -2013,6 +2087,8 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    transfer_mem_log("start-after-httpd");
+    step = "httpd_routes";
     const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = index_handler },
         { .uri = "/info", .method = HTTP_GET, .handler = info_handler },
@@ -2037,8 +2113,13 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
         err = httpd_register_uri_handler(s_http, &routes[i]); if (err != ESP_OK) goto fail;
     }
     }
-    err = esp_wifi_start(); if (err != ESP_OK) goto fail;
+    transfer_mem_log("start-before-wifi-start");
+    step = "wifi_start";
+    err = esp_wifi_start();
+    ESP_LOGI("transfer", "wifi step=start ret=%s", esp_err_to_name(err));
+    if (err != ESP_OK) goto fail;
     s_started = true;
+    transfer_mem_log("start-after-wifi-start");
     if (cfg->mode == READ_PICO_TRANSFER_MODE_STA && !cfg->network_only) {
         esp_err_t power_err = esp_wifi_set_ps(WIFI_PS_NONE);
         if (power_err != ESP_OK) ESP_LOGW("transfer", "disable wifi power save: %s", esp_err_to_name(power_err));
@@ -2055,8 +2136,15 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
         read_pico_transfer_service_poll();
     }
     release_config();
+    transfer_mem_log("start-ok");
     return ESP_OK;
 fail:
+    ESP_LOGE("transfer", "start fail step=%s ret=%s mode=%s network_only=%d internal free=%u largest=%u dma largest=%u",
+             step, esp_err_to_name(err), cfg->mode == READ_PICO_TRANSFER_MODE_AP ? "ap" : "sta",
+             (int)cfg->network_only,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     clear_secret(&wifi, sizeof(wifi)); clear_secret(&saved, sizeof(saved));
     read_pico_transfer_stop(); release_config(); set_error(err); return err;
 }
