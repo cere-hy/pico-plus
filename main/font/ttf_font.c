@@ -135,6 +135,12 @@ typedef struct glyph_entry {
     int16_t left;
     int16_t top;
     int16_t advance_x;
+    // 63c D：这个字形是不是回退 face 给的。只用于观测与「跨 face 不记 kern」，
+    // 放在 advance_x 之后的原有对齐空隙里，glyph_entry_t 体积不变。
+    // 63c D: whether this glyph came from the fallback face. Observability and
+    // "no kern across faces" only; it fills the existing padding after advance_x, so
+    // sizeof(glyph_entry_t) is unchanged.
+    uint8_t from_fallback;
     uint8_t* bitmap;
     size_t bitmap_bytes;
     struct glyph_entry* hash_next;
@@ -2324,6 +2330,101 @@ static int clamp_px(int pixel_height) {
     return pixel_height;
 }
 
+/* ---- 63c D：正文缺字回退 face / fallback face for body text ----
+ * 正文（book_layout）只走 `ttf_draw_text_px*`，没有翻译页那条「逐字判覆盖→回退」链；
+ * 用户把阅读字体选成 DejaVuSans（cmap 不含中文）后，每个汉字命中 `.notdef`（有真实
+ * 轮廓的方框），整页 tofu。翻译页正常，是因为 `ui_text_reader` 自带回退。
+ *
+ * 修法在引擎层：以 `builtin_ttf_start`（flash 里的只读数据，不复制）单独 InitFont 一份
+ * 回退 face。取字形、量宽、逐字 advance **三处同源**地先问当前 face，缺字再问回退
+ * face——量宽与实际落墨用的是同一把尺子，断行不会错位；中文走 builtin 的**矢量**
+ * 轮廓（63 批建立的「不糊」不倒退）；英文仍是用户选的字体。
+ *
+ * 回退 face 直接在 flash 上做 CFF/glyf 读取，不进当前字体的工作字形区（那是另一套
+ * loca/arena，混用会写坏）；builtin 是静态 CFF，没有 gvar，也不需要打包。
+ *
+ * Body text only goes through ttf_draw_text_px*, with none of the per-glyph fallback the
+ * AI page has. Under DejaVuSans (no CJK cmap) every ideograph hits .notdef, a real box
+ * outline, hence full-page tofu. The fix lives in the engine: a separate fallback face
+ * InitFont'ed straight on the read-only builtin bytes in flash. Glyph fetch, width
+ * measurement and per-glyph advance all ask the current face first and the fallback face
+ * on a miss - one ruler for layout and ink, so line breaks stay put; Chinese renders from
+ * builtin's vector outlines (the 63-batch "no blur" win is kept); Latin stays the user's
+ * face. The fallback reads flash in place and never touches the current face's working
+ * glyf arena (a different loca/arena; mixing them corrupts it). */
+static stbtt_fontinfo* s_fb_info;  ///< PSRAM 里的回退 face（见下：不占 .bss 大块）
+static int s_fb_state;            ///< 0 = 未尝试 / 1 = 就绪 / -1 = 失败
+static unsigned s_fb_glyphs;      ///< 自上次 flush 起回退取字形的次数 / fallback picks since flush
+
+/* 为什么 fontinfo 放 PSRAM 而不是 .bss：本工程对 .bss 极度敏感（`.bss` 排在堆前面，
+ * 每大 1 B 堆基址就挪 1 B，装箱非线性——26.9.22 一次 +2,064 B 让 largest 塌了 6,144）。
+ * 一个 stbtt_fontinfo 约 120 B，直接放进 .bss 等于拿 120 B 去赌 DMA floor。放进 PSRAM
+ * 只留一个指针，静态开销压到 12 B（指针 + 状态 + 计数）。读出走 stb 自己的 memcpy，
+ * PSRAM 与 flash 一视同仁。
+ * Why PSRAM: this project is extremely sensitive to .bss (.bss sits before the heap, so
+ * every byte moves the heap base, and packing is non-linear - 26.9.22's +2,064 B cost
+ * 6,144 B of largest). A stbtt_fontinfo is ~120 B; putting it in .bss would gamble the DMA
+ * floor on 120 bytes. In PSRAM only a pointer remains, cutting the static cost to 12 B.
+ * stb reads through its own memcpy, so PSRAM behaves like flash here. */
+static bool fallback_face_ready(void) {
+    if (s_fb_state == 0) {
+        if (s_fb_info == NULL) {
+            s_fb_info = heap_caps_calloc(1, sizeof(*s_fb_info),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        const int off = stbtt_GetFontOffsetForIndex(builtin_ttf_start, 0);
+        if (s_fb_info != NULL && off >= 0 && stbtt_InitFont(s_fb_info, builtin_ttf_start, off)) {
+            s_fb_state = 1;
+            ESP_LOGI(TAG, "font fallback face ready (%u KB, %d glyphs)",
+                     (unsigned)((builtin_ttf_end - builtin_ttf_start) / 1024),
+                     s_fb_info->numGlyphs);
+        } else {
+            s_fb_state = -1;
+            // 回退面起不来就保持旧行为（画 .notdef），不阻塞任何绘制。
+            // If the fallback cannot come up, keep the old behaviour (.notdef); never block a draw.
+            ESP_LOGW(TAG, "font fallback face failed");
+        }
+    }
+    return s_fb_state > 0;
+}
+
+typedef struct {
+    const stbtt_fontinfo* face;
+    int gid;
+    bool fallback;
+} face_pick_t;
+
+/* 当前 face 优先，缺字再问回退 face。三处（栅格化/量宽/advance）都必须走这里，
+ * 否则「装行算的」与「画出来的」不是同一把尺子——63 批 B-6 咬的就是这一条。 */
+/* Current face first, fallback face on a miss. All three consumers (rasterize, measure,
+ * advance) must come through here, or line breaking and ink disagree - 63-batch B-6. */
+static face_pick_t face_pick(uint32_t codepoint) {
+    face_pick_t pick = { &font_info, 0, false };
+    pick.gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
+    if (pick.gid != 0) return pick;
+    if (fallback_face_ready()) {
+        const int fg = stbtt_FindGlyphIndex(s_fb_info, (int)codepoint);
+        if (fg != 0) {
+            pick.face = s_fb_info;
+            pick.gid = fg;
+            pick.fallback = true;
+        }
+    }
+    return pick;
+}
+
+static inline float face_scale(const stbtt_fontinfo* face, int pixel_height) {
+    return stbtt_ScaleForPixelHeight(face, (float)clamp_px(pixel_height));
+}
+
+/* 每页一行汇总用：取走「自上次调用以来」的回退字形数并清零。 */
+/* Per-page summary: take the fallback-pick count since the last call and clear it. */
+unsigned ttf_fallback_flush(void) {
+    const unsigned n = s_fb_glyphs;
+    s_fb_glyphs = 0;
+    return n;
+}
+
 /* ---- 字形缓存 / Glyph cache ---- */
 static unsigned cache_bucket(uint32_t codepoint, int size) {
     return (unsigned)((codepoint * 33u + (uint32_t)size) % TTF_CACHE_BUCKETS);
@@ -2451,12 +2552,25 @@ static int64_t s_probe_alloc_us;
 static int64_t s_probe_stroke_us;
 
 static glyph_entry_t* rasterize_glyph_body(uint32_t codepoint, int pixel_height) {
-    int gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
-    if (!pack_glyph_tree(gid)) return NULL;
+    // 63c D：缺字回退与其余两处共用 face_pick——同一个码点在「量宽」和「落墨」时
+    // 必须落到同一张 face 上，否则行宽与字形各说各话。
+    // 63c D: the same face_pick as measure/advance, so a codepoint resolves to one face
+    // for both measurement and ink.
+    const face_pick_t pick = face_pick(codepoint);
+    const int gid = pick.gid;
+    const stbtt_fontinfo* face = pick.face;
+    if (pick.fallback) {
+        ++s_fb_glyphs;
+    } else if (!pack_glyph_tree(gid)) {
+        // 只有当前 face 走工作字形区；回退 face 直接在 flash 上读，见本段顶部注释。
+        // Only the current face uses the working glyf arena; the fallback reads flash in
+        // place - see the note at the top of this block.
+        return NULL;
+    }
 
-    float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
+    float scale = face_scale(face, pixel_height);
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    stbtt_GetGlyphBitmapBox(&font_info, gid, scale, scale, &x0, &y0, &x1, &y1);
+    stbtt_GetGlyphBitmapBox(face, gid, scale, scale, &x0, &y0, &x1, &y1);
 
     int width = x1 - x0;
     int height = y1 - y0;
@@ -2483,7 +2597,7 @@ static glyph_entry_t* rasterize_glyph_body(uint32_t codepoint, int pixel_height)
         }
         if (bench_on) s_probe_alloc_us = esp_timer_get_time() - a0;
         stbtt_MakeGlyphBitmap(
-            &font_info, entry->bitmap, width, height, width, scale, scale, gid
+            face, entry->bitmap, width, height, width, scale, scale, gid
         );
     } else if (bench_on) {
         s_probe_alloc_us = esp_timer_get_time() - a0;
@@ -2509,7 +2623,7 @@ static glyph_entry_t* rasterize_glyph_body(uint32_t codepoint, int pixel_height)
     }
     int advance = 0;
     int lsb = 0;
-    stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
+    stbtt_GetGlyphHMetrics(face, gid, &advance, &lsb);
 
     entry->codepoint = codepoint;
     entry->size = (uint8_t)pixel_height;
@@ -2521,6 +2635,7 @@ static glyph_entry_t* rasterize_glyph_body(uint32_t codepoint, int pixel_height)
     entry->top = (int16_t)(-y0);
     entry->advance_x = (int16_t)lroundf(advance * scale);
     entry->bitmap_bytes = bitmap_bytes;
+    entry->from_fallback = pick.fallback ? 1u : 0u;
 
     unsigned bucket = cache_bucket(codepoint, pixel_height);
     entry->hash_next = cache_buckets[bucket];
@@ -2769,6 +2884,13 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
 // 一律返回 0（静默无 kern，[124] 细则 1），绝不能让别的字体按错的 id 去调字距。
 // One kern function for measure, draw and layout. The table is keyed by the builtin
 // face's glyph ids, hence any other face returns 0 (silent no-kern, [124] rule 1).
+// 63c D：回退字形不参与 kern——它的 gid 在当前 face 里是 0，下面 `left_gid <= 0` 的
+// 早退已经保证跨 face 对 0 字距；这里**不许**改成用 face_pick 的 gid 查表，那等于拿
+// 回退 face 的字形 id 去索引内置字体的 kern 表，会凭空造出字距（63cD3 咬这一条）。
+// 63c D: fallback glyphs never kern - their gid in the current face is 0, and the
+// `left_gid <= 0` early return below already yields zero across faces. Do NOT switch
+// these lookups to face_pick gids: that would index the builtin kern table with the
+// fallback face's ids and invent tracking (what 63cD3 pins down).
 int ttf_kern_px(int pixel_height, uint32_t left_cp, uint32_t right_cp) {
     // 开关关掉 = 三端同时无字距：这是「同尺」的另一半——不是把绘制侧关掉、度量侧留着。
     // Switch off means no kerning on all three consumers at once, not on one side only.
@@ -2823,11 +2945,13 @@ static int measure_width(int pixel_height, const char* text) {
             width += glyph->advance_x;
         } else {
             // 排版只需字宽；实际绘制时才读取轮廓并生成位图。/ Layout needs advances only; drawing loads outlines and rasterizes.
+            // 63c D：与栅格化同源（face_pick + 同一 scale），回退字形的宽度在这里也非零。
+            // 63c D: same source as rasterization (face_pick + one scale); fallback glyphs
+            // also contribute a non-zero advance here.
+            const face_pick_t pick = face_pick(cp);
             int advance = 0, lsb = 0;
-            int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
-            stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
-            const float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
-            width += (int)lroundf(advance * scale);
+            stbtt_GetGlyphHMetrics(pick.face, pick.gid, &advance, &lsb);
+            width += (int)lroundf(advance * face_scale(pick.face, pixel_height));
         }
     }
     return width;
@@ -2835,9 +2959,18 @@ static int measure_width(int pixel_height, const char* text) {
 
 // 单码位前进宽度。与 measure_width 共用 scale/取整，保证「装行算的」就是
 // 「画出来的」；字体没有该码位时返回 0，调用方据此回退到内建点阵。
+// **63c D 刻意不改这里**：`ui_text_reader_advance_px` 用「>0 才用 TTF、否则切点阵」
+// 来给翻译页分段。若这里对缺字返回回退 face 的宽度，翻译页的点阵 run 会按矢量宽度
+// 累加、却按点阵宽度落墨，逐字漂移——「翻译页零改动」的红线就破了。正文（book_layout）
+// 走的是 measure_width 与 entry->advance_x，那两处已经是回退后的非零宽度。
 // Single code-point advance. Shares measure_width's scale and rounding so the
 // width used for line breaking is the width actually painted; returns 0 when the
 // face has no glyph, which lets the caller fall back to the built-in bitmap.
+// **63c D deliberately leaves this alone**: ui_text_reader_advance_px uses ">0 means TTF,
+// else switch to the bitmap" to split AI-page runs. Returning a fallback width here would
+// make bitmap runs advance by vector metrics while inking at bitmap metrics - per-glyph
+// drift, breaking the "translation page untouched" red line. Body text (book_layout) uses
+// measure_width and entry->advance_x, both of which already carry the fallback advance.
 int ttf_codepoint_advance_px(int pixel_height, uint32_t codepoint) {
     if (!font_ready) return 0;
     int gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
@@ -3532,10 +3665,13 @@ int ttf_text_left_bearing_px(int pixel_height, const char* text) {
     uint32_t cp = decode_utf8(&cursor);
     const glyph_entry_t *glyph = cache_lookup(cp, pixel_height);
     if (glyph) return glyph->left;
+    // 63c D：首字若是回退字形，左 bearing 必须来自同一张 face，否则版心偏移与落墨对不上。
+    // 63c D: if the first glyph comes from the fallback face, its left bearing must come
+    // from that same face, or the text-box offset disagrees with the ink.
+    const face_pick_t pick = face_pick(cp);
     int advance, lsb;
-    int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
-    stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
-    return (int)floorf(lsb * stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height));
+    stbtt_GetGlyphHMetrics(pick.face, pick.gid, &advance, &lsb);
+    return (int)floorf(lsb * face_scale(pick.face, pixel_height));
 }
 
 // 线性抗锯齿的中间灰在这块屏上偏亮。覆盖率抬升曲线见 ui_gray_lut.h，与图片共用。

@@ -5375,6 +5375,12 @@ static void frame_phases_log(void) {
     ESP_LOGI(TAG, "ttf_font: draw-miss n=%u us=%lldus avg=%lldus (probe)",
              (unsigned)s_frame_ph.raster_n, (long long)s_frame_ph.raster_us,
              (long long)(s_frame_ph.raster_n ? s_frame_ph.raster_us / s_frame_ph.raster_n : 0));
+    // 63c D：本页有多少字形是回退 face 给的。英文字体开中文书时它≈汉字数；
+    // 为 0 而画面仍是方块 ⇒ 回退没生效，直接指向引擎而不是字库覆盖率。
+    // 63c D: how many glyphs on this page came from the fallback face. With a Latin face
+    // on a Chinese book it should track the ideograph count; zero plus tofu points at the
+    // engine, not at font coverage.
+    ESP_LOGI(TAG, "ttf_font: font fallback glyphs=%u (page)", ttf_fallback_flush());
     ttf_blit_hit_log(s_frame_ph.hit_calls, s_frame_ph.hit_us);
 }
 

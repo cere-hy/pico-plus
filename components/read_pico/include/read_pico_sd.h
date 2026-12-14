@@ -66,6 +66,20 @@ void read_pico_sd_space_hold(bool on);
 /// boot. MUST run before BLE/WiFi init - in the 62b field log MALLOC_CAP_DMA largest
 /// collapsed to 304 B by t=6.1 s, so a late reserve cannot win the region.
 void read_pico_sd_reserve_dma(void);
+/// 63c A：USB 读卡模式进入时**让出** 62c 的 DMA 预占（释放 4096 B 归还内部 DMA 区），
+/// 退出 USB、重挂载之前再 `read_pico_sd_restore_dma()` 取回。前提：卡已卸载
+/// （`read_pico_sd_sync()` 之后调用）；卡还挂着时拒绝释放并返回 false。
+/// 只用 `dma_aligned_buffer` 交接的路径不受影响——让渡期间挂载会用 sdmmc 自带的临时缓冲。
+/// 63c A: yield the 62c DMA reservation when entering USB storage (returning 4096 B to the
+/// internal DMA region) and take it back via read_pico_sd_restore_dma() before remounting.
+/// Precondition: the card is unmounted (call after read_pico_sd_sync()); with a mounted
+/// card the release is refused and returns false.
+bool read_pico_sd_release_dma(void);
+/// 63c A：退出 USB 后重新预占并交回 `dma_aligned_buffer`。失败只降级不阻塞启动
+/// （回落到 sdmmc 自行 malloc，与 62c 预占失败同一条路径）。返回是否取回。
+/// 63c A: re-reserve and hand back to `dma_aligned_buffer` after USB exits. Failure only
+/// degrades (sdmmc mallocs its own, same as a failed 62c reserve), never blocks boot.
+bool read_pico_sd_restore_dma(void);
 /// 调用前关闭所有字体、阅读及上传句柄；这是拔卡失效后恢复挂载的唯一入口。
 /// / Close all font, reader and upload handles first; this is the only recovery entry after removal invalidation.
 esp_err_t read_pico_sd_remount(void);

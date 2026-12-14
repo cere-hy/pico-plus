@@ -314,6 +314,13 @@ uint32_t ttf_font_generation(void);
 /// for a one-line-per-page summary.
 unsigned ttf_absent_flush(void);
 
+/// 63c D：取走自上次调用以来「字形来自回退 face」的次数并清零（每页一行汇总用）。
+/// 正文在英文字体下开中文书时，这个数应接近本页汉字数；0 且满屏方块 = 回退没生效。
+/// Batch 63c: take the count of glyphs served by the fallback face since the last call
+/// and clear it (one line per page). With a Latin face on a Chinese book it should be
+/// close to the page's ideograph count; zero plus tofu means the fallback is not working.
+unsigned ttf_fallback_flush(void);
+
 /// 绘制期的字体切换点：从 offset 起改用 slot，直到下一个切换点。
 /// A face switch while drawing: bytes from `offset` use `slot` until the next switch.
 typedef struct {

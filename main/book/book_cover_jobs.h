@@ -54,3 +54,10 @@ unsigned book_cover_jobs_recover(unsigned stale_ms);
 void book_cover_jobs_discard(void);
 /// 仅卸载/睡眠前收齐文件句柄，导航不等待。/ Join handles only before unmount/sleep; navigation never waits.
 bool book_cover_jobs_quiesce(unsigned timeout_ms);
+/// 63c C：USB 读卡独占期挂起封面派发（`on=true`）与退出后恢复（`on=false`）。
+/// 挂起只关闸门：worker 退出、队列原样保留、代次不动；恢复时重新拉起 worker。
+/// 日志 `usb suspend: covers` / `usb resume: covers` 各一行。
+/// 63c C: hold cover dispatch while USB storage owns the card, release it on exit.
+/// The hold only closes the gate - the worker exits, the queue and generation stay as
+/// they are; resume restarts the worker. One log line each way.
+void book_cover_jobs_usb_hold(bool on);

@@ -13,6 +13,7 @@
 #include "usb_storage.h"
 #include <stdlib.h>
 #include "driver/sdmmc_host.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_private/usb_phy.h"
 #include "freertos/FreeRTOS.h"
@@ -54,6 +55,36 @@ static void release_serial_phy(void) {
 bool usb_storage_active(void) { return s_active; }
 bool usb_storage_connected(void) { return s_active && !s_cleanup_pending && tud_mounted(); }
 
+/* ---- 63c B：USB 启动链不再黑盒 / the USB bring-up stops being a black box ----
+ * 31496.jpg 只给了 UI 上一句 `ESP_ERR_NO_MEM`，没有一步、没有一个字节数，等于把
+ * 「哪一步、申请多大、当时还剩多少」全留给猜。这里补三件事：
+ *   1) 三段式内存行：内部 RAM 的 free / largest，以及 DMA largest（sdmmc 与 TinyUSB
+ *      真正争的就是这一段）；
+ *   2) 每个初始化步骤一行，成功也留痕——失败的前一行就是现场；
+ *   3) 失败步必须带 ret 码与可知的申请量，绝不报「通用错误」。
+ * 31496.jpg gave only a bare `ESP_ERR_NO_MEM` on screen - no step, no byte count.
+ * Three additions: a three-segment memory line (internal free / largest, DMA largest -
+ * the region sdmmc and TinyUSB actually fight over), one line per init step (successes
+ * too, so the line before a failure is the scene), and failures that always carry the
+ * ret code plus the requested size when it is known. */
+static void usb_mem(const char* where) {
+    ESP_LOGI(TAG, "mem[%s]: internal free=%u largest=%u dma largest=%u", where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+}
+
+static esp_err_t usb_step(const char* name, esp_err_t err, unsigned need_bytes) {
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "usb init: step=%s ok", name);
+    } else if (need_bytes != 0) {
+        ESP_LOGE(TAG, "usb init: failed step=%s ret=0x%x need=%u", name, err, need_bytes);
+    } else {
+        ESP_LOGE(TAG, "usb init: failed step=%s ret=0x%x need=?", name, err);
+    }
+    return err;
+}
+
 void usb_storage_phy_init(void) {
     restore_serial_phy();
 }
@@ -65,11 +96,24 @@ static void release_card(void) {
 
 static void restore_local(void) {
     release_card();
+    // 63c A：先取回 DMA 预占，再重挂载。顺序是红线——restore 必须在 mount_card 之前，
+    // 否则重挂载拿到的 host.dma_aligned_buffer 还是 NULL，读块又回到 62b 的饿死窗口。
+    // 63c A: take the reservation back BEFORE remounting. Order is a red line: otherwise
+    // the remount hands sdmmc a NULL dma_aligned_buffer and reads fall back into 62b's
+    // starvation window.
+    read_pico_sd_restore_dma();
     esp_err_t err = read_pico_sd_remount();
     if (err != ESP_OK && err != ESP_ERR_NOT_FINISHED) ESP_LOGW(TAG, "SD remount: %s", esp_err_to_name(err));
+    // 63c C：卡回到本机，封面任务恢复派发（挂起只停派发，不动已排队的请求）。
+    // 63c C: the card is ours again, so cover dispatch resumes (the hold only stops
+    // dispatch, it never drops queued requests).
+    book_cover_jobs_usb_hold(false);
 }
 
 esp_err_t usb_storage_start(void) {
+    // 63c B：入口先落三段式内存。这一行是「开机直接点 USB」那条现场的第一个坐标。
+    // 63c B: three-segment memory at entry - the first coordinate of the cold-boot case.
+    usb_mem("usb-entry");
     book_lock_collage_invalidate();
     // gen18：USB 存储要卸载本机 FAT 独享 TF 卡——武装中的推流让位并留痕。
     // 不停 BLE 的话，手机推来的 BEGIN 会在 part_open_append 撞上「卡没了」，
@@ -86,8 +130,33 @@ esp_err_t usb_storage_start(void) {
     if (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted) return ESP_ERR_INVALID_STATE;
     // 字体文件在 SD 上，先关闭句柄再卸载。/ Close the SD-backed font before unmounting.
     if (!ttf_font_is_builtin()) ttf_font_open_builtin();
+    // 63c C：从这一刻起封面任务不再派发新读卡——USB 独占期间它本来也读不到；
+    // 心跳不受影响（没有 worker 在跑，不存在 recover() 误判停摆）。
+    // 63c C: from here on no new cover reads are dispatched - they could not read anyway
+    // while USB owns the card. Heartbeat is unaffected (no worker runs at all).
+    book_cover_jobs_usb_hold(true);
     esp_err_t err = read_pico_sd_sync();
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        // 卸载失败：卡还在本机，没让渡、没接管。这里只把挂起闸门放回去就原路返回，
+        // 不能走 stop——那时 s_active 为假，stop 会直接早退，封面会永久被按住。
+        // Unmount failed: the card is still local, nothing was yielded or taken over.
+        // Just release the hold and return; stop would early-return with s_active false
+        // and leave covers held forever.
+        book_cover_jobs_usb_hold(false);
+        return err;
+    }
+    // 63c A：卷已卸载，把 62c 的 DMA 预占让给 TinyUSB/MSC。31496.jpg 的
+    // `ESP_ERR_NO_MEM` 就出在这一步之后——预占不还，USB 的 host/storage 就分不到内部 DMA。
+    // 63c A: the volume is unmounted, so yield the 62c DMA reservation to TinyUSB/MSC.
+    // The ESP_ERR_NO_MEM in 31496.jpg happens right after this point: without the yield,
+    // USB's host/storage cannot get internal DMA.
+    read_pico_sd_release_dma();
+    usb_mem("after-yield");
+    // 卡已卸载、预占已让出：从现在起 USB 拥有这张卡，任何后续失败都必须走 stop 收尾，
+    // 否则用户会停在「卡不在本机、也不在 USB」的中间态。
+    // Card unmounted, reservation yielded: USB owns the card now; every later failure must
+    // go through stop, or the user is stranded with the card owned by neither side.
+    s_active = true;
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     // USB transfer uses the conservative 20 MHz SD clock.  The 1-bit bus is
     // already slower than the USB endpoint and 40 MHz can stall on long writes.
@@ -98,19 +167,20 @@ esp_err_t usb_storage_start(void) {
     slot.d1 = slot.d2 = slot.d3 = GPIO_NUM_NC;
     slot.cd = slot.wp = GPIO_NUM_NC;
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-    err = sdmmc_host_init();
+    err = usb_step("sdmmc_host_init", sdmmc_host_init(), 0);
     if (err != ESP_OK) goto fail;
     s_host_ready = true;
-    err = sdmmc_host_init_slot(host.slot, &slot);
+    err = usb_step("sdmmc_host_init_slot", sdmmc_host_init_slot(host.slot, &slot), 0);
     if (err != ESP_OK) goto fail;
     s_card = calloc(1, sizeof(*s_card));
-    if (!s_card) { err = ESP_ERR_NO_MEM; goto fail; }
-    err = sdmmc_card_init(&host, s_card);
+    if (!s_card) { err = usb_step("card_alloc", ESP_ERR_NO_MEM, (unsigned)sizeof(*s_card)); goto fail; }
+    err = usb_step("sdmmc_card_init", sdmmc_card_init(&host, s_card), 0);
     if (err != ESP_OK) goto fail;
+    usb_mem("after-card");
     // 电脑弹出磁盘时不可让 MSC 驱动自动挂载 /data；本机只通过 read_pico_sd 恢复 /sdcard。
     // Never auto-mount /data on host eject; only read_pico_sd may restore /sdcard.
     tinyusb_msc_driver_config_t msc = {.user_flags.auto_mount_off = 1};
-    err = tinyusb_msc_install_driver(&msc);
+    err = usb_step("msc_driver", tinyusb_msc_install_driver(&msc), 0);
     if (err != ESP_OK) goto fail;
     s_msc_ready = true;
     tinyusb_msc_storage_config_t storage = {
@@ -118,21 +188,23 @@ esp_err_t usb_storage_start(void) {
         .mount_point = TINYUSB_MSC_STORAGE_MOUNT_USB,
         .fat_fs = { .do_not_format = true, .config.max_files = 4 },
     };
-    err = tinyusb_msc_new_storage_sdmmc(&storage, &s_storage);
+    err = usb_step("msc_storage", tinyusb_msc_new_storage_sdmmc(&storage, &s_storage), 0);
     if (err != ESP_OK) goto fail;
     tinyusb_config_t usb = TINYUSB_DEFAULT_CONFIG();
     release_serial_phy();
-    err = tinyusb_driver_install(&usb);
+    err = usb_step("tusb_install", tinyusb_driver_install(&usb), 0);
     if (err != ESP_OK) goto fail;
     s_usb_ready = true;
-    s_active = true;
+    usb_mem("usb-ready");
     ESP_LOGI(TAG, "TF card exposed as USB MSC");
     return ESP_OK;
 fail:
+    // 63c B：失败点已经在 usb_step 里落到「步骤 + ret + need」，这里补现场内存。
+    // 63c B: the failing step already logged step/ret/need in usb_step; add the memory scene.
+    usb_mem("fail");
     ESP_LOGE(TAG, "USB start failed: %s", esp_err_to_name(err));
     // 启动失败也走同一个收尾路径，失败的存储句柄必须保留供重试。
     // Failed starts use the same teardown; retain any storage handle that still needs cleanup.
-    s_active = true;
     (void)usb_storage_stop();
     return err;
 }

@@ -182,12 +182,18 @@ def run_all(d):
           "ttf_font_generation()" in loop)
 
     # ---- B-6 measure/draw 同源 ----
-    check("63B6", "measure_width 在 run 切槽后重算 scale 并清 prev_cp（同尺子）",
+    # 63c D：量宽改为逐字 face_pick（当前 face 缺字则回退 face），「谁的字形用谁的 scale」
+    # 从「循环外算一次」升级成「每个字形各按自己的 face 算」——同尺子的要求不变，实现换了。
+    # 断言随之跟进：不得再出现「换槽后仍用旧 face 的 scale」那种写法。
+    # 63c D: measure now picks a face per codepoint, so "each glyph uses its own face's
+    # scale" replaces the single-scale-outside-the-loop form. Same one-ruler invariant,
+    # new implementation; the check follows it and forbids the old stale-scale pattern.
+    check("63B6", "measure_width 逐字随 face 取 scale（回退字形也不借旧尺），切槽仍清 prev_cp",
           measure and
           "if (s_cur_index != prev_slot) {" in measure and
           "prev_cp = 0;" in measure and
-          "const float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);" in measure and
-          measure.count("stbtt_ScaleForPixelHeight") == 1)
+          "face_scale(pick.face, pixel_height)" in measure and
+          "stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height)" not in measure)
 
     # ---- C 版本 ----
     # C1 只看后缀（哪一批），C2 只看身份码（日期算出来的号）——两条牙各咬一件事，
@@ -195,7 +201,7 @@ def run_all(d):
     # C1 checks the suffix (which batch), C2 checks the number derived from the date, so
     # each mutation trips exactly one of them.
     check("63C1", "版本串带 probe63 后缀",
-          'set(PROJECT_VER "0.3.9-pico' in cmake and "-probe63\"" in cmake or "-probe63b\"" in cmake)
+          'set(PROJECT_VER "0.3.9-pico' in cmake and re.search(r'-probe63[bc]?"', cmake) is not None)
 
     m = re.search(r'set\(PROJECT_VER "0\.3\.9-pico(\d+)\.(\d+)\.(\d+)-probe\w*"\)', cmake)
     tag = (int(m.group(2)) * 10 + int(m.group(3))) if m else -1
@@ -240,15 +246,15 @@ def main():
                            "static void generation_bump(void) {\n}"),
             # B-6：scale 移回循环外（量宽与绘制分链）
             "chain-split": ("ttf",
-                            "            const float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);\n            width += (int)lroundf(advance * scale);",
+                            "            width += (int)lroundf(advance * face_scale(pick.face, pixel_height));",
                             "            width += (int)lroundf(advance * stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height));"),
             # C：后缀错，日期不动 → 只红 C1
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.24-probe63b")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.23-probe62c")'),
+                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.25-probe62c")'),
             # C：日期退到 22 → 只红 C2
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.24-probe63b")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")',
                            'set(PROJECT_VER "0.3.9-pico26.12.22-probe63")'),
         }
         if args.mutate in m:

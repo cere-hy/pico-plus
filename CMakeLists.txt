@@ -20,7 +20,11 @@ else()
     # 131-142. Same placeholder rule: the day carries, the fw_tag parser is untouched.
     # 63b：符号方块补丁，与 63 同日，日进位到 24 → 身份码 144，不撞 143。
     # 63b: symbol-tofu hotfix, same day, day carries to 24 -> tag 144, clear of 143.
-    set(PROJECT_VER "0.3.9-pico26.12.24-probe63b")
+    # 63c：正文缺字回退 + USB 冷启动 NO_MEM 让渡，同日再进位到 25 → 身份码 145，
+    # 不撞 131–144。占位规则不变：只靠版本日进位，fw_tag 的算法一个字不动。
+    # 63c: body-text fallback + USB cold-boot DMA yield, same day carries to 25 -> tag
+    # 145, clear of 131-144. Same placeholder rule: the day carries, fw_tag untouched.
+    set(PROJECT_VER "0.3.9-pico26.12.25-probe63c")
 endif()
 
 # ── 可复现构建：SOURCE_DATE_EPOCH → 固定构建时刻 ─────────────────────────────

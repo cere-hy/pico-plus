@@ -108,6 +108,59 @@ void read_pico_sd_reserve_dma(void) {
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     }
 }
+
+/* ---- 63c A：预占的 USB 模式让渡 / yielding the reservation to USB ---- *
+ * 62c 的预占是**永久**的（无释放路径）。USB 读卡走的是另一条 sdmmc host（自建
+ * `SDMMC_HOST_DEFAULT()`），TinyUSB/MSC 初始化时也要从同一片内部 DMA 区拿缓冲；
+ * 4096 B 被本机攥着不还，它就分不到，冷启动直接点 USB 读卡报 ESP_ERR_NO_MEM——
+ * 31496.jpg 的现场。SD 与 USB 本来不同时用卡，所以正确做法不是删预占（62c 的
+ * 229 条 err=0x101 不许回归），而是**进 USB 前让出、退出后取回**。
+ * 62c's reservation is permanent (no free path). USB storage brings up a second
+ * sdmmc host and TinyUSB/MSC allocates from the same internal DMA region; those
+ * 4096 B held by the firmware starve it, which is the cold-boot ESP_ERR_NO_MEM in
+ * 31496.jpg. The card is never used by both at once, so the fix is to yield before
+ * USB and take it back on exit - not to delete the reservation (62c's 229 err=0x101
+ * lines must not come back). */
+bool read_pico_sd_release_dma(void) {
+    if (s_dma_reserve == NULL) {
+        // 没预占成功过（或已让渡）：不是故障，USB 侧照样能试，只是没有这块垫子。
+        // Nothing reserved (or already yielded): not a failure, USB can still try.
+        ESP_LOGW(TAG, "dma yield: noop (nothing reserved)");
+        return false;
+    }
+    // 释放前提：卷已卸载、没有读卡句柄。USB 模式在 read_pico_sd_sync() 之后调用；
+    // 卡若还挂着，这块缓冲可能正被 sdmmc 的 DMA 使用，释放就是悬空指针。
+    // Precondition: the volume is unmounted and no read is in flight. USB calls this
+    // after read_pico_sd_sync(); with a mounted card the buffer may be in use by
+    // sdmmc's DMA and freeing it would leave a dangling pointer.
+    if (card != NULL) {
+        ESP_LOGE(TAG, "dma yield: refused (card still mounted)");
+        return false;
+    }
+    free(s_dma_reserve);
+    s_dma_reserve = NULL;
+    ESP_LOGI(TAG, "dma yield: ok bytes=%u dma_largest=%u", (unsigned)SD_DMA_RESERVE_BYTES,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return true;
+}
+
+bool read_pico_sd_restore_dma(void) {
+    if (s_dma_reserve != NULL) return true;
+    s_dma_reserve = heap_caps_aligned_alloc(64, SD_DMA_RESERVE_BYTES, MALLOC_CAP_DMA);
+    if (s_dma_reserve) {
+        ESP_LOGI(TAG, "dma restore: ok bytes=%u dma_largest=%u", (unsigned)SD_DMA_RESERVE_BYTES,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+        return true;
+    }
+    // 取不回就回落 sdmmc 自行 malloc（与 62c 预占失败同一条降级路径），绝不阻塞启动：
+    // restore 发生在退出 USB、重挂载之前，这里一卡死，用户就永远回不到书架。
+    // If it cannot be re-taken, fall back to sdmmc's own malloc (same degraded path as a
+    // failed 62c reserve) and never block boot: restore runs before the remount, so a
+    // hang here would strand the user outside the shelf forever.
+    ESP_LOGW(TAG, "dma restore: failed largest=%u",
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return false;
+}
 // 26.9.23 S24：urge 请求位住在 cached_info.space_urge（头文件 bool 组的原有填充里，
 // 结构体仍 56 B）。**为什么这么绕**：ld 的装箱对符号集敏感，不止对字节数敏感——
 // 实测 uint16 版 s_sd_flags 被 ld 塞进 s_mounted_fs 后的对齐空隙，符号集体积没变，

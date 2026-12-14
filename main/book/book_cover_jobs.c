@@ -45,6 +45,15 @@ static cover_job_slot_t *s_jobs;
 static portMUX_TYPE s_lock=portMUX_INITIALIZER_UNLOCKED;
 static unsigned s_generation;
 static bool s_running,s_paused;
+// 63c C：USB 读卡独占期间**只停派发**，不动已排队的请求。worker 因此可以退出，
+// 队列原样留着；退出 USB 后 resume 重新拉起 worker 继续，封面不会因为一次 USB 就丢。
+// 注意不能用「阻塞等信号量」实现：worker 不跑就没有心跳，62c 的 recover(8000) 会把
+// 它误判成停摆。这里让 worker 直接退出，心跳归零是事实且可解释（没有任务在跑）。
+// 63c C: while USB owns the card only dispatch stops - queued requests stay untouched.
+// The worker may exit; resume restarts it after USB, so one USB session loses no cover.
+// Deliberately NOT a blocking semaphore: no worker means no heartbeat, and 62c's
+// recover(8000) would read that as a stall. Exiting is a fact and it is explainable.
+static bool s_usb_hold;
 // 62b：进退两处心跳 + 任务句柄。为什么需要：worker 若卡在某次 FAT 读里，`s_running`
 // 会永远停在 true，此后每次 submit 都因为「已经在跑」而不再新建任务，队列整体静默——
 // 62 批真机就是这样：进书架 48 s，一格封面没出，一行日志没有。有了心跳，主循环能
@@ -159,7 +168,7 @@ static void worker(void *unused) {
         cover_job_slot_t job={0};int slot=-1;unsigned generation;int64_t wait_us=-1;
         const int64_t now=esp_timer_get_time();
         portENTER_CRITICAL(&s_lock);
-        if(!s_paused&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i){
+        if(!s_paused&&!s_usb_hold&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i){
             if(s_jobs[i].state!=QUEUED)continue;
             if(s_jobs[i].retry_at_us<=now){slot=(int)i;break;}
             const int64_t d=s_jobs[i].retry_at_us-now;
@@ -171,7 +180,7 @@ static void worker(void *unused) {
             // Nothing due; some may still be backing off: sleep briefly and re-check.
             // The heartbeat moves too, so recover() cannot mistake a backoff for a stall.
             bool more=false;
-            if(!s_paused&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)
+            if(!s_paused&&!s_usb_hold&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)
                 if(s_jobs[i].state==QUEUED){more=true;break;}
             if(!more){if(s_worker_task==xTaskGetCurrentTaskHandle())s_running=false;}
             s_progress_us=esp_timer_get_time();
@@ -260,7 +269,7 @@ static void worker(void *unused) {
 static void start_worker(void) {
     portENTER_CRITICAL(&s_lock);bool queued=false;
     if(s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)queued|=s_jobs[i].state==QUEUED;
-    bool start=queued&&!s_running&&!s_paused;if(start)s_running=true;portEXIT_CRITICAL(&s_lock);
+    bool start=queued&&!s_running&&!s_paused&&!s_usb_hold;if(start)s_running=true;portEXIT_CRITICAL(&s_lock);
     if(!start)return;
     s_progress_us=esp_timer_get_time();
     TaskHandle_t task=NULL;
@@ -291,6 +300,24 @@ static void start_worker(void) {
     if(s_running)s_worker_task=task;
     portEXIT_CRITICAL(&s_lock);
     ESP_LOGI("covers", "cover jobs: spawn ok");
+}
+/* 63c C：USB 读卡的挂起/恢复。挂起只关派发闸门（worker 自然退出、队列原样保留），
+ * 恢复时如果没有在跑的 worker 就把它拉起来——不重建、不清队、不动代次。
+ * 63c C: suspend/resume around USB storage. Suspend only closes the dispatch gate (the
+ * worker exits on its own, the queue stays intact); resume restarts a worker if none is
+ * running - no rebuild, no queue wipe, no generation bump. */
+void book_cover_jobs_usb_hold(bool on) {
+    portENTER_CRITICAL(&s_lock);
+    const bool changed = s_usb_hold != on;
+    s_usb_hold = on;
+    portEXIT_CRITICAL(&s_lock);
+    if (!changed) return;
+    if (on) {
+        ESP_LOGI("covers", "usb suspend: covers");
+    } else {
+        ESP_LOGI("covers", "usb resume: covers");
+        start_worker();
+    }
 }
 unsigned book_cover_jobs_begin(void) {
     if(!s_jobs)s_jobs=heap_caps_calloc(BOOK_COVER_JOB_SLOTS,sizeof(*s_jobs),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
