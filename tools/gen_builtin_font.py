@@ -67,6 +67,31 @@ def ascii_printable() -> str:
     return "".join(chr(i) for i in range(0x20, 0x7F))
 
 
+# 63b：APK 的 AI prompt 模板强制模型输出【】标题、〔…〕→ 等结构符号，这些码点落在
+# CJK 符号区，不在 GB2312 一级汉字（0xB0A1–0xD7FE）里，63 扩字集时漏掉了，DejaVuSans
+# 主字体下回退到 builtin 就成了 tofu 方块。白名单一次补齐模板符号 + 常见 AI 装饰符。
+# 只收「确认无字形会显示成方块且有实际用途」的码点；CJK 汉字与已是 ASCII 的不列。
+# Batch 63b: the APK prompt forces structural marks (【】, 〔…〕→ …) that live in the CJK
+# symbols block, outside GB2312 level-1 Han, so batch 63's charset expansion missed them.
+# They became tofu under DejaVuSans. Whitelist the template marks plus common AI ornaments.
+SYMBOL_WHITELIST = "".join(chr(cp) for cp in (
+    0x3010, 0x3011,  # 【】 方头括号：APK 全部节标题
+    0x3014, 0x3015,  # 〔〕 方头括号：脉络节引用
+    0x2190, 0x2192, 0x2193,  # ← → ↓ 方向箭头：脉络节、结构提示
+    0x2022, 0x25CF,  # • ● 实心圆点：列表项
+    0x25A0, 0x25A1,  # ■ □ 实心/空心方：列表项、勾选框
+    0x2605, 0x2606,  # ★ ☆ 星：评级/强调
+    0x2713,          # ✓ 勾：对勾列表（源字体无 ✗ 字形，不列）
+    0x00D7, 0x00F7,  # × ÷ 乘除号
+    0x00B1,          # ± 正负号
+    0x2191,          # ↑ 上箭头（ Zagreb / 常见 AI 输出）
+))
+
+
+def symbol_whitelist() -> str:
+    return SYMBOL_WHITELIST
+
+
 def load_preset(path: Path) -> str:
     chars: list[str] = []
     if not path.is_file():
@@ -229,12 +254,13 @@ def main() -> int:
         return 1
     ttc_index = default_ttc_index(args.src) if args.ttc_index is None else args.ttc_index
 
-    parts = [ascii_printable(), load_preset(CHARSET), scan_sources()]
+    parts = [ascii_printable(), load_preset(CHARSET), scan_sources(), symbol_whitelist()]
     if not args.no_gb2312:
         parts.append(gb2312_level1())
     text = unique_text(*parts)
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    print(f"charset {len(text)} chars ({cjk} CJK)")
+    symbols = sum(1 for ch in text if ch in SYMBOL_WHITELIST)
+    print(f"charset {len(text)} chars ({cjk} CJK, {symbols} template symbols)")
 
     size = subset_medium(args.src, text, args.out, weight=args.weight, ttc_index=ttc_index)
     mode = f"wght={args.weight} ttc={ttc_index}"

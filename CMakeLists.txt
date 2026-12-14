@@ -18,7 +18,9 @@ else()
     # 不撞 131–142。占位规则照旧：只靠版本日进位，不改 fw_tag 的算法。
     # 63: 62c took 26.12.22 -> 142; this batch carries the day to 23 -> tag 143, clear of
     # 131-142. Same placeholder rule: the day carries, the fw_tag parser is untouched.
-    set(PROJECT_VER "0.3.9-pico26.12.23-probe63")
+    # 63b：符号方块补丁，与 63 同日，日进位到 24 → 身份码 144，不撞 143。
+    # 63b: symbol-tofu hotfix, same day, day carries to 24 -> tag 144, clear of 143.
+    set(PROJECT_VER "0.3.9-pico26.12.24-probe63b")
 endif()
 
 # ── 可复现构建：SOURCE_DATE_EPOCH → 固定构建时刻 ─────────────────────────────
