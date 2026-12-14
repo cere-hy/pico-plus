@@ -18,6 +18,7 @@
 #include "esp_log.h"
 #include "push_proto.h"
 #include "scene_req.h" // 释义长度上限链：详解缓冲必须容下协议槽 / length chain: detail buffer >= protocol slot
+#include "ttf_font.h"   // 63 批：缺字短路汇总与字体代次 / absent short-circuit + font generation
 #include "ui_kit.h"
 #include "ui_nav.h"
 
@@ -340,11 +341,53 @@ static void copy_bounded(char* dst, size_t cap, const char* src) {
     snprintf(dst, cap, "%s", src);
 }
 
+/* 63 批 B-3：装饰符号剥离。
+ * AI 返回的释义/段落里常带 📖 这类装饰 emoji。主字体 DejaVuSans 没有对应码点，
+ * 排版时这些码点会落在回退链末端，以 tofu（□）形态上屏——照片里「□原文对照□」
+ * 就是它。释义页排版根本不需要这些符号，剥掉比让它们进回退链便宜，也不占
+ * absent-set。只在会话缓冲的副本上原地剥离，AI 结果本身（落盘原文）不受影响。
+ * 剥离范围宁窄勿宽：只剥确认无字形的装饰区，中日韩统一表意与全角标点
+ * （「」，。：；）绝不剥——照片里中文标点渲染正常，误剥会把好字删掉。
+ * Batch 63 B-3: strip decorative glyphs. AI text often carries ornamental emoji such as
+ * the book icon. The main face has no codepoint for them, so they land at the end of the
+ * fallback chain and paint as tofu (the boxed label in the field photo). A definition page
+ * needs none of them, and stripping is cheaper than handing them to the chain and does not
+ * consume the absent-set. Done in place on the session copy; the stored AI text is untouched.
+ * Ranges are deliberately narrow: only decorative blocks with no face coverage. CJK
+ * ideographs and fullwidth punctuation are never stripped. */
+static int strip_decorative(char* buf) {
+    if (!buf || !*buf) return 0;
+    unsigned char* in = (unsigned char*)buf;
+    unsigned char* out = in;
+    int stripped = 0;
+    while (*in) {
+        uint32_t cp = 0;
+        const int n = utf8_step((const char*)in, 4, &cp);
+        const bool drop =
+            (cp >= 0x1F000u && cp <= 0x1FAFFu) || /* emoji 主区 */ (cp >= 0x1F1E6u && cp <= 0x1F1FFu) || /* 区域指示符 */ (cp >= 0x2600u && cp <= 0x27BFu) || /* 杂项符号 */ (cp >= 0x2B00u && cp <= 0x2BFFu) || /* 杂项箭头 */ (cp >= 0xFE00u && cp <= 0xFE0Fu) || /* 变体选择符 */ cp == 0x200Du || /* 零宽连接符 */ cp == 0x20E3u; /* 键帽 */
+        if (drop) {
+            ++stripped;
+        } else {
+            /* out <= in 恒成立，逐字节向前搬，避免同址 memcpy 的未定义行为。
+             * out <= in always holds; copy byte-wise to avoid same-address memcpy UB. */
+            for (int i = 0; i < n; ++i) out[i] = in[i];
+            out += n;
+        }
+        in += n;
+    }
+    *out = 0;
+    return stripped;
+}
+
 bool ai_reader_open(const char* word, const char* def, const ai_reader_source_t* source) {
     if (!word || !*word || !def || !*def) return false;
     memset(&s_session, 0, sizeof(s_session));
     copy_bounded(s_session.word, sizeof(s_session.word), word);
     copy_bounded(s_session.def, sizeof(s_session.def), def);
+    // 63 B-3：装饰 emoji 在进排版前剥掉（原地，AI 原文不动）。
+    // Batch 63 B-3: drop decorative emoji before layout (in place, the AI text is untouched).
+    const int stripped = strip_decorative(s_session.def);
+    if (stripped) ESP_LOGI(TAG, "ai text: stripped %d decorative", stripped);
     s_session.def_len = strlen(s_session.def);
     if (source) {
         s_session.source = *source;
@@ -394,6 +437,10 @@ static bool open_scene_common(const char* title, const char* text,
     memset(&s_session, 0, sizeof(s_session));
     copy_bounded(s_session.word, sizeof(s_session.word), title);
     copy_bounded(s_session.def, sizeof(s_session.def), text);
+    // 63 B-3：情景/段落两个入口共用这一处，剥离只做一次。
+    // Batch 63 B-3: both the scene and passage entries pass here, so stripping happens once.
+    const int stripped = strip_decorative(s_session.def);
+    if (stripped) ESP_LOGI(TAG, "ai text: stripped %d decorative", stripped);
     s_session.def_len = strlen(s_session.def);
     s_session.mode = AI_READER_MODE_SCENE;
     if (source) {
@@ -739,10 +786,25 @@ static void scene_render(uint8_t* fb) {
     ui_text_fixed_vc(fb, pad + body_w, foot_cy, 24, page_label, EPD_DRAW_ALIGN_RIGHT, false);
 }
 
+/* 63 B-4：每页一行缺字短路汇总。
+ * 同页第一帧把缺字记进 absent 集（n 只反映当前帧的命中），第二帧起 n 上升——那正是
+ * 「这一帧有多少次免掉了 cmap 二分」。页变了就无条件打一行，便于判读对齐翻页。
+ * Batch 63 B-4: one short-circuit line per page. The first frame records the misses
+ * (n only counts hits since the last flush); from the second frame n rises, which is
+ * exactly how many cmap lookups were skipped. A page change always logs one line. */
+static int s_absent_page = -1;
+static void miss_summary_log(void) {
+    const unsigned n = ttf_absent_flush();
+    if (n == 0 && s_session.page == s_absent_page) return;
+    s_absent_page = s_session.page;
+    ESP_LOGI(TAG, "glyph miss short-circuit n=%u page=%d", n, s_session.page);
+}
+
 void ai_reader_render(uint8_t* fb) {
     if (!s_session.active) return;
     if (s_session.mode == AI_READER_MODE_SCENE) {
         scene_render(fb);
+        miss_summary_log();
         return;
     }
     const ai_reader_style_t st = current_style();
@@ -887,4 +949,5 @@ void ai_reader_render(uint8_t* fb) {
     }
     ui_text_fixed_vc(fb, pad, foot_cy, 24, foot, EPD_DRAW_ALIGN_LEFT, false);
     ui_text_fixed_vc(fb, pad + body_w, foot_cy, 24, k_hint, EPD_DRAW_ALIGN_RIGHT, false);
+    miss_summary_log();
 }

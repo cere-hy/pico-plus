@@ -10,6 +10,7 @@
  * Latest user revision: book/chapter titles never enlarge supplemental bitmaps; use their native 24px for the entire line, rasterize outlines directly and keep title strokes equally black.
  */
 #include "ui_font.h"
+#include "ui_gray_lut.h"
 #include "ui_hanzi.h"
 #include "ui_hanzi_scale.h"
 
@@ -62,7 +63,7 @@ static bool ready(void) {
     int offset = stbtt_GetFontOffsetForIndex(builtin_ttf_start, 0);
     s_ready = offset >= 0 && stbtt_InitFont(&s_font, builtin_ttf_start, offset);
     for (int i = 0; i < 256; ++i)
-        s_cover[i] = (uint8_t)lroundf(255.f * powf((float)i / 255.f, 0.4f));
+        s_cover[i] = ui_gray_lut_map((uint8_t)i);
     return s_ready;
 }
 

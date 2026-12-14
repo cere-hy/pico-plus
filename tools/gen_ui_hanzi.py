@@ -12,17 +12,32 @@ RECORD=77
 def main():
     from fontTools.ttLib import TTFont
     from fontTools.varLib.instancer import instantiateVariableFont
-    parser=argparse.ArgumentParser();parser.add_argument('--src',type=Path,default=ROOT/'sdcard/fonts/Hei.ttf');args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--src',type=Path,default=ROOT/'sdcard/fonts/Hei.ttf')
+    parser.add_argument('--ttc-index',type=int,default=2,help='face index inside a .ttc (2 = SC for Noto Sans CJK)')
+    args=parser.parse_args()
     work=ROOT/'build/ui-hanzi-generator';work.mkdir(parents=True,exist_ok=True)
-    dest=work/'medium.ttf';stamp=work/'source.sha256';digest=hashlib.sha256(args.src.read_bytes()).hexdigest()
-    if not dest.is_file() or not stamp.is_file() or stamp.read_text()!=digest:
-        font=TTFont(args.src);font=instantiateVariableFont(font,{'wght':500},inplace=True);font.save(dest);font.close();stamp.write_text(digest)
     covered=set(TTFont(ROOT/'main/assets/builtin.ttf').getBestCmap());wanted=set()
     for hi in range(0xb0,0xf8):
         for lo in range(0xa1,0xff):
             try:wanted.add(ord(bytes([hi,lo]).decode('gb2312')))
             except UnicodeDecodeError:pass
     chars=sorted(wanted-covered)
+    # 63 批：GB2312 一级并入 builtin.ttf 之后，位图剩下的只有二级字。若一个都不剩，
+    # 写一个合法的空 PIF1（count=0）——解析端 index_for() 会直接返回 -1 走占位符，
+    # 不必为了生成位图去要求字体源在场。回执里报「位图命中上限归零」就是这个分支。
+    # Batch 63: once GB2312 level 1 is inside builtin.ttf only level-2 remains. If nothing
+    # is left, emit a valid empty PIF1 (count=0); index_for() returns -1 and the caller
+    # falls through to the placeholder, so no source face is required to build an empty set.
+    if not chars:
+        out=ROOT/'main/assets/ui-hanzi.bin'
+        out.write_bytes(struct.pack('<4sIII',b'PIF1',0,BASE,BLOCK)+struct.pack('<I',0))
+        print(f'UI black font: 0 additional GB2312 characters (builtin.ttf covers all of GB2312), {out.stat().st_size} bytes')
+        return
+    dest=work/'medium.ttf';stamp=work/'source.sha256';digest=hashlib.sha256(args.src.read_bytes()).hexdigest()
+    if not dest.is_file() or not stamp.is_file() or stamp.read_text()!=digest:
+        font=TTFont(args.src) if args.src.suffix.lower()!='.ttc' else TTFont(args.src,fontNumber=args.ttc_index)
+        if 'fvar' in font:font=instantiateVariableFont(font,{'wght':500},inplace=False)
+        font.save(dest);font.close();stamp.write_text(digest)
     helper=work/'glyph.c';helper.write_text('''#include <stdint.h>
 #include <string.h>
 #define STB_TRUETYPE_IMPLEMENTATION

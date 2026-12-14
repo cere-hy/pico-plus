@@ -14,9 +14,11 @@ idf_build_set_property(MINIMAL_BUILD ON)
 if(DEFINED ENV{PICO_PROJECT_VER} AND NOT "$ENV{PICO_PROJECT_VER}" STREQUAL "")
     set(PROJECT_VER "$ENV{PICO_PROJECT_VER}")
 else()
-    # 62c：与 62b 同日，日期进位到 22 → 身份码 142（12*10+22），不与 141 撞号。
-    # 62c: same day as 62b, the day carries to 22 -> tag 142, no collision with 141.
-    set(PROJECT_VER "0.3.9-pico26.12.22-probe62c")
+    # 63：62c 用了 26.12.22 → 142，本批日期再进一位到 23 → 身份码 143（12*10+23），
+    # 不撞 131–142。占位规则照旧：只靠版本日进位，不改 fw_tag 的算法。
+    # 63: 62c took 26.12.22 -> 142; this batch carries the day to 23 -> tag 143, clear of
+    # 131-142. Same placeholder rule: the day carries, the fw_tag parser is untouched.
+    set(PROJECT_VER "0.3.9-pico26.12.23-probe63")
 endif()
 
 # ── 可复现构建：SOURCE_DATE_EPOCH → 固定构建时刻 ─────────────────────────────

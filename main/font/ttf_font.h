@@ -304,6 +304,16 @@ int ttf_codepoint_advance_px(int pixel_height, uint32_t codepoint);
 /// per-run fallback: only the missing glyphs drop to the bitmap, not the line.
 bool ttf_codepoint_covered(uint32_t codepoint);
 
+/// 63 批：字体代次。装载、卸载、换字重各递增一次；缺字短路集随之整体作废。
+/// Batch 63: font generation. Bumps on load, unload and weight change; the absent
+/// short-circuit set is invalidated with it. Printed as `font gen=N` for field logs.
+uint32_t ttf_font_generation(void);
+
+/// 63 批：取走自上次调用以来的缺字短路命中数并清零（每页一行汇总用）。
+/// Batch 63: take the absent short-circuit hit count since the last call and clear it,
+/// for a one-line-per-page summary.
+unsigned ttf_absent_flush(void);
+
 /// 绘制期的字体切换点：从 offset 起改用 slot，直到下一个切换点。
 /// A face switch while drawing: bytes from `offset` use `slot` until the next switch.
 typedef struct {

@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Scan UI strings and subset OFL Noto Sans SC Medium into main/assets/builtin.ttf."""
+"""Scan UI strings, merge GB2312 level 1, and subset OFL Noto Sans SC into
+main/assets/builtin.ttf.
+
+63 批：字集不再只来自源码字符串。AI 释义页的中文是**第三种文本源**——由模型自由
+生成，谁也无法预先扫出来。旧字集只有 1,260 个码点，遇到「警、素、谨、慎」这类
+常用字就掉进 1-bit 位图，同一行里粗细交替。现在把 GB2312 一级（3,755 字）整体并入，
+覆盖日常中文的自由文本；仍是子集，不是全量（全量 3.55 MB 超分区）。
+Batch 63: the charset is no longer just source-string literals. AI definitions are a third
+text source generated freely at runtime, impossible to pre-scan. The old 1,260-codepoint set
+dropped common characters into the 1-bit bitmap, producing mixed stroke weights within one
+line. GB2312 level 1 (3,755) is now merged in; still a subset, not the full 3.55 MB face.
+"""
 
 from __future__ import annotations
 
@@ -29,10 +40,27 @@ SCAN_DIRS = [
     ROOT / "components/read_pico_pmu",
 ]
 TEXT_SUFFIXES = {".md", ".txt"}
-# 阅读正文补齐后 VF 子集会超过旧的 400KB；系统字库使用固定 Medium 字重。
-MAX_BYTES = 700 * 1024
+# 63 批：扩到 GB2312 一级后子集约 915 KB，旧的 700 KB 上限会误报。app 分区仍余
+# 约 770 KB，这条上限是「防手滑全量」的哨兵，不是体积目标。
+# Batch 63: GB2312 level 1 lands near 915 KB, so the old 700 KB cap would false-fail.
+# About 770 KB of app-partition headroom remains; this cap guards against a full-face
+# slip, it is not a size target.
+MAX_BYTES = 1100 * 1024
 BUILTIN_WEIGHT = 500
 STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def gb2312_level1() -> str:
+    """GB2312 一级汉字（0xB0A1–0xD7FE，3,755 字）。日常中文的自由文本基本落在这里。
+    GB2312 level 1 (0xB0A1-0xD7FE, 3,755 chars) - where free-form everyday Chinese lands."""
+    chars: list[str] = []
+    for hi in range(0xB0, 0xD8):
+        for lo in range(0xA1, 0xFF):
+            try:
+                chars.append(bytes((hi, lo)).decode("gb2312"))
+            except UnicodeDecodeError:
+                continue
+    return "".join(chars)
 
 
 def ascii_printable() -> str:
@@ -117,30 +145,49 @@ def subset_variable(src: Path, text: str, dest: Path) -> int:
     return dest.stat().st_size
 
 
-def subset_medium(src: Path, text: str, dest: Path) -> int:
+def subset_medium(src: Path, text: str, dest: Path, weight: int = BUILTIN_WEIGHT,
+                  ttc_index: int = 0) -> int:
     from fontTools.subset import Subsetter, Options
     from fontTools.ttLib import TTFont
     from fontTools.varLib.instancer import instantiateVariableFont
 
-    vf = TTFont(src)
+    # .ttc 里 SC 面不一定在 0 号（Noto Sans CJK 的 0 号是 JP，2 号才是 SC）。
+    # 选错面会拿到日式字形：笔形不同，肉眼可辨。-1 表示单文件字体。
+    # The SC face of a .ttc is not always index 0 (Noto Sans CJK: 0 is JP, 2 is SC).
+    # Picking the wrong face yields Japanese glyph shapes. -1 means a single-face file.
+    if ttc_index >= 0 and src.suffix.lower() == ".ttc":
+        vf = TTFont(src, fontNumber=ttc_index)
+    else:
+        vf = TTFont(src)
     if "fvar" in vf:
-        inst = instantiateVariableFont(vf, {"wght": BUILTIN_WEIGHT}, inplace=False)
+        inst = instantiateVariableFont(vf, {"wght": weight}, inplace=False)
         vf.close()
         vf = inst
-    if vf["OS/2"].usWeightClass != BUILTIN_WEIGHT:
-        raise ValueError(f"source cannot provide wght={BUILTIN_WEIGHT}")
+    actual = vf["OS/2"].usWeightClass
+    if actual != weight:
+        # 静态字体只能提供它自带的字重。如实降级并打出来，不假装成功。
+        # A static face can only offer its own weight; degrade openly instead of pretending.
+        print(f"warning: source offers wght={actual}, requested {weight}; using {actual}",
+              file=sys.stderr)
+    style = {400: "Regular", 500: "Medium", 700: "Bold"}.get(actual, f"W{actual}")
     for name_id, value in (
         (1, "Noto Sans SC"),
-        (2, "Medium"),
-        (4, "Noto Sans SC Medium"),
-        (6, "NotoSansSC-Medium"),
+        (2, style),
+        (4, f"Noto Sans SC {style}"),
+        (6, f"NotoSansSC-{style}"),
     ):
         vf["name"].setName(value, name_id, 3, 1, 0x409)
     options = Options()
+    # 63 批：正文排版不需要 GPOS/GSUB（stb_truetype 只读 'kern'），保留它们会把子集
+    # 从 915 KB 抬到 1.79 MB，直接超分区。GPOS 一律裁掉。
+    # Batch 63: body layout needs no GPOS/GSUB (stb_truetype reads 'kern' only); keeping
+    # them inflates the subset from 915 KB to 1.79 MB and blows the partition. Dropped.
     options.layout_features = ["*"]
+    options.drop_tables += ["GPOS", "GSUB", "BASE", "STAT", "vhea", "vmtx", "VORG"]
     options.notdef_outline = True
     options.recommended_glyphs = True
     options.ignore_missing_glyphs = True
+    options.glyph_names = False
     subsetter = Subsetter(options=options)
     subsetter.populate(text=text)
     subsetter.subset(vf)
@@ -154,27 +201,43 @@ def default_src() -> Path:
     for path in (
         ROOT / "sdcard/fonts/Hei.ttf",
         ROOT / "flash/fonts/Hei.ttf",
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
     ):
         if path.is_file():
             return path
     return ROOT / "sdcard/fonts/Hei.ttf"
 
 
+def default_ttc_index(src: Path) -> int:
+    # Noto Sans CJK 的 .ttc：0 = JP，2 = SC。中文界面必须取 SC。
+    # Noto Sans CJK .ttc: 0 = JP, 2 = SC. A Chinese UI must take SC.
+    return 2 if src.suffix.lower() == ".ttc" else -1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--src", type=Path, default=default_src())
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--weight", type=int, default=BUILTIN_WEIGHT)
+    parser.add_argument("--ttc-index", type=int, default=None,
+                        help="face index inside a .ttc; defaults to 2 (SC) for .ttc")
+    parser.add_argument("--no-gb2312", action="store_true",
+                        help="debug only: skip GB2312 level 1 (reproduces the 1,260-cp face)")
     args = parser.parse_args()
     if not args.src.is_file():
         print(f"missing source font: {args.src}", file=sys.stderr)
         return 1
+    ttc_index = default_ttc_index(args.src) if args.ttc_index is None else args.ttc_index
 
-    text = unique_text(ascii_printable(), load_preset(CHARSET), scan_sources())
+    parts = [ascii_printable(), load_preset(CHARSET), scan_sources()]
+    if not args.no_gb2312:
+        parts.append(gb2312_level1())
+    text = unique_text(*parts)
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     print(f"charset {len(text)} chars ({cjk} CJK)")
 
-    size = subset_medium(args.src, text, args.out)
-    mode = f"Medium (wght={BUILTIN_WEIGHT})"
+    size = subset_medium(args.src, text, args.out, weight=args.weight, ttc_index=ttc_index)
+    mode = f"wght={args.weight} ttc={ttc_index}"
     print(f"wrote {args.out} ({size} bytes, {mode})")
     if size > MAX_BYTES:
         print("subset still too large", file=sys.stderr)

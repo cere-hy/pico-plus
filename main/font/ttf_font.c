@@ -2796,10 +2796,25 @@ int ttf_kern_px(int pixel_height, uint32_t left_cp, uint32_t right_cp) {
 static int measure_width(int pixel_height, const char* text) {
     int width = 0;
     uint32_t prev_cp = 0;
-    float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
+    int prev_slot = s_cur_index;
     const char* cursor = text;
     while (*cursor != '\0') {
+        // 63 批 B-6：run 把游标搬到另一张字体上时，两件账必须一起归零。
+        // 1) scale 与 font_info 同源——旧版在循环外算一次，切槽后仍拿旧字体的
+        //    缩放去乘新字体的 advance，量出来的行宽与画出来的不是一把尺子；
+        // 2) prev_cp 归零——跨字体的 kerning 对没有意义，会凭空多出字距。
+        // 量宽与绘制因此共用同一把尺子，断行位置才与落墨处一致。
+        // Batch 63 B-6: when a run moves the cursor to another face, two ledgers reset.
+        // 1) scale must match font_info - the old code computed it once outside the loop and
+        //    kept using the previous face's scale on the new face's advance, so measured and
+        //    painted widths disagreed; 2) prev_cp resets - kerning across faces is meaningless
+        //    and invents tracking. Measure and paint now share one ruler, so line breaks land
+        //    on the ink.
         run_apply((size_t)(cursor - text));
+        if (s_cur_index != prev_slot) {
+            prev_cp = 0;
+            prev_slot = s_cur_index;
+        }
         uint32_t cp = decode_utf8(&cursor);
         if (prev_cp != 0) width += ttf_kern_px(pixel_height, prev_cp, cp);
         prev_cp = cp;
@@ -2811,6 +2826,7 @@ static int measure_width(int pixel_height, const char* text) {
             int advance = 0, lsb = 0;
             int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
             stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
+            const float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
             width += (int)lroundf(advance * scale);
         }
     }
@@ -2832,8 +2848,69 @@ int ttf_codepoint_advance_px(int pixel_height, uint32_t codepoint) {
     return (int)lroundf(advance * scale);
 }
 
+/* ---- 63 批：缺字短路集与字体代次 / absent-set and font generation ----
+ * AI 释义页一屏几百个码点，缺字每遇到一次就要走 stbtt_FindGlyphIndex 的 cmap 二分。
+ * 翻页时同一批缺字会被反复查——EEGO 文档里的「缺字多的页面超线性重复栅格化」。
+ * 这里给每个字体槽一张 BMP 位图（65,536 位 = 8 KB，4 槽共 32 KB PSRAM）：查过缺的
+ * 码点打上位，第二次直接命中，不再进 cmap。位图按槽分开，run 在两种字体间切换也不会
+ * 串账（系统字体缺的字，书籍字体未必缺）。
+ * 代次（generation）在装载、卸载、换字重时递增；位图随之整体作废，旧字体的缺字记录
+ * 绝不会污染新字体。判读用 `font gen=N` 对齐。
+ * Batch 63: an AI page holds hundreds of codepoints, and every miss runs the cmap binary
+ * search in stbtt_FindGlyphIndex. Page turns re-query the same misses - the "superlinear
+ * re-rasterization on miss-heavy pages" from the EEGO notes. Each face slot gets a BMP
+ * bitset (65,536 bits = 8 KB, 32 KB total for 4 slots): a missed codepoint is marked and
+ * short-circuits next time. The bitset is per slot, so a run alternating between two faces
+ * cannot cross-contaminate (the system face may miss a glyph the book face has). The
+ * generation bumps on load, unload and weight change and invalidates every bitset, so an
+ * old face's misses never leak into a new one; `font gen=N` lines the log up. */
+#define TTF_ABSENT_BYTES 8192u
+static uint8_t* s_absent[TTF_FONT_SLOTS];
+static unsigned s_absent_hits;
+static uint32_t s_generation = 1;
+
+uint32_t ttf_font_generation(void) { return s_generation; }
+
+static void absent_clear_all(void) {
+    for (int i = 0; i < TTF_FONT_SLOTS; ++i)
+        if (s_absent[i]) memset(s_absent[i], 0, TTF_ABSENT_BYTES);
+    s_absent_hits = 0;
+}
+
+static void generation_bump(void) {
+    ++s_generation;
+    absent_clear_all();
+}
+
+/* 取走「自上次调用以来」的短路命中数并清零；供每页一行汇总。 */
+/* Take the short-circuit hit count since the last call and clear it; one line per page. */
+unsigned ttf_absent_flush(void) {
+    const unsigned n = s_absent_hits;
+    s_absent_hits = 0;
+    return n;
+}
+
+static bool absent_test(uint32_t cp) {
+    if (cp > 0xFFFFu || s_cur_index < 0 || s_cur_index >= TTF_FONT_SLOTS) return false;
+    const uint8_t* bits = s_absent[s_cur_index];
+    return bits != NULL && ((bits[cp >> 3] >> (cp & 7u)) & 1u) != 0;
+}
+
+static void absent_mark(uint32_t cp) {
+    if (cp > 0xFFFFu || s_cur_index < 0 || s_cur_index >= TTF_FONT_SLOTS) return;
+    if (s_absent[s_cur_index] == NULL)
+        s_absent[s_cur_index] = heap_caps_calloc(TTF_ABSENT_BYTES, 1,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_absent[s_cur_index])
+        s_absent[s_cur_index][cp >> 3] |= (uint8_t)(1u << (cp & 7u));
+}
+
 bool ttf_codepoint_covered(uint32_t codepoint) {
-    return font_ready && stbtt_FindGlyphIndex(&font_info, (int)codepoint) != 0;
+    if (!font_ready) return false;
+    if (absent_test(codepoint)) { ++s_absent_hits; return false; }
+    if (stbtt_FindGlyphIndex(&font_info, (int)codepoint) != 0) return true;
+    absent_mark(codepoint);
+    return false;
 }
 
 // 这两个查询问的是“系统字体”：主循环、设置页和书架都靠它们判断当前字体能否排这本书。
@@ -2859,9 +2936,15 @@ bool ttf_font_has_text(const char *text) {
 // current slot alone would miss the embedded ones.
 void ttf_set_weight(int wght) {
     int w = clamp_weight(wght);
+    // 63 批：字重变了字形就变了，缺字结论也可能变（可变字体在细字重下仍缺同样码点，
+    // 但代次必须如实反映「字体状态变了」）。未变则不动代次，避免无谓清位图。
+    // Batch 63: a weight change alters the outlines, so the generation must reflect it.
+    // Unchanged weight leaves the generation alone to avoid needless bitset clears.
+    const bool changed = w != s_slots[TTF_FONT_SLOT_SYSTEM].f_weight;
     for (int i = 0; i < TTF_FONT_SLOTS; i++) {
         s_slots[i].f_weight = w;
     }
+    if (changed) generation_bump();
 }
 
 // Coverage adjustment also works for static TTF/CFF faces and embedded font slots.
@@ -3073,6 +3156,9 @@ static void unload_here(void) {
     raw_ascent_units = 0;
     memset(&font_info, 0, sizeof(font_info));
     memset(size_metrics, 0, sizeof(size_metrics));
+    // 63 批：槽清空即换代——旧字体的缺字记录绝不留到新字体。
+    // Batch 63: clearing a slot bumps the generation so no old miss record survives.
+    generation_bump();
 }
 
 static esp_err_t load_opened_font(void) {
@@ -3136,6 +3222,11 @@ static esp_err_t load_opened_font(void) {
     }
 
     font_ready = true;
+    // 63 批：新字体就位，代次再进一格；absent 位图在 unload_here 已清，这里保证
+    // 「装载成功」本身可被日志观察到。
+    // Batch 63: a new face is live, so the generation advances again; the absent bitset was
+    // already cleared by unload_here, this makes "loaded" observable in the log on its own.
+    generation_bump();
     ESP_LOGI(
         TAG, "%s %s, %d glyphs, glyf %u KB%s, gvar %u KB%s, working %u KB, blk %u x %u B",
         glyf_ready ? "mapped" : (glyf_ram_len > 0 ? "mapload-pending" : "stream"),

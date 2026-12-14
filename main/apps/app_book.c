@@ -6790,8 +6790,35 @@ static void prepare_inline_image_impl(void) {
             }
             if (pixels != (size_t)want_px) s_img_dec.shrink = true;
             book_cover_diag_book(s_book_title[0] ? s_book_title : s_title);
-            if (book_image_grayscale(encoded, size, png, width, height, gray,
-                                     2u * 1024u * 1024u)) {
+            /* 63 A：渐进式源的 baseline 副本优先。命中就直接走硬解，不必再付 1.8 s 的
+             * 软解；副本解不开就删掉并回落源图一次，下一次自然从源出发，不再告警刷屏。
+             * 63 A: the baseline copy of a progressive source goes first - a hit decodes on
+             * the hardware path instead of paying the 1.8 s software pass. An undecodable
+             * copy is dropped and the source used for this open only, so the next one
+             * starts clean instead of warning forever. */
+            char bl_key[96];
+            uint8_t *bl = NULL;
+            size_t bl_size = 0;
+            const bool bl_hit = !png && s_path[0] &&
+                snprintf(bl_key, sizeof(bl_key), "i|%.48s|%u|%dx%d", s_images[index],
+                         (unsigned)s_page, width, height) > 0 &&
+                book_baseline_read(s_path, bl_key, &bl, &bl_size);
+            bool dec_ok;
+            if (bl_hit) {
+                dec_ok = book_image_grayscale(bl, bl_size, false, width, height, gray,
+                                              2u * 1024u * 1024u);
+                if (!dec_ok) {
+                    ESP_LOGW(TAG, "baseline copy: fallback reason=decode");
+                    book_baseline_drop(s_path, bl_key);
+                    dec_ok = book_image_grayscale(encoded, size, png, width, height, gray,
+                                                  2u * 1024u * 1024u);
+                }
+                heap_caps_free(bl);
+            } else {
+                dec_ok = book_image_grayscale(encoded, size, png, width, height, gray,
+                                              2u * 1024u * 1024u);
+            }
+            if (dec_ok) {
                 s_page_images[i] = (reader_image_t){gray, width, height};
                 // 59 B：尺寸只记首张（一页多图时 dst 取第一张，px 累加），够 59B2 用。
                 if (s_img_dec.decoded == 0) {
@@ -6800,8 +6827,17 @@ static void prepare_inline_image_impl(void) {
                 }
                 /* 60 A：单图页解码成功后落磁盘缓存（第 0 张、全尺寸灰阶），供下次命中。
                  * 失败不影响阅读——inline_thumb_write 内部全程静默。 */
-                if (count == 1 && i == 0)
+                if (count == 1 && i == 0) {
                     inline_thumb_write((unsigned)s_page, thumb_tag, gray, width, height);
+                    /* 63 A：首解完成后把灰度写成一个可硬解的 baseline 副本。只有渐进式
+                     * 源会真的落盘（函数内部判 SOF），自测不过也不落——坏码流不进缓存。 */
+                    /* 63 A: after the first decode, store the gray as a hardware-decodable
+                     * baseline copy. Only a progressive source lands on the card (the SOF is
+                     * checked inside), and a failed self-test stores nothing. */
+                    if (!bl_hit)
+                        book_baseline_write(s_path, bl_key, gray, (unsigned)width,
+                                            (unsigned)height, encoded, size);
+                }
                 s_img_dec.px += pixels;
                 ++s_img_dec.decoded;
                 pixels_left -= pixels;

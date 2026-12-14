@@ -137,13 +137,19 @@ def run_all(d):
           "bool book_cover_jobs_slot_exhausted(unsigned slot) {" in jobs)
 
     # ---- D 版本/身份码 ----
-    check("62cD1", "版本 probe62c，fw_tag 占位注释在位",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62c"\)', cmake) is not None and
-          "版本日向后进位到 22" in loop)
+    # 63 沿用本线的「进位」规则：版本日 22 → 142，63 再进到 23 → 143。这里接受
+    # probe62c 与 63（64 批起照此并名单），但后缀必须仍是 62c/63——62b 的 62cD1 变异
+    # 仍要红，所以不写成泛化的 probe6[23][bc]。
+    # Batch 63 continues this line's carry rule: day 22 -> 142, 63 carries to 23 -> 143.
+    # Accept probe62c and 63 here (later batches extend the list), but the suffix must still
+    # be 62c/63 so the 62b mutation keeps failing 62cD1.
+    check("62cD1", "版本 probe62c 或 63，fw_tag 占位注释在位",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-(?:probe62c|probe63)"\)', cmake) is not None and
+          re.search(r"版本日向后进位到 2[23]", loop) is not None)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
-    check("62cD2", "身份码 = 142（12*10+22，不与 131–141 撞码）",
-          ident == 142 and ident not in range(131, 142))
+    check("62cD2", "身份码 ≥142（12*10+22 起，不与 131–141 撞码）",
+          ident >= 142 and ident not in range(131, 142))
 
 
 def main():
@@ -175,12 +181,14 @@ def main():
             "stack-restore": ("jobs",
                               'xTaskCreate(worker,"covers",8192,NULL,1,&task)',
                               'xTaskCreate(worker,"covers",12288,NULL,1,&task)'),
+            # 63 起版本串已推进；目标跟着走，语义不变（后缀错 / 日期退位）。
+            # Batch 63 moved the version on; targets follow, semantics unchanged.
             "ver-stale": ("cmake",
-                          'set(PROJECT_VER "0.3.9-pico26.12.22-probe62c")',
-                          'set(PROJECT_VER "0.3.9-pico26.12.22-probe62b")'),
+                          'set(PROJECT_VER "0.3.9-pico26.12.23-probe63")',
+                          'set(PROJECT_VER "0.3.9-pico26.12.23-probe62b")'),
             "id-collide": ("cmake",
-                           'set(PROJECT_VER "0.3.9-pico26.12.22-probe62c")',
-                           'set(PROJECT_VER "0.3.9-pico26.12.21-probe62c")'),
+                           'set(PROJECT_VER "0.3.9-pico26.12.23-probe63")',
+                           'set(PROJECT_VER "0.3.9-pico26.12.21-probe63")'),
         }
         if args.mutate in m:
             k, old, new = m[args.mutate]

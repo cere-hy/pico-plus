@@ -4,8 +4,10 @@
 #include "book_epub.h"
 #include "book_title.h"
 #include "book_cover_thumb.h"
+#include "jpeg_gray_encode.h"
 #include "sidecar.h"
 #include <errno.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -507,6 +509,141 @@ bool book_image_grayscale(const uint8_t *data, size_t size, bool png,
         return ok;
     }
     return jpeg_gray(data, size, out_width, out_height, out, max_out_bytes);
+}
+
+/* ---- 63 A：baseline 副本 / baseline copy ----
+ * 渐进式（SOF=0xC2）源图每次首开都要走 JPEGDEC 软解，60 批实测 1.75 s。61/62 把
+ * 「之后每次」压到同量级的 1/10（解码缓存），63 解决「第一次」：首解完成后把**已解
+ * 码的灰度**编成一个 baseline JPEG 副本，之后即使缓存被删，也能用 esp_jpeg 硬解。
+ * 副本落在书旁 `<stem>.sdr/bl-<tag8>.jpg`，key 含尺寸——同一页在不同尺寸下渲染会得到
+ * 不同副本，互不干扰。副本是中间产物，随书删除，删掉无副作用。
+ *
+ * Batch 63 A: a progressive (SOF=0xC2) source pays the 1.75 s JPEGDEC pass on every
+ * first open. Batches 61/62 cut later opens by an order of magnitude via the decode cache;
+ * 63 closes the first open by encoding the decoded gray into a baseline JPEG copy, so even
+ * with the cache deleted esp_jpeg can hardware-decode. Copies live beside the book as
+ * `<stem>.sdr/bl-<tag8>.jpg`; the key carries the size, so one page rendered at two sizes
+ * gets two independent copies. The copy is an intermediate, deleted with the book.
+ */
+static uint32_t baseline_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (s && *s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+    return h;
+}
+
+static bool baseline_path(const char *book_path, const char *key, char *out, size_t cap) {
+    if (!book_path || !*book_path || !key || !*key) return false;
+    char name[32];
+    const int n = snprintf(name, sizeof(name), "bl-%08x.jpg", (unsigned)baseline_hash(key));
+    if (n <= 0 || (size_t)n >= sizeof(name)) return false;
+    return sidecar_book_file(book_path, name, out, cap);
+}
+
+/* 自测是判据不是参考：副本必须能被 esp_jpeg 硬解（走 jpeg_gray 的 baseline 分支），
+ * 且与输入足够接近。码流写坏是静默灾难——解不开的副本会被下一次读取当成"有副本"，
+ * 然后每次都回落到软解，A 项白做。所以自测不过就**不落副本**：那张图下次仍走软解，
+ * 但缓存里绝不留一个坏文件。
+ * The self-test is a gate, not a note: the copy must hardware-decode through jpeg_gray's
+ * baseline branch and stay close to the input. A corrupt bitstream is a silent disaster -
+ * it would be seen as "a copy exists" and every read would fall back, wasting the whole
+ * point. A failed self-test therefore caches nothing: that image keeps the slow path, but
+ * no broken file ever lands in the cache. */
+static bool baseline_selftest(const uint8_t *enc, size_t n, const uint8_t *gray,
+                              unsigned w, unsigned h) {
+    const size_t px = (size_t)w * h;
+    uint8_t *dec = heap_caps_malloc(px, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!dec) return false;
+    const bool ok = jpeg_gray(enc, n, w, h, dec, (unsigned)px);
+    int maxdiff = 0;
+    double se = 0;
+    if (ok) {
+        for (size_t i = 0; i < px; ++i) {
+            int d = (int)dec[i] - (int)gray[i];
+            if (d < 0) d = -d;
+            if (d > maxdiff) maxdiff = d;
+            se += (double)d * (double)d;
+        }
+    }
+    heap_caps_free(dec);
+    if (!ok) {
+        ESP_LOGW(COVER_TAG, "baseline selftest: decode failed");
+        return false;
+    }
+    const double mse = se / (double)px;
+    const double psnr = mse > 0 ? 10.0 * log10(255.0 * 255.0 / mse) : 99.0;
+    const bool pass = psnr >= 40.0 && maxdiff <= 8;
+    ESP_LOGI(COVER_TAG, "baseline selftest: psnr=%.2f maxdiff=%d %s", psnr, maxdiff,
+             pass ? "pass" : "FAIL");
+    return pass;
+}
+
+bool book_baseline_read(const char *book_path, const char *key, uint8_t **data, size_t *size) {
+    if (data) *data = NULL;
+    if (size) *size = 0;
+    if (!data || !size) return false;
+    char path[224];
+    if (!baseline_path(book_path, key, path, sizeof(path))) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return false; }
+    const long n = ftell(f);
+    if (n < 128 || n > 512 * 1024 || fseek(f, 0, SEEK_SET)) { fclose(f); return false; }
+    uint8_t *buf = heap_caps_malloc((size_t)n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { fclose(f); return false; }
+    const bool ok = fread(buf, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!ok || buf[0] != 0xFF || buf[1] != 0xD8) { heap_caps_free(buf); return false; }
+    *data = buf;
+    *size = (size_t)n;
+    return true;
+}
+
+void book_baseline_write(const char *book_path, const char *key, const uint8_t *gray,
+                         unsigned w, unsigned h, const uint8_t *src, size_t src_size) {
+    if (!book_path || !key || !gray || !w || !h || !src || !src_size) return;
+    // 只有渐进式源值得预转：baseline 源本来就走硬解，再存一份只是重复占卡。
+    // Only a progressive source is worth pre-converting: a baseline source already takes
+    // the hardware path, and a second copy would just occupy the card twice.
+    uint8_t sof = 0;
+    unsigned fw = 0, fh = 0;
+    if (!book_jpeg_frame(src, src_size, &sof, &fw, &fh) || sof != 0xC2) return;
+    char path[224], tmp[240];
+    if (!baseline_path(book_path, key, path, sizeof(path))) return;
+    if (!sidecar_write_allowed(path)) return;
+    const size_t cap = (size_t)w * h * 2 + 4096;
+    uint8_t *enc = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!enc) return;
+    const size_t n = jpeg_gray_encode(gray, w, h, enc, cap);
+    if (!n) {
+        ESP_LOGW(COVER_TAG, "baseline copy: encode failed %ux%u", w, h);
+        heap_caps_free(enc);
+        return;
+    }
+    if (!baseline_selftest(enc, n, gray, w, h)) {
+        ESP_LOGW(COVER_TAG, "baseline copy: rejected by selftest, not cached");
+        heap_caps_free(enc);
+        return;
+    }
+    sidecar_env_ready();
+    FILE *f = sidecar_atomic_begin(path, tmp, sizeof(tmp));
+    if (!f) { heap_caps_free(enc); return; }
+    const bool ok = fwrite(enc, 1, n, f) == n;
+    if (!ok || !sidecar_atomic_commit(f, path, tmp)) {
+        if (!ok) sidecar_atomic_abort(f, tmp);
+        heap_caps_free(enc);
+        return;
+    }
+    ESP_LOGI(COVER_TAG, "baseline copy: written bytes=%u %ux%u src=SOF=0xC2", (unsigned)n, w, h);
+    heap_caps_free(enc);
+}
+
+/* 回落一次后不再重试：删掉解不开的副本，下一次直接走源图。刷屏的告警比一次删除更坏。 */
+/* After one fallback the copy is not retried: drop the undecodable file so the next open
+ * goes straight to the source. A repeated warning is worse than one removal. */
+void book_baseline_drop(const char *book_path, const char *key) {
+    char path[224];
+    if (!baseline_path(book_path, key, path, sizeof(path))) return;
+    remove(path);
 }
 
 

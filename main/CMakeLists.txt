@@ -128,6 +128,8 @@ idf_component_register(
         "book/book_epub.c"
         "book/book_cover.c"
         "book/book_cover_thumb.c"
+        # 63 批：灰度 baseline JPEG 编码器（封面/插图的硬解副本来源）。
+        "book/jpeg_gray_encode.c"
         "book/book_cover_jobs.c"
         "book/book_image_header.c"
         "book/book_cover_auto.c"

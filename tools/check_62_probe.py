@@ -143,7 +143,7 @@ def run_all(d):
 
     # ---- E 版本/身份码 ----
     check("62E1", "版本 probe62 或更新（62b 沿用本线）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62[bc]?"\)', cmake) is not None and
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe6[23][bc]?"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0

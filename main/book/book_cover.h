@@ -39,6 +39,21 @@ void book_cover_diag_book(const char *book);
 void book_cover_img_probe_begin(void);
 void book_cover_img_probe_read(int64_t *f2_us, int64_t *f3_us);
 
+/// 63 A：书旁 baseline JPEG 副本（`<stem>.sdr/bl-<tag8>.jpg`）。
+/// 读：命中返回 PSRAM 缓冲（调用方 free），`*data` 以 FFD8 开头，可直接交给
+/// book_image_grayscale 走 esp_jpeg 硬解。写：编码 + 自测 + 原子落盘，自测不过不落。
+/// key 由调用方拼（含尺寸），内部只做 FNV-1a 取文件名。
+/// Batch 63 A: baseline JPEG copy beside the book (`<stem>.sdr/bl-<tag8>.jpg`).
+/// Read returns a PSRAM buffer starting with FFD8 that book_image_grayscale can
+/// hardware-decode; write encodes, self-tests and atomically stores - nothing is cached
+/// when the self-test fails. The key is caller-built (size included); only hashed here.
+bool book_baseline_read(const char *book_path, const char *key, uint8_t **data, size_t *size);
+/// 只在源是渐进式（SOF=0xC2）时写：baseline 源本来就走硬解，不必再存一份。
+/// Writes only for a progressive (SOF=0xC2) source; a baseline source already hardware-decodes.
+void book_baseline_write(const char *book_path, const char *key, const uint8_t *gray,
+                         unsigned w, unsigned h, const uint8_t *src, size_t src_size);
+void book_baseline_drop(const char *book_path, const char *key);
+
 /// 源图取样窗口，按「填满目标再居中裁剪」计算。
 /// 长宽比不同时按长边铺满、裁掉多余的一边，绝不拉伸。
 /// Source sampling window computed as cover-then-centre-crop: the longer side fills the target
