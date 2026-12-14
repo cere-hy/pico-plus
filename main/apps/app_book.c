@@ -1462,6 +1462,8 @@ static app_redraw_t dual_retract(app_ctx_t* ctx) {
 // BOOK_PX_STEP; out-of-range makes it return NONE, which is the clamp), retract
 // through dual_retract above.
 static app_redraw_t dual_gesture_event(app_ctx_t* ctx, const ui_dual_event_t* ev) {
+    // 64：模态确认框独占输入，双指不得穿透改横竖/调字号。
+    if (s_boot_confirm != APP_BOOT_NORMAL) return APP_REDRAW_NONE;
     // 双指在框选态一律只当「退出」：不翻页、不换横竖、不调字号（E6/R2）。
     // In the selection mode a two-finger gesture means exit only: no page turn, no
     // orientation flip and no font step (E6/R2).
@@ -10133,6 +10135,7 @@ static void on_enter(app_ctx_t* ctx) {
     vocab_log_warm();
     s_reader_slider = -1;
     s_clear_confirm = s_batch_confirm = false;
+    s_boot_confirm = APP_BOOT_NORMAL;
     s_pressed_control = -1;
     s_du_count = 0;
     s_shelf_feedback_pending = false;
@@ -10419,6 +10422,7 @@ static void book_on_media_lost(app_ctx_t* ctx) {
     free_book();
     unlock_draw();
     free(s_editor_cover); s_editor_cover = NULL;
+    s_boot_confirm = APP_BOOT_NORMAL;
     s_view = SHELF;
     s_count = s_visible_count = 0;
     s_shelf_cache_valid = false;
@@ -11505,6 +11509,12 @@ static app_redraw_t on_key_impl(app_ctx_t* ctx, int key);
 // A key in the selection mode exits first and then does its usual job (E5); when the
 // key changes nothing we repaint once so no inverse band is left on screen.
 static app_redraw_t on_key(app_ctx_t* ctx, int key) {
+    // 64：模态确认框未关闭时，按键只当取消弹框，不穿透到下层页面。
+    if (s_boot_confirm != APP_BOOT_NORMAL) {
+        s_boot_confirm = APP_BOOT_NORMAL;
+        s_message[0] = 0;
+        return APP_REDRAW_PAGE;
+    }
     if (boxsel_active()) {
         const bool left = boxsel_exit(BOXSEL_EXIT_KEY) == APP_REDRAW_PAGE;
         (void)left;

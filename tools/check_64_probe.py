@@ -115,9 +115,9 @@ def run_all(d):
           "void app_boot_confirm_draw(uint8_t *fb, app_boot_mode_t mode);" in modeh and
           "int app_boot_confirm_hit(uint16_t x, uint16_t y);" in modeh and
           "EpdRect panel = {54, 396, 576, 330};" in confirm_draw and
-          '"即将重启进入%s"' in confirm_draw and
+          '"即将重启进入 %s"' in confirm_draw and
           '"USB 读卡模式"' in confirm_draw and '"热点传书模式"' in confirm_draw and
-          '"WiFi 传输 / OTA 升级"' in confirm_draw and
+          '"WiFi 传输 / OTA 升级模式"' in confirm_draw and
           'ui_draw_button(fb, confirm_rect(0), "取消", false);' in confirm_draw and
           'ui_draw_button(fb, confirm_rect(1), "确认重启", true);' in confirm_draw and
           "if (ui_rect_hit(confirm_rect(0), x, y)) return 0;" in confirm_hit and
@@ -134,6 +134,9 @@ def run_all(d):
           book_gest_top.find("if (hit == 0)") < book_gest_top.find("if (hit == 1)") <
           book_gest_top.find("app_boot_mode_set(s_boot_confirm)") < book_gest_top.find("esp_restart();") and
           "s_message" not in body(files, "for (int i = 0; !long_press && i < 3; ++i)", "if (ev->y0 >= 520") and
+          "s_boot_confirm != APP_BOOT_NORMAL) {\n        s_boot_confirm = APP_BOOT_NORMAL;\n        s_message[0] = 0;\n        return APP_REDRAW_PAGE;\n    }" in body(book, "static app_redraw_t on_key(app_ctx_t* ctx, int key) {", "if (boxsel_active()) {") and
+          "if (s_boot_confirm != APP_BOOT_NORMAL) return APP_REDRAW_NONE;" in body(book, "static app_redraw_t dual_gesture_event", "// 双指在框选态") and
+          "s_boot_confirm = APP_BOOT_NORMAL;" in body(files, "static void on_media_lost", "static void on_media_ready") and
           '"mode flag: set %s"' in mode and "失败" in files_gest and "失败" in book_gest)
 
     # ---- A2：app_main 最早分流 + USB 场跳过 reserve ----

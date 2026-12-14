@@ -827,6 +827,7 @@ static void on_enter(app_ctx_t *ctx) {
 static void on_media_lost(app_ctx_t *ctx) {
     (void)ctx; ui_keyboard_end(); s_folder = -1; s_count = 0; s_scan_pending = false;
     s_view = FILE_VIEW_LIST; s_delete_confirm = false;
+    s_boot_confirm = APP_BOOT_NORMAL;
     memset(s_counts, 0, sizeof(s_counts)); (void)files_sd_read();
 }
 static void on_media_ready(app_ctx_t *ctx) {

@@ -111,9 +111,8 @@ void app_boot_confirm_draw(uint8_t *fb, app_boot_mode_t mode) {
     ui_draw_round_rect(fb, panel, 25, 0x48);
     char title[64];
     const char *what = mode == APP_BOOT_USB ? "USB 读卡模式" :
-                       mode == APP_BOOT_HOTSPOT ? "热点传书模式" : "WiFi 传输 / OTA 升级";
-    snprintf(title, sizeof(title), "即将重启进入%s", what);
-    if (mode == APP_BOOT_WIFI) snprintf(title + strlen(title), sizeof(title) - strlen(title), " 模式");
+                       mode == APP_BOOT_HOTSPOT ? "热点传书模式" : "WiFi 传输 / OTA 升级模式";
+    snprintf(title, sizeof(title), "即将重启进入 %s", what);
     ui_text_vc(fb, 342, 466, 27, title, EPD_DRAW_ALIGN_CENTER, false);
     ui_text_vc(fb, 342, 526, 19, "确认后保存标志并重启；阅读系统不会在当前会话保留",
                EPD_DRAW_ALIGN_CENTER, false);
