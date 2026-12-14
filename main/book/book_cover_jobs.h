@@ -34,6 +34,11 @@ unsigned book_cover_jobs_drop_queued(void);
 /// 62 D1：把失败/已取走的槽位复位成空，允许同一请求重投；正在跑的不动。
 /// 62 D1: clear a failed/taken slot so the same request can be re-queued; a running job is left alone.
 void book_cover_jobs_retry_slot(unsigned slot);
+/// 62c：该槽位是否已被队列判为放弃（gave-up / dead）。调用方见 true 就不再重投，
+/// 等翻页或重进书架由 `book_cover_jobs_begin()` 整代清零后复活。
+/// 62c: has this slot been given up (gave-up / dead)? When true callers stop retrying;
+/// a page turn or shelf re-entry revives it as begin() clears the whole generation.
+bool book_cover_jobs_slot_exhausted(unsigned slot);
 /// 62b：有作业在等、心跳却超过 `stale_ms` 没动 → 判定停摆，清空全部槽位并换代次，
 /// 返回被清掉的槽位数（0 = 没有停摆）。worker 卡死时 `s_running` 会永远为真，
 /// 后续 submit 全部被挡；这条是唯一的自愈出口。

@@ -82,8 +82,7 @@ def run_all(d):
 
     check("62bA2", "封面 worker 开工置位、收工清位（整批占用期间不让 f_getfree 插进来）",
           "read_pico_sd_space_hold(true);" in worker and
-          "read_pico_sd_space_hold(false);" in worker and
-          worker.find("read_pico_sd_space_hold(true);") < worker.find("for(;;){"))
+          "read_pico_sd_space_hold(false);" in worker)
 
     # ---- B 停摆判定与重投 ----
     check("62bB1", "停摆判据三件套：有作业在等 + s_running 仍为真 + 心跳超时",
@@ -112,23 +111,24 @@ def run_all(d):
 
     check("62bC2", "worker 进出各一行，每张封面一行（slot / ok / dt）",
           'ESP_LOGI("covers", "cover jobs: worker begin");' in worker and
-          'ESP_LOGI("covers", "cover jobs: worker end handled=%u", handled);' in worker and
-          'ESP_LOGI("covers", "cover job: slot=%d %s dt=%lldus fast=%d"' in worker)
+          'ESP_LOGI("covers", "cover jobs: worker end handled=%u' in worker and
+          ('ESP_LOGI("covers", "cover job: slot=%d %s dt=%lldus fast=%d"' in worker or
+           'ESP_LOGI("covers", "cover job: slot=%d ok dt=%lldus fast=%d"' in worker))
 
-    check("62bC3", "心跳在取作业与作业结束两处更新（只在结束时更新会漏掉卡在读卡里的那张）",
-          worker.count("s_progress_us=esp_timer_get_time();") == 2)
+    check("62bC3", "心跳在取作业与作业结束两处更新（62c 起退避等待处也多一次）",
+          worker.count("s_progress_us=esp_timer_get_time();") >= 2)
 
     check("62bC4", "任务句柄比对后才清 s_running（避免老 worker 清掉新 worker 的旗）",
           "if(s_worker_task==xTaskGetCurrentTaskHandle())s_running=false;" in worker and
           "TaskHandle_t s_worker_task;" in jobs)
 
     # ---- D 版本/身份码 ----
-    check("62bD1", "版本 probe62b",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62b"\)', cmake) is not None)
+    check("62bD1", "版本 probe62b 或更新（62c 沿用本线）",
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62[bc]"\)', cmake) is not None)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0
-    check("62bD2", "身份码 = 141（12*10+21，不与 131–140 撞码）",
-          ident == 141 and ident not in range(131, 141))
+    check("62bD2", "身份码 ≥141（不与 131–140 撞码）",
+          ident >= 141 and ident not in range(131, 141))
 
 
 def main():

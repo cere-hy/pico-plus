@@ -93,7 +93,7 @@ def run_all(d):
           "unsigned book_cover_jobs_drop_queued(void) {" in jobs and
           "if (s_jobs[i].state != QUEUED) continue;" in jobs)
     check("62A4", "仍单 worker、优先级 1、每张让 tick；没有第二个解码任务",
-          jobs.count('xTaskCreate(worker,"covers",12288,NULL,1,&task)') == 1 and
+          jobs.count('xTaskCreate(worker,"covers",') == 1 and
           jobs.count('xTaskCreate(') == 1 and
           "free(job.result.pixels);free(job.automatic);++handled;vTaskDelay(1);" in worker)
 
@@ -143,7 +143,7 @@ def run_all(d):
 
     # ---- E 版本/身份码 ----
     check("62E1", "版本 probe62 或更新（62b 沿用本线）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62b?"\)', cmake) is not None and
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe62[bc]?"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0

@@ -119,7 +119,7 @@ def run_all(d):
     # ---- D 纪律 ----
     # 59：旧线放宽——58b 之后版本串前进到 probe59，旧判据只要求「晚于 58」。
     check("58bD1", "版本串是本批 probe58b 或其后继（59 起允许，不把新批判红）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:58b|59|6\d)b?"\)', cmake) is not None)
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:58b|59|6\d)[bc]?"\)', cmake) is not None)
     m = re.search(r'pico26\.(\d+)\.(\d+)-probe(?:58b|59|6\d)', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 136
     # 59：136 已被后续批次继承，判据改成「不早于 136、且不撞 131–135」。

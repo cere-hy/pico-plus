@@ -1521,6 +1521,12 @@ static unsigned prepare_cover_batch(app_ctx_t *ctx,bool cache_only) {
     unsigned changed=0;
     for(int row=0;row<shelf_rows();++row){
         unsigned bit=1u<<row;if(!(s_cover_pending_mask&bit))continue;
+        // 62c：队列已判放弃的格不再入队。**必须在 submit 之前挡**——submit 对放弃槽返回
+        // false，而下面的兜底会把整代 `begin()` 重建，等于把 exhausted 一起复活。
+        // 62c: never enqueue a slot the queue has given up on. This must sit BEFORE submit:
+        // submit returns false for an exhausted slot, and the fallback below rebuilds the
+        // whole generation with begin(), which would resurrect every exhausted slot.
+        if(book_cover_jobs_slot_exhausted((unsigned)row)){s_cover_pending_mask&=~bit;continue;}
         if(s_view==SHELF&&app_poll_main_navigation(ctx))return changed;
         int index=ctx->leaf*shelf_rows()+row;
         if(index<0||index>=s_visible_count||s_covers[row].index!=index||s_shelf[index].removed){s_cover_pending_mask&=~bit;continue;}
@@ -1711,8 +1717,15 @@ static void prepare_covers(app_ctx_t* ctx) {
             (packed ? fast_cover_matches(row, image) : s_covers[row].gray != NULL)) continue;
         if (s_covers[row].index == index && !s_covers[row].gray && !s_covers[row].fast_bits) {
             // 62 D1：还在解就等；已经失败两次就认了，占位到翻页为止。
-            // 62 D1: still decoding means wait; two failures mean the cell stays a placeholder.
+            // 62c：重投改由队列内部按「瞬态/确定性」两分法负责（退避 250ms/1s/2s、
+            // 单格瞬态 >10 次 gave-up）；这里只处理「队列已判放弃」的格——不再重投，
+            // 占位到翻页/重进，由 `begin()` 整代清零复活。两处都重投会互相抵消。
+            // 62 D1: still decoding means wait; two failures mean a placeholder.
+            // 62c: retries now live inside the queue (transient vs permanent, backoff
+            // 250ms/1s/2s, gave-up past 10). This path only sees a slot the queue has
+            // already given up on: leave the placeholder until a page turn revives it.
             if (s_cover_pending_mask & (1u << row)) continue;
+            if (book_cover_jobs_slot_exhausted((unsigned)row)) continue;
             if (s_cover_retry[row] >= 2) continue;
             ++s_cover_retry[row];
             book_cover_jobs_retry_slot((unsigned)row);

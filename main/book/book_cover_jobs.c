@@ -7,6 +7,7 @@
 #include "book_title.h"
 #include "ui_image_dither.h"
 #include "read_pico_sd.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -16,8 +17,30 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+// 62c：失败两分法。瞬态（NO_MEM/读超时/卷锁）可退避重投，确定性（stat 失败/文件不在/
+// 格式坏）走 app 侧同页 2 次上限后落 dead。两者**绝不合并处理**——把确定性失败也无限
+// 重投，只会把 62b 那种 229 次全败的日志洪泛搬回来；把瞬态失败当确定性，则会因为一次
+// 临时内存不足就永久放弃一格封面。
+// 62c: failures split in two. Transient (NO_MEM / read timeout / volume lock) may back
+// off and retry; permanent (stat fail / missing file / bad format) goes through the
+// page-level two-strike cap and then `dead`. Never merge them: retrying a permanent
+// failure forever reproduces the 62b 229-line flood, while treating a transient one as
+// permanent gives up a cell over one temporary allocation miss.
 enum { EMPTY,QUEUED,RUNNING,AUTO,READY,FAILED,TAKEN };
-typedef struct { book_cover_job_t request;book_cover_result_t result;int state;bool auto_cache;uint8_t *automatic; } cover_job_slot_t;
+typedef struct {
+    book_cover_job_t request;
+    book_cover_result_t result;
+    int state;
+    bool auto_cache;
+    uint8_t *automatic;
+    // 62c 重投账本 / 62c retry ledger
+    int transient_n;      // 连续瞬态失败次数 / consecutive transient failures
+    int perm_n;           // 连续确定性失败次数 / consecutive permanent failures
+    int8_t log_tier;      // 已落过日志的退避档位（1=250ms 2=1s 3=2s）
+    bool exhausted;       // gave-up：本格放弃，等翻页/重进复活 / gave up until page turn
+    int last_err;         // 最近一次失败的错误码 / last failure code
+    int64_t retry_at_us;  // 最早允许重投的时刻 / earliest retry time
+} cover_job_slot_t;
 static cover_job_slot_t *s_jobs;
 static portMUX_TYPE s_lock=portMUX_INITIALIZER_UNLOCKED;
 static unsigned s_generation;
@@ -50,10 +73,17 @@ static bool white_edge(const uint8_t *gray,unsigned sw,unsigned sh,book_cover_jo
 static bool current(unsigned generation) {
     portENTER_CRITICAL(&s_lock);bool ok=!s_paused&&generation==s_generation;portEXIT_CRITICAL(&s_lock);return ok;
 }
-static void prepare(cover_job_slot_t *job,unsigned generation) {
+// 62c：prepare 返回失败类别而不是只留 NULL 像素。
+// 0 = 成功/取消（无像素但不是失败，例如代次已换）；1 = 瞬态（内存/读卡）；2 = 确定性。
+// 62c: prepare reports the failure class instead of only leaving a NULL result.
+// 0 = ok/aborted (no pixels but not a failure, e.g. generation moved); 1 = transient; 2 = permanent.
+enum { PREP_OK, PREP_TRANSIENT, PREP_PERMANENT };
+static int prepare(cover_job_slot_t *job,unsigned generation) {
     book_cover_job_t *q=&job->request;unsigned sw=BOOK_COVER_W,sh=BOOK_COVER_H;
-    struct stat st;if(!current(generation)||stat(q->path,&st)||!S_ISREG(st.st_mode))return;
-    if(job->automatic&&(job->result.size!=st.st_size||job->result.modified!=st.st_mtime))return;
+    struct stat st;
+    if(!current(generation))return PREP_OK;
+    if(stat(q->path,&st)||!S_ISREG(st.st_mode))return PREP_PERMANENT;
+    if(job->automatic&&(job->result.size!=st.st_size||job->result.modified!=st.st_mtime))return PREP_PERMANENT;
     job->result.size=st.st_size;job->result.modified=st.st_mtime;
     if(!job->automatic&&q->fast&&(!q->natural||book_cover_list_cache_dimensions(q->path,q->title,q->author,&sw,&sh))){
         if(q->natural){q->width=sw;q->height=sh;q->stride=(sw+7)/8;}
@@ -69,20 +99,32 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
     if(gray&&job->auto_cache){book_cover_store_generated(q->path,q->title,q->author,gray,q->list,st.st_size,st.st_mtime);}
     if(!gray) {
         const size_t need=BOOK_COVER_W*BOOK_COVER_H;
-        if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<need+1536u*1024u)return;
-        gray=heap_caps_malloc(need,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!gray)return;
+        if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<need+1536u*1024u)return PREP_TRANSIENT;
+        gray=heap_caps_malloc(need,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!gray)return PREP_TRANSIENT;
+        errno=0;
         int result=book_cover_load_io(q->path,q->title,q->author,gray,q->list,&sw,&sh,&job->auto_cache);
-        if(result<0){free(gray);return;}
-        if(!current(generation)){free(gray);return;}
-        if(!result){job->result.pixels=gray;job->state=AUTO;return;}
+        if(result<0){
+            // 62c：读卡失败把错误码留在 errno。EIO/ENOMEM/ETIMEDOUT/EBUSY 是瞬态
+            // （NO_MEM 经 FATFS 映射成 EIO）；errno 未置位说明文件读到了但解码不成
+            // （格式坏）——那才是确定性失败。fast=0 的毫秒级失败不再自动归确定性：
+            // 62b 那 229 次正是 NO_MEM 造成的毫秒级失败，归错类会永久放弃整页。
+            // 62c: a card read leaves its code in errno. EIO/ENOMEM/ETIMEDOUT/EBUSY are
+            // transient (NO_MEM surfaces through FATFS as EIO); an untouched errno means
+            // the bytes were read but decoding failed (bad format) - that is permanent.
+            int e=errno;free(gray);
+            if(e==ENOMEM||e==EIO||e==ETIMEDOUT||e==EBUSY)return PREP_TRANSIENT;
+            return PREP_PERMANENT;
+        }
+        if(!current(generation)){free(gray);return PREP_OK;}
+        if(!result){job->result.pixels=gray;job->state=AUTO;return PREP_OK;}
     }
     if(!q->fast){job->result.pixels=gray;q->width=sw;q->height=sh;goto ready;}
     if(q->natural){q->width=sw;q->height=sh;q->stride=(sw+7)/8;}
     uint8_t *bits=heap_caps_calloc(q->height,q->stride,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    if(!bits){free(gray);return;}
+    if(!bits){free(gray);return PREP_TRANSIENT;}
     book_crop_t crop=book_cover_crop(sw,sh,q->width,q->height);
     for(unsigned y=0;y<q->height;++y){
-        if(!(y&15)&&!current(generation)){free(bits);free(gray);return;}
+        if(!(y&15)&&!current(generation)){free(bits);free(gray);return PREP_OK;}
         unsigned sy=crop.y+(uint64_t)y*crop.height/q->height;
         for(unsigned x=0;x<q->width;++x){
             unsigned sx=crop.x+(uint64_t)x*crop.width/q->width;
@@ -92,52 +134,127 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
         }
     }
     job->result.white_edge=q->natural?false:white_edge(gray,sw,sh,q);free(gray);
-    if(!current(generation)){free(bits);return;}
+    if(!current(generation)){free(bits);return PREP_OK;}
     book_fast_cover_key_t key={q->width,q->height,q->stride,q->contrast,q->phase};
     if(job->auto_cache||!from_auto)book_cover_fast_cache_write_checked(q->path,q->title,q->author,key,bits,job->result.white_edge,st.st_size,st.st_mtime);
     job->result.pixels=bits;job->result.fast=true;
 ready:
     job->result.width=q->width;job->result.height=q->height;
     struct stat after;
-    if(stat(q->path,&after)||after.st_size!=st.st_size||after.st_mtime!=st.st_mtime){free(job->result.pixels);job->result.pixels=NULL;}
+    if(stat(q->path,&after)||after.st_size!=st.st_size||after.st_mtime!=st.st_mtime){
+        free(job->result.pixels);job->result.pixels=NULL;return PREP_PERMANENT;
+    }
+    return PREP_OK;
 }
+// 62c：退避链 250ms → 1s → 2s 封顶。档位只用于日志可辨，不与真实等待时长解耦。
+// 62c: backoff chain 250 ms -> 1 s -> 2 s cap. Tier exists for readable logs only.
+static int backoff_ms(int n){return n<=1?250:(n==2?1000:2000);}
+static int backoff_tier(int n){return n<=1?1:(n==2?2:3);}
 static void worker(void *unused) {
     (void)unused;
     unsigned handled=0;
-    // 62b：整批作业期间按住后台的 FAT 全表扫描（f_getfree 实测 3.68 s 占卷锁）。
-    // 62b: hold the whole-FAT free-space scan for the lifetime of this batch.
-    read_pico_sd_space_hold(true);
+    int64_t last_summary_us=0;
     ESP_LOGI("covers", "cover jobs: worker begin");
     for(;;){
-        cover_job_slot_t job={0};int slot=-1;unsigned generation;
+        cover_job_slot_t job={0};int slot=-1;unsigned generation;int64_t wait_us=-1;
+        const int64_t now=esp_timer_get_time();
         portENTER_CRITICAL(&s_lock);
-        if(!s_paused&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)if(s_jobs[i].state==QUEUED){slot=(int)i;break;}
-        if(slot<0){if(s_worker_task==xTaskGetCurrentTaskHandle())s_running=false;portEXIT_CRITICAL(&s_lock);break;}
+        if(!s_paused&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i){
+            if(s_jobs[i].state!=QUEUED)continue;
+            if(s_jobs[i].retry_at_us<=now){slot=(int)i;break;}
+            const int64_t d=s_jobs[i].retry_at_us-now;
+            if(wait_us<0||d<wait_us)wait_us=d;
+        }
+        if(slot<0){
+            // 没有到期的，但可能还有在退避里的：睡一小段再来看，不退出、不重建任务。
+            // 心跳同步更新，避免 recover() 把「退避等待」误判成「卡死」。
+            // Nothing due; some may still be backing off: sleep briefly and re-check.
+            // The heartbeat moves too, so recover() cannot mistake a backoff for a stall.
+            bool more=false;
+            if(!s_paused&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)
+                if(s_jobs[i].state==QUEUED){more=true;break;}
+            if(!more){if(s_worker_task==xTaskGetCurrentTaskHandle())s_running=false;}
+            s_progress_us=esp_timer_get_time();
+            portEXIT_CRITICAL(&s_lock);
+            if(!more)break;
+            unsigned ms=wait_us>0?(unsigned)(wait_us/1000)+1:5;
+            if(ms>100)ms=100;
+            vTaskDelay(pdMS_TO_TICKS(ms));
+            continue;
+        }
         job=s_jobs[slot];s_jobs[slot].automatic=NULL;s_jobs[slot].state=RUNNING;generation=s_generation;
+        job.last_err=0;
         s_progress_us=esp_timer_get_time();
         portEXIT_CRITICAL(&s_lock);
+        // 62c：空间扫描的互斥只罩住真正的读卡窗口。退避睡眠期间放开——否则一个
+        // 重投超过 10 次的槽位会把 space scan 推迟到十几秒后（批令红线 ≤40 s）。
+        // 62c: the scan hold covers the actual card-read window only. Released while
+        // backing off; otherwise a slot retrying past 10 times delays the space scan.
+        read_pico_sd_space_hold(true);
         const int64_t t0=esp_timer_get_time();
-        prepare(&job,generation);
+        const int rc=prepare(&job,generation);
         const int64_t dt=esp_timer_get_time()-t0;
+        read_pico_sd_space_hold(false);
         const bool ok=job.result.pixels!=NULL;
         s_progress_us=esp_timer_get_time();
+        int log_tier=0,gave_up=0,dead=0;int retry_n=0;
         portENTER_CRITICAL(&s_lock);
         if(!s_paused&&generation==s_generation){
-            s_jobs[slot].auto_cache=job.auto_cache;s_jobs[slot].result=job.result;s_jobs[slot].state=job.result.pixels?(job.state==AUTO?AUTO:READY):FAILED;
-            job.result.pixels=NULL;
+            if(ok){
+                s_jobs[slot].auto_cache=job.auto_cache;s_jobs[slot].result=job.result;
+                s_jobs[slot].state=(job.state==AUTO?AUTO:READY);
+                s_jobs[slot].transient_n=0;s_jobs[slot].perm_n=0;s_jobs[slot].log_tier=0;
+                job.result.pixels=NULL;
+            }else if(rc==PREP_TRANSIENT){
+                retry_n=++s_jobs[slot].transient_n;
+                s_jobs[slot].last_err=job.last_err;
+                if(retry_n>10){
+                    s_jobs[slot].state=FAILED;s_jobs[slot].exhausted=true;gave_up=1;
+                }else{
+                    const int tier=backoff_tier(retry_n);
+                    s_jobs[slot].state=QUEUED;
+                    s_jobs[slot].retry_at_us=esp_timer_get_time()+(int64_t)backoff_ms(retry_n)*1000;
+                    if(tier!=s_jobs[slot].log_tier){s_jobs[slot].log_tier=(int8_t)tier;log_tier=tier;}
+                }
+            }else if(rc==PREP_PERMANENT){
+                retry_n=++s_jobs[slot].perm_n;
+                s_jobs[slot].last_err=job.last_err;
+                if(retry_n>=2){s_jobs[slot].state=FAILED;s_jobs[slot].exhausted=true;dead=1;}
+                else{s_jobs[slot].state=QUEUED;s_jobs[slot].retry_at_us=esp_timer_get_time()+250000;}
+            }else{
+                // PREP_OK 但无像素 = 代次已换/被暂停。正常路径下 cancel()/begin() 已把
+                // 整槽 memset，这里只是兜底把 RUNNING 放回空态，绝不让它永远卡在 RUNNING。
+                // PREP_OK without pixels = generation moved / paused. cancel()/begin()
+                // already clear the slot; this only prevents a permanent RUNNING wedge.
+                s_jobs[slot].state=EMPTY;
+            }
         }
         portEXIT_CRITICAL(&s_lock);
-        // 62b：一张一行。dt 是判读「卡在哪」的唯一入口——毫秒级失败是 stat/内存，
-        // 秒级是 FAT 读，十几秒以上是卷锁等待。
-        // 62b: one line per cover. dt is the only way to tell where it stopped: a
-        // millisecond failure is stat/memory, seconds is the FAT read, tens of seconds
-        // is waiting on the volume lock.
-        ESP_LOGI("covers", "cover job: slot=%d %s dt=%lldus fast=%d", slot, ok ? "ok" : "fail",
-                 (long long)dt, (int)job.request.fast);
+        if(ok){
+            ESP_LOGI("covers", "cover job: slot=%d ok dt=%lldus fast=%d", slot, (long long)dt, (int)job.request.fast);
+        }else if(gave_up){
+            ESP_LOGW("covers", "cover slot=%d gave-up n=%d last_err=0x%x", slot, retry_n, job.last_err);
+        }else if(dead){
+            ESP_LOGW("covers", "cover slot=%d dead n=%d last_err=0x%x", slot, retry_n, job.last_err);
+        }else if(rc==PREP_TRANSIENT&&log_tier){
+            ESP_LOGI("covers", "cover backoff slot=%d n=%d delay=%dms last_err=0x%x",
+                     slot, retry_n, backoff_ms(retry_n), job.last_err);
+            // 每 5 s 一条汇总，替代「每次重投一行」的洪泛。
+            // One summary every 5 s replaces one line per retry.
+            const int64_t t=esp_timer_get_time();
+            if(last_summary_us==0||t-last_summary_us>=5000000){
+                last_summary_us=t;
+                ESP_LOGI("covers", "cover retried slot=%d n=%d last_err=0x%x", slot, retry_n, job.last_err);
+            }
+        }
         free(job.result.pixels);free(job.automatic);++handled;vTaskDelay(1);
     }
-    read_pico_sd_space_hold(false);
-    ESP_LOGI("covers", "cover jobs: worker end handled=%u", handled);
+    // 62c C：退出前报栈余量（High Water Mark = 历史最低剩余字节）。判据 62cC1 要求
+    // ≥2048；不够则 63 批回 10240 并落档，不许裸跑。
+    // 62c C: report the stack high-water mark before exit (lowest free bytes ever). 62cC1
+    // requires >= 2048; otherwise 63 returns to 10240 with a written record, never a guess.
+    ESP_LOGI("covers", "cover jobs: worker end handled=%u stack_free=%u", handled,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     vTaskDelete(NULL);
 }
 static void start_worker(void) {
@@ -147,7 +264,13 @@ static void start_worker(void) {
     if(!start)return;
     s_progress_us=esp_timer_get_time();
     TaskHandle_t task=NULL;
-    if(xTaskCreate(worker,"covers",12288,NULL,1,&task)!=pdPASS){
+    // 62c C：栈 12288 → 8192。依据是 62b 的 31 条 `spawn failed`——`xTaskCreate` 也要
+    // 内部 RAM，DMA floor 塌到 304 B 时连任务都建不出。减栈配合 A 降低峰值；余量靠
+    // worker 结束行的 HWM 实测（判据要求 ≥2 KB）。
+    // 62c C: stack 12288 -> 8192. The 62b log's 31 `spawn failed` lines show xTaskCreate
+    // also needs internal RAM; at a 304 B DMA floor not even a task could start. A smaller
+    // stack lowers the peak alongside A; the worker-end HWM line proves the margin (>=2 KB).
+    if(xTaskCreate(worker,"covers",8192,NULL,1,&task)!=pdPASS){
         uint8_t *old[BOOK_COVER_JOB_SLOTS]={0};
         portENTER_CRITICAL(&s_lock);s_running=false;s_worker_task=NULL;
         for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)if(s_jobs[i].state==QUEUED){
@@ -186,6 +309,11 @@ static bool same_request(const book_cover_job_t *a,const book_cover_job_t *b) {
 bool book_cover_jobs_submit(unsigned generation,unsigned slot,const book_cover_job_t *request) {
     if(!s_jobs||!request||slot>=BOOK_COVER_JOB_SLOTS||!request->path[0])return false;
     portENTER_CRITICAL(&s_lock);bool ok=generation==s_generation&&!s_paused;
+    // 62c 契约：返回真 ⇒ 必然可被 take 到。已放弃（gave-up/dead）的槽位直接拒绝入队，
+    // 让调用方走「占位到翻页」而不是以为已排队、再被 take 一直给 −1。
+    // 62c contract: true => take() can eventually answer. An exhausted slot refuses
+    // enqueue so callers keep the placeholder instead of believing it was queued.
+    if(ok&&s_jobs[slot].exhausted)ok=false;
     if(ok&&s_jobs[slot].state!=EMPTY&&!same_request(&s_jobs[slot].request,request))ok=false;
     // 62b：同一请求在失败/被取走之后必须能重投。旧写法对 FAILED 返回 true 却不入队，
     // 调用方以为「已排队」，`take` 只会给 −1，这个槽位从此再也不会被解。
@@ -267,9 +395,29 @@ void book_cover_jobs_retry_slot(unsigned slot) {
     portENTER_CRITICAL(&s_lock);
     if (s_jobs && slot < BOOK_COVER_JOB_SLOTS && s_jobs[slot].state != RUNNING) {
         memset(&s_jobs[slot].request, 0, sizeof(s_jobs[slot].request));
+        // 62c：外部（app 侧 62D1）显式重投时清掉重投账本，从第一档重新开始；
+        // exhausted 不在这里清——那是队列内部判定，只能由 begin() 整代复活。
+        // 62c: an explicit external retry resets the ledger to tier one; `exhausted`
+        // is queue-internal and only begin() can clear it.
+        s_jobs[slot].transient_n = 0;
+        s_jobs[slot].perm_n = 0;
+        s_jobs[slot].log_tier = 0;
+        s_jobs[slot].retry_at_us = 0;
         s_jobs[slot].state = EMPTY;
     }
     portEXIT_CRITICAL(&s_lock);
+}
+
+// 62c：这个槽位是否已经放弃（gave-up / dead）。调用方据此不再重投，等翻页或重进书架
+// 由 `book_cover_jobs_begin()` 整体清零后复活。
+// 62c: has this slot given up (gave-up / dead)? Callers stop retrying; a page turn or
+// shelf re-entry revives it when `book_cover_jobs_begin()` clears every slot.
+bool book_cover_jobs_slot_exhausted(unsigned slot) {
+    bool exhausted = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_jobs && slot < BOOK_COVER_JOB_SLOTS) exhausted = s_jobs[slot].exhausted;
+    portEXIT_CRITICAL(&s_lock);
+    return exhausted;
 }
 
 // 62b：停摆判定与队列重建。判据只有一条——**有作业在等，但心跳超过 stale_ms 没动**。

@@ -58,6 +58,14 @@ esp_err_t read_pico_sd_refresh_space(void);
 /// the scan task restarts its idle window when it sees the flag. Affects only when the
 /// free-space number is refreshed - never reads, writes, or mount state.
 void read_pico_sd_space_hold(bool on);
+/// 62c A：在协议栈初始化之前预占一块 DMA 扇区缓冲并永久持有，挂到 sdmmc 的
+/// `dma_aligned_buffer`。幂等；失败只降级不阻塞启动。**必须在 BLE/WiFi 启动前调用**
+/// ——62b 现场 `MALLOC_CAP_DMA` largest 在 t=6.1 s 塌到 304 B，晚于协议栈就抢不到。
+/// 62c A: reserve one DMA sector buffer before the radio starts and keep it forever,
+/// attached to sdmmc's `dma_aligned_buffer`. Idempotent; failure degrades, never blocks
+/// boot. MUST run before BLE/WiFi init - in the 62b field log MALLOC_CAP_DMA largest
+/// collapsed to 304 B by t=6.1 s, so a late reserve cannot win the region.
+void read_pico_sd_reserve_dma(void);
 /// 调用前关闭所有字体、阅读及上传句柄；这是拔卡失效后恢复挂载的唯一入口。
 /// / Close all font, reader and upload handles first; this is the only recovery entry after removal invalidation.
 esp_err_t read_pico_sd_remount(void);

@@ -123,7 +123,7 @@ def run_all(d):
           'ESP_LOGI(TAG, "shelf exit: shelf_exit=1");' in mbegin and
           'if (shelf_source) ESP_LOGI(TAG, "shelf exit: shelf_exit=1");' in loop)
     check("59D2", "版本 probe59、身份码 137（minor*10+patch）",
-          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:59|6\d)b?"\)', cmake) is not None and
+          re.search(r'set\(PROJECT_VER "0\.3\.9-pico26\.\d+\.\d+-probe(?:59|6\d)[bc]?"\)', cmake) is not None and
           "minor * 10 + patch" in loop)
     m = re.search(r'pico26\.(\d+)\.(\d+)-probe(?:59|6\d)', cmake)
     ident = (int(m.group(1)) * 10 + int(m.group(2))) if m else 0

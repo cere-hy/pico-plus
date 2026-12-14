@@ -68,6 +68,46 @@ static uint32_t s_io_next_ms;    // 下次允许探测的时刻（0 = 立刻）
 // f_open/f_read sits on that same lock. A delayed free-space number costs nothing; a
 // stalled reader costs the whole shelf.
 static volatile bool s_space_hold;
+// 62c A：boot 早期预占的 DMA 扇区缓冲，永久持有（无释放路径）。
+//
+// 为什么必须预占：62b 真机日志里 `bootbb: dma floor` 显示 `MALLOC_CAP_DMA` 的 largest
+// 从 t=400 ms 的 31,744 B 一路塌到 t=6,100 ms 的 **304 B**——BLE/WiFi 协议栈初始化
+// （t=5,390 ms 的 BLE_INIT/phy_init）吃掉了内部 RAM 的 DMA 区。sdmmc 读块要一块
+// DMA-capable 扇区缓冲（`sdmmc_cmd.c:allocate_dma_buf` 对半砍到 <512 B 即返回
+// `ESP_ERR_NO_MEM`/0x101），于是开机 7 s 内进书架时 229 次读卡全败、封面一张不出。
+//
+// 解决：在协议栈初始化之前抢先 malloc 一块并**一直持有**，通过 `sdmmc_host_t` 的
+// `dma_aligned_buffer` 官方通道交给读卡路径复用（`sdmmc_cmd.c:505` 起：该字段非空时
+// 不再 malloc 临时缓冲）。此后无论协议栈怎么吃，sdmmc 永远有扇区可用。
+// 62c A: a DMA sector buffer reserved at boot and held forever (no free path).
+// Why reserve: the 62b field log's `bootbb: dma floor` shows MALLOC_CAP_DMA largest
+// collapsing from 31,744 B at t=400 ms to **304 B** at t=6,100 ms - BLE/WiFi init
+// (BLE_INIT/phy_init at t=5,390 ms) ate the internal DMA region. sdmmc needs one
+// DMA-capable sector buffer per read (allocate_dma_buf halves it until <512 B then
+// returns ESP_ERR_NO_MEM/0x101), so entering the shelf within 7 s of boot failed all
+// 229 reads and painted zero covers. Reserving before the stack starts, held forever
+// and handed to `sdmmc_host_t.dma_aligned_buffer` (the official static channel; when
+// non-NULL, sdmmc_cmd.c:505 stops allocating a temporary buffer), guarantees a sector
+// no matter what the stack consumes.
+#define SD_DMA_RESERVE_BYTES 4096u   // 8 × 512 B sectors / 8 sectors of 512 B
+static uint8_t *s_dma_reserve;
+
+void read_pico_sd_reserve_dma(void) {
+    if (s_dma_reserve) return;
+    // 64 B 对齐覆盖 cache line 与 DMA 边界；MALLOC_CAP_DMA 限定在内部 RAM。
+    // 64 B alignment covers cache line and DMA boundary; MALLOC_CAP_DMA keeps it internal.
+    s_dma_reserve = heap_caps_aligned_alloc(64, SD_DMA_RESERVE_BYTES, MALLOC_CAP_DMA);
+    if (s_dma_reserve) {
+        ESP_LOGI(TAG, "dma reserve: ok bytes=%u ptr=%p", (unsigned)SD_DMA_RESERVE_BYTES,
+                 (void *)s_dma_reserve);
+    } else {
+        // 预占失败不阻塞启动：回落到现状（sdmmc 自行 malloc），功能降级但蓝牙无恙。
+        // A failed reserve never blocks boot: fall back to the old path (sdmmc mallocs
+        // its own), degraded but the radio is unaffected.
+        ESP_LOGW(TAG, "dma reserve: failed largest=%u",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    }
+}
 // 26.9.23 S24：urge 请求位住在 cached_info.space_urge（头文件 bool 组的原有填充里，
 // 结构体仍 56 B）。**为什么这么绕**：ld 的装箱对符号集敏感，不止对字节数敏感——
 // 实测 uint16 版 s_sd_flags 被 ld 塞进 s_mounted_fs 后的对齐空隙，符号集体积没变，
@@ -502,6 +542,15 @@ static esp_err_t mount_card(bool format_if_failed) {
     // / 1-bit only buys bandwidth by raising the clock. 20 MHz is too slow for
     // random small reads; 40 MHz holds on most cards.
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+    // 62c A：把 boot 早期预占的扇区缓冲交给读块路径。非空时 sdmmc 用它而不 malloc
+    // 临时缓冲，协议栈把 DMA 区吃空也不影响读卡。多块一次读满 8 扇区，减少拷贝轮次。
+    // 62c A: hand the boot-reserved sector buffer to the read path. When non-NULL sdmmc
+    // uses it instead of malloc-ing a temporary one, so a starved DMA region no longer
+    // blocks reads. Eight sectors per pass cuts the copy loop count.
+    if (s_dma_reserve) {
+        host.dma_aligned_buffer = s_dma_reserve;
+        host.unaligned_multi_block_rw_max_chunk_size = SD_DMA_RESERVE_BYTES / 512u;
+    }
 
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 1;

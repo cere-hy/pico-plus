@@ -147,6 +147,15 @@ void app_main(void) {
     pico_bootbb_start();
 #endif
 
+    // 62c A：在 BLE/WiFi 协议栈启动之前预占 DMA 扇区缓冲并永久持有。
+    // 放在 bootbb 之后（黑匣子要先拿到未被削过的基线），但必须在 read_pico_init
+    // 之前——后者会拉起协议栈，而 62b 现场显示 DMA 区在协议栈起来后 1 秒内塌到 304 B。
+    // 62c A: reserve the DMA sector buffer before the BLE/WiFi stack starts and hold it
+    // forever. After bootbb (the blackbox wants the un-shaved baseline first) but before
+    // read_pico_init, which brings the radio up; the 62b log shows the DMA region
+    // collapsing to 304 B within a second of that.
+    read_pico_sd_reserve_dma();
+
     // 26.9.6 · 固件自证版本串（审计裁定③：**每版必修**，与 APK 的 0x09 装锚对齐）。
     // 由来：PROJECT_VER 此前只存在于 CMakeLists.txt，固件运行期没有任何一处打印它，
     // 于是 round-3 复验无法区分「26.9.5 在跑但修复无效」与「26.9.4-r2 还在跑」——
