@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.3.9-pico26.12.7-release",
+  "version": "0.3.9-pico26.12.26-probe64",
   "project": "Read_Pico",
   "board": "RDP-G01-W",
   "layout": "pico-dual-4m-v1",
   "minimum_base_version": "0.3.9-pico26.11.19",
-  "url": "https://cere-hy.github.io/pico-plus/firmware/crosspoint_readpico-release-0.3.9-pico26.12.7-release-232fde92_app.bin",
-  "sha256": "232fde9221fc378dbb3bec11d7b9900d0200381d162008359bcb8829156b7a89",
-  "notes": "43 批发布版：fw_tag 与版本串对齐为 [127]；遥控单行回归 + U7 提示行。配套 App 1.9.28（show 重入守卫）。在线链路下载到 TF 卡校验后由成熟安装链升级。",
-  "size": 4398432
+  "url": "https://cere-hy.github.io/pico-plus/firmware/crosspoint_readpico-64probe-0.3.9-pico26.12.26-probe64-022173fc_app.bin",
+  "sha256": "022173fc255a12f16d9b7cd540cf31e19318a9ffa3f717af4f7d5c42c1ceec23",
+  "notes": "64批转正发布：传输场四场（USB/热点/WiFi/OTA）+阅读全绿稳定件；修热点SD挂载抢跑、配网UI、内部堆碎片、OTA会话释放、退出SD卸载。配套App 1.9.29/62不变。在线链路下载到TF卡校验后由TF安装链升级。",
+  "size": 4916832
 }
